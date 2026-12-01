@@ -1,0 +1,444 @@
+<script setup lang="ts">
+import { computed, ref } from "vue";
+import { apiPost, unwrapWorld } from "@/api/client";
+import { pushToast } from "@/composables/useDynamics";
+import AppIcon from "@/components/AppIcon.vue";
+
+const props = defineProps<{
+  activePlugin: "core" | "memory" | "world" | "visual";
+  apiPrefix: string;
+  draftConfig: Record<string, unknown>;
+  baselineConfig: Record<string, unknown>;
+  diffsCount: number;
+}>();
+
+function num(keys: string[], fallback: number): number {
+  for (const k of keys) {
+    const v = props.draftConfig[k];
+    if (v !== undefined && v !== null && v !== "" && Number.isFinite(Number(v))) {
+      return Number(v);
+    }
+  }
+  return fallback;
+}
+
+function str(keys: string[], fallback: string): string {
+  for (const k of keys) {
+    const v = props.draftConfig[k];
+    if (v !== undefined && v !== null && String(v).trim() !== "") return String(v);
+  }
+  return fallback;
+}
+
+function bool(keys: string[], fallback: boolean): boolean {
+  for (const k of keys) {
+    const v = props.draftConfig[k];
+    if (typeof v === "boolean") return v;
+  }
+  return fallback;
+}
+
+// ---------- 1. CORE LIVE PREVIEW ----------
+const coreDebounce = computed(() => Math.max(0.1, num(["debounce_seconds"], 2.5)));
+const corePresence = computed(() => str(["presence_knob"], "sensible"));
+const coreShadow = computed(() => bool(["shadow_mode"], false));
+const coreBaseProb = computed(() => {
+  const knob = corePresence.value;
+  if (knob === "ghost") return 26;
+  if (knob === "lively") return 76;
+  return 52;
+});
+const coreSegDelay = computed(() => num(["segment_delay_seconds", "reply_segment_delay", "typing_delay_seconds"], 1.1));
+const coreMaxAgents = computed(() => num(["max_concurrent_agents"], 2));
+
+interface ReplaySide {
+  decision?: { should_reply?: boolean; join_probability?: number; reason?: string };
+  shadow_blocked?: boolean;
+  debounce_ms?: number;
+  timeline?: Array<{ text: string; delay_ms: number; typing_ms: number }>;
+  total_ms?: number;
+}
+
+const replayText = ref("今晚大家要不要一起打局游戏？");
+const replayBusy = ref(false);
+const replayResult = ref<{
+  current?: ReplaySide;
+  draft?: ReplaySide;
+  changed?: boolean;
+} | null>(null);
+
+async function runCoreReplay() {
+  replayBusy.value = true;
+  try {
+    const res = await apiPost<typeof replayResult.value>(`${props.apiPrefix}/replay`, {
+      text: replayText.value.trim() || "有人在吗？",
+      draft_config: props.draftConfig,
+      sample_reply: "好呀，正好刚忙完！\n等我两分钟上线拉你~",
+    });
+    replayResult.value = res ?? null;
+  } catch (err) {
+    pushToast(`A/B 回放预览失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    replayBusy.value = false;
+  }
+}
+
+// ---------- 2. MEMORY LIVE PREVIEW ----------
+const memBm25 = computed(() => Math.max(0, num(["bm25_weight"], 0.5)));
+const memVector = computed(() =>
+  bool(["enable_vectors"], true) ? Math.max(0, num(["vector_weight"], Math.max(0, 1 - memBm25.value))) : 0,
+);
+const memTemporal = computed(() => Math.max(0, num(["temporal_weight", "agreement_bonus"], 0.15)));
+const memWeightSum = computed(() => Math.max(0.01, memBm25.value + memVector.value + memTemporal.value));
+const memTopK = computed(() => Math.max(1, Math.round(num(["recall_top_k"], 8))));
+const memEstTokens = computed(() => memTopK.value * 48);
+
+const memQuery = ref("群友偏好");
+const memUmo = ref("");
+const memPreviewBusy = ref(false);
+const memPreviewHits = ref<Array<{ content: string; score: number }>>([]);
+const memPreviewTokens = ref<number | null>(null);
+
+async function runMemoryPreview() {
+  if (!memQuery.value.trim()) return;
+  memPreviewBusy.value = true;
+  try {
+    const res = await apiPost<{ hits?: Array<{ content: string; score: number }>; est_tokens?: number }>(
+      `${props.apiPrefix}/recall`,
+      {
+        umo: memUmo.value.trim() || undefined,
+        query: memQuery.value.trim(),
+        top_k: memTopK.value,
+        bm25_weight: memBm25.value,
+        use_vector: bool(["enable_vectors"], true),
+        use_rerank: bool(["enable_rerank"], true),
+        draft_config: props.draftConfig,
+      },
+    );
+    memPreviewHits.value = (res?.hits ?? []).slice(0, 4);
+    memPreviewTokens.value = res?.est_tokens ?? null;
+  } catch (err) {
+    pushToast(`召回预览失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    memPreviewBusy.value = false;
+  }
+}
+
+// ---------- 3. WORLD LIVE PREVIEW ----------
+const worldQuietRange = computed(() => {
+  const raw = str(["quiet_hours", "sleep_hours", "persona_quiet_hours"], "00:00-08:00");
+  const m = /(\d{1,2}):\d{2}\s*-\s*(\d{1,2}):\d{2}/.exec(raw);
+  if (!m) return { start: 0, end: 8, label: raw };
+  return { start: Number(m[1]) % 24, end: Number(m[2]) % 24, label: raw };
+});
+
+const worldHours = computed(() => {
+  const { start, end } = worldQuietRange.value;
+  const idleInterval = Math.max(1, Math.round(num(["horizons_poll_hours", "reading_interval_hours"], 4)));
+  return Array.from({ length: 24 }, (_, h) => {
+    const isSleep = start <= end ? h >= start && h < end : h >= start || h < end;
+    const isReading = !isSleep && h % idleInterval === 2;
+    return { hour: h, mode: isSleep ? "sleep" : isReading ? "reading" : "awake" };
+  });
+});
+
+const worldBudgetChars = computed(() =>
+  Math.max(200, Math.round(num(["worldbook_max_chars", "worldbook_budget_chars", "max_worldbook_chars"], 1800))),
+);
+const worldBudgetPct = computed(() => Math.min(100, Math.round((worldBudgetChars.value / 4000) * 100)));
+const worldTriggerText = ref("今天去小屋看书");
+const worldTriggerBusy = ref(false);
+const worldTriggerSummary = ref<{
+  matched: number;
+  usedChars?: number;
+  maxChars?: number;
+  budgetPct?: number;
+} | null>(null);
+
+async function runWorldTriggerPreview() {
+  if (!worldTriggerText.value.trim()) return;
+  worldTriggerBusy.value = true;
+  try {
+    const raw = await apiPost(`${props.apiPrefix}/worldbooks`, {
+      action: "preview",
+      text: worldTriggerText.value.trim(),
+      draft_config: props.draftConfig,
+    });
+    const data = unwrapWorld<{
+      matched_uids?: string[];
+      used_chars?: number;
+      max_chars?: number;
+      budget_pct?: number;
+    }>(raw);
+    worldTriggerSummary.value = {
+      matched: data.matched_uids?.length ?? 0,
+      usedChars: data.used_chars,
+      maxChars: data.max_chars,
+      budgetPct: data.budget_pct,
+    };
+  } catch {
+    worldTriggerSummary.value = { matched: 0 };
+  } finally {
+    worldTriggerBusy.value = false;
+  }
+}
+
+// ---------- 4. VISUAL LIVE PREVIEW ----------
+const visualAspect = computed(() => str(["default_aspect_ratio", "image_aspect_ratio", "aspect_ratio"], "1:1"));
+const visualAspectBox = computed(() => {
+  const map: Record<string, { w: number; h: number }> = {
+    "1:1": { w: 72, h: 72 },
+    "16:9": { w: 104, h: 58 },
+    "9:16": { w: 50, h: 88 },
+    "4:3": { w: 88, h: 66 },
+    "3:4": { w: 62, h: 82 },
+  };
+  return map[visualAspect.value] || { w: 72, h: 72 };
+});
+const visualCooldown = computed(() =>
+  Math.max(0, num(["less_interval_seconds", "repeat_window_seconds", "sticker_cooldown_seconds"], 90)),
+);
+const visualDedupThreshold = computed(() =>
+  Math.min(32, Math.max(0, num(["phash_hamming_threshold", "similar_distance", "dedup_threshold"], 16))),
+);
+</script>
+
+<template>
+  <aside class="card console-pane-sticky stack" style="gap: 14px">
+    <div class="row-between">
+      <div>
+        <div class="eyebrow">LIVE EFFECT PREVIEW</div>
+        <h3 class="card-title" style="margin-top: 2px">实时效果预览</h3>
+      </div>
+      <span class="badge" :class="diffsCount > 0 ? 'badge-warn' : 'badge-accent'">
+        {{ diffsCount > 0 ? `草稿 ${diffsCount} 项` : "同步线上" }}
+      </span>
+    </div>
+
+    <!-- CORE PREVIEW -->
+    <template v-if="activePlugin === 'core'">
+      <div class="card-subtle stack" style="gap: 10px">
+        <div class="row-between">
+          <span class="field-label">群聊节奏与分段气泡模拟</span>
+          <span class="badge" :class="coreShadow ? 'badge-warn' : 'badge-accent'">
+            {{ coreShadow ? "影子模式" : "正式发言" }}
+          </span>
+        </div>
+
+        <div class="timeline" style="padding-left: 16px; gap: 10px">
+          <div class="timeline-item" style="padding: 8px 10px">
+            <span class="timeline-dot" />
+            <div class="row-between">
+              <strong style="font-size: 12px">1. 碎发聚合等待</strong>
+              <span class="badge mono">{{ coreDebounce.toFixed(1) }}s</span>
+            </div>
+            <div class="muted" style="font-size: 11px; margin-top: 2px">
+              合并同群短时间连发消息 · 并发池 {{ coreMaxAgents }}
+            </div>
+          </div>
+
+          <div class="timeline-item" style="padding: 8px 10px">
+            <span class="timeline-dot" />
+            <div class="row-between">
+              <strong style="font-size: 12px">2. 参与意愿判定</strong>
+              <span class="badge badge-info mono">~{{ coreBaseProb }}%</span>
+            </div>
+            <div class="progress-track" style="margin-top: 5px">
+              <div class="progress-fill" :style="{ width: `${coreBaseProb}%` }" />
+            </div>
+          </div>
+
+          <div class="timeline-item" style="padding: 8px 10px">
+            <span class="timeline-dot is-diary" />
+            <div class="row-between">
+              <strong style="font-size: 12px">3. 第 1 段回复气泡</strong>
+              <span class="muted mono" style="font-size: 10.5px">+{{ Math.round(coreDebounce * 1000) }}ms</span>
+            </div>
+            <div class="muted" style="font-size: 11.5px; margin-top: 2px">「好呀，正好刚忙完！」</div>
+          </div>
+
+          <div class="timeline-item" style="padding: 8px 10px">
+            <span class="timeline-dot is-diary" />
+            <div class="row-between">
+              <strong style="font-size: 12px">4. 第 2 段拟人追发</strong>
+              <span class="muted mono" style="font-size: 10.5px">+{{ Math.round(coreSegDelay * 1000) }}ms</span>
+            </div>
+            <div class="muted" style="font-size: 11.5px; margin-top: 2px">「等我两分钟上线拉你~」</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card-subtle stack" style="gap: 8px">
+        <span class="field-label">草稿 vs 线上 A/B 实时回放</span>
+        <input v-model="replayText" class="input" placeholder="输入模拟群消息..." />
+        <button type="button" class="btn btn-sm btn-primary" :disabled="replayBusy" @click="runCoreReplay">
+          <AppIcon name="zap" :size="13" />
+          <span>{{ replayBusy ? "推演中..." : "运行 A/B 决策对比" }}</span>
+        </button>
+        <div v-if="replayResult" class="grid-2" style="gap: 6px">
+          <div class="diff-pane is-before">
+            <div style="font-weight: 700">当前线上</div>
+            <div>{{ replayResult.current?.decision?.should_reply ? "参与回复" : "保持旁听" }}</div>
+            <div class="muted">{{ replayResult.current?.decision?.reason || "—" }}</div>
+          </div>
+          <div class="diff-pane is-after">
+            <div style="font-weight: 700">草稿配置</div>
+            <div>{{ replayResult.draft?.decision?.should_reply ? "参与回复" : "保持旁听" }}</div>
+            <div class="muted">{{ replayResult.draft?.decision?.reason || "—" }}</div>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- MEMORY PREVIEW -->
+    <template v-else-if="activePlugin === 'memory'">
+      <div class="card-subtle stack" style="gap: 10px">
+        <div class="row-between">
+          <span class="field-label">混合召回融合配比</span>
+          <span class="badge mono">Top-{{ memTopK }} · ~{{ memEstTokens }} tok</span>
+        </div>
+        <div class="dist-bar" style="height: 12px">
+          <div
+            class="dist-seg"
+            :style="{ width: `${Math.round((memBm25 / memWeightSum) * 100)}%`, background: 'var(--ds-accent)' }"
+            :title="`BM25: ${memBm25}`"
+          />
+          <div
+            class="dist-seg"
+            :style="{ width: `${Math.round((memVector / memWeightSum) * 100)}%`, background: 'var(--ds-info)' }"
+            :title="`Vector: ${memVector}`"
+          />
+          <div
+            class="dist-seg"
+            :style="{ width: `${Math.round((memTemporal / memWeightSum) * 100)}%`, background: 'var(--ds-terracotta)' }"
+            :title="`Decay/Bonus: ${memTemporal}`"
+          />
+        </div>
+        <div class="row" style="gap: 6px; flex-wrap: wrap">
+          <span class="badge badge-accent mono">BM25 {{ memBm25.toFixed(2) }}</span>
+          <span class="badge badge-info mono">向量 {{ memVector.toFixed(2) }}</span>
+          <span class="badge badge-terracotta mono">共振/衰减 {{ memTemporal.toFixed(2) }}</span>
+        </div>
+      </div>
+
+      <div class="card-subtle stack" style="gap: 8px">
+        <span class="field-label">草稿召回实时预览</span>
+        <input v-model="memQuery" class="input" placeholder="输入测试召回关键词..." />
+        <input v-model="memUmo" class="input mono" placeholder="指定 UMO（留空自动）" />
+        <button type="button" class="btn btn-sm btn-primary" :disabled="memPreviewBusy" @click="runMemoryPreview">
+          <AppIcon name="search" :size="13" />
+          <span>{{ memPreviewBusy ? "召回中..." : "预览草稿召回" }}</span>
+        </button>
+        <div v-if="memPreviewHits.length" class="stack" style="gap: 6px">
+          <div v-for="(h, i) in memPreviewHits" :key="i" class="diff-pane is-after">
+            <span class="badge badge-accent mono">{{ h.score.toFixed(2) }}</span>
+            {{ h.content.slice(0, 72) }}
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- WORLD PREVIEW -->
+    <template v-else-if="activePlugin === 'world'">
+      <div class="card-subtle stack" style="gap: 10px">
+        <div class="row-between">
+          <span class="field-label">24 小时作息与空闲阅读节律</span>
+          <span class="badge mono">{{ worldQuietRange.label }}</span>
+        </div>
+        <div style="display: grid; grid-template-columns: repeat(24, 1fr); gap: 2px; align-items: end; height: 34px">
+          <div
+            v-for="slot in worldHours"
+            :key="slot.hour"
+            :title="`${String(slot.hour).padStart(2, '0')}:00 · ${slot.mode === 'sleep' ? '静默休眠' : slot.mode === 'reading' ? '空闲深读' : '活跃在线'}`"
+            :style="{
+              height: slot.mode === 'sleep' ? '36%' : slot.mode === 'reading' ? '100%' : '72%',
+              borderRadius: '3px',
+              background:
+                slot.mode === 'sleep'
+                  ? 'var(--ds-border)'
+                  : slot.mode === 'reading'
+                    ? 'var(--ds-terracotta)'
+                    : 'var(--ds-accent)',
+            }"
+          />
+        </div>
+        <div class="row-between muted mono" style="font-size: 10px">
+          <span>00h</span>
+          <span>06h</span>
+          <span>12h</span>
+          <span>18h</span>
+          <span>23h</span>
+        </div>
+        <div class="row" style="gap: 6px">
+          <span class="badge badge-accent">活跃在线</span>
+          <span class="badge badge-terracotta">空闲深读</span>
+          <span class="badge">夜间静默</span>
+        </div>
+      </div>
+
+      <div class="card-subtle stack" style="gap: 8px">
+        <div class="row-between">
+          <span class="field-label">世界书注入字符预算</span>
+          <span class="badge mono">{{ worldBudgetChars }} 字</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill is-info" :style="{ width: `${worldBudgetPct}%` }" />
+        </div>
+        <div class="row">
+          <input v-model="worldTriggerText" class="input" placeholder="测试触发句..." />
+          <button type="button" class="btn btn-sm" :disabled="worldTriggerBusy" @click="runWorldTriggerPreview">
+            测试
+          </button>
+        </div>
+        <div v-if="worldTriggerSummary !== null" class="muted" style="font-size: 12px">
+          命中 <strong class="mono">{{ worldTriggerSummary.matched }}</strong> 条
+          <template v-if="worldTriggerSummary.usedChars != null">
+            · 占用 <strong class="mono">{{ worldTriggerSummary.usedChars }}/{{ worldTriggerSummary.maxChars }}</strong> 字
+            ({{ worldTriggerSummary.budgetPct ?? 0 }}%)
+          </template>
+        </div>
+      </div>
+    </template>
+
+    <!-- VISUAL PREVIEW -->
+    <template v-else>
+      <div class="card-subtle stack" style="gap: 10px">
+        <div class="row-between">
+          <span class="field-label">默认生图画幅比例预览</span>
+          <span class="badge badge-accent mono">{{ visualAspect }}</span>
+        </div>
+        <div style="display: grid; place-items: center; height: 104px; background: var(--ds-surface); border-radius: 10px; border: 1px dashed var(--ds-strong)">
+          <div
+            style="border: 2px solid var(--ds-accent); background: var(--ds-accent-soft); border-radius: 6px; display: grid; place-items: center; font-size: 11px; font-weight: 700; color: var(--ds-accent); transition: all 180ms ease"
+            :style="{ width: `${visualAspectBox.w}px`, height: `${visualAspectBox.h}px` }"
+          >
+            {{ visualAspect }}
+          </div>
+        </div>
+      </div>
+
+      <div class="card-subtle stack" style="gap: 8px">
+        <div class="row-between">
+          <span class="field-label">表情发送冷却节奏</span>
+          <span class="badge mono">{{ visualCooldown }}s</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" :style="{ width: `${Math.min(100, Math.round((visualCooldown / 300) * 100))}%` }" />
+        </div>
+
+        <div class="row-between" style="margin-top: 6px">
+          <span class="field-label">感知哈希去重灵敏度</span>
+          <span class="badge badge-terracotta mono">阈值 {{ visualDedupThreshold }}</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill is-terracotta" :style="{ width: `${Math.round((visualDedupThreshold / 32) * 100)}%` }" />
+        </div>
+        <div class="row-between muted" style="font-size: 10.5px">
+          <span>0 严格同图</span>
+          <span>16 推荐</span>
+          <span>32 宽松</span>
+        </div>
+      </div>
+    </template>
+  </aside>
+</template>

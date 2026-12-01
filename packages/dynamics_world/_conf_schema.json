@@ -1,0 +1,54 @@
+{
+  "enabled": {
+    "description": "启用群间世界与见闻扩展",
+    "type": "bool",
+    "default": true
+  },
+  "timezone": {
+    "description": "默认时区（IANA 名称，如 Asia/Shanghai）",
+    "type": "string",
+    "default": "Asia/Shanghai"
+  },
+  "quiet_hours": {
+    "description": "角色睡眠/静默时段（HH:MM-HH:MM，如 00:00-08:00）",
+    "type": "string",
+    "default": "00:00-08:00"
+  },
+  "enable_idle_reading": {
+    "description": "角色处于空闲清醒状态时自动执行见闻精读",
+    "type": "bool",
+    "default": true
+  },
+  "horizons_review_mode": {
+    "description": "见闻阅读提案审查模式（llm / llm_then_human / human）",
+    "type": "string",
+    "default": "llm",
+    "options": ["llm", "llm_then_human", "human"]
+  },
+  "horizons_daily_read_limit": {
+    "description": "每个角色每日自主精读上限",
+    "type": "int",
+    "default": 4
+  },
+  "interest_half_life_days": {
+    "description": "暂存兴趣衰减半衰期（天）",
+    "type": "float",
+    "default": 6.0
+  },
+  "worldbook_max_entries": {
+    "description": "每轮注入世界书关键词条目上限",
+    "type": "int",
+    "default": 12
+  },
+  "worldbook_max_chars": {
+    "description": "每轮注入世界书总字符上限",
+    "type": "int",
+    "default": 6000
+  },
+  "weather_mode": {
+    "description": "天气来源模式（simulated / open_meteo）",
+    "type": "string",
+    "default": "simulated",
+    "options": ["simulated", "open_meteo"]
+  }
+}

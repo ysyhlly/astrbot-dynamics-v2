@@ -1,0 +1,12 @@
+name: astrbot_plugin_dynamics_world
+display_name: 群间世界 · Dynamics World
+desc: 群间系列 v2 统一世界与见闻插件：统一角色时钟与叙事状态机、角色卡、世界书、虚拟/现实双地图与天气、房间场景与 3D 小屋、拍立得明信片，以及多源外部见闻自主精读。
+version: 2.0.0
+author: ysyhlly
+astrbot_version: ">=4.29.4,<5"
+tags:
+  - chat-dynamics
+  - worldbook
+  - narrative
+  - horizons
+repo: https://github.com/ysyhlly/astrbot_plugin_dynamics_world

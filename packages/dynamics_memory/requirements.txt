@@ -1,0 +1,4 @@
+# Core runtime uses Python stdlib + chat_dynamics.sdk (zero mandatory heavy deps for 2G RAM).
+# Optional accelerators (lazy-imported only when installed & enabled):
+# numpy>=1.26
+# jieba>=0.42.1

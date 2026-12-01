@@ -1,0 +1,8 @@
+"""AstrBot Chat Dynamics v2 Core plugin package."""
+
+from __future__ import annotations
+
+PLUGIN_ID = "chat_dynamics"
+PLUGIN_VERSION = "2.0.0"
+
+__all__ = ["PLUGIN_ID", "PLUGIN_VERSION"]

@@ -1,0 +1,361 @@
+"""AstrBot DecisionProvider / System One HTTP adapter for the Jev participation decider."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import logging
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+logger = logging.getLogger("chat_dynamics.jev")
+
+
+async def _maybe_await(val: Any) -> Any:
+    return await val if inspect.isawaitable(val) else val
+
+
+@dataclass
+class _FallbackBoolQuestion:
+    instructions: str
+
+
+@dataclass
+class _FallbackChoiceQuestion:
+    instructions: str
+    criteria: dict[str, str]
+
+
+@dataclass
+class _FallbackScoreQuestion:
+    instructions: str
+    criteria: list[str]
+
+
+def _is_decision_provider(provider: Any) -> bool:
+    if provider is None:
+        return False
+    if bool(getattr(provider, "is_systemone_provider", False)):
+        return True
+    if callable(getattr(provider, "systemone_evaluate", None)) or callable(getattr(provider, "ask", None)):
+        return True
+    try:
+        from astrbot.core.provider.provider import DecisionProvider
+
+        return isinstance(provider, DecisionProvider)
+    except ImportError:
+        return False
+
+
+def _extract_provider_id(provider: Any) -> str:
+    meta_fn = getattr(provider, "meta", None)
+    meta = meta_fn() if callable(meta_fn) else None
+    pid = getattr(meta, "id", "") or getattr(provider, "id", "")
+    if not pid:
+        cfg = getattr(provider, "provider_config", None)
+        if isinstance(cfg, dict):
+            pid = cfg.get("id", "")
+    return str(pid or "").strip()
+
+
+def resolve_decision_provider(context: Any, provider_id: str = "") -> tuple[str, Any]:
+    """Resolve explicit AstrBot DecisionProvider ID or fall back to active/first DecisionProvider."""
+    if context is None:
+        return "", None
+
+    prov_mgr = getattr(context, "provider_manager", None)
+    curr = getattr(prov_mgr, "curr_decision_provider_inst", None) if prov_mgr is not None else None
+    candidates: list[Any] = []
+    seen_ids: set[int] = set()
+
+    def _add(item: Any) -> None:
+        if item is not None and id(item) not in seen_ids and _is_decision_provider(item):
+            seen_ids.add(id(item))
+            candidates.append(item)
+
+    if prov_mgr is not None:
+        for item in list(getattr(prov_mgr, "decision_provider_insts", None) or ()):
+            _add(item)
+    get_all_dec = getattr(context, "get_all_decision_providers", None)
+    if callable(get_all_dec):
+        try:
+            for item in list(get_all_dec() or ()):
+                _add(item)
+        except Exception:
+            pass
+    _add(curr)
+
+    pid = (provider_id or "").strip()
+    if pid:
+        getter = getattr(context, "get_provider_by_id", None)
+        if callable(getter):
+            try:
+                prov = getter(pid)
+                if _is_decision_provider(prov):
+                    return pid, prov
+            except Exception as exc:
+                logger.debug("get_provider_by_id(%s) failed: %s", pid, exc)
+        for item in candidates:
+            if _extract_provider_id(item) == pid:
+                return pid, item
+
+    if _is_decision_provider(curr):
+        return _extract_provider_id(curr) or "decision", curr
+    for item in candidates:
+        cfg = getattr(item, "provider_config", None)
+        if not isinstance(cfg, dict) or cfg.get("enable", True):
+            return _extract_provider_id(item) or "decision", item
+    if candidates:
+        return _extract_provider_id(candidates[0]) or "decision", candidates[0]
+    return "", None
+
+
+def _ensure_non_empty_state(state: Any) -> Any:
+    """Prevent HTTP 400 from System One endpoints (e.g. Qianwen) that reject empty `state`."""
+    if state is None:
+        return {"status": "check"}
+    if isinstance(state, str):
+        return state if state.strip() else {"status": "check"}
+    if isinstance(state, (dict, list)) and len(state) == 0:
+        return {"status": "check"}
+    return state
+
+
+def _provider_model(provider: Any) -> str:
+    model = getattr(provider, "model", None)
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    get_m = getattr(provider, "get_model", None)
+    if callable(get_m):
+        try:
+            val = get_m()
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        except Exception:
+            pass
+    return ""
+
+
+def _is_http_systemone_provider(provider: Any) -> bool:
+    base_url = getattr(provider, "base_url", None)
+    client = getattr(provider, "client", None)
+    return (
+        isinstance(base_url, str)
+        and base_url.startswith(("http://", "https://"))
+        and "/decisions" not in base_url.lower()
+        and callable(getattr(client, "post", None))
+        and bool(_provider_model(provider))
+    )
+
+
+async def _post_http_systemone_provider(
+    provider: Any,
+    state: Any,
+    questions: dict[str, dict[str, Any]],
+    *,
+    provider_id: str,
+    usage_recorder: Any = None,
+) -> dict[str, Any]:
+    """POST directly to an AstrBot HTTP SystemOneDecisionProvider so 2-decimal rounded probabilities validate cleanly."""
+    model = _provider_model(provider)
+    norm_qs: dict[str, dict[str, Any]] = {}
+    for qid, spec in questions.items():
+        raw_inst = spec.get("instructions")
+        inst = json.dumps(raw_inst, ensure_ascii=False) if isinstance(raw_inst, dict) else (str(raw_inst or "").strip() or str(qid))
+        norm_qs[qid] = {**spec, "instructions": inst}
+    payload = {"model": model, "state": state, "questions": norm_qs}
+
+    started = time.perf_counter()
+    sem = getattr(provider, "request_semaphore", None)
+    if sem is not None and hasattr(sem, "__aenter__"):
+        async with sem:
+            resp = await provider.client.post(provider.base_url, json=payload)
+    else:
+        resp = await provider.client.post(provider.base_url, json=payload)
+
+    status = int(getattr(resp, "status_code", 0) or 0)
+    if status != 200:
+        raw_text = getattr(resp, "text", None)
+        if not isinstance(raw_text, str):
+            raw_bytes = getattr(resp, "content", b"")
+            raw_text = raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, (bytes, bytearray)) else str(raw_bytes)
+        snippet = " ".join(raw_text.split())[:240]
+        raise RuntimeError(f"System One HTTP {status}: {snippet}" if snippet else f"System One HTTP {status}")
+
+    body = await _maybe_await(resp.json())
+    if not isinstance(body, Mapping) or not isinstance(body.get("answers"), Mapping):
+        raise ValueError("System One HTTP response missing 'answers' mapping.")
+
+    usage = body.get("usage")
+    if callable(usage_recorder) and isinstance(usage, Mapping):
+        try:
+            in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+            out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+            tot_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+            usage_recorder(
+                {
+                    "plugin_id": "chat_dynamics",
+                    "call_type": "decision",
+                    "provider_id": provider_id,
+                    "model": model,
+                    "prompt_tokens": in_tok,
+                    "completion_tokens": out_tok,
+                    "total_tokens": tot_tok,
+                    "latency_ms": round((time.perf_counter() - started) * 1000),
+                    "estimated": False,
+                    "ok": True,
+                }
+            )
+        except Exception:
+            pass
+    return dict(body["answers"])
+
+
+async def _ask_native_decision_provider(
+    provider: Any,
+    state: Any,
+    questions: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Invoke AstrBot native `DecisionProvider.ask()` and convert typed answers back to dict."""
+    try:
+        from astrbot.core.provider.entities import (
+            DecisionBooleanQuestion,
+            DecisionChoiceQuestion,
+            DecisionScoreQuestion,
+        )
+    except ImportError:
+        DecisionBooleanQuestion = _FallbackBoolQuestion  # type: ignore[misc,assignment]
+        DecisionChoiceQuestion = _FallbackChoiceQuestion  # type: ignore[misc,assignment]
+        DecisionScoreQuestion = _FallbackScoreQuestion  # type: ignore[misc,assignment]
+
+    typed: dict[str, Any] = {}
+    singles: dict[str, str] = {}
+    for qid, spec in questions.items():
+        raw_inst = spec.get("instructions")
+        instructions = (
+            json.dumps(raw_inst, ensure_ascii=False)
+            if isinstance(raw_inst, dict)
+            else (str(raw_inst or "").strip() or str(qid))
+        )
+        kind = str(spec.get("type") or "").strip().lower()
+        criteria = spec.get("criteria")
+        if kind == "noul":
+            if criteria:
+                instructions = f"{instructions}\nCondition rubric: {json.dumps(criteria, ensure_ascii=False)}"
+            typed[qid] = DecisionBooleanQuestion(instructions=instructions)
+        elif kind == "choice":
+            if not isinstance(criteria, dict) or not criteria:
+                raise ValueError(f"Decision choice question '{qid}' requires non-empty criteria.")
+            if len(criteria) == 1:
+                singles[qid] = next(iter(criteria))
+                typed[qid] = DecisionBooleanQuestion(
+                    instructions=(
+                        f"{instructions}\nIs the sole candidate appropriate? "
+                        f"{json.dumps(criteria, ensure_ascii=False)}"
+                    )
+                )
+            else:
+                typed[qid] = DecisionChoiceQuestion(instructions=instructions, criteria=dict(criteria))
+        elif kind == "score":
+            if not isinstance(criteria, list) or len(criteria) < 2:
+                raise ValueError(f"Decision score question '{qid}' requires at least 2 criteria levels.")
+            typed[qid] = DecisionScoreQuestion(instructions=instructions, criteria=list(criteria))
+        else:
+            raise ValueError(f"Unsupported decision question type '{kind}' for '{qid}'.")
+
+    ask_fn = provider.ask
+    try:
+        sig = inspect.signature(ask_fn)
+        accepts_retries = "request_max_retries" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_retries = True
+
+    returned = await (ask_fn(typed, state, request_max_retries=0) if accepts_retries else ask_fn(typed, state))
+    if not isinstance(returned, Mapping) or set(returned) != set(questions):
+        raise ValueError("DecisionProvider.ask() returned missing or mismatched answer keys.")
+
+    result: dict[str, dict[str, Any]] = {}
+    for qid, spec in questions.items():
+        ans = returned[qid]
+        kind = str(spec.get("type") or "").strip().lower()
+        if qid in singles:
+            prob = float(ans.probability)
+            sole = singles[qid]
+            result[qid] = {"type": "choice", "choice": sole, "confidence": prob, "probabilities": {sole: prob}}
+        elif kind == "noul":
+            result[qid] = {"type": "noul", "noul": float(ans.probability)}
+        elif kind == "choice":
+            raw_probs = ans.probabilities
+            if not isinstance(raw_probs, Mapping):
+                raise ValueError(f"DecisionChoiceAnswer for '{qid}' missing probabilities mapping.")
+            result[qid] = {
+                "type": "choice",
+                "choice": str(ans.choice),
+                "confidence": float(ans.confidence),
+                "probabilities": {str(k): float(v) for k, v in raw_probs.items()},
+            }
+        elif kind == "score":
+            raw_probs = ans.probabilities
+            if not isinstance(raw_probs, Mapping):
+                raise ValueError(f"DecisionScoreAnswer for '{qid}' missing probabilities mapping.")
+            result[qid] = {
+                "type": "score",
+                "score": float(ans.score),
+                "confidence": float(ans.confidence),
+                "probabilities": {str(k): float(v) for k, v in raw_probs.items()},
+            }
+    return result
+
+
+def bind_host_jev_evaluator(
+    context: Any,
+    decider: Any,
+    get_config: Any,
+    *,
+    usage_recorder: Any = None,
+) -> None:
+    """Bind AstrBot native `DecisionProvider` / System One evaluator onto `decider`."""
+    warned_missing: set[str] = set()
+
+    async def _evaluate_jev(state: dict[str, Any], questions: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+        cfg = get_config()
+        configured_pid = str(
+            getattr(decider, "decision_provider", "") or getattr(cfg, "decision_provider", "") or ""
+        ).strip()
+        resolved_pid, provider = resolve_decision_provider(context, configured_pid)
+        if configured_pid and resolved_pid != configured_pid and configured_pid not in warned_missing:
+            warned_missing.add(configured_pid)
+            if provider is not None:
+                logger.warning(
+                    "Configured decision_provider '%s' not found; falling back to active DecisionProvider '%s'.",
+                    configured_pid,
+                    resolved_pid,
+                )
+            else:
+                logger.warning(
+                    "Configured decision_provider '%s' not found and no active DecisionProvider is available.",
+                    configured_pid,
+                )
+        if provider is None:
+            return None
+
+        safe_state = _ensure_non_empty_state(state)
+        sysone_eval = getattr(provider, "systemone_evaluate", None)
+        if callable(sysone_eval):
+            raw = await sysone_eval(state=safe_state, questions=questions)
+            if isinstance(raw, dict) and set(raw) == {"answers"} and isinstance(raw["answers"], dict):
+                return raw["answers"]
+            return raw if isinstance(raw, dict) else None
+        if _is_http_systemone_provider(provider):
+            return await _post_http_systemone_provider(
+                provider, safe_state, questions, provider_id=resolved_pid, usage_recorder=usage_recorder
+            )
+        if callable(getattr(provider, "ask", None)):
+            return await _ask_native_decision_provider(provider, safe_state, questions)
+        return None
+
+    decider.bind_jev_evaluator(_evaluate_jev)

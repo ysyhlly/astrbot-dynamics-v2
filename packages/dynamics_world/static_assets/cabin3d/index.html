@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <script>
+    (function () {
+      function makeMemStorage() {
+        var map = new Map();
+        return {
+          getItem: function (k) { var s = String(k); return map.has(s) ? map.get(s) : null; },
+          setItem: function (k, v) { map.set(String(k), String(v)); },
+          removeItem: function (k) { map.delete(String(k)); },
+          clear: function () { map.clear(); },
+          key: function (i) { return Array.from(map.keys())[i] ?? null; },
+          get length() { return map.size; }
+        };
+      }
+      ["localStorage", "sessionStorage"].forEach(function (name) {
+        try { void window[name].length; } catch (_) {
+          try { Object.defineProperty(window, name, { configurable: true, enumerable: true, value: makeMemStorage() }); } catch (__) {}
+        }
+      });
+      try { void window.indexedDB; } catch (_) {
+        try { Object.defineProperty(window, "indexedDB", { configurable: true, value: undefined }); } catch (__) {}
+      }
+      try { void window.caches; } catch (_) {
+        try { Object.defineProperty(window, "caches", { configurable: true, value: undefined }); } catch (__) {}
+      }
+      ["replaceState", "pushState"].forEach(function (fn) {
+        try {
+          var orig = window.history && window.history[fn];
+          if (typeof orig === "function") {
+            window.history[fn] = function () { try { return orig.apply(this, arguments); } catch (_) { return undefined; } };
+          }
+        } catch (_) {}
+      });
+    })();
+  </script>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>群间世界 · 3D 实况小屋</title>
+  <link rel="stylesheet" href="./cabin3d.css" />
+  <link rel="stylesheet" href="./cabin-styles.css" />
+  <style>
+    html, body, #stage { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #1b1714; }
+    #hud { position: fixed; left: 12px; bottom: 12px; z-index: 10; font: 12px/1.4 system-ui, sans-serif; color: #f4efe6; background: rgba(27,23,20,.72); padding: 6px 10px; border-radius: 8px; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <div id="stage"></div>
+  <div id="hud">3D 小屋加载中…</div>
+  <script type="module">
+    window.__CABIN_WHALE_ART_URL__ = "./deepseek-whale-maid.jpg";
+    const stage = document.getElementById("stage");
+    const hud = document.getElementById("hud");
+    const TARGET_ORIGIN = window.location.origin && window.location.origin !== "null" ? window.location.origin : "";
+    let cabin = null;
+
+    function postToParent(payload) {
+      if (!TARGET_ORIGIN) return;
+      try {
+        window.parent?.postMessage(payload, TARGET_ORIGIN);
+      } catch {}
+    }
+
+    async function boot() {
+      try {
+        const mod = await import("./cabin3d.min.js");
+        if (!mod || typeof mod.createCabin3D !== "function") {
+          hud.textContent = "3D 小屋资源缺少 createCabin3D 入口";
+          return;
+        }
+        cabin = mod.createCabin3D(stage, {
+          onSelect: (key) => postToParent({ type: "world:cabin_select", key }),
+          onInspect: (key) => postToParent({ type: "world:cabin_inspect", key }),
+        });
+        hud.textContent = "3D 小屋已就绪";
+        postToParent({ type: "world:cabin_ready" });
+      } catch (err) {
+        hud.textContent = "WebGL 暂不可用：" + (err?.message || err);
+      }
+    }
+
+    window.addEventListener("message", (ev) => {
+      if (!TARGET_ORIGIN || ev.origin !== TARGET_ORIGIN) return;
+      const msg = ev.data || {};
+      if (!cabin) return;
+      if (msg.type === "world:snapshot" && msg.snapshot) {
+        const snap = msg.snapshot;
+        if (snap.cabin_style) cabin.setCabinStyle?.(snap.cabin_style);
+        const wx = snap.environment?.current || {};
+        if (typeof wx.effect === "string") cabin.setWeather?.(wx.effect, wx.is_day !== false);
+        hud.textContent = [snap.character?.name || "小屋", snap.clock?.state || "", wx.label || ""].filter(Boolean).join(" · ");
+      } else if (msg.type === "dynamics:init" && msg.cssVars) {
+        for (const [k, v] of Object.entries(msg.cssVars)) {
+          document.documentElement.style.setProperty(k, String(v));
+        }
+      }
+    });
+
+    boot();
+  </script>
+</body>
+</html>

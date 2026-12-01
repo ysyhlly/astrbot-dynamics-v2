@@ -1,0 +1,129 @@
+{
+  "enable": {
+    "description": "启用群间",
+    "type": "bool",
+    "default": true,
+    "hint": "开启后在指定群聊范围内进行碎发聚合、参与决策与拟人化节奏交付。"
+  },
+  "takeover_all": {
+    "description": "对全部群生效",
+    "type": "bool",
+    "default": false,
+    "hint": "开启后对全部未排除群生效；关闭时仅对指定群列表生效。"
+  },
+  "takeover_groups": {
+    "description": "指定群聊",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "hint": "填写需要接管的群号；列表为空且未启用全部群时，不接管任何群。",
+    "condition": {
+      "takeover_all": false
+    }
+  },
+  "exclude_groups": {
+    "description": "排除群聊",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "hint": "这些群永远不由群间接管，优先于全部群与指定群设置。"
+  },
+  "private_chat_enabled": {
+    "description": "接管私聊",
+    "type": "bool",
+    "default": false,
+    "hint": "允许私聊复用群间的上下文增强与自然节奏交付链路。"
+  },
+  "shadow_mode": {
+    "description": "仅观察，不发言",
+    "type": "bool",
+    "default": false,
+    "hint": "继续记录对话图与参与判断结果，但不触发回复发送。"
+  },
+  "bot_names": {
+    "description": "机器人称呼",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": [],
+    "hint": "用于称呼识别的机器人昵称列表；真实 @ 与引用始终优先。"
+  },
+  "presence_knob": {
+    "description": "群聊分寸档位",
+    "type": "string",
+    "default": "sensible",
+    "options": [
+      "ghost",
+      "sensible",
+      "lively"
+    ],
+    "hint": "ghost：仅在明确被叫时回应；sensible：平衡得体；lively：积极接梗与参与公开讨论。"
+  },
+  "participation_backend": {
+    "description": "参与决策方式",
+    "type": "string",
+    "default": "jev",
+    "options": [
+      "jev",
+      "llm"
+    ],
+    "hint": "jev：原生抉择模型（System One / Decisions）；llm：普通聊天模型 JSON 判定。"
+  },
+  "decision_provider": {
+    "description": "参与决策模型 ID",
+    "type": "string",
+    "default": "",
+    "hint": "留空时自动沿用回复模型或当前会话默认模型。",
+    "_special": "select_provider"
+  },
+  "routing_backend": {
+    "description": "多人讨论归属方式",
+    "type": "string",
+    "default": "rerank",
+    "options": [
+      "rerank",
+      "llm"
+    ],
+    "hint": "rerank：使用 Rerank 模型归属讨论；llm：使用聊天模型联合判定说话对象与讨论。"
+  },
+  "rerank_provider": {
+    "description": "Rerank 模型 ID",
+    "type": "string",
+    "default": "",
+    "hint": "选择 AstrBot Rerank Provider；留空时仅使用确定性规则归属。"
+  },
+  "reply_provider": {
+    "description": "回复正文模型 ID",
+    "type": "string",
+    "default": "",
+    "hint": "留空时遵循 AstrBot 宿主当前会话模型（Filter-First）。",
+    "_special": "select_provider"
+  },
+  "debounce_seconds": {
+    "description": "碎发聚合基础等待（秒）",
+    "type": "float",
+    "default": 3.5,
+    "slider": {
+      "min": 0.5,
+      "max": 10.0,
+      "step": 0.5
+    },
+    "hint": "同一成员连续碎发的基础防抖窗口，检测到未说完语句会自动延长。"
+  },
+  "max_concurrent_agents": {
+    "description": "主 Agent 最大并发数",
+    "type": "int",
+    "default": 2,
+    "slider": {
+      "min": 1,
+      "max": 8,
+      "step": 1
+    },
+    "hint": "限制并发回复与路由任务数，2G RAM 机器建议保持 2。"
+  }
+}

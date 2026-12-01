@@ -1,0 +1,349 @@
+<script setup lang="ts">
+import { onMounted, reactive, ref, watch } from "vue";
+import { apiGet, apiRequest } from "@/api/client";
+import { pushToast } from "@/composables/useDynamics";
+import { confirmAction } from "@/composables/useConfirm";
+import AppIcon from "@/components/AppIcon.vue";
+import type {
+  SchemaActionButton,
+  SchemaFormField,
+  SchemaFormSection,
+  SchemaTabDocument,
+  TabSpec,
+} from "@/types/sdk";
+
+const props = defineProps<{ tab: TabSpec }>();
+
+const loading = ref(false);
+const sectionData = reactive<Record<string, unknown>>({});
+const sectionErrors = reactive<Record<string, string>>({});
+const formModels = reactive<Record<string, Record<string, unknown>>>({});
+const busyIds = reactive<Record<string, boolean>>({});
+
+function getSchema(): SchemaTabDocument {
+  return props.tab.schema ?? { title: props.tab.title, sections: [] };
+}
+
+function validateSchemaEndpoint(endpoint: string): string {
+  const raw = (endpoint || "").trim();
+  if (!raw) {
+    throw new Error("声明式区块缺少 endpoint 字段。");
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw) || raw.startsWith("//")) {
+    throw new Error(`已拦截绝对或跨域接口地址：${raw}`);
+  }
+  if (raw.includes("..")) {
+    throw new Error(`已拦截非法路径穿越地址：${raw}`);
+  }
+  const prefix = (props.tab.api_prefix || "").trim().replace(/\/+$/, "");
+  if (!prefix || !prefix.startsWith("/api/dynamics/")) {
+    throw new Error(`扩展标签 '${props.tab.tab_id}' 缺少合法的 '/api/dynamics/*' api_prefix。`);
+  }
+  const cleanPath = raw.split("?")[0];
+  if (cleanPath !== prefix && !cleanPath.startsWith(`${prefix}/`)) {
+    throw new Error(`已拦截越权接口 '${raw}'（必须以 '${prefix}/' 开头）。`);
+  }
+  return raw;
+}
+
+function normalizeOptions(
+  opts?: SchemaFormField["options"],
+): Array<{ label: string; value: string }> {
+  if (!opts) return [];
+  return opts.map((o) => (typeof o === "string" ? { label: o, value: o } : o));
+}
+
+function initFormDefaults(sec: SchemaFormSection, loaded?: Record<string, unknown>) {
+  const model: Record<string, unknown> = {};
+  for (const field of sec.fields) {
+    if (loaded && field.name in loaded) {
+      model[field.name] = loaded[field.name];
+    } else if (field.default !== undefined) {
+      model[field.name] = field.default;
+    } else if (field.type === "boolean") {
+      model[field.name] = false;
+    } else if (field.type === "number") {
+      model[field.name] = 0;
+    } else {
+      model[field.name] = "";
+    }
+  }
+  formModels[sec.id] = model;
+}
+
+function readCardValue(secId: string, key: string): string {
+  const obj = sectionData[secId];
+  if (!obj || typeof obj !== "object") return "—";
+  const val = (obj as Record<string, unknown>)[key];
+  if (val === undefined || val === null) return "—";
+  return typeof val === "object" ? JSON.stringify(val) : String(val);
+}
+
+function readTableRows(secId: string, itemsKey?: string): Record<string, unknown>[] {
+  const raw = sectionData[secId];
+  if (Array.isArray(raw)) return raw as Record<string, unknown>[];
+  if (raw && typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    const key = itemsKey || "items";
+    if (Array.isArray(rec[key])) return rec[key] as Record<string, unknown>[];
+  }
+  return [];
+}
+
+async function loadAllSections() {
+  loading.value = true;
+  const schema = getSchema();
+  await Promise.all(
+    schema.sections.map(async (sec) => {
+      sectionErrors[sec.id] = "";
+      if (sec.type === "actions") return;
+      try {
+        const endpoint = validateSchemaEndpoint(sec.endpoint);
+        const res = await apiGet<unknown>(endpoint);
+        sectionData[sec.id] = res;
+        if (sec.type === "form") {
+          const rec =
+            res && typeof res === "object" ? (res as Record<string, unknown>) : undefined;
+          initFormDefaults(sec, rec);
+        }
+      } catch (err) {
+        sectionErrors[sec.id] = err instanceof Error ? err.message : String(err);
+        if (sec.type === "form" && !formModels[sec.id]) {
+          initFormDefaults(sec);
+        }
+      }
+    }),
+  );
+  loading.value = false;
+}
+
+async function submitForm(sec: SchemaFormSection) {
+  busyIds[sec.id] = true;
+  try {
+    const endpoint = validateSchemaEndpoint(sec.endpoint);
+    await apiRequest(endpoint, {
+      method: sec.submit_method || "POST",
+      body: { ...(formModels[sec.id] ?? {}) },
+    });
+    pushToast(`${sec.title || "配置"}已保存`, "success");
+    await loadAllSections();
+  } catch (err) {
+    pushToast(`提交失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    busyIds[sec.id] = false;
+  }
+}
+
+async function runAction(secId: string, btn: SchemaActionButton) {
+  if (btn.confirm) {
+    const ok = await confirmAction({
+      title: `确认执行：${btn.label}`,
+      target: props.tab.title,
+      message: btn.confirm,
+      confirmLabel: btn.label,
+      danger: btn.variant === "danger",
+    });
+    if (!ok) return;
+  }
+  const key = `${secId}:${btn.label}`;
+  busyIds[key] = true;
+  try {
+    const endpoint = validateSchemaEndpoint(btn.endpoint);
+    const res = await apiRequest<{ message?: string }>(endpoint, {
+      method: btn.method || "POST",
+      body: btn.payload,
+    });
+    const msg =
+      res && typeof res === "object" && "message" in res && res.message
+        ? String(res.message)
+        : `已完成操作：${btn.label}`;
+    pushToast(msg, "success");
+    await loadAllSections();
+  } catch (err) {
+    pushToast(`${btn.label}执行失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    busyIds[key] = false;
+  }
+}
+
+watch(
+  () => props.tab.tab_id,
+  () => {
+    void loadAllSections();
+  },
+);
+
+onMounted(loadAllSections);
+</script>
+
+<template>
+  <div class="stack">
+    <div class="row-between">
+      <div>
+        <div class="row">
+          <h2 class="section-heading">{{ getSchema().title || tab.title }}</h2>
+          <span class="badge badge-info"><AppIcon name="puzzle" :size="12" /> 声明式扩展页</span>
+          <span class="badge mono">{{ tab.plugin_id }}</span>
+        </div>
+        <p v-if="getSchema().description" class="card-desc">{{ getSchema().description }}</p>
+      </div>
+      <button class="btn" :disabled="loading" @click="loadAllSections">
+        <AppIcon name="refresh" :size="14" />
+        <span>{{ loading ? "刷新中..." : "刷新" }}</span>
+      </button>
+    </div>
+
+    <div v-if="!getSchema().sections.length" class="empty-state">
+      <AppIcon name="puzzle" :size="24" />
+      <span>该扩展注册了声明式标签页，但尚未定义任何展示区块。</span>
+    </div>
+
+    <template v-for="sec in getSchema().sections" :key="sec.id">
+      <!-- Cards Section -->
+      <section v-if="sec.type === 'cards'" class="stack">
+        <div class="row-between">
+          <h3 class="card-title">{{ sec.title || "运行指标" }}</h3>
+          <span v-if="sectionErrors[sec.id]" class="badge badge-danger">{{ sectionErrors[sec.id] }}</span>
+        </div>
+        <div class="grid-3">
+          <div v-for="f in sec.fields" :key="f.key" class="kpi-card">
+            <div class="stat-label">{{ f.label }}</div>
+            <div class="stat-value">
+              {{ readCardValue(sec.id, f.key) }}
+              <span v-if="f.unit" class="muted" style="font-size: 13px; font-weight: 500">{{ f.unit }}</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Table Section -->
+      <section v-else-if="sec.type === 'table'" class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">{{ sec.title || "数据列表" }}</h3>
+            <p v-if="sec.description" class="card-desc">{{ sec.description }}</p>
+          </div>
+          <span class="badge">{{ readTableRows(sec.id, sec.items_key).length }} 条</span>
+        </div>
+        <div v-if="sectionErrors[sec.id]" class="alert alert-danger">{{ sectionErrors[sec.id] }}</div>
+        <div v-else-if="readTableRows(sec.id, sec.items_key).length" class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th v-for="col in sec.columns" :key="col.key">{{ col.label }}</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(row, idx) in readTableRows(sec.id, sec.items_key)" :key="idx">
+                <td v-for="col in sec.columns" :key="col.key">
+                  {{ row[col.key] ?? "—" }}
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-else class="empty-state">暂无记录。</div>
+      </section>
+
+      <!-- Form Section -->
+      <section v-else-if="sec.type === 'form'" class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">{{ sec.title || "参数配置" }}</h3>
+            <p v-if="sec.description" class="card-desc">{{ sec.description }}</p>
+          </div>
+        </div>
+        <div v-if="sectionErrors[sec.id]" class="alert alert-warn" style="margin-bottom: 12px">
+          未能读取当前配置值（{{ sectionErrors[sec.id] }}），已展示 Schema 默认值。
+        </div>
+        <form v-if="formModels[sec.id]" class="stack" @submit.prevent="submitForm(sec)">
+          <div class="grid-2">
+            <template v-for="f in sec.fields" :key="f.name">
+              <label v-if="f.type === 'boolean'" class="switch-row">
+                <div>
+                  <div style="font-weight: 600; font-size: 13px">{{ f.label }}</div>
+                  <div v-if="f.help" class="muted" style="font-size: 11px">{{ f.help }}</div>
+                </div>
+                <span class="switch-control">
+                  <input v-model="formModels[sec.id][f.name]" type="checkbox" />
+                  <span class="switch-track"><span class="switch-thumb" /></span>
+                </span>
+              </label>
+              <label v-else class="field">
+                <span class="field-label">{{ f.label }}</span>
+                <select
+                  v-if="f.type === 'select'"
+                  v-model="formModels[sec.id][f.name]"
+                  class="select"
+                >
+                  <option
+                    v-for="opt in normalizeOptions(f.options)"
+                    :key="opt.value"
+                    :value="opt.value"
+                  >
+                    {{ opt.label }}
+                  </option>
+                </select>
+                <textarea
+                  v-else-if="f.type === 'textarea'"
+                  v-model="formModels[sec.id][f.name] as string"
+                  :placeholder="f.placeholder"
+                  class="textarea"
+                />
+                <input
+                  v-else-if="f.type === 'number'"
+                  v-model.number="formModels[sec.id][f.name]"
+                  type="number"
+                  step="any"
+                  :placeholder="f.placeholder"
+                  :required="f.required"
+                  class="input"
+                />
+                <input
+                  v-else
+                  v-model="formModels[sec.id][f.name] as string"
+                  :type="f.type === 'password' ? 'password' : 'text'"
+                  :placeholder="f.placeholder"
+                  :required="f.required"
+                  class="input"
+                />
+                <span v-if="f.help" class="field-hint">{{ f.help }}</span>
+              </label>
+            </template>
+          </div>
+          <div class="row">
+            <button type="submit" class="btn btn-primary" :disabled="busyIds[sec.id]">
+              <AppIcon name="check" :size="15" />
+              <span>{{ busyIds[sec.id] ? "保存中..." : "保存配置" }}</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Actions Section -->
+      <section v-else-if="sec.type === 'actions'" class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">{{ sec.title || "快捷操作" }}</h3>
+            <p v-if="sec.description" class="card-desc">{{ sec.description }}</p>
+          </div>
+        </div>
+        <div class="row">
+          <button
+            v-for="btn in sec.buttons"
+            :key="btn.label"
+            class="btn"
+            :class="{
+              'btn-primary': btn.variant === 'primary',
+              'btn-danger': btn.variant === 'danger',
+            }"
+            :disabled="busyIds[`${sec.id}:${btn.label}`]"
+            @click="runAction(sec.id, btn)"
+          >
+            {{ busyIds[`${sec.id}:${btn.label}`] ? "执行中..." : btn.label }}
+          </button>
+        </div>
+      </section>
+    </template>
+  </div>
+</template>

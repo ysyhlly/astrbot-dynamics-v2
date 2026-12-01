@@ -1,0 +1,446 @@
+"""JSON REST API registration under /api/dynamics/visual/* via SDK v2 PanelRouter."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from chat_dynamics.sdk import ExtensionHandle
+
+from .api_studio import register_studio_routes
+from .defaults import (
+    API_PREFIX,
+    DEFAULT_CATEGORIES,
+    OFFICIAL_TAB_ID,
+    OFFICIAL_TAB_ORDER,
+    PHASH_HAMMING_THRESHOLD,
+)
+from .services import (
+    GenerationService,
+    PromptTemplateService,
+    QuotaLimitService,
+    StickerLibraryService,
+    StickerSplitter,
+)
+from .store import VisualStore
+
+
+def _merge_params(
+    query: dict[str, Any] | None = None,
+    body: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    merged: dict[str, Any] = {}
+    if isinstance(query, dict):
+        merged.update(query)
+    if isinstance(body, dict):
+        merged.update(body)
+    if isinstance(extra, dict):
+        merged.update(extra)
+    return merged
+
+
+def _as_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _as_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def register_visual_api(
+    handle: ExtensionHandle,
+    *,
+    store: VisualStore,
+    library: StickerLibraryService,
+    splitter: StickerSplitter,
+    generation: GenerationService,
+    templates: PromptTemplateService | None = None,
+    limits: QuotaLimitService | None = None,
+    get_config: Callable[[], dict[str, Any]] | None = None,
+    update_config: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> None:
+    """Register Visual Workshop official tab and all JSON REST routes."""
+
+    handle.register_official_tab(
+        OFFICIAL_TAB_ID,
+        "视觉工坊",
+        icon="image",
+        order=OFFICIAL_TAB_ORDER,
+        api_prefix=API_PREFIX,
+    )
+
+    async def get_overview(
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        _ = _merge_params(query, body, kwargs)
+        counts = store.summary_counts()
+        counts["templates"] = len(templates.list_templates()) if templates is not None else 0
+        counts["quota_rules"] = len(limits.list_state()["rules"]) if limits is not None else 0
+        facets = store.facet_counts()
+        return {
+            "status": "ok",
+            "counts": counts,
+            "facets": facets,
+            "active_image_backend": handle.slots.get_active("visual.image_backend"),
+            "categories": list(DEFAULT_CATEGORIES),
+            "duplicate_clusters": len(library.find_duplicate_clusters()),
+        }
+
+    async def list_stickers(
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        page = store.list_stickers(
+            category=str(p.get("category") or "").strip(),
+            character=str(p.get("character") or "").strip(),
+            scope_mode=str(p.get("scope_mode") or "").strip(),
+            favorite_only=_as_bool(p.get("favorite"), False),
+            keyword=str(p.get("q") or "").strip(),
+            limit=_as_int(p.get("limit"), 40),
+            offset=_as_int(p.get("offset"), 0),
+        )
+        return {"status": "ok", **page}
+
+    async def upload_sticker(
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        if p.get("file_path"):
+            raise ValueError("REST API does not accept raw file_path; send image_base64.")
+        entry, created = await library.collect_sticker(
+            image_bytes=p.get("image_bytes"),
+            image_base64=str(p.get("image_base64") or ""),
+            category=str(p.get("category") or "general"),
+            description=str(p.get("description") or ""),
+            overlay_text=str(p.get("overlay_text") or ""),
+            tags=p.get("tags"),
+            scenes=p.get("scenes"),
+            emotions=p.get("emotions"),
+            character=str(p.get("character") or ""),
+            scope_mode=str(p.get("scope_mode") or "public"),
+            origin_scope=str(p.get("origin_scope") or ""),
+            allow_visual_dup=_as_bool(p.get("allow_visual_dup"), False),
+        )
+        return {"status": "ok", "created": created, "sticker": entry.to_dict()}
+
+    async def search_stickers(
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        scope_raw = str(p.get("scope_mode") or "").strip()
+        scope_modes = (scope_raw,) if scope_raw else ("public", "group")
+        hits = await library.search_stickers(
+            str(p.get("query") or p.get("q") or ""),
+            character=str(p.get("character") or "").strip(),
+            scope_modes=scope_modes,
+            scope_key=str(p.get("scope_key") or "").strip(),
+            persona_id=str(p.get("persona_id") or "").strip(),
+            limit=_as_int(p.get("limit"), 12),
+            use_embeddings=_as_bool(p.get("use_embeddings"), True),
+        )
+        return {"status": "ok", "count": len(hits), "items": [h.to_dict() for h in hits]}
+
+    async def update_sticker(
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        sticker_id = str(p.get("sticker_id") or "").strip()
+        if not sticker_id:
+            raise ValueError("sticker_id is required.")
+        entry = await library.update_sticker(sticker_id, p)
+        return {"status": "ok", "sticker": entry.to_dict()}
+
+    async def delete_sticker(
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        sticker_id = str(p.get("sticker_id") or "").strip()
+        if not sticker_id:
+            raise ValueError("sticker_id is required.")
+        deleted = library.delete_sticker(sticker_id, remove_file=_as_bool(p.get("remove_file"), True))
+        return {"status": "ok", "deleted": deleted, "sticker_id": sticker_id}
+
+    async def batch_upload_stickers(
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        raw_items = p.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ValueError("items must be a non-empty list.")
+        if len(raw_items) > 20:
+            raise ValueError("At most 20 stickers may be uploaded per batch_upload call.")
+
+        default_cat = str(p.get("category") or "general")
+        default_tags = p.get("tags")
+        default_char = str(p.get("character") or "")
+        default_scope = str(p.get("scope_mode") or "public")
+        default_dup = _as_bool(p.get("allow_visual_dup"), False)
+
+        results: list[dict[str, Any]] = []
+        created_count = 0
+        duplicate_count = 0
+        failed_count = 0
+        for idx, raw in enumerate(raw_items):
+            if not isinstance(raw, dict):
+                failed_count += 1
+                results.append({"index": idx, "ok": False, "error": "invalid_item"})
+                continue
+            if raw.get("file_path"):
+                failed_count += 1
+                results.append({"index": idx, "ok": False, "error": "raw_file_path_not_allowed"})
+                continue
+            try:
+                entry, created = await library.collect_sticker(
+                    image_bytes=raw.get("image_bytes"),
+                    image_base64=str(raw.get("image_base64") or ""),
+                    category=str(raw.get("category") or default_cat),
+                    description=str(raw.get("description") or ""),
+                    overlay_text=str(raw.get("overlay_text") or ""),
+                    tags=raw.get("tags") if raw.get("tags") is not None else default_tags,
+                    scenes=raw.get("scenes"),
+                    emotions=raw.get("emotions"),
+                    character=str(raw.get("character") or default_char),
+                    scope_mode=str(raw.get("scope_mode") or default_scope),
+                    origin_scope=str(raw.get("origin_scope") or ""),
+                    allow_visual_dup=_as_bool(raw.get("allow_visual_dup"), default_dup),
+                )
+                if created:
+                    created_count += 1
+                else:
+                    duplicate_count += 1
+                results.append({"index": idx, "ok": True, "created": created, "sticker": entry.to_dict()})
+            except Exception as exc:
+                failed_count += 1
+                results.append({"index": idx, "ok": False, "error": str(exc)[:200]})
+        return {
+            "status": "ok",
+            "uploaded_count": created_count + duplicate_count,
+            "created_count": created_count,
+            "duplicate_count": duplicate_count,
+            "failed_count": failed_count,
+            "items": results,
+        }
+
+    async def batch_stickers(
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        sticker_ids = p.get("sticker_ids")
+        if not isinstance(sticker_ids, list):
+            raise ValueError("sticker_ids must be a list.")
+        action = str(p.get("action") or "").strip()
+        changes = {
+            k: p[k]
+            for k in ("category", "tags", "add_tags", "scenes", "emotions", "character", "scope_mode", "is_favorite")
+            if k in p
+        }
+        result = await library.batch_operate(
+            sticker_ids,
+            action=action,
+            changes=changes,
+            remove_file=_as_bool(p.get("remove_file"), True),
+        )
+        return {"status": "ok", **result}
+
+    async def list_duplicates(
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        threshold = max(0, min(128, _as_int(p.get("threshold"), PHASH_HAMMING_THRESHOLD)))
+        clusters = library.duplicate_clusters_detailed(threshold=threshold)
+        return {"status": "ok", "threshold": threshold, "count": len(clusters), "clusters": clusters}
+
+    async def merge_duplicates(
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        keeper_id = str(p.get("keeper_id") or "").strip()
+        remove_ids = p.get("remove_ids")
+        if not keeper_id or not isinstance(remove_ids, list):
+            raise ValueError("keeper_id and remove_ids list are required.")
+        res = await library.merge_duplicates(
+            keeper_id,
+            remove_ids,
+            merge_tags=_as_bool(p.get("merge_tags"), True),
+            remove_file=_as_bool(p.get("remove_file"), True),
+        )
+        return {"status": "ok", **res}
+
+    async def reindex_stickers(
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        res = await library.reindex_embeddings(
+            force=_as_bool(p.get("force"), False),
+            limit=_as_int(p.get("limit"), 200),
+        )
+        return {"status": "ok", **res}
+
+    async def split_sheet(
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        if p.get("file_path") or p.get("output_dir"):
+            raise ValueError("REST API does not accept raw file_path or output_dir; use image_base64 and save_to_library.")
+        rows = _as_int(p.get("rows"), 0) or None
+        cols = _as_int(p.get("cols"), 0) or None
+        cfg = library._cfg()
+        transparent = _as_bool(p.get("transparent"), bool(cfg.get("split_transparent_default", False)))
+        save_to_lib = _as_bool(p.get("save_to_library"), False)
+        include_preview = _as_bool(p.get("include_preview_base64"), not save_to_lib)
+
+        pieces = await asyncio.to_thread(
+            splitter.split,
+            image_bytes=p.get("image_bytes"),
+            image_base64=str(p.get("image_base64") or ""),
+            mode=str(p.get("mode") or cfg.get("default_split_mode") or "auto"),
+            rows=rows,
+            cols=cols,
+            transparent=transparent,
+            tolerance=_as_int(p.get("tolerance"), int(cfg.get("split_bg_tolerance", 24))),
+            padding=_as_int(p.get("padding"), int(cfg.get("split_padding_px", 4))),
+            max_grid=_as_int(p.get("max_grid"), int(cfg.get("split_max_grid", 6))),
+        )
+        items: list[dict[str, Any]] = []
+        for piece in pieces:
+            if save_to_lib:
+                entry, _ = await library.collect_sticker(
+                    image_bytes=piece.image_bytes,
+                    category=str(p.get("category") or "general"),
+                    character=str(p.get("character") or ""),
+                    tags=p.get("tags"),
+                    scope_mode=str(p.get("scope_mode") or "public"),
+                    allow_visual_dup=True,
+                )
+                piece.sticker_id = entry.sticker_id
+                piece.file_path = entry.file_path
+            item = piece.to_dict()
+            if include_preview and piece.image_bytes:
+                item["preview_base64"] = base64.b64encode(piece.image_bytes).decode("ascii")
+            items.append(item)
+        return {"status": "ok", "count": len(items), "items": items}
+
+    async def commit_split_pieces(
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        raw_items = p.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ValueError("items must be a non-empty list of selected split pieces.")
+        saved: list[dict[str, Any]] = []
+        for raw in raw_items[:64]:
+            if not isinstance(raw, dict):
+                continue
+            b64 = str(raw.get("image_base64") or raw.get("preview_base64") or "").strip()
+            if not b64:
+                continue
+            entry, _ = await library.collect_sticker(
+                image_base64=b64,
+                category=str(raw.get("category") or p.get("category") or "general"),
+                description=str(raw.get("description") or ""),
+                overlay_text=str(raw.get("overlay_text") or ""),
+                tags=raw.get("tags") if raw.get("tags") is not None else p.get("tags"),
+                character=str(raw.get("character") or p.get("character") or ""),
+                scope_mode=str(raw.get("scope_mode") or p.get("scope_mode") or "public"),
+                allow_visual_dup=True,
+            )
+            saved.append(entry.to_dict())
+        return {"status": "ok", "saved_count": len(saved), "items": saved}
+
+    async def get_sticker_preview(
+        query: dict[str, Any] | None = None,
+        body: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        sticker_id = str(p.get("sticker_id") or "").strip()
+        entry = store.get_sticker(sticker_id)
+        if entry is None:
+            raise KeyError(f"Sticker not found: {sticker_id}")
+
+        def _read_preview() -> bytes:
+            path = Path(entry.file_path).resolve()
+            if not path.is_relative_to(library.data_dir.resolve()):
+                raise PermissionError("Sticker preview path outside plugin data directory.")
+            if not path.is_file():
+                raise FileNotFoundError(f"Sticker file missing: {sticker_id}")
+            return path.read_bytes()
+
+        raw = await asyncio.to_thread(_read_preview)
+        return {
+            "status": "ok",
+            "sticker_id": sticker_id,
+            "width": entry.width,
+            "height": entry.height,
+            "mime_type": f"image/{entry.img_format or 'png'}",
+            "data_base64": base64.b64encode(raw).decode("ascii"),
+        }
+
+    routes = [
+        ("GET", f"{API_PREFIX}/overview", get_overview, "视觉工坊总览统计与分面计数"),
+        ("GET", f"{API_PREFIX}/stickers", list_stickers, "按条件分页查询表情包图库"),
+        ("POST", f"{API_PREFIX}/stickers", upload_sticker, "上传或收录表情包（自动去重）"),
+        ("POST", f"{API_PREFIX}/stickers/search", search_stickers, "词法与语义向量混合检索表情包"),
+        ("POST", f"{API_PREFIX}/stickers/update", update_sticker, "更新表情包标签与元数据"),
+        ("POST", f"{API_PREFIX}/stickers/delete", delete_sticker, "删除指定表情包"),
+        ("POST", f"{API_PREFIX}/stickers/batch_upload", batch_upload_stickers, "批量上传表情包（拖拽/粘贴队列，单次最多 20 张）"),
+        ("POST", f"{API_PREFIX}/stickers/batch", batch_stickers, "批量删除或批量修改表情包标签分类"),
+        ("GET", f"{API_PREFIX}/stickers/duplicates", list_duplicates, "扫描视觉重复表情包簇"),
+        ("POST", f"{API_PREFIX}/stickers/duplicates/merge", merge_duplicates, "一键合并视觉重复表情包"),
+        ("POST", f"{API_PREFIX}/stickers/reindex", reindex_stickers, "重建表情包语义向量索引"),
+        ("POST", f"{API_PREFIX}/stickers/split", split_sheet, "切分表情包合图（自动/网格/轮廓，返回单张预览）"),
+        ("POST", f"{API_PREFIX}/stickers/split/commit", commit_split_pieces, "选择性保存切分后的表情包入库"),
+        ("GET", f"{API_PREFIX}/stickers/preview", get_sticker_preview, "获取表情包图片 Base64 预览"),
+    ]
+    for method, path, fn, summary in routes:
+        handle.register_api(method, path, fn, summary=summary)
+
+    register_studio_routes(
+        handle,
+        store=store,
+        library=library,
+        generation=generation,
+        templates=templates,
+        limits=limits,
+        get_config=get_config,
+        update_config=update_config,
+    )

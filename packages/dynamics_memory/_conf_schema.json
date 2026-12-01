@@ -1,0 +1,58 @@
+{
+  "tokenizer": {
+    "description": "BM25 分词器",
+    "hint": "builtin 零依赖更省内存；jieba 按需延迟加载中文词级分词。",
+    "type": "string",
+    "default": "builtin",
+    "options": ["builtin", "jieba"]
+  },
+  "recall_top_k": {
+    "description": "单次混合召回返回的最大记忆条数",
+    "hint": "注入对话上下文前经混合召回与重排保留的记忆上限。",
+    "type": "int",
+    "default": 8
+  },
+  "extraction_batch_size": {
+    "description": "单次统一抽取处理的证据轮次上限",
+    "hint": "每次后台统一抽取最多合并处理的原始发言条数。",
+    "type": "int",
+    "default": 12
+  },
+  "extraction_min_turns": {
+    "description": "触发后台自动统一抽取的最少新增发言轮次",
+    "hint": "群内累计达到该条数未抽取发言后，空闲时钟触发单次批量抽取。",
+    "type": "int",
+    "default": 4
+  },
+  "chronicle_style": {
+    "description": "群史记与人物传记默认文风",
+    "hint": "official 为正史列传笔法，gossip 为轻松闲聊笔法，classical 为文言小传笔法。",
+    "type": "string",
+    "default": "official",
+    "options": ["official", "gossip", "classical"]
+  },
+  "enable_vectors": {
+    "description": "启用向量语义召回",
+    "hint": "开启后将结合向量相似度与 BM25 融合召回（需核心插件绑定向量模型）。",
+    "type": "bool",
+    "default": true
+  },
+  "enable_rerank": {
+    "description": "启用重排序",
+    "hint": "优先调用核心插件绑定的重排模型，未配置时自动降级为本地语境重排。",
+    "type": "bool",
+    "default": true
+  },
+  "embedding_provider_id": {
+    "description": "向量召回模型 Provider ID",
+    "hint": "留空则使用核心插件默认向量模型；填写可指定特定向量模型。",
+    "type": "string",
+    "default": ""
+  },
+  "rerank_provider_id": {
+    "description": "重排序模型 Provider ID",
+    "hint": "留空则使用核心插件默认重排模型；填写可指定特定重排模型。",
+    "type": "string",
+    "default": ""
+  }
+}

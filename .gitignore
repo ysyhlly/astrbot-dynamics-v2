@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# SQLite, caches & local runtime data
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.bak
+*.bak-*
+avatar_cache/
+graph_cache/
+
+# Secrets & environment
+.env
+.env.*
+
+# Node / Web
+web/node_modules/
+web/.vite/
+web/dist/
+*.tsbuildinfo
+
+# Release artifacts
+release_dist/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

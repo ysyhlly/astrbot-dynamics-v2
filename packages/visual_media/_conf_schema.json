@@ -1,0 +1,60 @@
+{
+  "auto_collect_stickers": {
+    "description": "自动收集聊天中的表情包",
+    "hint": "开启后将按群聊/会话策略自动收录消息里的图片表情并自动去重。",
+    "type": "bool",
+    "default": false
+  },
+  "default_sticker_frequency": {
+    "description": "默认表情包发送频率",
+    "hint": "控制回复时附带表情包的默认积极程度：auto（自动）、less（较少）、more（较多）、off（关闭）。",
+    "type": "string",
+    "options": ["auto", "less", "more", "off"],
+    "labels": ["自动", "较少", "较多", "关闭"],
+    "default": "auto"
+  },
+  "enable_embedding_search": {
+    "description": "启用语义向量混合检索表情包",
+    "hint": "结合词法标签与语义向量检索表情包（依赖群间核心的嵌入能力，不可用时自动回退词法检索）。",
+    "type": "bool",
+    "default": true
+  },
+  "embedding_provider_id": {
+    "description": "向量嵌入提供商 ID（可选）",
+    "hint": "留空则自动使用群间核心默认配置的嵌入模型。",
+    "type": "string",
+    "default": ""
+  },
+  "image_provider": {
+    "description": "内置生图后端类型",
+    "hint": "选择内置 visual.image_backend 槽位调用的图像接口协议。",
+    "type": "string",
+    "options": ["google", "openai", "mock"],
+    "labels": ["Google Gemini", "OpenAI Images", "本地模拟（测试）"],
+    "default": "google"
+  },
+  "image_api_base": {
+    "description": "生图接口地址（Base URL）",
+    "hint": "留空使用官方默认接口地址；使用中转站或自建网关时可填写自定义地址。",
+    "type": "string",
+    "default": ""
+  },
+  "image_api_key": {
+    "description": "生图接口密钥（API Key）",
+    "hint": "调用 Google 或 OpenAI 图像生成/编辑接口所需的认证密钥。",
+    "type": "string",
+    "default": ""
+  },
+  "image_model": {
+    "description": "默认生图模型名称",
+    "hint": "例如 gemini-2.5-flash-image-preview 或 gpt-image-1。",
+    "type": "string",
+    "default": "gemini-2.5-flash-image-preview"
+  },
+  "character_check_enabled": {
+    "description": "启用角色参考形象一致性核对",
+    "hint": "开启后将在带角色参考图的生图任务完成后，调用多模态模型核对发色、瞳色与标志服饰。",
+    "type": "bool",
+    "default": false
+  }
+}
