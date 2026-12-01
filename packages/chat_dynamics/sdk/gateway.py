@@ -80,6 +80,27 @@ def _as_nonneg_int(value: Any) -> int:
         return 0
 
 
+def _extract_usage_counts(usage_obj: Any) -> tuple[int, int, int]:
+    p = _as_nonneg_int(_read_attr_or_key(usage_obj, "prompt_tokens", "input_tokens", "prompt_token_count", "input"))
+    if p == 0:
+        p = _as_nonneg_int(_read_attr_or_key(usage_obj, "input_other")) + _as_nonneg_int(
+            _read_attr_or_key(usage_obj, "input_cached")
+        )
+    c = _as_nonneg_int(
+        _read_attr_or_key(usage_obj, "completion_tokens", "output_tokens", "candidates_token_count", "output")
+    )
+    t = _as_nonneg_int(_read_attr_or_key(usage_obj, "total_tokens", "total_token_count", "total"))
+    return p, c, t
+
+
+def _format_exc(exc: BaseException, *, timeout: float | None = None) -> str:
+    detail = str(exc).strip()
+    name = type(exc).__name__
+    if isinstance(exc, TimeoutError) and timeout is not None:
+        return f"{name} (timeout={timeout}s): {detail}" if detail else f"{name} (timeout={timeout}s)"
+    return f"{name}: {detail}" if detail else name
+
+
 def extract_or_estimate_usage(
     raw_resp: Any,
     prompt_text: str = "",
@@ -90,7 +111,6 @@ def extract_or_estimate_usage(
     Returns ``(prompt_tokens, completion_tokens, total_tokens, estimated, model)``.
     """
     model = ""
-    usage_obj: Any = None
     candidates: list[Any] = []
     if raw_resp is not None:
         candidates.append(raw_resp)
@@ -98,20 +118,19 @@ def extract_or_estimate_usage(
         if raw_comp is not None:
             candidates.append(raw_comp)
 
+    usage_candidates: list[Any] = []
     for cand in candidates:
         if not model:
-            m = _read_attr_or_key(cand, "model", "model_name", "model_id")
+            m = _read_attr_or_key(cand, "model", "model_version", "model_name", "model_id")
             if isinstance(m, str) and m.strip():
                 model = m.strip()
-        if usage_obj is None:
-            u = _read_attr_or_key(cand, "usage", "token_usage")
+        for attr in ("usage", "usage_metadata", "token_usage"):
+            u = _read_attr_or_key(cand, attr)
             if u is not None:
-                usage_obj = u
+                usage_candidates.append(u)
 
-    if usage_obj is not None:
-        p = _as_nonneg_int(_read_attr_or_key(usage_obj, "prompt_tokens", "input_tokens", "prompt_token_count"))
-        c = _as_nonneg_int(_read_attr_or_key(usage_obj, "completion_tokens", "output_tokens", "candidates_token_count"))
-        t = _as_nonneg_int(_read_attr_or_key(usage_obj, "total_tokens", "total_token_count"))
+    for usage_obj in usage_candidates:
+        p, c, t = _extract_usage_counts(usage_obj)
         if p > 0 or c > 0 or t > 0:
             total = t if t > 0 else (p + c)
             if p == 0 and c == 0 and total > 0:
@@ -286,7 +305,7 @@ class LLMGateway:
                     output_text="",
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
                     ok=False,
-                    error=f"{type(exc).__name__}: {exc}",
+                    error=_format_exc(exc, timeout=self._timeout if timeout is None else timeout),
                 )
             raise
         finally:
@@ -335,7 +354,7 @@ class LLMGateway:
                     output_text="",
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
                     ok=False,
-                    error=f"{type(exc).__name__}: {exc}",
+                    error=_format_exc(exc, timeout=self._timeout if timeout is None else timeout),
                 )
             raise
         finally:
@@ -382,7 +401,7 @@ class LLMGateway:
                     output_text="",
                     latency_ms=(time.perf_counter() - t0) * 1000.0,
                     ok=False,
-                    error=f"{type(exc).__name__}: {exc}",
+                    error=_format_exc(exc, timeout=self._timeout if timeout is None else timeout),
                 )
             raise
         finally:
@@ -432,7 +451,7 @@ class LLMGateway:
                 raise
             except Exception as exc:
                 self._stats["errors"] += 1
-                logger.warning("Background task '%s' failed: %s", name, exc)
+                logger.warning("Background task '%s' failed: %s", name, _format_exc(exc, timeout=limit))
             finally:
                 if owner:
                     remaining = self._bg_owner_counts.get(owner, 0) - 1

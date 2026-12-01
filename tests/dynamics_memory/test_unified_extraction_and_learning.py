@@ -272,3 +272,82 @@ def test_malformed_llm_output_and_idle_tick_dedup(tmp_path: Path) -> None:
         assert umo not in plugin._inflight_extractions
     finally:
         plugin.dispose()
+
+
+def test_idle_tick_skips_below_threshold_umos_uses_extended_timeouts_and_backs_off(tmp_path: Path) -> None:
+    from chat_dynamics.sdk import IdleTickEvent
+
+    hub = DynamicsHub()
+    plugin = DynamicsMemoryPlugin(hub=hub, data_dir=tmp_path, config={"extraction_min_turns": 4})
+    try:
+        # 1. Seed 3 idle UMOs that each have fewer than 4 unextracted turns -> ZERO bg jobs enqueued!
+        for idx in range(3):
+            idle_umo = f"qq:GroupMessage:700{idx}"
+            asyncio.run(
+                hub.bus.emit(
+                    "on_turn_ingested",
+                    TurnEvent(umo=idle_umo, group_id=f"700{idx}", sender_id="u1", sender_name="A", text="只有一条消息未达阈值"),
+                )
+            )
+
+        async def _tick_idle_only() -> None:
+            await hub.bus.emit("on_idle_tick", IdleTickEvent(umo=""))
+            await asyncio.sleep(0.02)
+            await hub.llm.shutdown()
+
+        asyncio.run(_tick_idle_only())
+        assert hub.llm.stats()["bg_queued"] == 0
+        assert hub.llm.stats()["bg_dropped"] == 0
+
+        # 2. Seed 1 active UMO with 4 turns and spy on submit_background timeout & chat timeout + TimeoutError backoff
+        ready_umo = "qq:GroupMessage:7100"
+        for idx in range(4):
+            asyncio.run(
+                hub.bus.emit(
+                    "on_turn_ingested",
+                    TurnEvent(
+                        umo=ready_umo,
+                        group_id="7100",
+                        sender_id=f"u{idx}",
+                        sender_name=f"成员{idx}",
+                        text=f"讨论项目发布里程碑与数据库优化细节第{idx + 1}条",
+                    ),
+                )
+            )
+
+        recorded: dict[str, Any] = {"bg_timeouts": [], "chat_timeouts": [], "chat_calls": 0}
+        orig_submit = hub.llm.submit_background
+        orig_chat = hub.llm.chat
+
+        def _spy_submit(coro_factory: Any, **kw: Any) -> bool:
+            recorded["bg_timeouts"].append(kw.get("timeout"))
+            return orig_submit(coro_factory, **kw)
+
+        async def _spy_chat(prompt: str, **kw: Any) -> str:
+            recorded["chat_timeouts"].append(kw.get("timeout"))
+            return await orig_chat(prompt, **kw)
+
+        async def _timeout_chat(_prompt: str, **_kw: Any) -> str:
+            recorded["chat_calls"] += 1
+            raise TimeoutError()
+
+        hub.llm.submit_background = _spy_submit  # type: ignore[method-assign]
+        hub.llm.chat = _spy_chat  # type: ignore[method-assign]
+        hub.llm.bind_chat(_timeout_chat)
+
+        async def _tick_timeout_then_backoff() -> None:
+            await hub.bus.emit("on_idle_tick", IdleTickEvent(umo=""))
+            await asyncio.sleep(0.05)
+            # Immediate second tick MUST be suppressed by per-UMO failure cooldown backoff!
+            await hub.bus.emit("on_idle_tick", IdleTickEvent(umo=""))
+            await asyncio.sleep(0.03)
+            await hub.llm.shutdown()
+
+        asyncio.run(_tick_timeout_then_backoff())
+        assert recorded["bg_timeouts"] == [50.0]
+        assert recorded["chat_timeouts"] == [35.0]
+        assert recorded["chat_calls"] == 1
+        assert ready_umo in plugin.runtime._extract_cooldown_until
+        assert len(plugin.store.list_unextracted_evidence(ready_umo)) == 4
+    finally:
+        plugin.dispose()

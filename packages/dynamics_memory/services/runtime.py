@@ -33,6 +33,9 @@ from .text_utils import index_text
 logger = logging.getLogger("dynamics_memory.runtime")
 
 _MAINTENANCE_INTERVAL_S = 3600.0
+_EXTRACT_FAILURE_COOLDOWN_S = 300.0
+_EXTRACT_BG_TIMEOUT_S = 50.0
+_MAX_EXTRACT_PER_TICK = 2
 
 
 def _parse_id_set(raw: Any) -> set[str]:
@@ -92,6 +95,7 @@ class DynamicsMemoryRuntime:
             self.config,
         )
         self._inflight_extractions: set[str] = set()
+        self._extract_cooldown_until: dict[str, float] = {}
         self._last_maintenance: dict[str, float] = {}
 
         self._register_slots_and_hooks()
@@ -196,26 +200,75 @@ class DynamicsMemoryRuntime:
             lambda: self.store.add_evidence(turn, indexed_tokens=index_text(turn.text, tokenizer=tokenizer))
         )
 
+    def _find_ready_extraction_umos(self, event_umo: str, min_turns: int) -> list[str]:
+        if event_umo:
+            row = self.store.fetchone(
+                "SELECT COUNT(*) AS c FROM evidence WHERE umo = ? AND extracted = 0 AND hidden = 0",
+                (event_umo,),
+            )
+            return [event_umo] if (row and int(row["c"] or 0) >= min_turns) else []
+        rows = self.store.fetchall(
+            """
+            SELECT umo FROM evidence
+            WHERE extracted = 0 AND hidden = 0
+            GROUP BY umo
+            HAVING COUNT(*) >= ?
+            ORDER BY MAX(timestamp) DESC
+            LIMIT 8
+            """,
+            (min_turns,),
+        )
+        return [str(r["umo"]) for r in rows if r["umo"]]
+
     async def _on_idle_tick(self, event: IdleTickEvent) -> None:
-        umos = [event.umo] if event.umo else await self.store.arun(self.store.list_active_umos)
         now = time.time()
-        for umo in umos[:4]:
+        min_turns = max(1, int(self.config.get("extraction_min_turns", 6) or 6))
+        ready_umos = await self.store.arun(lambda: self._find_ready_extraction_umos(event.umo, min_turns))
+
+        submitted = 0
+        for umo in ready_umos:
+            if submitted >= _MAX_EXTRACT_PER_TICK:
+                break
             if not self._is_umo_allowed(umo) or umo in self._inflight_extractions:
                 continue
+            if now < self._extract_cooldown_until.get(umo, 0.0):
+                continue
             self._inflight_extractions.add(umo)
-            run_maint = (now - self._last_maintenance.get(umo, 0.0)) >= _MAINTENANCE_INTERVAL_S
 
-            async def _run_extract(u: str = umo, p: str = event.persona_id, maint: bool = run_maint) -> None:
+            async def _run_extract(u: str = umo, p: str = event.persona_id) -> None:
+                failed = False
                 try:
-                    await self.extraction_service.extract_pending_turns(u, persona_id=p)
-                    if maint:
-                        await self.store.arun(lambda: self.extraction_service.run_maintenance(u))
-                        self._last_maintenance[u] = time.time()
+                    res = await self.extraction_service.extract_pending_turns(u, persona_id=p)
+                    failed = bool(res.get("error"))
+                except BaseException:
+                    failed = True
+                    raise
                 finally:
+                    if failed:
+                        self._extract_cooldown_until[u] = time.time() + _EXTRACT_FAILURE_COOLDOWN_S
+                    else:
+                        self._extract_cooldown_until.pop(u, None)
                     self._inflight_extractions.discard(u)
 
-            if not self.handle.llm.submit_background(_run_extract, name=f"memory-extract:{umo}"):
+            ok = self.handle.llm.submit_background(
+                _run_extract,
+                name=f"memory-extract:{umo}",
+                timeout=_EXTRACT_BG_TIMEOUT_S,
+            )
+            if ok:
+                submitted += 1
+            else:
                 self._inflight_extractions.discard(umo)
+
+        # Hourly pure-SQLite maintenance runs staggered (at most 1 UMO per tick, zero LLM queue slots).
+        maint_pool = [event.umo] if event.umo else await self.store.arun(self.store.list_active_umos)
+        for umo in maint_pool:
+            if not self._is_umo_allowed(umo) or umo in self._inflight_extractions:
+                continue
+            if (now - self._last_maintenance.get(umo, 0.0)) >= _MAINTENANCE_INTERVAL_S:
+                await self.store.arun(lambda u=umo: self.extraction_service.run_maintenance(u))
+                self._last_maintenance[umo] = time.time()
+                break
 
     async def _on_persona_changed(self, event: PersonaChangedEvent) -> None:
         logger.info("Persona switched in %s: %s -> %s", event.umo, event.old_persona_id, event.new_persona_id)

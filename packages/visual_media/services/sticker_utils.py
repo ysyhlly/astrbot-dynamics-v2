@@ -74,12 +74,40 @@ def hamming_distance(hash1: str, hash2: str) -> int:
         return 999
 
 
+def sniff_image_mime(data: bytes, fallback_ext: str = "png") -> str:
+    """Detect real image MIME type from magic bytes, falling back to extension/format."""
+    if data:
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return "image/png"
+        if data[:3] == b"\xff\xd8\xff":
+            return "image/jpeg"
+        if data[:4] == b"GIF8":
+            return "image/gif"
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        if data[:2] == b"BM":
+            return "image/bmp"
+        if len(data) >= 12 and data[4:8] == b"ftyp":
+            brand = data[8:12].lower()
+            if b"avif" in brand or b"avis" in brand:
+                return "image/avif"
+            if b"heic" in brand or b"heix" in brand or b"mif1" in brand:
+                return "image/heic"
+    ext = str(fallback_ext or "").strip().lower().lstrip(".")
+    if ext in {"jpg", "jpeg"}:
+        return "image/jpeg"
+    if ext in {"png", "gif", "webp", "bmp", "avif"}:
+        return f"image/{ext}"
+    return "image/png"
+
+
 def inspect_image_bytes(data: bytes) -> tuple[int, int, str, str]:
     """Lazy-import Pillow to inspect (width, height, format, dHash)."""
     try:
         from PIL import Image
     except ImportError:
-        return 0, 0, "png", ""
+        mime = sniff_image_mime(data)
+        return 0, 0, mime.split("/", 1)[-1], ""
 
     with Image.open(io.BytesIO(data)) as im:
         width, height = im.size

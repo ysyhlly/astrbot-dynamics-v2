@@ -25,6 +25,7 @@ from .services import (
     StickerLibraryService,
     StickerSplitter,
 )
+from .services.sticker_utils import sniff_image_mime
 from .store import VisualStore
 
 
@@ -411,7 +412,7 @@ def register_visual_api(
             "sticker_id": sticker_id,
             "width": entry.width,
             "height": entry.height,
-            "mime_type": f"image/{entry.img_format or 'png'}",
+            "mime_type": sniff_image_mime(raw, entry.img_format),
             "data_base64": base64.b64encode(raw).decode("ascii"),
         }
 

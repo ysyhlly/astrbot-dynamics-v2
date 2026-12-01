@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import mimetypes
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -19,6 +18,7 @@ from .services import (
     QuotaLimitService,
     StickerLibraryService,
 )
+from .services.sticker_utils import sniff_image_mime
 from .store import VisualStore
 
 
@@ -214,8 +214,8 @@ def register_studio_routes(
                 raise PermissionError("Job output path outside plugin data directory.")
             if not path.is_file():
                 raise FileNotFoundError(f"Output image file missing: {job_id}#{index}")
-            mime, _ = mimetypes.guess_type(str(path))
-            return path.read_bytes(), mime or "image/png"
+            data = path.read_bytes()
+            return data, sniff_image_mime(data, path.suffix.lstrip("."))
 
         raw, mime_type = await asyncio.to_thread(_read_output)
         return {

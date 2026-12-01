@@ -637,3 +637,73 @@ def test_llm_gateway_token_usage_tracking_and_scoped_attribution() -> None:
     # 3. Broken listener fails open without crashing gateway calls
     hub.llm.set_usage_listener(lambda _rec: (_ for _ in ()).throw(RuntimeError("listener broken")))
     assert asyncio.run(world.llm.chat("still works")) == "ok reply"
+
+
+def test_extract_usage_astrbot_token_usage_and_gemini_usage_metadata() -> None:
+    from types import SimpleNamespace
+
+    class _AstrBotTokenUsage:
+        def __init__(self, input_other: int, input_cached: int, output: int) -> None:
+            self.input_other = input_other
+            self.input_cached = input_cached
+            self.output = output
+
+        @property
+        def input(self) -> int:
+            return self.input_other + self.input_cached
+
+        @property
+        def total(self) -> int:
+            return self.input + self.output
+
+    # 1. AstrBot v4.29.4 LLMResponse.usage -> TokenUsage(input_other, input_cached, output)
+    astrbot_v4_resp = SimpleNamespace(
+        completion_text="ok",
+        usage=_AstrBotTokenUsage(input_other=310, input_cached=40, output=85),
+        raw_completion=SimpleNamespace(model="deepseek-v4.1-flash"),
+    )
+    assert extract_or_estimate_usage(astrbot_v4_resp, "in", "out") == (
+        350, 85, 435, False, "deepseek-v4.1-flash",
+    )
+
+    # 2. Google GenAI GenerateContentResponse (usage_metadata + model_version), even with zero outer usage
+    gemini_resp = SimpleNamespace(
+        completion_text="hello",
+        usage=_AstrBotTokenUsage(0, 0, 0),
+        raw_completion=SimpleNamespace(
+            model_version="gemini-2.5-flash",
+            usage_metadata=SimpleNamespace(
+                prompt_token_count=210,
+                candidates_token_count=64,
+                total_token_count=274,
+            ),
+        ),
+    )
+    assert extract_or_estimate_usage(gemini_resp, "in", "out") == (
+        210, 64, 274, False, "gemini-2.5-flash",
+    )
+
+
+def test_llm_gateway_background_timeout_and_exception_logging(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    async def _run() -> None:
+        gw = LLMGateway(concurrency_limit=1, bg_queue_maxsize=4, bg_workers=1, default_timeout=0.02)
+
+        async def _hang() -> None:
+            await asyncio.sleep(0.5)
+
+        async def _boom() -> None:
+            raise ValueError("bad payload")
+
+        gw.submit_background(_hang, name="memory-extract:slow", timeout=0.02)
+        gw.submit_background(_boom, name="memory-extract:boom", timeout=0.5)
+        await asyncio.sleep(0.12)
+        await gw.shutdown()
+
+    with caplog.at_level(logging.WARNING, logger="chat_dynamics.sdk.gateway"):
+        asyncio.run(_run())
+
+    messages = [rec.getMessage() for rec in caplog.records]
+    assert any("memory-extract:slow" in m and "TimeoutError (timeout=0.02s)" in m for m in messages), messages
+    assert any("memory-extract:boom" in m and "ValueError: bad payload" in m for m in messages), messages

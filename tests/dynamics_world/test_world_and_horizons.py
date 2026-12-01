@@ -143,14 +143,28 @@ def test_ssrf_ipv6_dns_rebinding_and_redirect_validation() -> None:
         "http://localhost/x",
         "http://[fec0::1]/secret",
         "http://2130706433/",
+        "http://198.18.0.1/raw-fake-ip",
     ):
         with pytest.raises(SSRFBlockedError):
             validate_url_sync(bad_url)
 
-    # DNS rebinding check: domain resolving to private IP is blocked
-    set_dns_resolver_for_testing(lambda host: ["127.0.0.1"] if host == "rebind.example" else ["93.184.216.34"])
+    # DNS rebinding check: domain resolving to private IP is blocked; Clash/Mihomo TUN fake-IP (198.18.0.0/15)
+    # is allowed ONLY for public hostnames (never raw IP literals or local hostnames!)
+    def _dns(host: str) -> list[str]:
+        if host == "rebind.example":
+            return ["127.0.0.1"]
+        if host == "api.bilibili.com":
+            return ["198.18.0.34"]
+        if host == "printer.local":
+            return ["198.18.0.55"]
+        return ["93.184.216.34"]
+
+    set_dns_resolver_for_testing(_dns)
     with pytest.raises(SSRFBlockedError):
         validate_url_sync("https://rebind.example/feed", require_dns=True)
+    with pytest.raises(SSRFBlockedError):
+        validate_url_sync("https://printer.local/feed", require_dns=True)
+    assert validate_url_sync("https://api.bilibili.com/x/web-interface/nav", require_dns=True).startswith("https://api.bilibili.com")
 
     # Redirect following: 301 -> public target succeeds, 302 -> private IP is blocked!
     async def _redirect_http(url: str, headers: dict, timeout: float) -> HttpResponse:

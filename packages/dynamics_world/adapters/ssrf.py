@@ -26,6 +26,7 @@ _METADATA_HOSTS = frozenset({
     "169.254.169.254", "100.100.100.200", "fd00:ec2::254", "localhost",
 })
 _LOCAL_SUFFIXES = (".localhost", ".local", ".lan", ".home.arpa", ".internal")
+_BENCHMARK_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _OBFUSCATED_IP_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+)){0,3}$", re.I)
 _HTML_DROP_RE = re.compile(r"<(script|style|noscript|iframe|object|embed)\b[^>]*>.*?</\1>", re.I | re.S)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -127,13 +128,20 @@ def sanitize_readonly_cookie(raw_cookie: str, raw_sessdata: str = "") -> str:
     return "; ".join(f"{k}={v}" for k, v in parts.items())
 
 
-def is_forbidden_ip(ip_str: str, *, allow_private: bool = False) -> bool:
-    """Block non-global IPs (loopback, RFC1918, CGNAT, fake-IP, link-local, site-local fec0::/10, ULA, metadata)."""
+def is_forbidden_ip(ip_str: str, *, allow_private: bool = False, allow_benchmark_fake_ip: bool = False) -> bool:
+    """Block non-global IPs (loopback, RFC1918, CGNAT, link-local, site-local fec0::/10, ULA, metadata).
+
+    When `allow_benchmark_fake_ip=True` (used strictly for DNS answers of public hostnames, never raw IP literals),
+    RFC 2544 `198.18.0.0/15` (Clash/Mihomo TUN fake-IP space) is permitted while all real private/loopback/metadata
+    ranges remain strictly blocked.
+    """
     ip = ipaddress.ip_address(ip_str)
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
         ip = ip.ipv4_mapped
     if ip.is_unspecified or ip.is_multicast or ip.is_link_local or str(ip) in _METADATA_HOSTS:
         return True
+    if allow_benchmark_fake_ip and isinstance(ip, ipaddress.IPv4Address) and ip in _BENCHMARK_FAKE_IP_NET:
+        return False
     if not allow_private and (
         not ip.is_global
         or ip.is_private
@@ -145,15 +153,27 @@ def is_forbidden_ip(ip_str: str, *, allow_private: bool = False) -> bool:
     return False
 
 
+def _is_public_hostname(host: str) -> bool:
+    clean = str(host or "").strip().rstrip(".").lower()
+    if not clean or "." not in clean or clean in _METADATA_HOSTS or any(clean.endswith(s) for s in _LOCAL_SUFFIXES):
+        return False
+    try:
+        ipaddress.ip_address(clean)
+        return False
+    except ValueError:
+        return not bool(_OBFUSCATED_IP_RE.match(clean))
+
+
 def _resolve_and_validate_ips(host: str, port: int, *, allow_private: bool = False) -> list[str]:
     ips = list(_test_dns(host)) if _test_dns else [
         info[4][0] for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     ]
     if not ips:
         raise SSRFBlockedError(f"无法解析主机：{host}")
+    allow_fake_ip = _is_public_hostname(host)
     validated: list[str] = []
     for ip_str in ips:
-        if is_forbidden_ip(ip_str, allow_private=allow_private):
+        if is_forbidden_ip(ip_str, allow_private=allow_private, allow_benchmark_fake_ip=allow_fake_ip):
             raise SSRFBlockedError(f"域名 {host} 解析到受限 IP：{ip_str}")
         if ip_str not in validated:
             validated.append(ip_str)

@@ -19,6 +19,8 @@ from .text_utils import has_substantive_signal, index_text, parse_json_object
 logger = logging.getLogger("dynamics_memory.extraction")
 
 _MAX_BATCH_POISON_RETRIES = 2
+_EXTRACTION_CHAT_TIMEOUT_S = 35.0
+_EXTRACTION_EMBED_TIMEOUT_S = 12.0
 
 
 def _safe_int(value: Any) -> int | None:
@@ -115,18 +117,28 @@ class UnifiedExtractionService:
         ).strip()
         try:
             raw_reply = await self.handle.llm.chat(
-                prompt, system=UNIFIED_EXTRACTION_SYSTEM_PROMPT, provider_id=llm_pid
+                prompt,
+                system=UNIFIED_EXTRACTION_SYSTEM_PROMPT,
+                provider_id=llm_pid,
+                timeout=_EXTRACTION_CHAT_TIMEOUT_S,
+                umo=umo,
             )
             extracted = parse_json_object(raw_reply)
         except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             poisoned = self._record_poison(batch_key)
             if poisoned:
-                logger.warning("Marking poisoned extraction batch for %s after repeated failure: %s", umo, exc)
+                logger.warning("Marking poisoned extraction batch for %s after repeated failure: %s", umo, err_msg)
                 await self.store.arun(lambda: self.store.mark_evidence_extracted(turn_ids))
                 self._poison_counts.pop(batch_key, None)
             else:
-                logger.warning("Unified extraction failed for %s: %s", umo, exc)
-            return {"skipped": False, "error": str(exc), "poisoned": poisoned, "processed_turns": len(turn_ids) if poisoned else 0}
+                logger.warning("Unified extraction failed for %s: %s", umo, err_msg)
+            return {
+                "skipped": False,
+                "error": err_msg,
+                "poisoned": poisoned,
+                "processed_turns": len(turn_ids) if poisoned else 0,
+            }
 
         try:
             summary = await self.apply_extraction_payload(umo, effective_persona, turns, extracted)
@@ -195,6 +207,8 @@ class UnifiedExtractionService:
                 vecs = await self.handle.llm.embed(
                     [str(m["content"]).strip() for m in raw_memories],
                     provider_id=embed_pid,
+                    timeout=_EXTRACTION_EMBED_TIMEOUT_S,
+                    umo=umo,
                 )
                 if len(vecs) == len(raw_memories):
                     embeddings = vecs

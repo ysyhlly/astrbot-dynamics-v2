@@ -358,3 +358,70 @@ def test_config_schema_console_groups_secret_and_group_reset(tmp_path: Path) -> 
             rt.stop()
 
     asyncio.run(_run())
+
+
+def test_preview_sniffs_real_mime_from_magic_bytes(tmp_path: Path) -> None:
+    """Preview endpoints must sniff GIF/JPEG/WebP/PNG from magic bytes even if DB/ext says png."""
+    from PIL import Image
+
+    from visual_media.models import ImageJob, StickerEntry
+
+    def _encode(fmt: str) -> bytes:
+        im = Image.new("RGB", (16, 16), (120, 180, 90))
+        buf = io.BytesIO()
+        im.save(buf, format=fmt)
+        return buf.getvalue()
+
+    async def _run() -> None:
+        hub = reset_hub()
+        rt = VisualMediaRuntime(tmp_path, config={"image_provider": "mock", "enable_embedding_search": False})
+        rt.start()
+        try:
+            assert rt.library is not None
+            samples = [
+                ("stk_gif", _encode("GIF"), "image/gif"),
+                ("stk_jpg", _encode("JPEG"), "image/jpeg"),
+                ("stk_webp", _encode("WEBP"), "image/webp"),
+                ("stk_png", _encode("PNG"), "image/png"),
+            ]
+            for idx, (sid, raw, expected_mime) in enumerate(samples):
+                # Deliberately store with .png filename & img_format='png' to reproduce v1-migrated mismatch
+                fp = rt.library.stickers_dir / f"{sid}.png"
+                fp.write_bytes(raw)
+                rt.store.upsert_sticker(
+                    StickerEntry(
+                        sticker_id=sid,
+                        sha256=f"hash_{idx}",
+                        file_path=str(fp),
+                        img_format="png",
+                        width=16,
+                        height=16,
+                    )
+                )
+                prev = await hub.panel.dispatch(
+                    "GET", "/api/dynamics/visual/stickers/preview", query={"sticker_id": sid}
+                )
+                assert prev["mime_type"] == expected_mime
+                assert base64.b64decode(prev["data_base64"]) == raw
+
+            # Same check for job output preview with mismatched .png extension on JPEG bytes
+            jpg_out = rt.data_dir / "generated" / "mismatched.png"
+            jpg_raw = _encode("JPEG")
+            jpg_out.write_bytes(jpg_raw)
+            rt.store.upsert_job(
+                ImageJob(
+                    job_id="job_mime_test",
+                    mode="generate",
+                    status="completed",
+                    prompt="test",
+                    output_paths=[str(jpg_out)],
+                )
+            )
+            jprev = await hub.panel.dispatch(
+                "GET", "/api/dynamics/visual/jobs/preview", query={"job_id": "job_mime_test"}
+            )
+            assert jprev["mime_type"] == "image/jpeg"
+        finally:
+            rt.stop()
+
+    asyncio.run(_run())
