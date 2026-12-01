@@ -79,11 +79,12 @@ async function load() {
       commands?: Array<{ command?: string; name?: string; permission?: string; usage?: string; description?: string }>;
       llm_tools?: Array<{ name?: string; description?: string }>;
     }
-    const [coreRes, memRes, worldRes, visualRes] = await Promise.all([
+    const [coreRes, memRes, worldRes, visualRes, steamRes] = await Promise.all([
       apiGet<CommandsPayload>("/api/dynamics/core/commands").catch(() => ({} as CommandsPayload)),
       apiGet<MemCommandsResp>("/api/dynamics/memory/commands").catch(() => ({} as MemCommandsResp)),
       apiGet("/api/dynamics/world/commands").catch(() => ({})),
       apiGet<VisualCommandsResp>("/api/dynamics/visual/commands").catch(() => ({} as VisualCommandsResp)),
+      apiGet<VisualCommandsResp>("/api/dynamics/steam/commands").catch(() => ({} as VisualCommandsResp)),
     ]);
 
     const cmdMap = new Map<string, CommandSpec>();
@@ -173,6 +174,27 @@ async function load() {
       for (const t of visualRes?.llm_tools ?? []) {
         if (!t?.name) continue;
         addTool({ name: t.name, plugin_id: "visual_media", description: t.description });
+      }
+    } catch {
+      // keep other plugins intact
+    }
+
+    try {
+      for (const c of steamRes?.commands ?? []) {
+        const raw = c?.command || c?.name;
+        if (!raw) continue;
+        const cmd = raw.startsWith("/") ? raw : `/${raw}`;
+        addCmd({
+          command: cmd,
+          plugin_id: "steam_monitor",
+          permission: c.permission || "member",
+          usage: c.usage || cmd,
+          description: c.description,
+        });
+      }
+      for (const t of steamRes?.llm_tools ?? []) {
+        if (!t?.name) continue;
+        addTool({ name: t.name, plugin_id: "steam_monitor", description: t.description });
       }
     } catch {
       // keep other plugins intact

@@ -1,0 +1,341 @@
+{
+  "version": "2.0",
+  "groups": [
+    {
+      "id": "credentials",
+      "title": "凭据与总开关",
+      "description": "配置 Steam Web API、SteamGridDB 与 IsThereAnyDeal 密钥以及全局监控开关。",
+      "icon": "key",
+      "items": [
+        {
+          "key": "enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用 Steam 状态监控",
+          "hint": "总开关；关闭后暂停后台轮询与自动推送，历史数据仍可查询。",
+          "tier": "basic"
+        },
+        {
+          "key": "steam_api_key",
+          "type": "string",
+          "default": "",
+          "label": "Steam Web API Key",
+          "hint": "留空提交将保留已保存密钥；接口响应中不会明文回显。",
+          "secret": true,
+          "tier": "basic"
+        },
+        {
+          "key": "sgdb_api_key",
+          "type": "string",
+          "default": "",
+          "label": "SteamGridDB API Key（可选）",
+          "hint": "用于获取更精美的游戏封面图，留空自动回退 Steam 官方 CDN。",
+          "secret": true,
+          "tier": "advanced"
+        },
+        {
+          "key": "itad_api_key",
+          "type": "string",
+          "default": "",
+          "label": "IsThereAnyDeal API Key（可选）",
+          "hint": "用于扩展史低与比价查询，留空仅使用 Steam 商店接口。",
+          "secret": true,
+          "tier": "advanced"
+        },
+        {
+          "key": "enable_context_injection",
+          "type": "bool",
+          "default": true,
+          "label": "向群聊回复注入实时游玩状态",
+          "hint": "当本群有绑定好友正在游玩时，向模型注入精简的 [steam_playing] 上下文块。",
+          "tier": "basic"
+        }
+      ]
+    },
+    {
+      "id": "polling",
+      "title": "轮询、防抖与过滤",
+      "description": "控制状态轮询频率、退出防抖时长、成就轮询、重试与游戏黑白名单过滤。",
+      "icon": "activity",
+      "items": [
+        {
+          "key": "poll_interval_seconds",
+          "type": "int",
+          "default": 60,
+          "min": 15,
+          "max": 3600,
+          "step": 5,
+          "label": "状态轮询间隔（秒）",
+          "hint": "批量调用 GetPlayerSummaries 的轮询间隔，建议 30~120 秒。",
+          "tier": "basic"
+        },
+        {
+          "key": "exit_debounce_seconds",
+          "type": "int",
+          "default": 180,
+          "min": 0,
+          "max": 1800,
+          "step": 10,
+          "label": "退出防抖确认时长（秒）",
+          "hint": "游戏退出后在此窗口内若重新恢复同一游戏，将视为网络波动而合并会话。",
+          "tier": "basic"
+        },
+        {
+          "key": "retry_times",
+          "type": "int",
+          "default": 3,
+          "min": 1,
+          "max": 10,
+          "step": 1,
+          "label": "API 请求最大重试次数",
+          "hint": "单次 Steam API 批量请求失败时的指数退避重试次数。",
+          "tier": "advanced"
+        },
+        {
+          "key": "max_group_size",
+          "type": "int",
+          "default": 30,
+          "min": 1,
+          "max": 200,
+          "step": 1,
+          "label": "单群最多绑定账号数",
+          "hint": "限制单个 QQ 群可绑定的 Steam 玩家数量上限。",
+          "tier": "advanced"
+        },
+        {
+          "key": "enable_achievement_poll",
+          "type": "bool",
+          "default": false,
+          "label": "启用游戏成就轮询",
+          "hint": "游玩期间周期检查玩家新解锁的成就，记录动态并支持群内推送。",
+          "tier": "basic"
+        },
+        {
+          "key": "achievement_poll_interval_seconds",
+          "type": "int",
+          "default": 180,
+          "min": 30,
+          "max": 3600,
+          "step": 10,
+          "label": "成就轮询间隔（秒）",
+          "hint": "每名在玩玩家的成就增量检查间隔。",
+          "tier": "advanced"
+        },
+        {
+          "key": "game_filter_mode",
+          "type": "string",
+          "default": "全部游戏",
+          "label": "游戏过滤模式",
+          "hint": "控制是否按 AppID 白名单或黑名单过滤上下线监控。",
+          "options": [
+            "全部游戏",
+            "白名单",
+            "黑名单"
+          ],
+          "labels": {
+            "全部游戏": "全部游戏",
+            "白名单": "仅监控白名单",
+            "黑名单": "忽略黑名单"
+          },
+          "tier": "basic"
+        },
+        {
+          "key": "game_filter_ids",
+          "type": "string",
+          "default": "",
+          "label": "过滤 AppID 列表",
+          "hint": "逗号分隔的 Steam AppID（如 730,570,1245620），配合过滤模式生效。",
+          "tier": "basic"
+        },
+        {
+          "key": "detailed_poll_log",
+          "type": "bool",
+          "default": false,
+          "label": "输出详细轮询日志",
+          "hint": "调试模式：在日志中打印每轮轮询耗时与状态变化详情。",
+          "tier": "advanced"
+        }
+      ]
+    },
+    {
+      "id": "notifications",
+      "title": "推送通知与定时排行",
+      "description": "配置开玩/结束/波动通知开关、文本与 Pillow 状态卡片输出及每日排行推送时间。",
+      "icon": "bell",
+      "items": [
+        {
+          "key": "enable_game_start_notify",
+          "type": "bool",
+          "default": true,
+          "label": "开启游戏启动通知",
+          "hint": "玩家开始游玩游戏时向已开启监控的绑定群聊发送提醒。",
+          "tier": "basic"
+        },
+        {
+          "key": "enable_game_end_notify",
+          "type": "bool",
+          "default": true,
+          "label": "开启游戏结束通知",
+          "hint": "玩家退出游戏并完成防抖确认后发送本次游玩时长摘要。",
+          "tier": "basic"
+        },
+        {
+          "key": "enable_network_fluctuation_notify",
+          "type": "bool",
+          "default": false,
+          "label": "开启网络波动恢复提示",
+          "hint": "玩家在防抖窗口内重新回到同一游戏时是否发出波动提示。",
+          "tier": "advanced"
+        },
+        {
+          "key": "notify_send_image",
+          "type": "bool",
+          "default": true,
+          "label": "推送附带 Pillow 状态卡片图",
+          "hint": "生成轻量化 PNG 状态卡片（延迟导入 Pillow，冷启动低内存）。",
+          "tier": "basic"
+        },
+        {
+          "key": "notify_send_text",
+          "type": "bool",
+          "default": true,
+          "label": "推送发送中文文本消息",
+          "hint": "发送简洁中文状态播报文本，可与状态卡片组合使用。",
+          "tier": "basic"
+        },
+        {
+          "key": "rank_push_hour",
+          "type": "int",
+          "default": 8,
+          "min": 0,
+          "max": 23,
+          "step": 1,
+          "label": "每日排行推送小时",
+          "hint": "开启排行推送的群聊每日自动播报昨日时长榜的小时（0~23）。",
+          "tier": "advanced"
+        },
+        {
+          "key": "rank_push_minute",
+          "type": "int",
+          "default": 0,
+          "min": 0,
+          "max": 59,
+          "step": 1,
+          "label": "每日排行推送分钟",
+          "hint": "每日排行推送的分钟数（0~59）。",
+          "tier": "advanced"
+        }
+      ]
+    },
+    {
+      "id": "network_cache",
+      "title": "网络代理、价格区域与缓存",
+      "description": "配置代理、自定义 HTTPS 反代地址、商店区域参数与缓存有效期。",
+      "icon": "globe",
+      "items": [
+        {
+          "key": "enable_proxy",
+          "type": "bool",
+          "default": false,
+          "label": "启用 HTTP 代理",
+          "hint": "开启后所有 Steam / Store / SGDB 请求均通过下方代理转发。",
+          "tier": "advanced"
+        },
+        {
+          "key": "proxy_url",
+          "type": "string",
+          "default": "",
+          "label": "代理地址",
+          "hint": "例如 http://127.0.0.1:7890。",
+          "tier": "advanced"
+        },
+        {
+          "key": "steam_api_base",
+          "type": "string",
+          "default": "",
+          "label": "Steam Web API 自定义地址",
+          "hint": "留空默认 https://api.steampowered.com。",
+          "tier": "advanced"
+        },
+        {
+          "key": "steam_store_base",
+          "type": "string",
+          "default": "",
+          "label": "Steam 商店 API 自定义地址",
+          "hint": "留空默认 https://store.steampowered.com。",
+          "tier": "advanced"
+        },
+        {
+          "key": "sgdb_api_base",
+          "type": "string",
+          "default": "",
+          "label": "SteamGridDB 自定义地址",
+          "hint": "留空默认 https://www.steamgriddb.com/api/v2。",
+          "tier": "advanced"
+        },
+        {
+          "key": "itad_api_base",
+          "type": "string",
+          "default": "",
+          "label": "ITAD 自定义地址",
+          "hint": "留空默认 https://api.isthereanydeal.com。",
+          "tier": "advanced"
+        },
+        {
+          "key": "ssl_ca_file",
+          "type": "string",
+          "default": "",
+          "label": "自定义 CA 证书路径（可选）",
+          "hint": "仅在企业代理或自签名链环境填写 .pem/.crt 文件路径。",
+          "tier": "advanced"
+        },
+        {
+          "key": "price_currency",
+          "type": "string",
+          "default": "CNY",
+          "label": "价格展示币种",
+          "hint": "例如 CNY、USD、HKD。",
+          "tier": "advanced"
+        },
+        {
+          "key": "price_region",
+          "type": "string",
+          "default": "CN",
+          "label": "默认商店区域代码",
+          "hint": "用于游戏中文名与价格本地化（如 CN、HK、US）。",
+          "tier": "advanced"
+        },
+        {
+          "key": "price_compare_regions",
+          "type": "string",
+          "default": "UA",
+          "label": "比价参考区域",
+          "hint": "逗号分隔的国家/地区代码（如 UA,JP,TR）。",
+          "tier": "advanced"
+        },
+        {
+          "key": "cache_avatar_hours",
+          "type": "int",
+          "default": 24,
+          "min": 0,
+          "max": 720,
+          "step": 1,
+          "label": "玩家头像缓存时长（小时）",
+          "hint": "0 表示永不过期。",
+          "tier": "advanced"
+        },
+        {
+          "key": "cache_cover_hours",
+          "type": "int",
+          "default": 168,
+          "min": 0,
+          "max": 720,
+          "step": 1,
+          "label": "游戏名称与封面缓存时长（小时）",
+          "hint": "0 表示永不过期。",
+          "tier": "advanced"
+        }
+      ]
+    }
+  ]
+}

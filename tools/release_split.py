@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build web SPA and package 4 standalone AstrBot v2 plugin directories & zips."""
+"""Build web SPA and package standalone AstrBot v2 plugin directories & zips."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ RELEASE_PLUGINS: dict[str, str] = {
     "dynamics_memory": "astrbot_plugin_dynamics_memory",
     "dynamics_world": "astrbot_plugin_dynamics_world",
     "visual_media": "astrbot_plugin_visual_media",
+    "steam_monitor": "astrbot_plugin_steam_monitor",
 }
 
 REQUIRED_FILES = ("metadata.yaml", "_conf_schema.json", "requirements.txt", "main.py")
@@ -243,7 +244,7 @@ def package_release(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build Dynamics v2 Web SPA and package 4 standalone AstrBot plugins.")
+    parser = argparse.ArgumentParser(description="Build Dynamics v2 Web SPA and package standalone AstrBot plugins.")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Output directory (default: release_dist/)")
     parser.add_argument("--skip-web-build", action="store_true", help="Skip npm run build in web/")
     parser.add_argument("--plugin", action="append", choices=list(RELEASE_PLUGINS), help="Package specific plugin(s) only")

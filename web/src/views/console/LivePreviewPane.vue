@@ -5,7 +5,7 @@ import { pushToast } from "@/composables/useDynamics";
 import AppIcon from "@/components/AppIcon.vue";
 
 const props = defineProps<{
-  activePlugin: "core" | "memory" | "world" | "visual";
+  activePlugin: "core" | "memory" | "world" | "visual" | "steam";
   apiPrefix: string;
   draftConfig: Record<string, unknown>;
   baselineConfig: Record<string, unknown>;
@@ -201,6 +201,19 @@ const visualCooldown = computed(() =>
 const visualDedupThreshold = computed(() =>
   Math.min(32, Math.max(0, num(["phash_hamming_threshold", "similar_distance", "dedup_threshold"], 16))),
 );
+
+// ---------- 5. STEAM MONITOR LIVE PREVIEW ----------
+const steamEnabled = computed(() => bool(["enabled", "enable"], true));
+const steamPollInterval = computed(() =>
+  Math.max(15, Math.round(num(["poll_interval_seconds", "poll_interval", "check_interval"], 60))),
+);
+const steamDebounce = computed(() =>
+  Math.max(0, Math.round(num(["debounce_seconds", "end_debounce_seconds", "notify_debounce_seconds"], 120))),
+);
+const steamNotifyStart = computed(() => bool(["notify_game_start", "notify_on_start", "enable_start_notify"], true));
+const steamNotifyEnd = computed(() => bool(["notify_game_end", "notify_on_end", "enable_end_notify"], true));
+const steamNotifyAch = computed(() => bool(["notify_achievements", "enable_achievement_notify"], true));
+const steamInjectCtx = computed(() => bool(["inject_reply_context", "enable_context_injection"], true));
 </script>
 
 <template>
@@ -396,6 +409,59 @@ const visualDedupThreshold = computed(() =>
             · 占用 <strong class="mono">{{ worldTriggerSummary.usedChars }}/{{ worldTriggerSummary.maxChars }}</strong> 字
             ({{ worldTriggerSummary.budgetPct ?? 0 }}%)
           </template>
+        </div>
+      </div>
+    </template>
+
+    <!-- STEAM MONITOR PREVIEW -->
+    <template v-else-if="activePlugin === 'steam'">
+      <div class="card-subtle stack" style="gap: 10px">
+        <div class="row-between">
+          <span class="field-label">轮询与状态防抖节律</span>
+          <span class="badge" :class="steamEnabled ? 'badge-accent' : 'badge-warn'">
+            {{ steamEnabled ? "监控启用" : "已暂停" }}
+          </span>
+        </div>
+
+        <div class="timeline" style="padding-left: 16px; gap: 10px">
+          <div class="timeline-item" style="padding: 8px 10px">
+            <span class="timeline-dot" />
+            <div class="row-between">
+              <strong style="font-size: 12px">1. 后台状态轮询</strong>
+              <span class="badge mono">每 {{ steamPollInterval }}s</span>
+            </div>
+            <div class="muted" style="font-size: 11px; margin-top: 2px">
+              批量拉取绑定群友 Steam 在线与游戏状态
+            </div>
+          </div>
+          <div class="timeline-item" style="padding: 8px 10px">
+            <span class="timeline-dot is-info" />
+            <div class="row-between">
+              <strong style="font-size: 12px">2. 切游戏/下线防抖</strong>
+              <span class="badge badge-info mono">{{ steamDebounce }}s</span>
+            </div>
+            <div class="muted" style="font-size: 11px; margin-top: 2px">
+              过滤短暂闪断与游戏重启，避免重复刷屏播报
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card-subtle stack" style="gap: 8px">
+        <span class="field-label">群播报与对话感知开关</span>
+        <div class="row" style="flex-wrap: wrap; gap: 6px">
+          <span class="badge" :class="steamNotifyStart ? 'badge-accent' : 'muted'">
+            开玩播报：{{ steamNotifyStart ? "开启" : "关闭" }}
+          </span>
+          <span class="badge" :class="steamNotifyEnd ? 'badge-terracotta' : 'muted'">
+            结束结算：{{ steamNotifyEnd ? "开启" : "关闭" }}
+          </span>
+          <span class="badge" :class="steamNotifyAch ? 'badge-info' : 'muted'">
+            成就解锁：{{ steamNotifyAch ? "开启" : "关闭" }}
+          </span>
+          <span class="badge" :class="steamInjectCtx ? 'badge-accent' : 'muted'">
+            对话上下文注入：{{ steamInjectCtx ? "开启" : "关闭" }}
+          </span>
         </div>
       </div>
     </template>

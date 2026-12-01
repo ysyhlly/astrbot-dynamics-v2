@@ -657,3 +657,154 @@ def test_supplement_all_configs_world_v4_memory_relations_and_visual_governance(
     r2 = migrator.migrate_all(v1_root, v2_root, astrbot_layout=True, supplement_all=True)
     assert r2["domains"]["memory_relations"]["social_relations"] == 0
     assert r2["domains"]["visual_governance"]["quota_rules_migrated"] == 0
+
+
+def test_steam_supplement_migration_from_tarball_and_release_split(tmp_path: Path) -> None:
+    import tarfile
+
+    from steam_monitor.store import SteamStore
+
+    migrator = _load_migrator()
+    rs_spec = importlib.util.spec_from_file_location("dynamics_tool_release_split", ROOT / "tools" / "release_split.py")
+    assert rs_spec and rs_spec.loader
+    release_split = importlib.util.module_from_spec(rs_spec)
+    sys.modules["dynamics_tool_release_split"] = release_split
+    rs_spec.loader.exec_module(release_split)
+
+    v1_root = tmp_path / "v1_backup"
+    v2_root = tmp_path / "v2_astrbot"
+    (v1_root / "plugin_data").mkdir(parents=True)
+    (v1_root / "config").mkdir(parents=True)
+
+    # 1. Create realistic v1 steam_monitor.db and pack inside astrbot_plugin_dynamics_games.tar.gz
+    raw_db = tmp_path / "steam_monitor_src.db"
+    conn = sqlite3.connect(raw_db)
+    conn.executescript(
+        """
+        CREATE TABLE kv_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0);
+        CREATE TABLE group_settings (
+            group_id TEXT PRIMARY KEY, notify_session TEXT NOT NULL DEFAULT '',
+            monitor_enabled INTEGER NOT NULL DEFAULT 1, achievement_enabled INTEGER NOT NULL DEFAULT 1,
+            rank_push_enabled INTEGER NOT NULL DEFAULT 0, rank_push_global INTEGER NOT NULL DEFAULT 0,
+            updated_at REAL NOT NULL DEFAULT 0
+        );
+        CREATE TABLE group_players (group_id TEXT NOT NULL, steam_id TEXT NOT NULL, added_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (group_id, steam_id));
+        CREATE TABLE player_bindings (
+            steam_id TEXT PRIMARY KEY, qq_id TEXT NOT NULL DEFAULT '', nickname TEXT NOT NULL DEFAULT '',
+            last_persona_name TEXT NOT NULL DEFAULT '', last_avatar_url TEXT NOT NULL DEFAULT '',
+            updated_at REAL NOT NULL DEFAULT 0
+        );
+        CREATE TABLE active_sessions (
+            steam_id TEXT PRIMARY KEY, game_id TEXT NOT NULL, game_name TEXT NOT NULL DEFAULT '',
+            started_at REAL NOT NULL, state TEXT NOT NULL DEFAULT 'playing', exited_at REAL,
+            exit_deadline REAL, last_seen_at REAL NOT NULL DEFAULT 0, consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            player_name TEXT NOT NULL DEFAULT '', avatar_url TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE play_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, steam_id TEXT NOT NULL, game_id TEXT NOT NULL,
+            game_name TEXT NOT NULL DEFAULT '', started_at REAL NOT NULL, ended_at REAL NOT NULL,
+            duration_sec REAL NOT NULL, source TEXT NOT NULL DEFAULT 'live',
+            UNIQUE(steam_id, game_id, started_at, ended_at)
+        );
+        CREATE TABLE legacy_daily_playtime (
+            day_key TEXT NOT NULL, steam_id TEXT NOT NULL, game_id TEXT NOT NULL,
+            game_name TEXT NOT NULL DEFAULT '', seconds REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (day_key, steam_id, game_id)
+        );
+        CREATE TABLE game_cache (
+            game_id TEXT PRIMARY KEY, name_zh TEXT NOT NULL DEFAULT '', name_en TEXT NOT NULL DEFAULT '',
+            header_url TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0
+        );
+        INSERT INTO kv_meta VALUES ('schema_ver', '1', 1700000000.0);
+        INSERT INTO group_settings VALUES ('g100', 'aiocqhttp:GroupMessage:g100', 1, 1, 1, 0, 1700000000.0);
+        INSERT INTO group_players VALUES ('g100', '76561198000000001', 1700000000.0);
+        INSERT INTO player_bindings VALUES ('76561198000000001', '123456', 'Alice', 'AliceSteam', 'https://a.png', 1700000000.0);
+        INSERT INTO active_sessions VALUES ('76561198000000001', '730', 'CS2', 1700000100.0, 'playing', NULL, NULL, 1700000200.0, 0, 'AliceSteam', 'https://a.png');
+        INSERT INTO play_sessions(steam_id, game_id, game_name, started_at, ended_at, duration_sec, source)
+            VALUES ('76561198000000001', '730', 'CS2', 1700000000.0, 1700003600.0, 3600.0, 'live');
+        INSERT INTO legacy_daily_playtime VALUES ('2026-12-01', '76561198000000001', '730', 'CS2', 3600.0);
+        INSERT INTO game_cache VALUES ('730', '反恐精英 2', 'Counter-Strike 2', 'https://h.jpg', 1700000000.0);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    tar_path = v1_root / "plugin_data" / "astrbot_plugin_dynamics_games.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        tf.add(raw_db, arcname="astrbot_plugin_dynamics_games/steam_monitor.db")
+
+    (v1_root / "config" / "astrbot_plugin_dynamics_games_config.json").write_text(
+        json.dumps(
+            {
+                "steam_monitor": {
+                    "steam_api_key": "STEAM_TEST_KEY_32CHARS_ABCDEF012",
+                    "sgdb_api_key": "SGDB_TEST_KEY_32CHARS_1234567890",
+                    "itad_api_key": "ITAD_TEST_KEY_40CHARS_123456789012345678",
+                    "poll_interval_seconds": 45,
+                    "exit_debounce_seconds": 120,
+                    "enable_game_start_notify": True,
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 2. Dry-run reports exact counts without writing
+    dry = migrator.migrate_all(v1_root, v2_root, astrbot_layout=True, steam_supplement_only=True, dry_run=True)
+    assert dry["domains"]["steam"]["db_found"] is True
+    assert dry["domains"]["steam"]["player_bindings"] == 1
+    assert dry["domains"]["steam"]["play_sessions"] == 1
+    assert dry["domains"]["steam"]["config_migrated"] is True
+    assert not (v2_root / "plugin_data" / "astrbot_plugin_steam_monitor" / "steam_monitor.db").exists()
+
+    # 3. Real migration preserves all tables + secrets
+    r1 = migrator.migrate_all(v1_root, v2_root, astrbot_layout=True, steam_supplement_only=True)
+    st = r1["domains"]["steam"]
+    assert st["player_bindings"] == 1
+    assert st["group_players"] == 1
+    assert st["group_settings"] == 1
+    assert st["play_sessions"] == 1
+    assert st["legacy_daily_playtime"] == 1
+    assert st["game_cache"] == 1
+    assert st["active_sessions"] == 1
+    assert st["secrets_preserved"] == ["itad_api_key", "sgdb_api_key", "steam_api_key"]
+
+    cfg_out = json.loads((v2_root / "config" / "astrbot_plugin_steam_monitor_config.json").read_text(encoding="utf-8"))
+    runtime_cfg = json.loads((v2_root / "plugin_data" / "astrbot_plugin_steam_monitor" / "steam_config.json").read_text(encoding="utf-8"))
+    assert cfg_out["steam_api_key"] == "STEAM_TEST_KEY_32CHARS_ABCDEF012"
+    assert runtime_cfg["poll_interval_seconds"] == 45
+    assert runtime_cfg["enable_game_start_notify"] is True
+
+    store = SteamStore(v2_root / "plugin_data" / "astrbot_plugin_steam_monitor" / "steam_monitor.db")
+    store.init()
+    try:
+        assert len(store.fetchall("SELECT * FROM player_bindings")) == 1
+        assert len(store.fetchall("SELECT * FROM play_sessions")) == 1
+        assert store.fetchone("SELECT name FROM sqlite_master WHERE type='table' AND name='achievement_events'") is not None
+    finally:
+        store.close()
+
+    # 4. Second run is 100% idempotent & does not clobber newer v2 secrets
+    runtime_cfg["steam_api_key"] = "NEWER_V2_LIVE_KEY"
+    (v2_root / "plugin_data" / "astrbot_plugin_steam_monitor" / "steam_config.json").write_text(
+        json.dumps(runtime_cfg), encoding="utf-8"
+    )
+    r2 = migrator.migrate_all(v1_root, v2_root, astrbot_layout=True, steam_supplement_only=True)
+    assert r2["domains"]["steam"]["play_sessions"] == 0
+    assert r2["domains"]["steam"]["skipped_duplicates"] >= 8
+    cfg_after = json.loads((v2_root / "config" / "astrbot_plugin_steam_monitor_config.json").read_text(encoding="utf-8"))
+    assert cfg_after["steam_api_key"] == "NEWER_V2_LIVE_KEY"
+
+    # 5. release_split packages all 5 standalone AstrBot plugins cleanly
+    summary = release_split.package_release(out_dir=tmp_path / "dist", skip_web_build=True)
+    assert summary["errors"] == [], summary["errors"]
+    assert set(summary["packages"]) == {
+        "astrbot_plugin_chat_dynamics",
+        "astrbot_plugin_dynamics_memory",
+        "astrbot_plugin_dynamics_world",
+        "astrbot_plugin_visual_media",
+        "astrbot_plugin_steam_monitor",
+    }
+    assert (tmp_path / "dist" / "astrbot_plugin_steam_monitor" / "config_schema.json").exists()
+    assert (tmp_path / "dist" / "astrbot_plugin_steam_monitor.zip").exists()

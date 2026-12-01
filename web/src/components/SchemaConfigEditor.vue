@@ -11,11 +11,13 @@ import { detectProviderPool, loadProviders, type ProviderPool } from "@/composab
 
 interface SchemaFieldMeta {
   description?: string;
+  label?: string;
   hint?: string;
   type?: string;
   default?: unknown;
   options?: string[];
-  labels?: string[];
+  labels?: string[] | Record<string, string>;
+  secret?: boolean;
 }
 
 const props = defineProps<{
@@ -34,6 +36,8 @@ const unlocked = ref(false);
 const baseline = ref<Record<string, unknown>>({});
 const draft = ref<Record<string, unknown>>({});
 const schema = ref<Record<string, SchemaFieldMeta>>({});
+const secretSetFlags = ref<Record<string, boolean>>({});
+const secretMaskedMap = ref<Record<string, string>>({});
 
 const fieldKeys = computed(() => {
   const keys = new Set<string>([...Object.keys(schema.value), ...Object.keys(draft.value)]);
@@ -43,10 +47,17 @@ const fieldKeys = computed(() => {
 const fieldLabels = computed(() => {
   const map: Record<string, string> = {};
   for (const k of fieldKeys.value) {
-    map[k] = schema.value[k]?.description || k;
+    map[k] = schema.value[k]?.label || schema.value[k]?.description || k;
   }
   return map;
 });
+
+function optionLabel(key: string, opt: string, idx: number): string {
+  const labels = schema.value[key]?.labels;
+  if (!labels) return opt;
+  if (Array.isArray(labels)) return labels[idx] || opt;
+  return labels[opt] || opt;
+}
 
 const diffs = computed(() => computeConfigDiff(baseline.value, draft.value, fieldLabels.value));
 
@@ -56,15 +67,17 @@ function cloneObj<T>(v: T): T {
 
 function fieldProviderPool(key: string): ProviderPool | null {
   const meta = schema.value[key];
+  if (meta?.secret) return null;
   const hasOpts = Boolean(meta?.options && meta.options.length > 0);
   const t = (meta?.type || "").toLowerCase();
   if (t && t !== "string" && t !== "str" && t !== "text") return null;
   return detectProviderPool(key, hasOpts);
 }
 
-function fieldType(key: string): "bool" | "int" | "float" | "select" | "provider" | "list" | "text" | "string" {
+function fieldType(key: string): "bool" | "int" | "float" | "select" | "provider" | "secret" | "list" | "text" | "string" {
   const meta = schema.value[key];
   const val = draft.value[key];
+  if (meta?.secret || key.toLowerCase().endsWith("_api_key") || key.toLowerCase().endsWith("_token")) return "secret";
   if (meta?.options && meta.options.length > 0) return "select";
   const t = (meta?.type || "").toLowerCase();
   if (t === "bool" || t === "boolean" || typeof val === "boolean") return "bool";
@@ -92,18 +105,57 @@ async function loadConfig() {
   loading.value = true;
   try {
     const raw = await apiGet(`${props.apiPrefix}/config`);
-    const data = unwrapWorld<{ config?: Record<string, unknown>; schema?: Record<string, SchemaFieldMeta> }>(raw);
+    const data = unwrapWorld<{
+      config?: Record<string, unknown>;
+      schema?: Record<string, SchemaFieldMeta>;
+      groups?: Array<{ items?: Array<SchemaFieldMeta & { key: string }> }>;
+    }>(raw);
     const cfg = data.config && typeof data.config === "object" ? data.config : (data as Record<string, unknown>);
     const cleanCfg: Record<string, unknown> = {};
+    const nextFlags: Record<string, boolean> = {};
+    const nextMasked: Record<string, string> = {};
     for (const [k, v] of Object.entries(cfg)) {
-      if (k === "schema" || k === "ok" || k === "warnings" || k === "defaults" || k === "options") continue;
-      if (k === "image_api_key_set" || k === "image_api_key_masked") continue;
+      if (k === "schema" || k === "ok" || k === "status" || k === "warnings" || k === "defaults" || k === "options" || k === "groups" || k === "version" || k === "modified_keys" || k === "total_keys") continue;
+      if (k.endsWith("_set") && typeof v === "boolean") {
+        nextFlags[k.slice(0, -4)] = v;
+        continue;
+      }
+      if (k.endsWith("_masked") && typeof v === "string") {
+        nextMasked[k.slice(0, -7)] = v;
+        continue;
+      }
       cleanCfg[k] = v;
     }
-    schema.value = data.schema && typeof data.schema === "object" ? data.schema : {};
+    const mergedSchema: Record<string, SchemaFieldMeta> = data.schema && typeof data.schema === "object" ? { ...data.schema } : {};
+    if (Array.isArray(data.groups)) {
+      for (const grp of data.groups) {
+        for (const item of grp.items ?? []) {
+          if (item?.key && !mergedSchema[item.key]) {
+            mergedSchema[item.key] = {
+              description: item.label || item.description,
+              label: item.label,
+              hint: item.hint,
+              type: item.type,
+              default: item.default,
+              options: item.options,
+              labels: item.labels,
+              secret: item.secret,
+            };
+          } else if (item?.key && mergedSchema[item.key] && item.secret) {
+            mergedSchema[item.key] = { ...mergedSchema[item.key], secret: true };
+          }
+        }
+      }
+    }
+    schema.value = mergedSchema;
+    secretSetFlags.value = nextFlags;
+    secretMaskedMap.value = nextMasked;
     for (const [k, meta] of Object.entries(schema.value)) {
       if (!(k in cleanCfg) && meta.default !== undefined) {
         cleanCfg[k] = meta.default;
+      }
+      if (meta.secret) {
+        cleanCfg[k] = "";
       }
     }
     baseline.value = cloneObj(cleanCfg);
@@ -236,12 +288,31 @@ onMounted(() => {
 
           <!-- Select options -->
           <div v-else-if="fieldType(key) === 'select'" class="field">
-            <label class="field-label">{{ schema[key]?.description || key }}</label>
+            <label class="field-label">{{ fieldLabels[key] }}</label>
             <select v-model="draft[key]" class="select">
               <option v-for="(opt, idx) in schema[key]?.options || []" :key="opt" :value="opt">
-                {{ schema[key]?.labels?.[idx] || opt }}
+                {{ optionLabel(key, opt, idx) }}
               </option>
             </select>
+            <span class="field-hint mono">{{ key }}<template v-if="schema[key]?.hint"> · {{ schema[key]?.hint }}</template></span>
+          </div>
+
+          <!-- Secret / Masked API Key -->
+          <div v-else-if="fieldType(key) === 'secret'" class="field">
+            <div class="row-between">
+              <label class="field-label">{{ fieldLabels[key] }}</label>
+              <span v-if="secretSetFlags[key]" class="badge badge-accent" style="font-size: 10.5px">
+                已配置 {{ secretMaskedMap[key] ? `(${secretMaskedMap[key]})` : "" }}
+              </span>
+              <span v-else class="badge" style="font-size: 10.5px">未配置</span>
+            </div>
+            <input
+              v-model="(draft[key] as string)"
+              type="password"
+              autocomplete="off"
+              class="input mono"
+              :placeholder="secretSetFlags[key] ? '留空保持当前密钥不变，输入新值即覆盖' : '请输入密钥...'"
+            />
             <span class="field-hint mono">{{ key }}<template v-if="schema[key]?.hint"> · {{ schema[key]?.hint }}</template></span>
           </div>
 

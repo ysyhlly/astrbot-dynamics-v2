@@ -1,0 +1,68 @@
+{
+  "enabled": {
+    "description": "启用 Steam 状态监控",
+    "hint": "关闭后将停止后台轮询与群推送，但仍可在后台面板查看历史统计。",
+    "type": "bool",
+    "default": true
+  },
+  "steam_api_key": {
+    "description": "Steam Web API Key",
+    "hint": "在 https://steamcommunity.com/dev/apikey 申请，用于查询玩家状态、自定义链接与成就。",
+    "type": "string",
+    "default": ""
+  },
+  "poll_interval_seconds": {
+    "description": "状态轮询间隔（秒）",
+    "hint": "每隔多少秒批量查询一次已绑定玩家的 Steam 在线与游戏状态。",
+    "type": "int",
+    "default": 60
+  },
+  "exit_debounce_seconds": {
+    "description": "退出防抖确认时长（秒）",
+    "hint": "检测到游戏退出后等待该时长再确认结束，防止闪退或网络波动误报。",
+    "type": "int",
+    "default": 180
+  },
+  "enable_game_start_notify": {
+    "description": "开启游戏启动群推送",
+    "hint": "监控玩家开始游玩 Steam 游戏时向绑定群聊发送通知。",
+    "type": "bool",
+    "default": true
+  },
+  "enable_game_end_notify": {
+    "description": "开启游戏结束群推送",
+    "hint": "玩家结束游玩并经过防抖确认后发送本次游玩时长播报。",
+    "type": "bool",
+    "default": true
+  },
+  "enable_achievement_poll": {
+    "description": "启用游戏成就轮询",
+    "hint": "在玩家游玩期间周期性检查新解锁的 Steam 成就并记录动态。",
+    "type": "bool",
+    "default": false
+  },
+  "notify_send_image": {
+    "description": "推送时附带状态卡片图片",
+    "hint": "使用轻量 Pillow 渲染清晰状态卡片，低内存占用（无浏览器依赖）。",
+    "type": "bool",
+    "default": true
+  },
+  "notify_send_text": {
+    "description": "推送时发送中文文本播报",
+    "hint": "与卡片可独立开启或同时发送。",
+    "type": "bool",
+    "default": true
+  },
+  "enable_proxy": {
+    "description": "启用 HTTP 代理访问 Steam API",
+    "hint": "如服务器直连 Steam API 不稳定，可开启并填写代理地址。",
+    "type": "bool",
+    "default": false
+  },
+  "proxy_url": {
+    "description": "代理服务器地址",
+    "hint": "例如 http://127.0.0.1:7890。",
+    "type": "string",
+    "default": ""
+  }
+}

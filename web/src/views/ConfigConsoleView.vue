@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { apiGet, apiPost, unwrapWorld } from "@/api/client";
-import { pushToast } from "@/composables/useDynamics";
+import { pushToast, useDynamics } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
 import { computeConfigDiff, downloadTextFile, logAudit } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
@@ -35,11 +35,12 @@ interface SchemaGroup {
 }
 
 interface PluginConsoleSpec {
-  id: "core" | "memory" | "world" | "visual";
+  id: "core" | "memory" | "world" | "visual" | "steam";
   title: string;
   eyebrow: string;
   icon: string;
   apiPrefix: string;
+  optional?: boolean;
   resetEndpoint?: string;
   resetPayload: (groupId?: string) => Record<string, unknown>;
 }
@@ -78,7 +79,29 @@ const PLUGIN_SPECS: PluginConsoleSpec[] = [
     apiPrefix: "/api/dynamics/visual",
     resetPayload: (groupId) => (groupId ? { reset: true, group_id: groupId } : { reset: true }),
   },
+  {
+    id: "steam",
+    title: "Steam 状态监控",
+    eyebrow: "STEAM MONITOR",
+    icon: "gamepad",
+    apiPrefix: "/api/dynamics/steam",
+    optional: true,
+    resetPayload: (groupId) => (groupId ? { reset: true, group_id: groupId } : { reset: true }),
+  },
 ];
+
+const { officialTabs, plugins: installedPlugins } = useDynamics();
+
+const visiblePluginSpecs = computed(() =>
+  PLUGIN_SPECS.filter((p) => {
+    if (!p.optional) return true;
+    return (
+      officialTabs.value.some((t) => t.tab_id === p.id) ||
+      installedPlugins.value.some((pl) => pl.plugin_id === "steam_monitor" || pl.plugin_id === p.id) ||
+      states[p.id]?.totalKeys > 0
+    );
+  }),
+);
 
 interface PluginConfigState {
   loaded: boolean;
@@ -107,7 +130,7 @@ for (const p of PLUGIN_SPECS) {
   };
 }
 
-const activePluginId = ref<"core" | "memory" | "world" | "visual">("core");
+const activePluginId = ref<"core" | "memory" | "world" | "visual" | "steam">("core");
 const activeGroupId = ref<string>("__all__");
 const searchQuery = ref("");
 const filterMode = ref<"basic" | "all" | "modified">("basic");
@@ -259,7 +282,9 @@ async function loadPluginConfig(pluginId: PluginConsoleSpec["id"]) {
     st.secretSetFlags = parsed.secretSetFlags;
     st.loaded = true;
   } catch (err) {
-    pushToast(`加载 ${spec.title} 配置失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!spec.optional) {
+      pushToast(`加载 ${spec.title} 配置失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    }
   } finally {
     st.loading = false;
   }
@@ -521,7 +546,7 @@ watch(filterMode, () => {
 
 onMounted(async () => {
   void loadProviders(true);
-  await Promise.all(PLUGIN_SPECS.map((p) => loadPluginConfig(p.id)));
+  await Promise.all(visiblePluginSpecs.value.map((p) => loadPluginConfig(p.id)));
 });
 </script>
 
@@ -535,7 +560,7 @@ onMounted(async () => {
           <AppIcon name="settings" :size="14" />
         </div>
         <div class="kpi-cell-value">{{ totalSchemaCount }}</div>
-        <div class="kpi-cell-sub">4 大核心模块统一数据驱动</div>
+        <div class="kpi-cell-sub">{{ visiblePluginSpecs.length }} 大模块统一数据驱动</div>
       </div>
       <div class="kpi-cell">
         <div class="kpi-cell-label">
@@ -580,7 +605,7 @@ onMounted(async () => {
         <!-- Plugin Switcher -->
         <div class="stack" style="gap: 4px">
           <button
-            v-for="p in PLUGIN_SPECS"
+            v-for="p in visiblePluginSpecs"
             :key="p.id"
             type="button"
             class="tree-group-btn"

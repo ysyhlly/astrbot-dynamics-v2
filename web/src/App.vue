@@ -12,6 +12,7 @@ import ConfigConsoleView from "@/views/ConfigConsoleView.vue";
 import MemoryView from "@/views/MemoryView.vue";
 import WorldView from "@/views/WorldView.vue";
 import VisualView from "@/views/VisualView.vue";
+import SteamView from "@/views/SteamView.vue";
 import SchemaTabRenderer from "@/components/SchemaTabRenderer.vue";
 import IframeTabMounter from "@/components/IframeTabMounter.vue";
 
@@ -52,6 +53,7 @@ const currentEyebrow = computed(() => {
   if (activeTab.value?.tab_id === "memory") return "UNIFIED MEMORY & CHRONICLE ARCHIVE";
   if (activeTab.value?.tab_id === "world") return "LIVING CABIN STAGE & HORIZONS";
   if (activeTab.value?.tab_id === "visual") return "CURATED VISUAL WORKSHOP";
+  if (activeTab.value?.tab_id === "steam") return "STEAM ACTIVITY & PLAYTIME MONITOR";
   return "ASTRBOT DYNAMICS V2";
 });
 
@@ -110,13 +112,17 @@ const paletteCommands = computed<PaletteCommand[]>(() => {
     },
   ];
   for (const tab of officialTabs.value) {
+    const extraKeywords =
+      tab.tab_id === "steam"
+        ? " 游戏 游玩 时长 成就 绑定 监控 gamepad playtime"
+        : "";
     cmds.push({
       id: `tab:${tab.tab_id}`,
       label: `打开模块：${tab.title}`,
       category: "官方模块",
       hint: tab.api_prefix || tab.tab_id,
       icon: tab.icon || "layers",
-      keywords: `${tab.tab_id} ${tab.title}`,
+      keywords: `${tab.tab_id} ${tab.title}${extraKeywords}`,
       run: () => selectTab(tab.tab_id),
     });
   }
@@ -407,6 +413,10 @@ onUnmounted(() => {
           <VisualView
             v-else-if="activeTab.kind === 'official' && activeTab.tab_id === 'visual'"
             :api-prefix="activeTab.api_prefix || '/api/dynamics/visual'"
+          />
+          <SteamView
+            v-else-if="activeTab.kind === 'official' && activeTab.tab_id === 'steam'"
+            :api-prefix="activeTab.api_prefix || '/api/dynamics/steam'"
           />
           <SchemaTabRenderer v-else-if="activeTab.kind === 'schema'" :tab="activeTab" />
           <IframeTabMounter v-else-if="activeTab.kind === 'iframe'" :tab="activeTab" />

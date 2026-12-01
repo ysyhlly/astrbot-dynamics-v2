@@ -76,7 +76,7 @@ def test_release_split_packages_and_validates_mock_plugins(tmp_path: Path) -> No
 
     result = split.package_release(packages_dir=fake_pkgs, out_dir=out_dir, skip_web_build=True)
     assert result["errors"] == []
-    assert len(result["packages"]) == 4
+    assert len(result["packages"]) == 5
 
     for release_name, info in result["packages"].items():
         assert info["valid"] is True

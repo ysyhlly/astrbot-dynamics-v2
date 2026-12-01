@@ -24,8 +24,11 @@ import json
 import shutil
 import sqlite3
 import sys
+import tarfile
+import tempfile
 import time
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -34,7 +37,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "packages") not in sys.path:
     sys.path.insert(0, str(ROOT / "packages"))
 
-ALL_DOMAINS = ("core", "memory", "world", "visual")
+ALL_DOMAINS = ("core", "memory", "world", "visual", "steam")
 BATCH_SIZE = 2000
 
 _DB_TARGETS: dict[str, tuple[str, str, str]] = {
@@ -42,6 +45,7 @@ _DB_TARGETS: dict[str, tuple[str, str, str]] = {
     "memory": ("dynamics_memory", "astrbot_plugin_dynamics_memory", "dynamics_memory.db"),
     "world": ("dynamics_world", "astrbot_plugin_dynamics_world", "dynamics_world.db"),
     "visual": ("visual_media", "astrbot_plugin_visual_media", "visual_media.sqlite3"),
+    "steam": ("steam_monitor", "astrbot_plugin_steam_monitor", "steam_monitor.db"),
 }
 
 
@@ -217,6 +221,16 @@ def _supplement_all_configs(v1_root: Path, v2_root: Path, dry_run: bool, astrbot
             ),
         ),
         ("visual", "visual_media", (("config/astrbot_plugin_visual_media_config.json", ""), ("visual_media/config.json", ""))),
+        (
+            "steam",
+            "steam_monitor",
+            (
+                ("config/astrbot_plugin_dynamics_games_config.json", ""),
+                ("astrbot_plugin_dynamics_games_config.json", ""),
+                ("config/astrbot_plugin_steam_monitor_config.json", ""),
+                ("steam_monitor/config.json", ""),
+            ),
+        ),
     )
 
     stats: dict[str, Any] = {}
@@ -234,6 +248,8 @@ def _supplement_all_configs(v1_root: Path, v2_root: Path, dry_run: bool, astrbot
             found_any = True
             raw = _loads(p.read_text(encoding="utf-8-sig"), {})
             if isinstance(raw, dict):
+                if domain == "steam" and isinstance(raw.get("steam_monitor"), dict):
+                    raw = raw["steam_monitor"]
                 v1_flat.update(_flatten_v1_config(raw, pfx))
                 if pfx:
                     for k, v in _flatten_v1_config(raw, "").items():
@@ -279,6 +295,7 @@ def _supplement_all_configs(v1_root: Path, v2_root: Path, dry_run: bool, astrbot
         # Read existing runtime override store too so newer v2 UI edits are never clobbered
         db_path = _target_db_path(v2_root, domain, astrbot_layout)
         vis_cfg_path = db_path.parent / "visual_config.json"
+        steam_cfg_path = db_path.parent / "steam_config.json"
         if domain == "core" and db_path.exists():
             st = CoreSessionStore(db_path)
             st.init()
@@ -303,6 +320,8 @@ def _supplement_all_configs(v1_root: Path, v2_root: Path, dry_run: bool, astrbot
                 st.close()
         elif domain == "visual" and vis_cfg_path.exists():
             existing = {**existing, **_loads(vis_cfg_path.read_text(encoding="utf-8-sig"), {})}
+        elif domain == "steam" and steam_cfg_path.exists():
+            existing = {**existing, **_loads(steam_cfg_path.read_text(encoding="utf-8-sig"), {})}
 
         merged, filled = _merge_non_clobbering_config(mgr, existing, v1_flat)
         matched = sum(1 for k in mgr.defaults() if k in v1_flat)
@@ -333,6 +352,8 @@ def _supplement_all_configs(v1_root: Path, v2_root: Path, dry_run: bool, astrbot
                     st.close()
             elif domain == "visual":
                 _write_json(vis_cfg_path, merged, dry_run=False)
+            elif domain == "steam":
+                _write_json(steam_cfg_path, merged, dry_run=False)
     return stats
 
 
@@ -2253,6 +2274,226 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
     return stats
 
 
+@contextmanager
+def _open_v1_steam_db(v1_root: Path) -> Iterator[Path | None]:
+    """Locate v1 steam_monitor.db directly under v1_root or inside astrbot_plugin_dynamics_games.tar.gz."""
+    direct = _find_first(
+        v1_root,
+        (
+            "plugin_data/astrbot_plugin_dynamics_games/steam_monitor.db",
+            "astrbot_plugin_dynamics_games/steam_monitor.db",
+            "dynamics_games/steam_monitor.db",
+            "steam_monitor/steam_monitor.db",
+            "steam_monitor.db",
+        ),
+    )
+    if direct is not None:
+        yield direct
+        return
+
+    archive = _find_first(
+        v1_root,
+        (
+            "plugin_data/astrbot_plugin_dynamics_games.tar.gz",
+            "astrbot_plugin_dynamics_games.tar.gz",
+            "astrbot_plugin_dynamics_games.tgz",
+        ),
+    )
+    if archive is None:
+        yield None
+        return
+
+    with tempfile.TemporaryDirectory(prefix="dynamics_v1_steam_") as tmp:
+        with tarfile.open(archive, "r:*") as tf:
+            members = [m for m in tf.getmembers() if m.isfile() and Path(m.name).name == "steam_monitor.db"]
+            if not members:
+                yield None
+                return
+            extracted_fh = tf.extractfile(members[0])
+            if extracted_fh is None:
+                yield None
+                return
+            out_path = Path(tmp) / "steam_monitor.db"
+            out_path.write_bytes(extracted_fh.read())
+            yield out_path
+
+
+def _migrate_steam(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: bool) -> dict[str, Any]:
+    """Idempotently migrate v1 dynamics_games/steam_monitor.db & steam_monitor config into astrbot_plugin_steam_monitor."""
+    from steam_monitor.store import SteamStore
+
+    from chat_dynamics.sdk import ConfigSchemaManager
+
+    table_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("kv_meta", ("key", "value", "updated_at")),
+        (
+            "group_settings",
+            (
+                "group_id",
+                "notify_session",
+                "monitor_enabled",
+                "achievement_enabled",
+                "rank_push_enabled",
+                "rank_push_global",
+                "updated_at",
+            ),
+        ),
+        ("group_players", ("group_id", "steam_id", "added_at")),
+        ("push_routes", ("steam_id", "target_group_id", "created_at")),
+        (
+            "player_bindings",
+            ("steam_id", "qq_id", "nickname", "last_persona_name", "last_avatar_url", "updated_at"),
+        ),
+        (
+            "active_sessions",
+            (
+                "steam_id",
+                "game_id",
+                "game_name",
+                "started_at",
+                "state",
+                "exited_at",
+                "exit_deadline",
+                "last_seen_at",
+                "consecutive_failures",
+                "player_name",
+                "avatar_url",
+            ),
+        ),
+        ("play_sessions", ("steam_id", "game_id", "game_name", "started_at", "ended_at", "duration_sec", "source")),
+        ("legacy_daily_playtime", ("day_key", "steam_id", "game_id", "game_name", "seconds")),
+        ("game_cache", ("game_id", "name_zh", "name_en", "header_url", "updated_at")),
+        (
+            "achievement_events",
+            (
+                "steam_id",
+                "player_name",
+                "game_id",
+                "game_name",
+                "apiname",
+                "display_name",
+                "description",
+                "icon_url",
+                "global_percent",
+                "unlocked_at",
+            ),
+        ),
+    )
+
+    stats: dict[str, Any] = {
+        "db_found": False,
+        "kv_meta": 0,
+        "group_settings": 0,
+        "group_players": 0,
+        "push_routes": 0,
+        "player_bindings": 0,
+        "active_sessions": 0,
+        "play_sessions": 0,
+        "legacy_daily_playtime": 0,
+        "game_cache": 0,
+        "achievement_events": 0,
+        "skipped_duplicates": 0,
+        "config_migrated": False,
+        "config_filled_non_default": 0,
+        "secrets_preserved": [],
+    }
+
+    db_path = _target_db_path(v2_root, "steam", astrbot_layout)
+    store: SteamStore | None = None
+    if not dry_run:
+        store = SteamStore(db_path)
+        store.init()
+
+    try:
+        with _open_v1_steam_db(v1_root) as src_db:
+            if src_db is not None and src_db.exists():
+                stats["db_found"] = True
+                src = _open_ro(src_db)
+                try:
+                    existing_tables = _tables(src)
+                    for table, target_cols in table_specs:
+                        if table not in existing_tables:
+                            continue
+                        src_cols = {r["name"] for r in src.execute(f'PRAGMA table_info("{table}")').fetchall()}
+                        cols = [c for c in target_cols if c in src_cols]
+                        if not cols:
+                            continue
+                        col_sql = ", ".join(cols)
+                        rows = src.execute(f'SELECT {col_sql} FROM "{table}"').fetchall()
+                        if dry_run:
+                            stats[table] = len(rows)
+                            continue
+                        assert store is not None
+                        placeholders = ", ".join("?" for _ in cols)
+                        insert_sql = f'INSERT OR IGNORE INTO "{table}"({col_sql}) VALUES ({placeholders})'
+                        for batch in _chunks(rows):
+                            with store.transaction() as dst:
+                                for row in batch:
+                                    cur = dst.execute(insert_sql, tuple(row[c] for c in cols))
+                                    if cur.rowcount > 0:
+                                        stats[table] += 1
+                                    else:
+                                        stats["skipped_duplicates"] += 1
+                finally:
+                    src.close()
+
+        cfg_src = _find_first(
+            v1_root,
+            (
+                "config/astrbot_plugin_dynamics_games_config.json",
+                "astrbot_plugin_dynamics_games_config.json",
+                "config/astrbot_plugin_steam_monitor_config.json",
+                "steam_monitor/config.json",
+            ),
+        )
+        schema_path = ROOT / "packages" / "steam_monitor" / "config_schema.json"
+        if cfg_src is not None and schema_path.exists():
+            raw = _loads(cfg_src.read_text(encoding="utf-8-sig"), {})
+            if isinstance(raw, dict):
+                v1_steam = raw.get("steam_monitor") if isinstance(raw.get("steam_monitor"), dict) else raw
+                if isinstance(v1_steam, dict) and v1_steam:
+                    mgr = ConfigSchemaManager.from_file(schema_path)
+                    cfg_file = _target_config_path(v2_root, "steam", astrbot_layout)
+                    runtime_cfg_file = db_path.parent / "steam_config.json"
+                    existing: dict[str, Any] = {}
+                    if cfg_file.exists():
+                        existing.update(_loads(cfg_file.read_text(encoding="utf-8-sig"), {}))
+                    if runtime_cfg_file.exists():
+                        existing.update(_loads(runtime_cfg_file.read_text(encoding="utf-8-sig"), {}))
+                    merged, filled = _merge_non_clobbering_config(mgr, existing, v1_steam)
+                    stats["config_migrated"] = True
+                    stats["config_filled_non_default"] = filled
+                    stats["secrets_preserved"] = sorted(
+                        k for k in mgr.secret_keys if str(merged.get(k) or "").strip()
+                    )
+                    if not dry_run:
+                        _write_json(cfg_file, merged, dry_run=False)
+                        _write_json(runtime_cfg_file, merged, dry_run=False)
+    finally:
+        if store is not None:
+            store.close()
+    return stats
+
+
+def _backup_steam_existing(v2_root: Path, backup_dir: Path | None, astrbot_layout: bool) -> Path | None:
+    db_path = _target_db_path(v2_root, "steam", astrbot_layout)
+    cfg_path = _target_config_path(v2_root, "steam", astrbot_layout)
+    candidates = [
+        p
+        for p in (db_path, db_path.parent / "steam_config.json", cfg_path)
+        if p.exists() and p.is_file()
+    ]
+    if not candidates:
+        return None
+    dest = backup_dir or (v2_root / "backups" / f"pre_steam_migrate_{int(time.time())}")
+    dest.mkdir(parents=True, exist_ok=True)
+    for src in candidates:
+        dst = dest / src.relative_to(v2_root)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    return dest
+
+
 def migrate_all(
     v1_root: Path,
     v2_root: Path,
@@ -2262,13 +2503,19 @@ def migrate_all(
     domains: tuple[str, ...] = ALL_DOMAINS,
     astrbot_layout: bool = False,
     world_supplement_only: bool = False,
+    steam_supplement_only: bool = False,
     supplement_all: bool = False,
 ) -> dict[str, Any]:
     """Run offline v1 -> v2 migration across selected domains."""
     if not v1_root.exists():
         raise FileNotFoundError(f"v1 root directory does not exist: {v1_root}")
 
-    backup_path = None if dry_run else _backup_existing(v2_root, backup_dir)
+    if dry_run:
+        backup_path = None
+    elif steam_supplement_only:
+        backup_path = _backup_steam_existing(v2_root, backup_dir, astrbot_layout)
+    else:
+        backup_path = _backup_existing(v2_root, backup_dir)
     if not dry_run:
         v2_root.mkdir(parents=True, exist_ok=True)
 
@@ -2278,6 +2525,7 @@ def migrate_all(
         "dry_run": dry_run,
         "astrbot_layout": astrbot_layout,
         "world_supplement_only": world_supplement_only,
+        "steam_supplement_only": steam_supplement_only,
         "supplement_all": supplement_all,
         "backup_dir": str(backup_path) if backup_path else None,
         "domains": {},
@@ -2288,6 +2536,11 @@ def migrate_all(
         report["domains"]["world_v4"] = _supplement_world_v4(v1_root, v2_root, dry_run, astrbot_layout)
         report["domains"]["memory_relations"] = _supplement_memory_relations(v1_root, v2_root, dry_run, astrbot_layout)
         report["domains"]["visual_governance"] = _supplement_visual_governance(v1_root, v2_root, dry_run, astrbot_layout)
+        report["domains"]["steam"] = _migrate_steam(v1_root, v2_root, dry_run, astrbot_layout)
+        return report
+
+    if steam_supplement_only:
+        report["domains"]["steam"] = _migrate_steam(v1_root, v2_root, dry_run, astrbot_layout)
         return report
 
     if world_supplement_only:
@@ -2299,6 +2552,7 @@ def migrate_all(
         "memory": _migrate_memory,
         "world": _migrate_world,
         "visual": _migrate_visual,
+        "steam": _migrate_steam,
     }
     for domain in domains:
         report["domains"][domain] = handlers[domain](v1_root, v2_root, dry_run, astrbot_layout)
@@ -2312,9 +2566,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Inspect and report counts without modifying v2-root")
     parser.add_argument("--astrbot-layout", action="store_true", help="Write to plugin_data/astrbot_plugin_<name>/ and config/astrbot_plugin_<name>_config.json")
     parser.add_argument("--world-supplement-only", action="store_true", help="Safely upsert v1 written stories, carrier notes, daily schedule, body, growth, and keyframes into existing dynamics_world.db without touching live events")
-    parser.add_argument("--supplement-all", action="store_true", help="Safely supplement live v2 DBs & configs with ALL remaining v1 config keys (587-key schemas), World v4 residents/invitations/ecology/activity/keepsakes/avatars, Memory social relations, and Visual governance without clobbering live v2 data")
+    parser.add_argument("--steam-supplement-only", action="store_true", help="Safely migrate v1 steam_monitor.db (including from astrbot_plugin_dynamics_games.tar.gz) & steam_monitor config (preserving API keys) into astrbot_plugin_steam_monitor without touching other plugins")
+    parser.add_argument("--supplement-all", action="store_true", help="Safely supplement live v2 DBs & configs with ALL remaining v1 config keys, World v4 residents/invitations/ecology/activity/keepsakes/avatars, Memory social relations, Visual governance, and Steam Monitor data without clobbering live v2 data")
     parser.add_argument("--backup-dir", type=Path, default=None, help="Optional custom backup directory for existing v2 files")
-    parser.add_argument("--plugins", default=",".join(ALL_DOMAINS), help="Comma-separated domains: core,memory,world,visual")
+    parser.add_argument("--plugins", default=",".join(ALL_DOMAINS), help="Comma-separated domains: core,memory,world,visual,steam")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON report")
     args = parser.parse_args(argv)
 
@@ -2331,6 +2586,7 @@ def main(argv: list[str] | None = None) -> int:
         domains=domains,
         astrbot_layout=args.astrbot_layout,
         world_supplement_only=args.world_supplement_only,
+        steam_supplement_only=args.steam_supplement_only,
         supplement_all=args.supplement_all,
     )
     if args.as_json:

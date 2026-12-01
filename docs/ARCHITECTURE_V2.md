@@ -1,7 +1,7 @@
 # AstrBot Dynamics v2 — Architecture & Frozen SDK Contract
 
 **SDK API Version:** `2.0` (`chat_dynamics.sdk.SDK_API_VERSION`)
-**Topology:** Star Topology — 1 Core (`chat_dynamics`) + 3 Official Extensions (`dynamics_memory`, `dynamics_world`, `visual_media`) + 1 Unified Vue 3 SPA (`web/` -> `packages/chat_dynamics/web_dist/`).
+**Topology:** Star Topology — 1 Core (`chat_dynamics`) + 4 Official Extensions (`dynamics_memory`, `dynamics_world`, `visual_media`, plus optional `steam_monitor`) + 1 Unified Vue 3 SPA (`web/` -> `packages/chat_dynamics/web_dist/`).
 
 ---
 
@@ -9,14 +9,15 @@
 
 | Package (`packages/`) | Release Repo Name | Role | API Prefix |
 | --- | --- | --- | --- |
-| `chat_dynamics` | `astrbot_plugin_chat_dynamics` | Core dialogue scheduler, **SDK v2** (`sdk/`), Web API host, built SPA (`web_dist/`) | `/api/dynamics/core/*`, `/api/dynamics/capabilities`, `/api/dynamics/slots` |
-| `dynamics_memory` | `astrbot_plugin_dynamics_memory` | Unified Memory + Social/Expression Learning + Group Chronicle (1 evidence store, 1 review/rollback queue) | `/api/dynamics/memory/*` |
-| `dynamics_world` | `astrbot_plugin_dynamics_world` | Unified Persona Clock & Narrative, Worldbook/Map/Weather/Scenes/Postcards (`static_assets/azgaar`, `static_assets/cabin3d`), Horizons multi-source idle reading | `/api/dynamics/world/*` |
-| `visual_media` | `astrbot_plugin_visual_media` | Sticker/Meme library, unified sticker splitter, character references, multimodal image gen/edit | `/api/dynamics/visual/*` |
+| `chat_dynamics` | `astrbot_plugin_chat_dynamics` | Core dialogue scheduler, **SDK v2** (`sdk/`), Web API host, built SPA (`web_dist/` -> `pages/dynamics/`) | `/api/dynamics/core/*`, `/api/dynamics/capabilities`, `/api/dynamics/slots` |
+| `dynamics_memory` | `astrbot_plugin_dynamics_memory` | Unified Memory + Social/Expression Learning + Group Chronicle + 2D QQ-Avatar Social Relations Graph | `/api/dynamics/memory/*` |
+| `dynamics_world` | `astrbot_plugin_dynamics_world` | Unified Persona Clock & Narrative, Living Cabin Stage, Works/Schedule/Residents/Ecology, Worldbook/Maps (`pages/azgaar`, `pages/cabin3d`), Horizons | `/api/dynamics/world/*` |
+| `visual_media` | `astrbot_plugin_visual_media` | Sticker/Meme library, unified sticker splitter, character references, multimodal image gen/edit, templates & quota governance | `/api/dynamics/visual/*` |
+| `steam_monitor` | `astrbot_plugin_steam_monitor` | Optional lean Steam player status monitor, exit-debounced group notifications, achievement tracking, playtime leaderboard, `/steam` commands, `query_steam_playing` LLM tool, and `before_reply_context` `[steam_playing]` awareness | `/api/dynamics/steam/*` |
 | *(3rd-party plugins)* | `astrbot_plugin_*` | External plugins using `chat_dynamics.sdk` | `/api/dynamics/ext/<plugin_id>/*` |
 
 **Explicitly excluded / dropped in v2:**
-- `dynamics_games` (spun off outside v2).
+- Legacy monolithic `dynamics_games` (only the lean standalone `steam_monitor` was extracted as an optional SDK v2 plugin).
 - All legacy migration shims (`db_migration.py`, `scope_migrator.py`, `adapter_migrator.py`, `legacy_adapter.py`).
 - All cross-plugin private imports, `*_mixin.py`, `series_panels.py`, `series_workspace.py`, `series_hub.py`, `*_bridge.py`.
 - 2D/3D graph stores & renderers in Memory; `narrative.py` / `setup_wizard.py` / `series_telemetry.py` in Core; `openai_compat.py` / `web_studio_service.py` / dual splitters in Visual.
