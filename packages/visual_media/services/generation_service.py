@@ -11,7 +11,7 @@ from typing import Any
 
 from chat_dynamics.sdk import BUILTIN_PROVIDER_ID, ExtensionHandle
 
-from ..defaults import DEFAULT_JOB_TIMEOUT, MAX_CHARACTER_REFS, SUPPORTED_ASPECT_RATIOS
+from ..defaults import DEFAULT_JOB_TIMEOUT, MAX_CHARACTER_REFS, SUPPORTED_ASPECT_RATIOS, normalize_image_provider
 from ..models import CharacterProfile, ImageGenRequest, ImageGenResult, ImageJob
 from ..store import VisualStore
 from .image_backends import BuiltinImageBackend, CharacterChecker
@@ -57,8 +57,8 @@ class GenerationService:
             "visual.image_backend",
             BUILTIN_PROVIDER_ID,
             self.backend,
-            label="内置多模态生图后端（Google / OpenAI）",
-            description="默认多模态图像生成与编辑后端，支持参考图与角色形象核对。",
+            label="内置多模态生图后端（Google / OpenAI / xAI / 阿里云 DashScope）",
+            description="默认多模态图像生成与编辑后端，支持 Google/OpenAI/xAI/DashScope 协议、参考图与角色形象核对。",
             is_builtin=True,
         )
 
@@ -386,7 +386,7 @@ class GenerationService:
             character_key=character_key,
             aspect_ratio=ar,
             resolution=res,
-            provider=provider,
+            provider=normalize_image_provider(provider, default="") if provider else "",
             model=model,
             output_dir=str(self.output_dir),
             options=merged_options,

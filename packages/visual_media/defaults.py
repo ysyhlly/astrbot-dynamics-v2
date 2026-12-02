@@ -43,6 +43,32 @@ DEFAULT_JOB_TIMEOUT = 90.0
 
 GOOGLE_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 OPENAI_API_BASE = "https://api.openai.com/v1"
+XAI_API_BASE = "https://api.x.ai/v1"
+DASHSCOPE_API_BASE = "https://dashscope.aliyuncs.com"
+
+IMAGE_PROVIDER_OPTIONS = ("google", "openai", "xai", "dashscope", "mock")
+IMAGE_PROVIDER_LABELS: dict[str, str] = {
+    "google": "Google Gemini / Imagen",
+    "openai": "OpenAI Images 兼容",
+    "xai": "xAI (Grok Imagine)",
+    "dashscope": "阿里云百炼 (DashScope / 通义万相 / Qwen-Image)",
+    "mock": "本地模拟（测试用）",
+}
+_IMAGE_PROVIDER_ALIASES: dict[str, str] = {
+    "aliyun": "dashscope",
+    "alibaba": "dashscope",
+    "bailian": "dashscope",
+    "qwen": "dashscope",
+    "wanx": "dashscope",
+    "grok": "xai",
+}
+
+
+def normalize_image_provider(raw: Any, *, default: str = "google") -> str:
+    val = str(raw or "").strip().lower()
+    if not val:
+        return default
+    return _IMAGE_PROVIDER_ALIASES.get(val, val)
 
 SUPPORTED_ASPECT_RATIOS = frozenset(
     {"1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "4:5", "5:4"}
@@ -94,6 +120,8 @@ def load_config_overrides(config_path: Path, base_config: dict[str, Any] | None 
                 merged.update(saved)
         except (OSError, json.JSONDecodeError):
             pass
+    if "image_provider" in merged:
+        merged["image_provider"] = normalize_image_provider(merged["image_provider"])
     return mgr.normalize(merged)
 
 
@@ -119,7 +147,8 @@ def build_visual_config_payload(cfg: dict[str, Any]) -> dict[str, Any]:
         "aspect_ratios": sorted(SUPPORTED_ASPECT_RATIOS),
         "resolutions": ["1K", "2K", "4K"],
         "frequencies": sorted(VALID_FREQUENCIES),
-        "providers": ["google", "openai", "mock"],
+        "providers": list(IMAGE_PROVIDER_OPTIONS),
+        "provider_labels": dict(IMAGE_PROVIDER_LABELS),
     }
     return payload
 
@@ -130,7 +159,10 @@ def apply_visual_config_patch(runtime: Any, patch: dict[str, Any], config_path: 
         raw_gid = str(patch.get("group_id") or "").strip() or None
         runtime.config = mgr.reset_group(runtime.config, group_id=raw_gid)
     else:
-        runtime.config = mgr.merge_patch(runtime.config, patch)
+        clean_patch = dict(patch)
+        if "image_provider" in clean_patch and clean_patch["image_provider"]:
+            clean_patch["image_provider"] = normalize_image_provider(clean_patch["image_provider"])
+        runtime.config = mgr.merge_patch(runtime.config, clean_patch)
 
     if runtime.library is not None:
         runtime.library.default_frequency = str(runtime.config.get("default_sticker_frequency", "auto"))

@@ -27,10 +27,16 @@
   },
   "image_provider": {
     "description": "内置生图后端类型",
-    "hint": "选择内置 visual.image_backend 槽位调用的图像接口协议。",
+    "hint": "选择内置 visual.image_backend 槽位调用的图像接口协议（支持 Google、OpenAI、xAI 与阿里云百炼 DashScope）。",
     "type": "string",
-    "options": ["google", "openai", "mock"],
-    "labels": ["Google Gemini", "OpenAI Images", "本地模拟（测试）"],
+    "options": ["google", "openai", "xai", "dashscope", "mock"],
+    "labels": [
+      "Google Gemini / Imagen",
+      "OpenAI Images 兼容",
+      "xAI (Grok Imagine)",
+      "阿里云百炼 (DashScope / 通义万相 / Qwen-Image)",
+      "本地模拟（测试用）"
+    ],
     "default": "google"
   },
   "image_api_base": {

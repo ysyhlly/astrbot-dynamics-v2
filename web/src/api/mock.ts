@@ -691,8 +691,35 @@ export function handleMockRequest(method: string, path: string, body?: unknown):
       ],
     };
   }
+  if (cleanPath === "/api/dynamics/visual/config") {
+    return {
+      status: "ok",
+      config: {
+        image_provider: "google",
+        image_api_base: "",
+        image_model: "gemini-2.5-flash-image-preview",
+        default_aspect_ratio: "1:1",
+      },
+      schema: {
+        image_provider: {
+          type: "string",
+          description: "默认生图协议",
+          options: ["google", "openai", "xai", "dashscope", "mock"],
+          labels: [
+            "Google Gemini / Imagen",
+            "OpenAI Images 兼容",
+            "xAI (Grok Imagine)",
+            "阿里云百炼 (DashScope / 通义万相 / Qwen-Image)",
+            "本地模拟（测试用）",
+          ],
+        },
+        image_api_base: { type: "string", description: "自定义生图 API Base URL" },
+        image_model: { type: "string", description: "默认生图模型名称" },
+      },
+    };
+  }
   if (cleanPath === "/api/dynamics/visual/generate") {
-    const p = (body as { prompt?: string; mode?: string; character_key?: string }) ?? {};
+    const p = (body as { prompt?: string; mode?: string; character_key?: string; provider?: string }) ?? {};
     return {
       status: "ok",
       job: {
@@ -701,7 +728,7 @@ export function handleMockRequest(method: string, path: string, body?: unknown):
         status: "queued",
         prompt: p.prompt || "",
         character_key: p.character_key || "",
-        provider_id: "builtin",
+        provider_id: p.provider || "builtin",
       },
     };
   }

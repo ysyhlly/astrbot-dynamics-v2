@@ -176,6 +176,30 @@ def _flatten_v1_config(raw: Any, prefix: str = "") -> dict[str, Any]:
     return out
 
 
+def _normalize_visual_image_provider(value: Any, default: str = "google") -> str:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return default
+    aliases = {
+        "aliyun": "dashscope",
+        "alibaba": "dashscope",
+        "alibaba_cloud": "dashscope",
+        "bailian": "dashscope",
+        "dashscope": "dashscope",
+        "qwen": "dashscope",
+        "wanx": "dashscope",
+        "xai": "xai",
+        "x.ai": "xai",
+        "grok": "xai",
+        "google": "google",
+        "gemini": "google",
+        "imagen": "google",
+        "openai": "openai",
+        "mock": "mock",
+    }
+    return aliases.get(raw, raw)
+
+
 def _merge_non_clobbering_config(mgr: Any, existing_raw: dict[str, Any], v1_raw: dict[str, Any]) -> tuple[dict[str, Any], int]:
     """Fill v2 config keys from v1 ONLY where existing v2 still equals its default (never clobbering edits or secrets)."""
     defaults = mgr.defaults()
@@ -267,8 +291,9 @@ def _supplement_all_configs(v1_root: Path, v2_root: Path, dry_run: bool, astrbot
                     gen_ps = gen.get("provider_settings") if isinstance(gen.get("provider_settings"), dict) else {}
                     if "steal_meme" in memes:
                         v1_flat["auto_collect_stickers"] = bool(memes["steal_meme"])
-                    if gen_ps.get("provider"):
-                        v1_flat["image_provider"] = str(gen_ps["provider"])
+                    raw_prov = gen_ps.get("provider") or gen.get("provider") or v1_flat.get("image_provider")
+                    if raw_prov:
+                        v1_flat["image_provider"] = _normalize_visual_image_provider(raw_prov)
                     if gen_ps.get("api_base"):
                         v1_flat["image_api_base"] = str(gen_ps["api_base"])
                     if gen_ps.get("api_key"):
@@ -2260,7 +2285,7 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                 "default_sticker_frequency": str(media.get("default_frequency", "auto")),
                 "enable_embedding_search": bool(memes.get("enable_embedding_search", True)),
                 "embedding_provider_id": str(memes.get("embedding_provider_id", "")),
-                "image_provider": str(gen_ps.get("provider") or gen.get("provider") or "google"),
+                "image_provider": _normalize_visual_image_provider(gen_ps.get("provider") or gen.get("provider") or "google"),
                 "image_api_base": str(gen_ps.get("api_base") or gen.get("api_base") or ""),
                 "image_api_key": str(gen_ps.get("api_key") or gen.get("api_key") or ""),
                 "image_model": str(gen_ps.get("model") or gen.get("model") or ""),

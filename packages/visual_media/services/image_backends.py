@@ -18,8 +18,10 @@ from ..defaults import (
     GOOGLE_API_BASE,
     OPENAI_API_BASE,
     SUPPORTED_ASPECT_RATIOS,
+    normalize_image_provider,
 )
 from ..models import CharacterProfile, ImageGenRequest, ImageGenResult
+from .image_protocols_extra import DashScopeImageBackend, XAIImageBackend
 
 # Minimal valid 1x1 PNG bytes for zero-dependency mock generation fallback
 _TINY_PNG = base64.b64decode(
@@ -70,7 +72,7 @@ def _save_image_bytes(data: bytes, output_dir: Path, *, ext: str = "png") -> str
 
 
 class BuiltinImageBackend:
-    """Default ``visual.image_backend`` slot provider (Google Gemini, OpenAI Images, or Mock)."""
+    """Default ``visual.image_backend`` slot provider (Google, OpenAI, xAI, DashScope, or Mock)."""
 
     def __init__(
         self,
@@ -83,7 +85,7 @@ class BuiltinImageBackend:
         output_dir: str | Path = ".",
         proxy: str = "",
     ) -> None:
-        self.provider = (provider or "google").strip().lower()
+        self.provider = normalize_image_provider(provider, default="google")
         self.api_base = (api_base or "").strip().rstrip("/")
         self.api_key = (api_key or "").strip()
         self.model = (model or "gemini-2.5-flash-image-preview").strip()
@@ -92,7 +94,7 @@ class BuiltinImageBackend:
         self.proxy = (proxy or "").strip()
 
     async def __call__(self, req: ImageGenRequest) -> ImageGenResult:
-        provider = (req.provider or self.provider or "google").strip().lower()
+        provider = normalize_image_provider(req.provider or self.provider, default="google")
         model = (req.model or self.model).strip()
         out_dir = Path(req.output_dir) if req.output_dir else self.output_dir
 
@@ -102,6 +104,26 @@ class BuiltinImageBackend:
             return await self._generate_openai(req, model=model, output_dir=out_dir)
         if provider == "google":
             return await self._generate_google(req, model=model, output_dir=out_dir)
+        if provider == "xai":
+            backend = XAIImageBackend(
+                api_base=self.api_base,
+                api_key=self.api_key,
+                model=model or "grok-imagine-image",
+                timeout=self.timeout,
+                output_dir=out_dir,
+                proxy=self.proxy,
+            )
+            return await backend.generate(req)
+        if provider == "dashscope":
+            backend = DashScopeImageBackend(
+                api_base=self.api_base,
+                api_key=self.api_key,
+                model=model or "wan2.7-image-pro",
+                timeout=self.timeout,
+                output_dir=out_dir,
+                proxy=self.proxy,
+            )
+            return await backend.generate(req)
         raise ValueError(f"Unsupported builtin image provider: {provider}")
 
     async def _generate_mock(

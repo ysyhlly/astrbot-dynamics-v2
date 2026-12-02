@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import { apiGet, apiPost } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
 import { logAudit } from "@/composables/useSafety";
+import {
+  getImageProviderPreset,
+  IMAGE_PROVIDER_PRESETS,
+} from "@/composables/visualProtocols";
 import AppIcon from "@/components/AppIcon.vue";
 import ImageLightbox from "@/components/ImageLightbox.vue";
 import SchemaConfigEditor from "@/components/SchemaConfigEditor.vue";
@@ -100,6 +104,15 @@ const JOB_STATUS_LABELS: Record<string, string> = {
   completed: "已完成",
   failed: "失败",
 };
+
+const selectedGenPreset = computed(() => getImageProviderPreset(genForm.provider));
+
+function jobProviderLabel(providerId?: string): string {
+  if (!providerId) return "builtin";
+  const cleaned = providerId.replace(/^builtin:/i, "");
+  const preset = getImageProviderPreset(cleaned);
+  return preset ? preset.shortLabel : providerId;
+}
 
 function parseList(raw: string): string[] {
   return raw.split(/[,，]+/).map((s) => s.trim()).filter(Boolean);
@@ -483,6 +496,33 @@ onMounted(() => {
               <input v-model="genForm.reference_ids" class="input" placeholder="可选，逗号分隔" />
             </label>
           </div>
+          <div class="grid-2">
+            <label class="field">
+              <span class="field-label">生图协议（单次覆盖）</span>
+              <select v-model="genForm.provider" class="select">
+                <option value="">跟随全局配置（默认）</option>
+                <option v-for="p in IMAGE_PROVIDER_PRESETS" :key="p.id" :value="p.id">
+                  {{ p.label }}
+                </option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">模型名称覆盖（可选）</span>
+              <input
+                v-model="genForm.model"
+                class="input mono"
+                :placeholder="
+                  selectedGenPreset?.modelExamples
+                    ? `如 ${selectedGenPreset.modelExamples}`
+                    : '留空使用全局默认模型'
+                "
+              />
+            </label>
+          </div>
+          <div v-if="selectedGenPreset" class="muted" style="font-size: 11.5px; margin-top: -4px">
+            {{ selectedGenPreset.hint }}
+            <template v-if="selectedGenPreset.defaultBase"> · 默认端点 <span class="mono">{{ selectedGenPreset.defaultBase }}</span></template>
+          </div>
           <label class="field">
             <span class="field-label">提示词 / 编辑说明</span>
             <textarea v-model="genForm.prompt" class="textarea" required />
@@ -510,7 +550,7 @@ onMounted(() => {
             <div class="row-between">
               <div class="row">
                 <span class="badge badge-info">{{ j.mode === "edit" ? "编辑" : "生图" }}</span>
-                <span class="badge mono">{{ j.provider_id || "builtin" }}</span>
+                <span class="badge mono">{{ jobProviderLabel(j.provider_id) }}</span>
                 <span
                   class="badge"
                   :class="j.status === 'completed' ? 'badge-accent' : j.status === 'failed' ? 'badge-danger' : 'badge-warn'"

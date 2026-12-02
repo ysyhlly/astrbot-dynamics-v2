@@ -8,6 +8,7 @@ import AppIcon from "@/components/AppIcon.vue";
 import SafetyLockBar from "@/components/SafetyLockBar.vue";
 import ProviderSelectInput from "@/components/ProviderSelectInput.vue";
 import { detectProviderPool, loadProviders, type ProviderPool } from "@/composables/useProviders";
+import { imageFieldPlaceholder } from "@/composables/visualProtocols";
 
 interface SchemaFieldMeta {
   description?: string;
@@ -363,8 +364,13 @@ onMounted(() => {
 
           <!-- String -->
           <div v-else class="field">
-            <label class="field-label">{{ schema[key]?.description || key }}</label>
-            <input v-model="(draft[key] as string)" type="text" class="input" />
+            <label class="field-label">{{ fieldLabels[key] }}</label>
+            <input
+              v-model="(draft[key] as string)"
+              type="text"
+              class="input"
+              :placeholder="imageFieldPlaceholder(key, draft.image_provider)"
+            />
             <span class="field-hint mono">{{ key }}<template v-if="schema[key]?.hint"> · {{ schema[key]?.hint }}</template></span>
           </div>
         </template>

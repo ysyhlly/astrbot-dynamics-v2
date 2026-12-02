@@ -2,6 +2,7 @@
 import { computed, ref } from "vue";
 import { apiPost, unwrapWorld } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
+import { getImageProviderPreset } from "@/composables/visualProtocols";
 import AppIcon from "@/components/AppIcon.vue";
 
 const props = defineProps<{
@@ -184,6 +185,9 @@ async function runWorldTriggerPreview() {
 }
 
 // ---------- 4. VISUAL LIVE PREVIEW ----------
+const visualProvider = computed(() => str(["image_provider"], "google"));
+const visualProviderPreset = computed(() => getImageProviderPreset(visualProvider.value));
+const visualModel = computed(() => str(["image_model"], visualProviderPreset.value?.defaultModel || ""));
 const visualAspect = computed(() => str(["default_aspect_ratio", "image_aspect_ratio", "aspect_ratio"], "1:1"));
 const visualAspectBox = computed(() => {
   const map: Record<string, { w: number; h: number }> = {
@@ -468,6 +472,25 @@ const steamInjectCtx = computed(() => bool(["inject_reply_context", "enable_cont
 
     <!-- VISUAL PREVIEW -->
     <template v-else>
+      <div class="card-subtle stack" style="gap: 8px">
+        <div class="row-between">
+          <span class="field-label">生图协议与端点预览</span>
+          <span class="badge badge-info">{{ visualProviderPreset?.shortLabel || visualProvider }}</span>
+        </div>
+        <div style="font-size: 12.5px; font-weight: 600">
+          {{ visualProviderPreset?.label || visualProvider }}
+        </div>
+        <div v-if="visualProviderPreset?.hint" class="muted" style="font-size: 11.5px; line-height: 1.45">
+          {{ visualProviderPreset.hint }}
+        </div>
+        <div class="row" style="flex-wrap: wrap; gap: 6px">
+          <span v-if="visualModel" class="badge mono" style="font-size: 10.5px">模型：{{ visualModel }}</span>
+          <span v-if="visualProviderPreset?.defaultBase" class="badge mono muted" style="font-size: 10.5px">
+            {{ visualProviderPreset.defaultBase }}
+          </span>
+        </div>
+      </div>
+
       <div class="card-subtle stack" style="gap: 10px">
         <div class="row-between">
           <span class="field-label">默认生图画幅比例预览</span>

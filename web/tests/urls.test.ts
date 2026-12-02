@@ -10,6 +10,7 @@ import {
   unwrapWorld,
 } from "../src/api/urls.ts";
 import { buildProviderGroups, detectProviderPool } from "../src/composables/providerMatch.ts";
+import { getImageProviderPreset, imageFieldPlaceholder, normalizeImageProvider } from "../src/composables/visualProtocols.ts";
 
 test("resolveStaticUrl derives sibling AstrBot Plugin Page URL from runtime pathname", () => {
   const astrbotPath = "/api/plugin/page/astrbot_plugin_chat_dynamics/dynamics/index.html";
@@ -201,4 +202,15 @@ test("buildProviderGroups preserves unknown saved IDs and adds chat fallback for
   const customRes = buildProviderGroups("rerank", catalog, "legacy_deleted_reranker");
   assert.equal(customRes.hasCurrentInList, false);
   assert.equal(customRes.groups[0].options[0].id, "bge_rerank");
+});
+
+test("visualProtocols exposes xai and dashscope presets and normalizes aliyun aliases", () => {
+  assert.equal(normalizeImageProvider("aliyun"), "dashscope");
+  assert.equal(normalizeImageProvider("Alibaba"), "dashscope");
+  assert.equal(getImageProviderPreset("xai")?.defaultBase, "https://api.x.ai/v1");
+  assert.equal(getImageProviderPreset("aliyun")?.id, "dashscope");
+  assert.match(imageFieldPlaceholder("image_api_base", "xai"), /api\.x\.ai\/v1/);
+  assert.match(imageFieldPlaceholder("image_api_base", "dashscope"), /dashscope\.aliyuncs\.com/);
+  assert.match(imageFieldPlaceholder("image_model", "xai"), /grok-imagine-image/);
+  assert.match(imageFieldPlaceholder("image_model", "dashscope"), /qwen-image/);
 });

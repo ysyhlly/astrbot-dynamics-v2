@@ -808,3 +808,27 @@ def test_steam_supplement_migration_from_tarball_and_release_split(tmp_path: Pat
     }
     assert (tmp_path / "dist" / "astrbot_plugin_steam_monitor" / "config_schema.json").exists()
     assert (tmp_path / "dist" / "astrbot_plugin_steam_monitor.zip").exists()
+
+
+def test_visual_image_provider_migration_normalizes_xai_and_dashscope_aliases(tmp_path: Path) -> None:
+    migrator = _load_migrator()
+    assert migrator._normalize_visual_image_provider("xAI") == "xai"
+    assert migrator._normalize_visual_image_provider("grok") == "xai"
+    assert migrator._normalize_visual_image_provider("dashscope") == "dashscope"
+    assert migrator._normalize_visual_image_provider("aliyun") == "dashscope"
+    assert migrator._normalize_visual_image_provider("alibaba") == "dashscope"
+    assert migrator._normalize_visual_image_provider("qwen") == "dashscope"
+    assert migrator._normalize_visual_image_provider("wanx") == "dashscope"
+
+    for raw_prov, expected in (("aliyun", "dashscope"), ("xai", "xai")):
+        v1 = tmp_path / f"v1_{raw_prov}"
+        v2 = tmp_path / f"v2_{raw_prov}"
+        (v1 / "config").mkdir(parents=True)
+        (v1 / "config" / "astrbot_plugin_visual_media_config.json").write_text(
+            json.dumps({"generation": {"provider_settings": {"provider": raw_prov, "model": "test-model"}}}),
+            encoding="utf-8",
+        )
+        rep = migrator.migrate_all(v1, v2, astrbot_layout=True, supplement_all=True)
+        assert rep["domains"]["configs"]["visual"]["filled_non_default"] >= 1
+        saved = json.loads((v2 / "config" / "astrbot_plugin_visual_media_config.json").read_text(encoding="utf-8"))
+        assert saved["image_provider"] == expected

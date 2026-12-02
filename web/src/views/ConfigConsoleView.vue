@@ -10,6 +10,7 @@ import SafetyLockBar from "@/components/SafetyLockBar.vue";
 import ProviderSelectInput from "@/components/ProviderSelectInput.vue";
 import LivePreviewPane from "@/views/console/LivePreviewPane.vue";
 import { detectProviderPool, loadProviders, type ProviderPool } from "@/composables/useProviders";
+import { imageFieldPlaceholder } from "@/composables/visualProtocols";
 
 interface SchemaItem {
   key: string;
@@ -955,7 +956,12 @@ onMounted(async () => {
                       <label class="field-label">{{ item.label }}</label>
                       <span v-if="item.tier === 'advanced'" class="badge" style="font-size: 10px">进阶</span>
                     </div>
-                    <input v-model="(activeState.draft[item.key] as string)" type="text" class="input" />
+                    <input
+                      v-model="(activeState.draft[item.key] as string)"
+                      type="text"
+                      class="input"
+                      :placeholder="imageFieldPlaceholder(item.key, activeState.draft.image_provider)"
+                    />
                     <span class="field-hint">
                       <span class="mono">{{ item.key }}</span>
                       <template v-if="item.hint"> · {{ item.hint }}</template>
