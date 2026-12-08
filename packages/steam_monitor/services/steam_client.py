@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
-import re
 import ssl
 import time
 from collections.abc import Callable
@@ -20,22 +20,20 @@ from ..defaults import (
     DEFAULT_STEAM_STORE_BASE,
     STEAM_ACHIEVEMENT_ICON_BASE,
     STEAM_CDN_APP_ASSETS,
-    STEAM_ID64_OFFSET,
 )
 from ..models import PlayerStatus
 from ..store import SteamStore
+from .steam_parsers import (
+    STEAM_STORE_COOKIES,
+    decode_steam_invite_code,
+    parse_player_summary,
+    parse_steam_input_local,
+)
 
 logger = logging.getLogger("steam_monitor.client")
 
-_STEAM_ID3_RE = re.compile(r"^\[U:1:(\d+)\]$", re.IGNORECASE)
-_STEAM_ID2_RE = re.compile(r"^STEAM_[01]:([01]):(\d+)$", re.IGNORECASE)
 _ALLOWED_CA_EXTS = frozenset({".pem", ".crt", ".cer"})
-_STEAM_STORE_COOKIES = {
-    "birthtime": "0",
-    "lastagecheckage": "1-0-1970",
-    "mature_content": "1",
-    "wants_mature_content": "1",
-}
+_STEAM_STORE_COOKIES = STEAM_STORE_COOKIES
 
 
 class SteamApiClient:
@@ -55,6 +53,7 @@ class SteamApiClient:
         self._cover_cache: dict[str, tuple[str, float]] = {}
         self._ach_schema_cache: dict[str, tuple[dict[str, dict[str, Any]], float]] = {}
         self._no_ach_apps: set[str] = set()
+        self.last_api_error: str = ""
 
     def _cfg(self) -> dict[str, Any]:
         try:
@@ -125,12 +124,38 @@ class SteamApiClient:
         except Exception:
             return None
 
+    @staticmethod
+    async def _close_session_obj(sess: Any) -> None:
+        if sess is None or getattr(sess, "closed", True):
+            return
+        try:
+            await sess.close()
+        except Exception:
+            connector = getattr(sess, "_connector", None)
+            if connector is not None and not getattr(connector, "closed", True):
+                try:
+                    res = connector.close()
+                    if inspect.isawaitable(res):
+                        await res
+                except Exception:
+                    pass
+            try:
+                sess._connector = None
+            except Exception:
+                pass
+
     async def _get_session(self) -> Any:
         import aiohttp
 
-        loop_id = id(asyncio.get_running_loop())
-        if self._session is not None and not self._session.closed and self._session_loop_id == loop_id:
-            return self._session
+        loop = asyncio.get_running_loop()
+        loop_id = id(loop)
+        if self._session is not None and not self._session.closed:
+            if self._session_loop_id == loop_id:
+                return self._session
+            old_sess = self._session
+            self._session = None
+            self._session_loop_id = 0
+            await self._close_session_obj(old_sess)
         connector = aiohttp.TCPConnector(limit=16, ttl_dns_cache=300)
         self._session = aiohttp.ClientSession(connector=connector)
         self._session_loop_id = loop_id
@@ -138,9 +163,36 @@ class SteamApiClient:
 
     async def aclose(self) -> None:
         sess, self._session, self._session_loop_id = self._session, None, 0
-        if sess is not None and not getattr(sess, "closed", True):
+        await self._close_session_obj(sess)
+
+    def close_sync(self) -> None:
+        """Best-effort synchronous cleanup of any live aiohttp session."""
+        sess, self._session, self._session_loop_id = self._session, None, 0
+        if sess is None or getattr(sess, "closed", True):
+            return
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None and not running_loop.is_closed():
             try:
-                await sess.close()
+                running_loop.create_task(self._close_session_obj(sess))
+                return
+            except Exception:
+                pass
+        try:
+            asyncio.run(self._close_session_obj(sess))
+        except Exception:
+            connector = getattr(sess, "_connector", None)
+            if connector is not None and not getattr(connector, "closed", True):
+                try:
+                    close_now = getattr(connector, "_close_immediately", None)
+                    if callable(close_now):
+                        close_now()
+                except Exception:
+                    pass
+            try:
+                sess._connector = None
             except Exception:
                 pass
 
@@ -192,35 +244,15 @@ class SteamApiClient:
     # SteamID resolution (SteamID64 / URL / Vanity / SteamID2/3 / FriendCode)
     # ------------------------------------------------------------------
 
+    _decode_steam_invite_code = staticmethod(decode_steam_invite_code)
+    _parse_player = staticmethod(parse_player_summary)
+
     async def resolve_steam_input(self, raw: str) -> str | None:
-        s = str(raw or "").strip()
-        if not s:
-            return None
-        if s.isdigit() and len(s) == 17:
-            return s
-        if m3 := _STEAM_ID3_RE.match(s):
-            sid = str(int(m3.group(1)) + STEAM_ID64_OFFSET)
-            return sid if len(sid) == 17 else None
-        if m2 := _STEAM_ID2_RE.match(s):
-            sid = str(int(m2.group(2)) * 2 + int(m2.group(1)) + STEAM_ID64_OFFSET)
-            return sid if len(sid) == 17 else None
-        low = s.lower()
-        if "steamcommunity.com" in low or "s.team/p/" in low:
-            path = s.split("?", 1)[0].split("#", 1)[0].rstrip("/")
-            segs = [p for p in path.split("/") if p]
-            if len(segs) >= 2:
-                prev, last = segs[-2].lower(), segs[-1]
-                if prev == "profiles" and last.isdigit() and len(last) == 17:
-                    return last
-                if prev == "id" and last:
-                    return await self.resolve_vanity_url(last)
-            return None
-        if s.isdigit() and 8 <= len(s) <= 10:
-            sid = str(int(s) + STEAM_ID64_OFFSET)
-            return sid if len(sid) == 17 else None
-        # Bare vanity handle (letters/digits/_/-)
-        if re.fullmatch(r"[A-Za-z0-9_-]{2,64}", s) and not s.isdigit():
-            return await self.resolve_vanity_url(s)
+        sid, vanity = parse_steam_input_local(raw)
+        if sid:
+            return sid
+        if vanity:
+            return await self.resolve_vanity_url(vanity)
         return None
 
     async def resolve_vanity_url(self, vanity: str) -> str | None:
@@ -245,33 +277,6 @@ class SteamApiClient:
     # Player Summaries (batched <= 100, failure-freezing semantics)
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _parse_player(raw: dict[str, Any]) -> PlayerStatus:
-        sid = str(raw.get("steamid") or "").strip()
-        gid_raw = raw.get("gameid")
-        gid = str(gid_raw).strip() if gid_raw is not None and str(gid_raw).strip() not in ("", "0") else None
-        gname = str(raw.get("gameextrainfo") or "").strip() or None
-        try:
-            pstate = int(raw.get("personastate", 0) or 0)
-        except (TypeError, ValueError):
-            pstate = 0
-        try:
-            vis = int(raw.get("communityvisibilitystate", 1) or 1)
-        except (TypeError, ValueError):
-            vis = 1
-        last_logoff = raw.get("lastlogoff")
-        return PlayerStatus(
-            steam_id=sid,
-            persona_name=str(raw.get("personaname") or sid),
-            personastate=pstate,
-            game_id=gid,
-            game_name=gname,
-            avatar_url=str(raw.get("avatarfull") or raw.get("avatar") or ""),
-            profile_url=str(raw.get("profileurl") or f"https://steamcommunity.com/profiles/{sid}/"),
-            last_logoff=int(last_logoff) if isinstance(last_logoff, (int, float)) else None,
-            visibility=vis,
-        )
-
     async def get_player_summaries(self, steam_ids: list[str]) -> tuple[dict[str, PlayerStatus], set[str]]:
         """Batch fetch summaries in chunks of 100. Returns ``(statuses, failed_sids)``."""
         deduped = list(dict.fromkeys(str(s).strip() for s in steam_ids if str(s).strip()))
@@ -279,7 +284,9 @@ class SteamApiClient:
             return {}, set()
         key = self.api_key
         if not key:
+            self.last_api_error = "未配置 Steam Web API Key"
             return {}, set(deduped)
+        self.last_api_error = ""
 
         statuses: dict[str, PlayerStatus] = {}
         failed: set[str] = set()
@@ -298,6 +305,10 @@ class SteamApiClient:
                         params={"key": key, "steamids": ",".join(batch)},
                         timeout=15.0,
                     )
+                    if status in (401, 403):
+                        self.last_api_error = f"Steam Web API Key 无效或无权限（HTTP {status}）"
+                        logger.warning("GetPlayerSummaries unauthorized (HTTP %d); skipping retries.", status)
+                        break
                     if status != 200 or not isinstance(data, dict):
                         raise RuntimeError(f"HTTP {status}")
                     players = (data.get("response") or {}).get("players")
@@ -314,12 +325,16 @@ class SteamApiClient:
                     ok = True
                     break
                 except Exception as exc:
+                    self.last_api_error = str(exc)
                     logger.warning("GetPlayerSummaries batch failed (%d/%d): %s", attempt + 1, retries, exc)
                     if attempt < retries - 1:
                         await asyncio.sleep(delay)
                         delay *= 2.0
             if not ok:
                 failed.update(batch_set)
+                if "无效或无权限" in self.last_api_error:
+                    failed.update(deduped[idx + 100 :])
+                    break
         return statuses, failed
 
     # ------------------------------------------------------------------
@@ -466,6 +481,15 @@ class SteamApiClient:
         gid = str(appid or "").strip()
         return f"{STEAM_CDN_APP_ASSETS}/{gid}/header.jpg" if gid else ""
 
+    @property
+    def _cover_ttl_seconds(self) -> float | None:
+        raw = self._cfg().get("cache_cover_hours", 168)
+        try:
+            hours = int(raw if raw is not None else 168)
+        except (TypeError, ValueError):
+            hours = 168
+        return None if hours <= 0 else float(hours) * 3600.0
+
     async def get_game_name(self, appid: str, fallback: str = "") -> str:
         """Resolve localized Chinese game name with memory cache -> SQLite cache -> Steam Store API."""
         gid = str(appid or "").strip()
@@ -473,20 +497,25 @@ class SteamApiClient:
         if not gid:
             return fb
         now = time.time()
+        ttl = self._cover_ttl_seconds
         cached = self._game_name_cache.get(gid)
-        if cached and (now - cached[2]) < 7 * 86400:
+        if cached and (ttl is None or (now - cached[2]) < ttl):
             return cached[0] or fb
 
+        stale_zh = ""
         if self.store is not None:
             row = await asyncio.to_thread(self.store.get_game_cache, gid)
             if row and (row.get("name_zh") or row.get("name_en")):
                 zh = str(row.get("name_zh") or row.get("name_en") or fb).strip()
                 en = str(row.get("name_en") or zh).strip()
-                self._game_name_cache[gid] = (zh, en, now)
-                return zh
+                updated_at = float(row.get("updated_at") or 0.0)
+                if ttl is None or (updated_at > 0.0 and (now - updated_at) < ttl):
+                    self._game_name_cache[gid] = (zh, en, updated_at if updated_at > 0.0 else now)
+                    return zh
+                stale_zh = zh
 
         if not gid.isdigit():
-            return fb
+            return stale_zh or fb
 
         name_zh, name_en, header_url = "", "", ""
         cc = str(self._cfg().get("price_region") or "CN").strip().lower() or "cn"
@@ -514,14 +543,15 @@ class SteamApiClient:
                     self.store.upsert_game_cache, gid, name_zh, final_en, header_url or self.default_cover_url(gid)
                 )
             return name_zh
-        return fb
+        return stale_zh or fb
 
     async def get_cover_url(self, appid: str) -> str:
         gid = str(appid or "").strip()
         if not gid:
             return ""
         now = time.time()
-        if gid in self._cover_cache and (now - self._cover_cache[gid][1]) < 86400:
+        ttl = self._cover_ttl_seconds
+        if gid in self._cover_cache and (ttl is None or (now - self._cover_cache[gid][1]) < ttl):
             return self._cover_cache[gid][0]
         sgdb_key = self.sgdb_api_key
         if sgdb_key and gid.isdigit():

@@ -20,6 +20,7 @@ from .services import (
     natural_day_bounds,
     parse_rank_period,
 )
+from .services.html_render_cards import sanitize_http_url
 from .store import SteamStore
 
 
@@ -192,12 +193,18 @@ def register_steam_api(
             raise ValueError(f"Unable to resolve Steam identifier: {raw_id}")
 
         persona_name = str(p.get("last_persona_name") or "").strip() or None
-        avatar_url = str(p.get("last_avatar_url") or "").strip() or None
+        raw_avatar_url = str(p.get("last_avatar_url") or "").strip()
+        if raw_avatar_url:
+            avatar_url: str | None = sanitize_http_url(raw_avatar_url)
+            if not avatar_url:
+                raise ValueError("last_avatar_url must be a valid http:// or https:// URL.")
+        else:
+            avatar_url = None
         if not persona_name and client.api_key:
             statuses, _ = await client.get_player_summaries([resolved_sid])
             if resolved_sid in statuses:
                 persona_name = statuses[resolved_sid].persona_name
-                avatar_url = statuses[resolved_sid].avatar_url
+                avatar_url = sanitize_http_url(statuses[resolved_sid].avatar_url) or avatar_url
 
         binding = await asyncio.to_thread(
             store.upsert_binding,
@@ -228,24 +235,17 @@ def register_steam_api(
         period_raw = str(p.get("period") or "30d").strip()
 
         def _load() -> dict[str, Any]:
-            sessions, total = store.list_play_sessions(group_id=group_id, steam_id=steam_id, limit=limit, offset=offset)
             bindings_map = {b["steam_id"]: b for b in store.list_bindings_with_groups()}
-            items = []
-            for s in sessions:
-                b = bindings_map.get(s.steam_id) or {}
-                d = s.to_dict()
-                d["player_name"] = b.get("display_name") or s.steam_id
-                d["avatar_url"] = b.get("last_avatar_url") or ""
-                d["duration_text"] = format_duration(s.duration_sec)
-                items.append(d)
-
             sids: list[str] | None = None
             if steam_id:
                 sids = [steam_id]
             elif group_id:
                 sids = store.list_group_players(group_id)
 
-            if period_raw.lower() == "all":
+            if period_raw.lower() in ("all", "全部", "总榜", "历史", "累计", "alltime", "all_time"):
+                sessions, total = store.list_play_sessions(
+                    group_id=group_id, steam_id=steam_id, limit=limit, offset=offset
+                )
                 closed_rows = store.list_play_sessions_in_window(0.0, time.time() + 86400.0, steam_ids=sids)
                 active_rows = store.list_active_sessions()
                 legacy_rows = store.list_legacy_daily_in_window("1970-01-01", "2099-12-31", steam_ids=sids)
@@ -258,6 +258,14 @@ def register_steam_api(
                 start_day, end_day, period_label, date_label = parse_rank_period(period_raw)
                 w_start, _ = natural_day_bounds(start_day)
                 _, w_end = natural_day_bounds(end_day)
+                sessions, total = store.list_play_sessions(
+                    group_id=group_id,
+                    steam_id=steam_id,
+                    started_after=w_start,
+                    ended_before=w_end,
+                    limit=limit,
+                    offset=offset,
+                )
                 closed_rows = store.list_play_sessions_in_window(w_start, w_end, steam_ids=sids)
                 active_rows = store.list_active_sessions()
                 legacy_rows = store.list_legacy_daily_in_window(start_day, end_day, steam_ids=sids)
@@ -265,15 +273,29 @@ def register_steam_api(
                     closed_rows, active_rows, legacy_rows,
                     start_day=start_day, end_day=end_day, now_ts=time.time(), target_sids=sids,
                 )
-                if not ranked and total > 0 and "period" not in p:
-                    # Fallback to all-time leaderboard if no sessions fall in default 30d window
-                    all_closed = store.list_play_sessions_in_window(0.0, time.time() + 86400.0, steam_ids=sids)
-                    all_legacy = store.list_legacy_daily_in_window("1970-01-01", "2099-12-31", steam_ids=sids)
-                    ranked = aggregate_playtime_window(
-                        all_closed, active_rows, all_legacy,
-                        start_day="1970-01-01", end_day="2099-12-31", now_ts=time.time(), target_sids=sids,
+                if not ranked and "period" not in p:
+                    # Fallback to all-time leaderboard & sessions if no sessions fall in default 30d window
+                    all_sessions, all_total = store.list_play_sessions(
+                        group_id=group_id, steam_id=steam_id, limit=limit, offset=offset
                     )
-                    period_label, date_label = "累计历史", "全部历史"
+                    if all_total > 0:
+                        sessions, total = all_sessions, all_total
+                        all_closed = store.list_play_sessions_in_window(0.0, time.time() + 86400.0, steam_ids=sids)
+                        all_legacy = store.list_legacy_daily_in_window("1970-01-01", "2099-12-31", steam_ids=sids)
+                        ranked = aggregate_playtime_window(
+                            all_closed, active_rows, all_legacy,
+                            start_day="1970-01-01", end_day="2099-12-31", now_ts=time.time(), target_sids=sids,
+                        )
+                        period_label, date_label = "累计历史", "全部历史"
+
+            items = []
+            for s in sessions:
+                b = bindings_map.get(s.steam_id) or {}
+                d = s.to_dict()
+                d["player_name"] = b.get("display_name") or s.steam_id
+                d["avatar_url"] = b.get("last_avatar_url") or ""
+                d["duration_text"] = format_duration(s.duration_sec)
+                items.append(d)
 
             game_totals: dict[str, dict[str, Any]] = {}
             leaderboard: list[dict[str, Any]] = []
@@ -322,8 +344,11 @@ def register_steam_api(
     ) -> dict[str, Any]:
         p = _merge(query, body, kwargs)
         steam_id = str(p.get("steam_id") or "").strip()
+        group_id = str(p.get("group_id") or "").strip()
         limit = max(1, min(_as_int(p.get("limit"), 40), 200))
-        events = await asyncio.to_thread(store.list_achievement_events, steam_id=steam_id, limit=limit)
+        events = await asyncio.to_thread(
+            store.list_achievement_events, steam_id=steam_id, group_id=group_id, limit=limit
+        )
         return {"status": "ok", "total": len(events), "items": [e.to_dict() for e in events]}
 
     async def post_poll(

@@ -70,9 +70,13 @@ def test_rest_api_routes_secret_masking_and_commands(tmp_path: Path) -> None:
     async def fake_game_name(appid: str, fallback: str = "") -> str:
         return "反恐精英2" if appid == "730" else fallback
 
+    async def fake_cover_url(appid: str) -> str:
+        return runtime.client.default_cover_url(appid)
+
     runtime.client.resolve_steam_input = fake_resolve  # type: ignore[method-assign]
     runtime.client.get_player_summaries = fake_summaries  # type: ignore[method-assign]
     runtime.client.get_game_name = fake_game_name  # type: ignore[method-assign]
+    runtime.client.get_cover_url = fake_cover_url  # type: ignore[method-assign]
 
     async def _run() -> None:
         # 1. Official tab registration check
@@ -173,10 +177,13 @@ def test_rest_api_routes_secret_masking_and_commands(tmp_path: Path) -> None:
         )
         assert rm["deleted"] is True
 
-    try:
-        asyncio.run(_run())
-    finally:
-        runtime.stop()
+    async def _run_and_close() -> None:
+        try:
+            await _run()
+        finally:
+            await runtime.astop()
+
+    asyncio.run(_run_and_close())
 
 
 def test_unsorted_load_order_sdk_bootstrap(monkeypatch: Any) -> None:

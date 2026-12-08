@@ -223,6 +223,13 @@ class SteamStore(SQLiteStore):
             resolved = self._resolve_group_id_conn(conn, group_id)
             removed = conn.execute("DELETE FROM group_players WHERE group_id = ? AND steam_id = ?", (resolved, sid)).rowcount > 0
             if removed:
+                still_linked = conn.execute(
+                    "SELECT 1 FROM group_players WHERE steam_id = ? "
+                    "UNION ALL SELECT 1 FROM push_routes WHERE steam_id = ? LIMIT 1",
+                    (sid, sid),
+                ).fetchone()
+                if still_linked is None:
+                    conn.execute("DELETE FROM player_bindings WHERE steam_id = ?", (sid,))
                 self._prune_orphans_conn(conn)
             return removed
 
@@ -292,7 +299,11 @@ class SteamStore(SQLiteStore):
             "SELECT gp.steam_id AS sid FROM group_players gp LEFT JOIN group_settings gs ON gs.group_id = gp.group_id "
             "WHERE COALESCE(gs.monitor_enabled, 1) = 1 UNION "
             "SELECT pr.steam_id AS sid FROM push_routes pr LEFT JOIN group_settings gs ON gs.group_id = pr.target_group_id "
-            "WHERE COALESCE(gs.monitor_enabled, 1) = 1) ORDER BY sid ASC"
+            "WHERE COALESCE(gs.monitor_enabled, 1) = 1 UNION "
+            "SELECT pb.steam_id AS sid FROM player_bindings pb "
+            "WHERE NOT EXISTS (SELECT 1 FROM group_players gp2 WHERE gp2.steam_id = pb.steam_id) "
+            "AND NOT EXISTS (SELECT 1 FROM push_routes pr2 WHERE pr2.steam_id = pb.steam_id)"
+            ") ORDER BY sid ASC"
         )
         return [str(r["sid"]) for r in rows]
 
@@ -321,7 +332,10 @@ class SteamStore(SQLiteStore):
             "SELECT DISTINCT gp.steam_id FROM group_players gp LEFT JOIN group_settings gs ON gs.group_id = gp.group_id "
             "WHERE COALESCE(gs.monitor_enabled, 1) = 1 UNION "
             "SELECT DISTINCT pr.steam_id FROM push_routes pr LEFT JOIN group_settings gs ON gs.group_id = pr.target_group_id "
-            "WHERE COALESCE(gs.monitor_enabled, 1) = 1)"
+            "WHERE COALESCE(gs.monitor_enabled, 1) = 1 UNION "
+            "SELECT pb.steam_id FROM player_bindings pb "
+            "WHERE NOT EXISTS (SELECT 1 FROM group_players gp2 WHERE gp2.steam_id = pb.steam_id) "
+            "AND NOT EXISTS (SELECT 1 FROM push_routes pr2 WHERE pr2.steam_id = pb.steam_id))"
         ).fetchall()
         orphans = [str(r["steam_id"]) for r in rows]
         if orphans:
@@ -383,6 +397,8 @@ class SteamStore(SQLiteStore):
         *,
         group_id: str = "",
         steam_id: str = "",
+        started_after: float | None = None,
+        ended_before: float | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[PlaySession], int]:
@@ -394,6 +410,12 @@ class SteamStore(SQLiteStore):
         if group_id.strip():
             clauses.append("ps.steam_id IN (SELECT steam_id FROM group_players WHERE group_id = ?)")
             params.append(self.resolve_group_id(group_id))
+        if started_after is not None:
+            clauses.append("ps.ended_at > ?")
+            params.append(float(started_after))
+        if ended_before is not None:
+            clauses.append("ps.started_at < ?")
+            params.append(float(ended_before))
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         total_row = self.fetchone(f"SELECT COUNT(*) AS cnt FROM play_sessions ps{where}", params)
         total = int(total_row["cnt"]) if total_row else 0
@@ -453,7 +475,21 @@ class SteamStore(SQLiteStore):
         )
 
     def clear_game_cache(self) -> int:
-        return self.execute("DELETE FROM game_cache").rowcount
+        try:
+            return self.execute("DELETE FROM game_cache").rowcount
+        except sqlite3.OperationalError:
+            return 0
+
+    def list_recorded_achievement_apinames(self, steam_id: str, game_id: str) -> set[str]:
+        sid = str(steam_id or "").strip()
+        gid = str(game_id or "").strip()
+        if not sid or not gid:
+            return set()
+        rows = self.fetchall(
+            "SELECT apiname FROM achievement_events WHERE steam_id = ? AND game_id = ?",
+            (sid, gid),
+        )
+        return {str(r["apiname"]) for r in rows if r["apiname"]}
 
     def record_achievement_events(
         self,
@@ -485,13 +521,21 @@ class SteamStore(SQLiteStore):
         )
         return max(0, cur.rowcount)
 
-    def list_achievement_events(self, *, steam_id: str = "", limit: int = 50) -> list[AchievementEvent]:
+    def list_achievement_events(
+        self, *, steam_id: str = "", group_id: str = "", limit: int = 50
+    ) -> list[AchievementEvent]:
         lim = max(1, min(int(limit), 200))
+        clauses: list[str] = []
+        params: list[Any] = []
         if steam_id.strip():
-            rows = self.fetchall(
-                "SELECT * FROM achievement_events WHERE steam_id = ? ORDER BY unlocked_at DESC, id DESC LIMIT ?",
-                (steam_id.strip(), lim),
-            )
-        else:
-            rows = self.fetchall("SELECT * FROM achievement_events ORDER BY unlocked_at DESC, id DESC LIMIT ?", (lim,))
+            clauses.append("steam_id = ?")
+            params.append(steam_id.strip())
+        if group_id.strip():
+            clauses.append("steam_id IN (SELECT steam_id FROM group_players WHERE group_id = ?)")
+            params.append(self.resolve_group_id(group_id))
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.fetchall(
+            f"SELECT * FROM achievement_events{where} ORDER BY unlocked_at DESC, id DESC LIMIT ?",
+            (*params, lim),
+        )
         return [row_to_achievement(r) for r in rows]

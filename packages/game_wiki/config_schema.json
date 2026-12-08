@@ -1,0 +1,98 @@
+{
+  "version": "2.0",
+  "plugin_id": "game_wiki",
+  "groups": [
+    {
+      "id": "wiki_general",
+      "title": "百科检索与缓存",
+      "description": "控制 10 款游戏 Wiki 检索回退、章节输出上限与本地 SQLite 缓存时长。",
+      "icon": "book",
+      "items": [
+        {
+          "key": "default_max_chars",
+          "label": "页面默认最大字数",
+          "type": "int",
+          "default": 6000,
+          "min": 1500,
+          "max": 20000,
+          "step": 500,
+          "tier": "basic",
+          "hint": "单次 wiki_get_page 返回正文字符上限（保留 Infobox、数值表与完整目录）。",
+          "description": "单次 wiki_get_page 返回正文字符上限（保留 Infobox、数值表与完整目录）。"
+        },
+        {
+          "key": "page_cache_ttl_hours",
+          "label": "条目正文缓存（小时）",
+          "type": "int",
+          "default": 24,
+          "min": 1,
+          "max": 168,
+          "step": 1,
+          "tier": "basic",
+          "hint": "Wiki 条目解析结果的 SQLite 本地缓存 TTL。",
+          "description": "Wiki 条目解析结果的 SQLite 本地缓存 TTL。"
+        },
+        {
+          "key": "search_cache_ttl_hours",
+          "label": "搜索结果缓存（小时）",
+          "type": "int",
+          "default": 6,
+          "min": 1,
+          "max": 72,
+          "step": 1,
+          "tier": "basic",
+          "hint": "Wiki 搜索列表的 SQLite 缓存 TTL。",
+          "description": "Wiki 搜索列表的 SQLite 缓存 TTL。"
+        },
+        {
+          "key": "codex_cache_ttl_hours",
+          "label": "Spire Codex 缓存（小时）",
+          "type": "int",
+          "default": 12,
+          "min": 1,
+          "max": 168,
+          "step": 1,
+          "tier": "advanced",
+          "hint": "杀戮尖塔 2 结构化卡牌/遗物/怪物图鉴目录缓存 TTL。",
+          "description": "杀戮尖塔 2 结构化卡牌/遗物/怪物图鉴目录缓存 TTL。"
+        },
+        {
+          "key": "enable_english_fallback",
+          "label": "自动回退英文 Wiki",
+          "type": "bool",
+          "default": true,
+          "tier": "basic",
+          "hint": "中文主源结果不足时自动查询英文官方/社区 Wiki。",
+          "description": "中文主源结果不足时自动查询英文官方/社区 Wiki。"
+        },
+        {
+          "key": "enable_esports_liquipedia",
+          "label": "启用 Liquipedia 电竞源",
+          "type": "bool",
+          "default": true,
+          "tier": "basic",
+          "hint": "允许查询 CS 与无畏契约的职业战队、选手与赛事数据（内置严格频控）。",
+          "description": "允许查询 CS 与无畏契约的职业战队、选手与赛事数据（内置严格频控）。"
+        },
+        {
+          "key": "proxy_url",
+          "label": "HTTP 代理地址",
+          "type": "string",
+          "default": "",
+          "tier": "advanced",
+          "hint": "可选代理（如 http://127.0.0.1:7890），留空直接连接。",
+          "description": "可选代理（如 http://127.0.0.1:7890），留空直接连接。"
+        },
+        {
+          "key": "custom_wikis_json",
+          "label": "自定义扩展 Wiki (JSON)",
+          "type": "text",
+          "default": "[]",
+          "tier": "advanced",
+          "hint": "按 [{id, name, aliases, sources: [{source_id, label, lang, api_url, page_base}]}] 格式扩展任意公网 MediaWiki（自动拦截内网/本地 SSRF 地址）。",
+          "description": "按 [{id, name, aliases, sources: [{source_id, label, lang, api_url, page_base}]}] 格式扩展任意 MediaWiki。"
+        }
+      ]
+    }
+  ]
+}

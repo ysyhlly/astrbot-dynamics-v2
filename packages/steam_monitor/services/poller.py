@@ -6,29 +6,35 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from ..models import ActiveSession, PlayerStatus, SessionEvent
 from ..store import SteamStore
-from .card_renderer import render_status_card_file
-from .state_machine import apply_poll_observation, end_game_tip, format_duration, should_skip_game
+from .html_renderer import (
+    SteamCardRenderer,
+    enrich_rank_entries,
+    render_achievement_card,
+    render_daily_rank_card,
+    render_session_card,
+    render_switch_card,
+)
+from .state_machine import (
+    aggregate_playtime_window,
+    apply_poll_observation,
+    format_duration,
+    natural_day_bounds,
+    should_skip_game,
+)
 from .steam_client import SteamApiClient
+from .steam_parsers import derive_scoped_group_id, format_session_event_text, resolve_notify_dest
+
+_resolve_notify_dest = resolve_notify_dest
 
 logger = logging.getLogger("steam_monitor.poller")
 
-SendCallback = Callable[[str, str, Path | None], Awaitable[None]]
-
-
-def derive_scoped_group_id(umo: str, group_id: str = "") -> str:
-    """Derive adapter-scoped group key (e.g. ``adapter:123456``) matching live v1 DB."""
-    raw_umo = str(umo or "").strip()
-    raw_gid = str(group_id or "").strip()
-    if raw_umo:
-        parts = raw_umo.split(":", 2)
-        if len(parts) == 3 and parts[2].strip():
-            return f"{parts[0].strip()}:{parts[2].strip()}"
-    return raw_gid
+SendCallback = Callable[[str, str, Path | str | None], Awaitable[None]]
 
 
 class SteamPollerService:
@@ -42,12 +48,14 @@ class SteamPollerService:
         cards_dir: Path,
         *,
         send_callback: SendCallback | None = None,
+        renderer: SteamCardRenderer | None = None,
     ) -> None:
         self.store = store
         self.client = client
         self._config_getter = config_getter
         self.cards_dir = Path(cards_dir)
         self._send_callback = send_callback
+        self.renderer = renderer if renderer is not None else SteamCardRenderer(cards_dir=self.cards_dir)
 
         self._poll_task: asyncio.Task[Any] | None = None
         self._poll_lock = asyncio.Lock()
@@ -99,29 +107,115 @@ class SteamPollerService:
         task, self._poll_task = self._poll_task, None
         if task is not None and not task.done():
             task.cancel()
+        self.client.close_sync()
 
     async def _poll_loop(self) -> None:
         try:
             while self._running:
                 cfg = self._cfg()
                 interval = max(15, int(cfg.get("poll_interval_seconds", 60) or 60))
-                if bool(cfg.get("enabled", True)) and str(cfg.get("steam_api_key") or "").strip():
+                if bool(cfg.get("enabled", True)):
+                    if str(cfg.get("steam_api_key") or "").strip():
+                        try:
+                            await self.poll_once(notify=True)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            self.last_error = str(exc)
+                            logger.warning("Steam poll cycle failed: %s", exc)
+                    else:
+                        self.last_error = "未配置 Steam Web API Key，后台轮询已暂停。"
                     try:
-                        await self.poll_once(notify=True)
+                        await self.maybe_push_daily_rank(cfg=cfg)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        self.last_error = str(exc)
-                        logger.warning("Steam poll cycle failed: %s", exc)
+                        logger.warning("Steam daily rank push failed: %s", exc)
                 await asyncio.sleep(interval)
         except asyncio.CancelledError:
             raise
+
+    async def maybe_push_daily_rank(self, *, now_dt: datetime | None = None, cfg: dict[str, Any] | None = None) -> int:
+        """Push yesterday's playtime leaderboard once per day to groups with rank_push_enabled."""
+        if self._send_callback is None:
+            return 0
+        eff_cfg = cfg if cfg is not None else self._cfg()
+        if not bool(eff_cfg.get("enabled", True)):
+            return 0
+        now_local = now_dt if now_dt is not None else datetime.now().astimezone()
+        target_hour = max(0, min(23, int(eff_cfg.get("rank_push_hour", 8) or 0)))
+        target_min = max(0, min(59, int(eff_cfg.get("rank_push_minute", 0) or 0)))
+        if (now_local.hour, now_local.minute) < (target_hour, target_min):
+            return 0
+
+        today_key = now_local.strftime("%Y-%m-%d")
+        yday_date = now_local.date() - timedelta(days=1)
+        yday_key = yday_date.strftime("%Y-%m-%d")
+        yday_label = yday_date.strftime("%Y/%m/%d")
+        groups = [g for g in await asyncio.to_thread(self.store.list_group_settings) if g.monitor_enabled and g.rank_push_enabled]
+        if not groups:
+            return 0
+
+        w_start, w_end = natural_day_bounds(yday_key, tz=now_local.tzinfo)
+        active = await asyncio.to_thread(self.store.list_active_sessions)
+        send_img = bool(eff_cfg.get("notify_send_image", True))
+        pushed = 0
+        for g in groups:
+            kv_key = f"rank_push_last_day:{g.group_id}"
+            if await asyncio.to_thread(self.store.get_kv, kv_key) == today_key:
+                continue
+            dest = _resolve_notify_dest(g.notify_session, g.group_id)
+            if not dest:
+                continue
+            sids = None if g.rank_push_global else await asyncio.to_thread(self.store.list_group_players, g.group_id)
+            closed = await asyncio.to_thread(self.store.list_play_sessions_in_window, w_start, w_end, steam_ids=sids)
+            legacy = await asyncio.to_thread(self.store.list_legacy_daily_in_window, yday_key, yday_key, steam_ids=sids)
+            ranked = aggregate_playtime_window(
+                closed, active, legacy, start_day=yday_key, end_day=yday_key, now_ts=now_local.timestamp(), target_sids=sids, tz=now_local.tzinfo
+            )
+            if not ranked:
+                await asyncio.to_thread(self.store.set_kv, kv_key, today_key)
+                continue
+            entries = await enrich_rank_entries(
+                ranked, store=self.store, client=self.client, last_statuses=self.last_statuses, limit=15
+            )
+            lines_txt = [f"📊 Steam 昨日游玩时长榜（{yday_label}）："]
+            for e in entries:
+                lines_txt.append(f"{e['rank']}. {e['player_name']} — {format_duration(e['total_seconds'])}（《{e['top_game_name']}》）")
+            text, card_ref = "\n".join(lines_txt), None
+            if send_img:
+                card_ref = await render_daily_rank_card(
+                    self.renderer, cards_dir=self.cards_dir, group_id=g.group_id, is_global=g.rank_push_global,
+                    yday_key=yday_key, yday_label=yday_label, now_ts=now_local.timestamp(),
+                    total_players=len(ranked), total_seconds=sum(float(r["total_seconds"]) for r in ranked),
+                    entries=entries, fallback_lines=lines_txt[1:],
+                )
+            try:
+                # Image-only when leaderboard card succeeds; fall back to full text only when image is disabled/failed
+                await self._send_callback(dest, "" if card_ref is not None else text, card_ref)
+                await asyncio.to_thread(self.store.set_kv, kv_key, today_key)
+                pushed += 1
+            except Exception as exc:
+                logger.warning("Daily rank push failed (%s): %s", dest, exc)
+        return pushed
 
     async def poll_once(self, *, notify: bool = True, now: float | None = None) -> dict[str, Any]:
         """Run one full status + optional achievement poll cycle."""
         async with self._poll_lock:
             now_ts = float(now if now is not None else time.time())
             cfg = self._cfg()
+            if not str(cfg.get("steam_api_key") or "").strip():
+                self.last_error = "未配置 Steam Web API Key，无法轮询玩家状态。"
+                return {
+                    "polled": 0,
+                    "online_count": 0,
+                    "playing_count": 0,
+                    "failed_count": 0,
+                    "events": [],
+                    "achievements_unlocked": 0,
+                    "last_poll_at": self.last_poll_at,
+                    "error": self.last_error,
+                }
             sids = await asyncio.to_thread(self.store.list_monitored_steam_ids)
             if not sids:
                 self.last_poll_at = now_ts
@@ -138,6 +232,8 @@ class SteamPollerService:
 
             statuses, failed_sids = await self.client.get_player_summaries(sids)
             debounce = max(0, int(cfg.get("exit_debounce_seconds", 180) or 0))
+            interval = max(15, int(cfg.get("poll_interval_seconds", 60) or 60))
+            stale_gap = max(float(interval) * 4.0, float(debounce) * 2.0, 600.0)
             filter_mode = str(cfg.get("game_filter_mode") or "全部游戏")
             filter_ids = str(cfg.get("game_filter_ids") or "")
 
@@ -186,6 +282,7 @@ class SteamPollerService:
                     avatar_url=ps.avatar_url,
                     api_ok=True,
                     debounce_seconds=debounce,
+                    max_stale_gap=stale_gap,
                 )
                 if next_sess is not None:
                     await asyncio.to_thread(self.store.upsert_active_session, next_sess)
@@ -195,7 +292,7 @@ class SteamPollerService:
                     active_map.pop(sid, None)
 
                 for ev in events:
-                    if ev.kind == "closed" and ev.ended_at is not None:
+                    if ev.kind == "closed" and ev.ended_at is not None and ev.duration_sec >= 15.0:
                         await asyncio.to_thread(
                             self.store.record_play_session,
                             steam_id=ev.steam_id,
@@ -216,15 +313,47 @@ class SteamPollerService:
                             "duration_sec": ev.duration_sec,
                         }
                     )
-                    if notify:
-                        await self._dispatch_session_notification(ev, cfg)
+                notify_events = [ev for ev in events if not ev.stale]
+                if notify and notify_events:
+                    is_switch = (
+                        len(notify_events) == 2
+                        and notify_events[0].kind == "closed"
+                        and notify_events[1].kind == "started"
+                        and notify_events[0].game_id != notify_events[1].game_id
+                    )
+                    if is_switch:
+                        if notify_events[0].duration_sec < 30.0:
+                            await self._dispatch_session_notification(notify_events[1], cfg)
+                        elif bool(cfg.get("enable_game_start_notify", True)) and bool(
+                            cfg.get("enable_game_end_notify", True)
+                        ):
+                            await self._dispatch_game_switch_notification(notify_events[0], notify_events[1], cfg)
+                        else:
+                            for ev in notify_events:
+                                await self._dispatch_session_notification(ev, cfg)
+                    else:
+                        for ev in notify_events:
+                            if ev.kind == "closed" and ev.duration_sec < 30.0:
+                                continue
+                            await self._dispatch_session_notification(ev, cfg)
 
                 # Optional achievement diff polling while actively playing
                 if bool(cfg.get("enable_achievement_poll", False)) and next_sess is not None and next_sess.state == "playing":
                     ach_unlocked_total += await self._poll_player_achievements(next_sess, now_ts, cfg, notify=notify)
 
+            # Prune in-memory achievement caches only after sessions fully close (preserve across confirming_exit debounce)
+            active_keys = {
+                (s.steam_id, s.game_id)
+                for s in active_map.values()
+                if s.state in ("playing", "confirming_exit")
+            }
+            for k in list(self._ach_baselines):
+                if k not in active_keys:
+                    self._ach_baselines.pop(k, None)
+                    self._ach_last_poll.pop(k, None)
+
             self.last_poll_at = now_ts
-            self.last_error = ""
+            self.last_error = self.client.last_api_error if (failed_sids and self.client.last_api_error) else ""
             online_count = sum(1 for sid in sids if (st := self.last_statuses.get(sid)) and st.is_online)
             playing_count = sum(1 for s in active_map.values() if s.state == "playing")
             if cfg.get("detailed_poll_log"):
@@ -265,15 +394,24 @@ class SteamPollerService:
             return 0
         baseline = self._ach_baselines.get(key)
         if baseline is None:
-            self._ach_baselines[key] = set(current)
+            recorded = await asyncio.to_thread(
+                self.store.list_recorded_achievement_apinames, session.steam_id, session.game_id
+            )
+            self._ach_baselines[key] = set(current) | recorded
             return 0
         newly = sorted(current - baseline)
-        self._ach_baselines[key] = set(current)
+        baseline |= current
         if not newly:
+            return 0
+        recorded = await asyncio.to_thread(
+            self.store.list_recorded_achievement_apinames, session.steam_id, session.game_id
+        )
+        fresh_names = [api_name for api_name in newly if api_name not in recorded]
+        if not fresh_names:
             return 0
         schema = await self.client.get_achievement_schema(session.game_id, lang="schinese")
         items: list[dict[str, Any]] = []
-        for api_name in newly[:10]:
+        for api_name in fresh_names:
             info = schema.get(api_name) or {}
             items.append(
                 {
@@ -284,7 +422,7 @@ class SteamPollerService:
                     "percent": info.get("global_percent"),
                 }
             )
-        await asyncio.to_thread(
+        inserted = await asyncio.to_thread(
             self.store.record_achievement_events,
             steam_id=session.steam_id,
             player_name=session.player_name or session.steam_id,
@@ -293,9 +431,57 @@ class SteamPollerService:
             achievements=items,
             unlocked_at=now_ts,
         )
+        if inserted <= 0:
+            return 0
         if notify:
             await self._dispatch_achievement_notification(session, items, cfg)
-        return len(items)
+        return inserted
+
+    async def _resolve_avatar(self, steam_id: str, fallback: str = "") -> str:
+        if fallback:
+            return fallback
+        binding = await asyncio.to_thread(self.store.get_binding, steam_id)
+        if binding and binding.last_avatar_url:
+            return binding.last_avatar_url
+        st = self.last_statuses.get(steam_id)
+        return st.avatar_url if st else ""
+
+    async def _deliver_to_targets(
+        self, targets: list[Any], text: str, card_ref: Path | str | None, *, send_text: bool, label: str
+    ) -> None:
+        if self._send_callback is None:
+            return
+        eff_text = text if (send_text or card_ref is None) else ""
+        for target in targets:
+            dest = _resolve_notify_dest(target.notify_session, target.group_id)
+            if not dest:
+                continue
+            try:
+                await self._send_callback(dest, eff_text, card_ref)
+            except Exception as exc:
+                logger.warning("%s failed (%s): %s", label, dest, exc)
+
+    async def _dispatch_game_switch_notification(
+        self, closed_ev: SessionEvent, started_ev: SessionEvent, cfg: dict[str, Any]
+    ) -> None:
+        if not bool(cfg.get("enable_game_start_notify", True)) and not bool(cfg.get("enable_game_end_notify", True)):
+            return
+        targets = await asyncio.to_thread(self.store.list_notify_targets_for_player, started_ev.steam_id)
+        if not targets or self._send_callback is None:
+            return
+        pname, dur_str = started_ev.player_name or started_ev.steam_id, format_duration(closed_ev.duration_sec)
+        text = f"🔄 {pname} 结束《{closed_ev.game_name}》（{dur_str}），切换至《{started_ev.game_name}》！"
+        card_ref: Path | str | None = None
+        if bool(cfg.get("notify_send_image", True)):
+            card_ref = await render_switch_card(
+                self.renderer, cards_dir=self.cards_dir, steam_id=started_ev.steam_id, player_name=pname,
+                avatar_url=await self._resolve_avatar(started_ev.steam_id, started_ev.avatar_url),
+                closed_game_name=closed_ev.game_name, closed_dur_str=dur_str,
+                started_game_id=started_ev.game_id, started_game_name=started_ev.game_name,
+                cover_url=await self.client.get_cover_url(started_ev.game_id),
+                started_at=started_ev.started_at, ts_int=int(time.time()),
+            )
+        await self._deliver_to_targets(targets, text, card_ref, send_text=bool(cfg.get("notify_send_text", True)), label="Switch notify")
 
     async def _dispatch_session_notification(self, ev: SessionEvent, cfg: dict[str, Any]) -> None:
         if ev.kind == "started" and not bool(cfg.get("enable_game_start_notify", True)):
@@ -304,59 +490,22 @@ class SteamPollerService:
             return
         if ev.kind == "fluctuation" and not bool(cfg.get("enable_network_fluctuation_notify", False)):
             return
-
         targets = await asyncio.to_thread(self.store.list_notify_targets_for_player, ev.steam_id)
         if not targets or self._send_callback is None:
             return
-
         pname = ev.player_name or ev.steam_id
-        send_text = bool(cfg.get("notify_send_text", True))
-        send_img = bool(cfg.get("notify_send_image", True))
-
-        if ev.kind == "started":
-            text = f"🎮 {pname} 开始游玩《{ev.game_name}》！"
-            badge, accent, sub, lines = "开始游玩", "green", f"正在游玩《{ev.game_name}》", [f"SteamID: {ev.steam_id}", f"AppID: {ev.game_id}"]
-        elif ev.kind == "closed":
-            dur_str = format_duration(ev.duration_sec)
-            tip = end_game_tip(ev.duration_sec / 60.0)
-            text = f"🏁 {pname} 结束了《{ev.game_name}》，本次游玩 {dur_str}。{tip}"
-            badge, accent, sub, lines = "结束游玩", "amber", f"《{ev.game_name}》 · 本次 {dur_str}", [tip]
-        else:
-            text = f"🔄 {pname} 的《{ev.game_name}》状态已恢复（网络波动合并）。"
-            badge, accent, sub, lines = "状态恢复", "blue", f"继续游玩《{ev.game_name}》", ["防抖窗口内自动续接会话"]
-
-        card_path: Path | None = None
-        if send_img:
-            try:
-                fname = f"card_{ev.kind}_{ev.steam_id}_{int(time.time())}.png"
-                card_path = await asyncio.to_thread(
-                    render_status_card_file,
-                    self.cards_dir,
-                    fname,
-                    badge=badge,
-                    title=pname,
-                    subtitle=sub,
-                    lines=lines,
-                    accent=accent,
-                )
-            except Exception as exc:
-                logger.debug("Pillow card render failed: %s", exc)
-                card_path = None
-
-        for target in targets:
-            dest = target.notify_session or target.group_id
-            if not dest:
-                continue
-            try:
-                await self._send_callback(dest, text if send_text else "", card_path)
-            except Exception as exc:
-                logger.warning("Notify delivery failed (%s): %s", dest, exc)
+        text = format_session_event_text(ev, pname)
+        card_ref: Path | str | None = None
+        if bool(cfg.get("notify_send_image", True)):
+            card_ref = await render_session_card(
+                self.renderer, cards_dir=self.cards_dir, ev=ev, player_name=pname,
+                avatar_url=await self._resolve_avatar(ev.steam_id, ev.avatar_url),
+                cover_url=await self.client.get_cover_url(ev.game_id), ts_int=int(time.time()),
+            )
+        await self._deliver_to_targets(targets, text, card_ref, send_text=bool(cfg.get("notify_send_text", True)), label="Notify delivery")
 
     async def _dispatch_achievement_notification(
-        self,
-        session: ActiveSession,
-        items: list[dict[str, Any]],
-        cfg: dict[str, Any],
+        self, session: ActiveSession, items: list[dict[str, Any]], cfg: dict[str, Any]
     ) -> None:
         if self._send_callback is None:
             return
@@ -369,36 +518,15 @@ class SteamPollerService:
         names = "、".join(f"「{it['display_name']}」" for it in items[:3])
         extra = f" 等 {len(items)} 项成就" if len(items) > 3 else ""
         text = f"🏆 {pname} 在《{session.game_name}》中解锁了新成就：{names}{extra}！"
-
-        card_path: Path | None = None
+        card_ref: Path | str | None = None
         if bool(cfg.get("notify_send_image", True)):
-            try:
-                lines = [
-                    f"• {it['display_name']}" + (f" ({it['percent']:.1f}%)" if isinstance(it.get("percent"), (int, float)) else "")
-                    for it in items[:5]
-                ]
-                card_path = await asyncio.to_thread(
-                    render_status_card_file,
-                    self.cards_dir,
-                    f"card_ach_{session.steam_id}_{int(time.time())}.png",
-                    badge="成就解锁",
-                    title=pname,
-                    subtitle=f"《{session.game_name}》 新解锁 {len(items)} 项成就",
-                    lines=lines,
-                    accent="blue",
-                )
-            except Exception:
-                card_path = None
-
-        send_text = bool(cfg.get("notify_send_text", True))
-        for target in targets:
-            dest = target.notify_session or target.group_id
-            if not dest:
-                continue
-            try:
-                await self._send_callback(dest, text if send_text else "", card_path)
-            except Exception as exc:
-                logger.warning("Achievement notify failed (%s): %s", dest, exc)
+            card_ref = await render_achievement_card(
+                self.renderer, cards_dir=self.cards_dir, steam_id=session.steam_id, player_name=pname,
+                avatar_url=await self._resolve_avatar(session.steam_id, session.avatar_url),
+                game_id=session.game_id, game_name=session.game_name,
+                cover_url=await self.client.get_cover_url(session.game_id), items=items, ts_int=int(time.time()),
+            )
+        await self._deliver_to_targets(targets, text, card_ref, send_text=bool(cfg.get("notify_send_text", True)), label="Achievement notify")
 
     # ------------------------------------------------------------------
     # Context Injection & Live Overview
@@ -439,6 +567,8 @@ class SteamPollerService:
         if not bool(cfg.get("enabled", True)) or not bool(cfg.get("enable_context_injection", True)):
             return ""
         scoped = derive_scoped_group_id(umo, group_id)
+        if not scoped:
+            return ""
         players = self.get_active_players_view(group_id=scoped)
         if not players and group_id and group_id != scoped:
             players = self.get_active_players_view(group_id=group_id)

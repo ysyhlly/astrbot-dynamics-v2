@@ -1,0 +1,42 @@
+{
+  "default_max_chars": {
+    "description": "单次返回给 LLM 的 Wiki 页面最大字符数",
+    "type": "int",
+    "default": 6000
+  },
+  "page_cache_ttl_hours": {
+    "description": "Wiki 条目正文缓存有效时长（小时）",
+    "type": "int",
+    "default": 24
+  },
+  "search_cache_ttl_hours": {
+    "description": "Wiki 搜索结果缓存有效时长（小时）",
+    "type": "int",
+    "default": 6
+  },
+  "codex_cache_ttl_hours": {
+    "description": "杀戮尖塔2 Spire Codex 结构化数据缓存时长（小时）",
+    "type": "int",
+    "default": 12
+  },
+  "enable_esports_liquipedia": {
+    "description": "是否启用 Liquipedia 电竞数据源（CS/无畏契约职业赛事与战队选手）",
+    "type": "bool",
+    "default": true
+  },
+  "enable_english_fallback": {
+    "description": "中文主源无匹配时是否自动回退英文 Wiki",
+    "type": "bool",
+    "default": true
+  },
+  "proxy_url": {
+    "description": "可选 HTTP/SOCKS 代理地址（留空直连）",
+    "type": "string",
+    "default": ""
+  },
+  "custom_wikis_json": {
+    "description": "可选自定义扩展 MediaWiki 站点 JSON 列表",
+    "type": "text",
+    "default": "[]"
+  }
+}

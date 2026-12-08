@@ -25,6 +25,7 @@ def _build_closed_event(
     ended_at: float,
     player_name: str = "",
     avatar_url: str = "",
+    stale: bool = False,
 ) -> SessionEvent:
     eff_end = float(ended_at)
     return SessionEvent(
@@ -37,6 +38,7 @@ def _build_closed_event(
         duration_sec=max(0.0, eff_end - float(session.started_at)),
         player_name=player_name or session.player_name,
         avatar_url=avatar_url or session.avatar_url,
+        stale=stale,
     )
 
 
@@ -48,6 +50,7 @@ def _open_session(
     now: float,
     player_name: str,
     avatar_url: str,
+    stale: bool = False,
 ) -> tuple[ActiveSession, SessionEvent]:
     now_f = float(now)
     resolved = str(game_name or "").strip() or game_id
@@ -74,6 +77,7 @@ def _open_session(
         duration_sec=0.0,
         player_name=player_name,
         avatar_url=avatar_url,
+        stale=stale,
     )
     return opened, event
 
@@ -89,6 +93,7 @@ def apply_poll_observation(
     avatar_url: str = "",
     api_ok: bool = True,
     debounce_seconds: int = 180,
+    max_stale_gap: float = 0.0,
 ) -> tuple[ActiveSession | None, list[SessionEvent]]:
     """Advance player session state deterministically from one poll observation.
 
@@ -115,6 +120,29 @@ def apply_poll_observation(
             steam_id=sid, game_id=current_gid, game_name=g_name, now=now_f, player_name=p_name, avatar_url=a_url
         )
         return opened, [ev]
+
+    # Guard against inflated playtime across long bot downtime/restarts
+    if (
+        max_stale_gap > 0.0
+        and session.last_seen_at > 0.0
+        and (now_f - float(session.last_seen_at)) > float(max_stale_gap)
+    ):
+        stale_end = max(float(session.started_at), float(session.exited_at or session.last_seen_at))
+        closed = _build_closed_event(
+            session, ended_at=stale_end, player_name=p_name, avatar_url=a_url, stale=True
+        )
+        if current_gid is None:
+            return None, [closed]
+        opened, started = _open_session(
+            steam_id=sid,
+            game_id=current_gid,
+            game_name=g_name,
+            now=now_f,
+            player_name=p_name,
+            avatar_url=a_url,
+            stale=(current_gid == session.game_id),
+        )
+        return opened, [closed, started]
 
     if session.state == "playing":
         if current_gid == session.game_id:
@@ -270,7 +298,15 @@ def natural_day_bounds(day_str: str, tz: tzinfo | None = None) -> tuple[float, f
     next_day = parsed + timedelta(days=1)
     start_dt = datetime(parsed.year, parsed.month, parsed.day, 0, 0, 0, tzinfo=resolved_tz)
     end_dt = datetime(next_day.year, next_day.month, next_day.day, 0, 0, 0, tzinfo=resolved_tz)
-    return start_dt.timestamp(), end_dt.timestamp()
+    try:
+        start_ts = start_dt.timestamp()
+    except (OSError, OverflowError, ValueError):
+        start_ts = 0.0
+    try:
+        end_ts = end_dt.timestamp()
+    except (OSError, OverflowError, ValueError):
+        end_ts = 4102444800.0
+    return start_ts, end_ts
 
 
 def parse_rank_period(period: str, *, now_dt: datetime | None = None) -> tuple[str, str, str, str]:
@@ -284,21 +320,35 @@ def parse_rank_period(period: str, *, now_dt: datetime | None = None) -> tuple[s
         yday = today - timedelta(days=1)
         day_s = yday.strftime("%Y-%m-%d")
         return day_s, day_s, "昨日", yday.strftime("%Y/%m/%d")
-    if raw in ("week", "weekly", "周", "本周", "近7天", "7d", "7"):
-        days, label = 7, "近7日"
-    elif raw in ("month", "monthly", "月", "本月", "近30天", "30d", "30"):
-        days, label = 30, "近30日"
+    if raw in ("all", "全部", "总榜", "历史", "累计", "alltime", "all_time"):
+        return "1970-01-01", "2099-12-31", "全部记录", "全部历史"
+    if raw in ("week", "weekly", "周", "本周", "this_week", "thisweek"):
+        start_date = today - timedelta(days=today.weekday())
+        label = "本周"
+    elif raw in ("近7天", "近7日", "7d", "7"):
+        start_date = today - timedelta(days=6)
+        label = "近7日"
+    elif raw in ("month", "monthly", "月", "本月", "this_month", "thismonth"):
+        start_date = today.replace(day=1)
+        label = "本月"
+    elif raw in ("近30天", "近30日", "30d", "30"):
+        start_date = today - timedelta(days=29)
+        label = "近30日"
     else:
         digits = raw.rstrip("d天日")
         if digits.isdigit():
             days = max(1, min(365, int(digits)))
             label = "今日" if days == 1 else f"近{days}日"
+            start_date = today - timedelta(days=days - 1)
         else:
             day_s = today.strftime("%Y-%m-%d")
             return day_s, day_s, "今日", today.strftime("%Y/%m/%d")
-    start_date = today - timedelta(days=days - 1)
     start_s, end_s = start_date.strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d")
-    date_label = today.strftime("%Y/%m/%d") if start_s == end_s else f"{start_date.strftime('%Y/%m/%d')} ~ {today.strftime('%Y/%m/%d')}"
+    date_label = (
+        today.strftime("%Y/%m/%d")
+        if start_s == end_s
+        else f"{start_date.strftime('%Y/%m/%d')} ~ {today.strftime('%Y/%m/%d')}"
+    )
     return start_s, end_s, label, date_label
 
 

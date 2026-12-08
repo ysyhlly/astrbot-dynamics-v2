@@ -122,6 +122,7 @@ class SessionEvent:
     duration_sec: float = 0.0
     player_name: str = ""
     avatar_url: str = ""
+    stale: bool = False
 
 
 @dataclass(frozen=True, slots=True)

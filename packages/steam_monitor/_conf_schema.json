@@ -43,7 +43,7 @@
   },
   "notify_send_image": {
     "description": "推送时附带状态卡片图片",
-    "hint": "使用轻量 Pillow 渲染清晰状态卡片，低内存占用（无浏览器依赖）。",
+    "hint": "优先通过 HTML/CSS 渲染深色 Steam 风格卡片（失败自动降级 Pillow 卡片 / 纯文本）。",
     "type": "bool",
     "default": true
   },

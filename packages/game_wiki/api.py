@@ -1,0 +1,209 @@
+"""SDK v2 REST API and declarative Schema Tab for game_wiki."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable
+from typing import Any
+
+from chat_dynamics.sdk import ExtensionHandle
+
+from .defaults import API_PREFIX, CONFIG_ALIAS_PREFIX, TAB_ID, TAB_ORDER, build_wiki_config_payload
+from .services import GameWikiService
+from .store import WikiCacheStore
+
+
+def build_wiki_schema_tab() -> dict[str, Any]:
+    """Declarative Schema Tab rendered automatically by Dynamics v2 Vue SPA (SchemaTabRenderer)."""
+    return {
+        "version": "1",
+        "title": "游戏百科 · Game Wiki",
+        "description": "统一管理 10 款内置游戏 Wiki（BWIKI / PRTS / wiki.gg / Miraheze / Fandom / Liquipedia / Spire Codex）与 SQLite 本地缓存。",
+        "sections": [
+            {
+                "id": "overview",
+                "type": "cards",
+                "title": "运行概览",
+                "endpoint": f"{API_PREFIX}/overview",
+                "fields": [
+                    {"key": "game_count", "label": "已接入游戏", "unit": "款"},
+                    {"key": "source_count", "label": "数据源总数", "unit": "个"},
+                    {"key": "active_entries", "label": "有效缓存条目", "unit": "条"},
+                    {"key": "total_hits", "label": "累计缓存命中", "unit": "次"},
+                    {"key": "size_kb", "label": "缓存占用", "unit": "KB"},
+                ],
+            },
+            {
+                "id": "games",
+                "type": "table",
+                "title": "已接入游戏与 Wiki 源",
+                "endpoint": f"{API_PREFIX}/sources",
+                "items_key": "items",
+                "columns": [
+                    {"key": "game_id", "label": "游戏 ID"},
+                    {"key": "name", "label": "游戏名称"},
+                    {"key": "aliases_text", "label": "识别别名"},
+                    {"key": "sources_text", "label": "数据源链路"},
+                    {"key": "cache_entries", "label": "缓存条目"},
+                ],
+            },
+            {
+                "id": "settings",
+                "type": "form",
+                "title": "检索与缓存参数",
+                "endpoint": f"{API_PREFIX}/config",
+                "submit_method": "POST",
+                "fields": [
+                    {"name": "default_max_chars", "label": "单页正文上限（字符）", "type": "number", "default": 6000},
+                    {"name": "page_cache_ttl_hours", "label": "正文缓存 TTL（小时）", "type": "number", "default": 24},
+                    {"name": "search_cache_ttl_hours", "label": "搜索缓存 TTL（小时）", "type": "number", "default": 6},
+                    {"name": "codex_cache_ttl_hours", "label": "Spire Codex 缓存 TTL（小时）", "type": "number", "default": 12},
+                    {"name": "enable_english_fallback", "label": "中文无匹配时自动回退英文 Wiki", "type": "boolean", "default": True},
+                    {"name": "enable_esports_liquipedia", "label": "启用 Liquipedia 电竞源（CS / 无畏契约）", "type": "boolean", "default": True},
+                    {"name": "proxy_url", "label": "可选 HTTP 代理地址（留空直连）", "type": "text", "placeholder": "http://127.0.0.1:7890"},
+                    {"name": "custom_wikis_json", "label": "自定义扩展 MediaWiki JSON", "type": "textarea", "default": "[]"},
+                ],
+            },
+            {
+                "id": "actions",
+                "type": "actions",
+                "title": "缓存维护",
+                "buttons": [
+                    {
+                        "label": "清理过期缓存",
+                        "method": "POST",
+                        "endpoint": f"{API_PREFIX}/cache/prune",
+                        "variant": "default",
+                    },
+                    {
+                        "label": "清空全部 Wiki 缓存",
+                        "method": "POST",
+                        "endpoint": f"{API_PREFIX}/cache/clear",
+                        "variant": "danger",
+                        "confirm": "确认清空所有已缓存的 Wiki 搜索结果、条目正文与 Spire Codex 图鉴吗？",
+                    },
+                ],
+            },
+        ],
+    }
+
+
+def register_wiki_api(
+    handle: ExtensionHandle,
+    *,
+    store: WikiCacheStore,
+    service: GameWikiService,
+    get_config: Callable[[], dict[str, Any]],
+    update_config: Callable[[dict[str, Any]], dict[str, Any]],
+    get_config_payload: Callable[[], dict[str, Any]] | None = None,
+    reset_config: Callable[..., dict[str, Any]] | None = None,
+) -> None:
+    """Register REST endpoints under /api/dynamics/wiki/* (+ /api/dynamics/game_wiki/config*) and Schema Tab."""
+    handle.register_schema_tab(
+        TAB_ID,
+        "游戏百科",
+        schema=build_wiki_schema_tab(),
+        icon="book",
+        order=TAB_ORDER,
+        api_prefix=API_PREFIX,
+    )
+
+    def _overview() -> dict[str, Any]:
+        games = service.all_games()
+        stats = store.stats()
+        return {
+            "ok": True,
+            "game_count": len(games),
+            "source_count": sum(len(g.sources) for g in games),
+            **stats,
+        }
+
+    def _sources() -> dict[str, Any]:
+        stats = store.stats()
+        by_game = stats.get("by_game") or {}
+        items = []
+        for g in service.all_games():
+            g_stat = by_game.get(g.game_id) or {}
+            items.append(
+                {
+                    "game_id": g.game_id,
+                    "name": g.name,
+                    "aliases_text": " / ".join(g.aliases[:6]),
+                    "sources_text": " → ".join(s.label for s in g.sources),
+                    "cache_entries": int(g_stat.get("entries") or 0),
+                }
+            )
+        return {"ok": True, "items": items}
+
+    def _format_config_response(*, message: str = "") -> dict[str, Any]:
+        payload = get_config_payload() if callable(get_config_payload) else build_wiki_config_payload(get_config())
+        cfg_values = dict(payload.get("config") or {})
+        out: dict[str, Any] = {
+            "ok": True,
+            "status": "ok",
+            **payload,
+            **cfg_values,
+        }
+        if message:
+            out["message"] = message
+        return out
+
+    def _get_config(query: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+        _ = (query, body)
+        return _format_config_response()
+
+    def _post_config(query: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+        merged_body = {**(query or {}), **(body or {})}
+        update_config(merged_body)
+        return _format_config_response(message="游戏百科配置已保存")
+
+    def _post_config_reset(query: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+        merged_body = {**(query or {}), **(body or {})}
+        gid = str(merged_body.get("group_id") or "").strip() or None
+        if callable(reset_config):
+            reset_config(group_id=gid)
+        else:
+            update_config({"reset": True, "group_id": gid})
+        return _format_config_response(message="游戏百科配置已重置")
+
+    async def _search(query: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+        params = {**(query or {}), **(body or {})}
+        return await service.search(
+            str(params.get("game") or ""),
+            str(params.get("q") or params.get("query") or ""),
+            limit=int(params.get("limit") or 8),
+            include_esports=str(params.get("esports") or "").lower() in {"1", "true", "yes"},
+            force_refresh=str(params.get("force_refresh") or "").lower() in {"1", "true", "yes"},
+        )
+
+    async def _page(query: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+        params = {**(query or {}), **(body or {})}
+        return await service.get_page(
+            str(params.get("game") or ""),
+            str(params.get("title") or ""),
+            source_id=str(params.get("source_id") or ""),
+            section=str(params.get("section") or ""),
+            force_refresh=str(params.get("force_refresh") or "").lower() in {"1", "true", "yes"},
+        )
+
+    async def _prune(**_kw: Any) -> dict[str, Any]:
+        removed = await asyncio.to_thread(store.prune_expired)
+        return {"ok": True, "removed": removed, "message": f"已清理 {removed} 条过期 Wiki 缓存"}
+
+    async def _clear(body: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+        gid = str((body or {}).get("game_id") or "").strip()
+        removed = await asyncio.to_thread(store.clear_all, game_id=gid)
+        return {"ok": True, "removed": removed, "message": f"已清空 {removed} 条 Wiki 缓存"}
+
+    handle.register_api("GET", f"{API_PREFIX}/overview", _overview, summary="Game Wiki cache & source overview")
+    handle.register_api("GET", f"{API_PREFIX}/sources", _sources, summary="List configured game wiki sources")
+    handle.register_api("GET", f"{API_PREFIX}/config", _get_config, summary="Read game_wiki schema config")
+    handle.register_api("POST", f"{API_PREFIX}/config", _post_config, summary="Update or reset game_wiki config")
+    handle.register_api("POST", f"{API_PREFIX}/config/reset", _post_config_reset, summary="Reset game_wiki config")
+    handle.register_api("GET", f"{CONFIG_ALIAS_PREFIX}/config", _get_config, summary="Read game_wiki schema config (alias)")
+    handle.register_api("POST", f"{CONFIG_ALIAS_PREFIX}/config", _post_config, summary="Update or reset game_wiki config (alias)")
+    handle.register_api("POST", f"{CONFIG_ALIAS_PREFIX}/config/reset", _post_config_reset, summary="Reset game_wiki config (alias)")
+    handle.register_api("GET", f"{API_PREFIX}/search", _search, summary="Search game wiki entries")
+    handle.register_api("GET", f"{API_PREFIX}/page", _page, summary="Fetch cleaned game wiki page")
+    handle.register_api("POST", f"{API_PREFIX}/cache/prune", _prune, summary="Prune expired wiki cache rows")
+    handle.register_api("POST", f"{API_PREFIX}/cache/clear", _clear, summary="Clear wiki cache rows")

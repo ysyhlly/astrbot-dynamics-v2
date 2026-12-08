@@ -1,0 +1,300 @@
+"""Async MediaWiki API client with per-domain rate limiting (Liquipedia-compliant) and gzip."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Callable
+from typing import Any
+from urllib.parse import quote, urlparse
+
+import httpx
+
+from ..defaults import FOREGROUND_MAX_WAIT_SEC, USER_AGENT, WikiSourceSpec, validate_public_http_url
+from .html_cleaner import clean_snippet, format_toc, html_to_markdown
+
+
+class WikiRateLimitDeferred(Exception):
+    """Raised when a domain rate-limit wait exceeds the foreground call cap."""
+
+    def __init__(self, host: str, wait_sec: float) -> None:
+        self.host = host
+        self.wait_sec = float(wait_sec)
+        super().__init__(f"{host} 频控冷却中（还需约 {self.wait_sec:.1f}s）")
+
+
+class DomainRateLimiter:
+    """Simple per-domain async rate limiter respecting general and heavy-parse intervals."""
+
+    def __init__(self) -> None:
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._last_req: dict[str, float] = {}
+        self._last_parse: dict[str, float] = {}
+
+    def _lock_for(self, key: str) -> asyncio.Lock:
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
+
+    async def acquire(
+        self,
+        api_url: str,
+        *,
+        min_interval: float,
+        parse_interval: float = 0.0,
+        is_parse: bool = False,
+        max_wait_sec: float | None = FOREGROUND_MAX_WAIT_SEC,
+    ) -> None:
+        host = urlparse(api_url).netloc.lower() or api_url
+        async with self._lock_for(host):
+            now = time.monotonic()
+            wait_sec = 0.0
+            if min_interval > 0:
+                wait_sec = max(wait_sec, (self._last_req.get(host, 0.0) + min_interval) - now)
+            if is_parse and parse_interval > 0:
+                wait_sec = max(wait_sec, (self._last_parse.get(host, 0.0) + parse_interval) - now)
+            if max_wait_sec is not None and wait_sec > max_wait_sec:
+                raise WikiRateLimitDeferred(host, wait_sec)
+            if wait_sec > 0:
+                await asyncio.sleep(wait_sec)
+            ts = time.monotonic()
+            self._last_req[host] = ts
+            if is_parse:
+                self._last_parse[host] = ts
+
+
+class MediaWikiClient:
+    """Async client for querying MediaWiki-powered game wikis (BWIKI, PRTS, wiki.gg, Miraheze, Fandom, Liquipedia)."""
+
+    def __init__(self, proxy_getter: Callable[[], str], *, foreground_max_wait_sec: float = FOREGROUND_MAX_WAIT_SEC) -> None:
+        self._proxy_getter = proxy_getter
+        self._foreground_max_wait_sec = float(foreground_max_wait_sec)
+        self._limiter = DomainRateLimiter()
+        self._client: httpx.AsyncClient | None = None
+        self._client_proxy: str = ""
+
+    @staticmethod
+    async def _validate_request_url(request: httpx.Request) -> None:
+        validate_public_http_url(str(request.url))
+
+    async def _ensure_client(self) -> httpx.AsyncClient:
+        proxy = str(self._proxy_getter() or "").strip()
+        if self._client is not None and not self._client.is_closed and self._client_proxy == proxy:
+            return self._client
+        old_client, self._client = self._client, None
+        if old_client is not None and not old_client.is_closed:
+            try:
+                await old_client.aclose()
+            except Exception:
+                pass
+        kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(18.0, connect=8.0),
+            "follow_redirects": True,
+            "event_hooks": {"request": [self._validate_request_url]},
+            "headers": {
+                "User-Agent": USER_AGENT,
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip, deflate",
+            },
+        }
+        if proxy:
+            kwargs["proxy"] = proxy
+        self._client = httpx.AsyncClient(**kwargs)
+        self._client_proxy = proxy
+        return self._client
+
+    async def aclose(self) -> None:
+        client, self._client = self._client, None
+        if client is not None and not client.is_closed:
+            await client.aclose()
+
+    async def _request_json(
+        self,
+        source: WikiSourceSpec,
+        params: dict[str, Any],
+        *,
+        is_parse: bool = False,
+        max_wait_sec: float | None = None,
+    ) -> Any:
+        safe_url = validate_public_http_url(source.api_url)
+        eff_max_wait = self._foreground_max_wait_sec if max_wait_sec is None else max_wait_sec
+        await self._limiter.acquire(
+            safe_url,
+            min_interval=source.min_interval_sec,
+            parse_interval=source.parse_interval_sec,
+            is_parse=is_parse,
+            max_wait_sec=eff_max_wait,
+        )
+        client = await self._ensure_client()
+        full_params = {"format": "json", "formatversion": "2", **params}
+        resp = await client.get(safe_url, params=full_params)
+        resp.raise_for_status()
+        data = resp.json()
+        if not isinstance(data, (dict, list)):
+            raise ValueError("MediaWiki API returned non-JSON container payload.")
+        return data
+
+    @staticmethod
+    def build_page_url(source: WikiSourceSpec, title: str) -> str:
+        safe = quote(str(title or "").replace(" ", "_"), safe="/:@!$&'()*+,;=-._~")
+        base = source.page_base.rstrip("/") + "/"
+        return f"{base}{safe}"
+
+    async def search(self, source: WikiSourceSpec, query: str, *, limit: int = 8) -> list[dict[str, Any]]:
+        term = str(query or "").strip()
+        if not term:
+            return []
+        cap = max(1, min(int(limit or 8), 20))
+
+        hits: list[dict[str, Any]] = []
+        seen_titles: set[str] = set()
+        data = await self._request_json(
+            source,
+            {
+                "action": "query",
+                "list": "search",
+                "srsearch": term,
+                "srlimit": cap,
+                "srprop": "snippet|titlesnippet|size|timestamp",
+            },
+        )
+        raw_list = (data.get("query") or {}).get("search") or [] if isinstance(data, dict) else []
+        for item in raw_list:
+            if not isinstance(item, dict) or not item.get("title"):
+                continue
+            title = str(item["title"])
+            seen_titles.add(title.lower())
+            hits.append(
+                {
+                    "title": title,
+                    "source_id": source.source_id,
+                    "source_label": source.label,
+                    "lang": source.lang,
+                    "is_esports": source.is_esports,
+                    "snippet": clean_snippet(str(item.get("snippet") or "")),
+                    "url": self.build_page_url(source, title),
+                }
+            )
+
+        # Also query opensearch when exact match wasn't ranked #1 or fulltext missed (e.g. 1-char CJK on BWIKI, PRTS exact operator name)
+        has_exact = bool(hits and hits[0]["title"].lower() == term.lower())
+        if not has_exact and not source.is_esports:
+            try:
+                os_data = await self._request_json(
+                    source,
+                    {"action": "opensearch", "search": term, "limit": min(5, cap), "redirects": "resolve"},
+                )
+                if isinstance(os_data, list) and len(os_data) >= 2 and isinstance(os_data[1], list):
+                    descs = os_data[2] if len(os_data) >= 3 and isinstance(os_data[2], list) else []
+                    urls = os_data[3] if len(os_data) >= 4 and isinstance(os_data[3], list) else []
+                    prefix_hits: list[dict[str, Any]] = []
+                    for idx, title in enumerate(os_data[1]):
+                        t = str(title or "").strip()
+                        if not t or t.lower() in seen_titles:
+                            continue
+                        seen_titles.add(t.lower())
+                        prefix_hits.append(
+                            {
+                                "title": t,
+                                "source_id": source.source_id,
+                                "source_label": source.label,
+                                "lang": source.lang,
+                                "is_esports": source.is_esports,
+                                "snippet": str(descs[idx]) if idx < len(descs) else "",
+                                "url": str(urls[idx]) if idx < len(urls) and urls[idx] else self.build_page_url(source, t),
+                            }
+                        )
+                    hits = [*prefix_hits, *hits]
+            except Exception:
+                pass
+
+        # Promote exact title match to #1
+        hits.sort(key=lambda h: (0 if str(h.get("title") or "").lower() == term.lower() else 1))
+        return hits[:cap]
+
+    async def get_sections(self, source: WikiSourceSpec, title: str) -> tuple[str, list[dict[str, str]]]:
+        data = await self._request_json(
+            source,
+            {"action": "parse", "page": title, "prop": "sections|displaytitle", "redirects": "1"},
+            is_parse=True,
+        )
+        if "error" in data:
+            raise KeyError(str((data["error"] or {}).get("info") or "Page not found"))
+        parsed = data.get("parse") or {}
+        canonical = str(parsed.get("title") or title)
+        toc = format_toc(parsed.get("sections") or [])
+        return canonical, toc
+
+    async def get_page(
+        self,
+        source: WikiSourceSpec,
+        title: str,
+        *,
+        section: str = "",
+        max_chars: int = 6000,
+    ) -> dict[str, Any]:
+        sec_req = str(section or "").strip()
+        sec_index = ""
+        toc_preloaded: list[dict[str, str]] = []
+        if sec_req:
+            if sec_req.isdigit():
+                sec_index = sec_req
+            else:
+                _, toc_preloaded = await self.get_sections(source, title)
+                low = sec_req.lower()
+                for entry in toc_preloaded:
+                    if low == entry["title"].lower() or low in entry["title"].lower():
+                        sec_index = entry["index"]
+                        break
+                if not sec_index:
+                    return {
+                        "ok": False,
+                        "error": f"页面「{title}」未找到名为「{sec_req}」的章节。",
+                        "toc": toc_preloaded,
+                    }
+
+        params: dict[str, Any] = {
+            "action": "parse",
+            "page": title,
+            "prop": "text|sections|displaytitle|revid|categories",
+            "redirects": "1",
+            "disableeditsection": "1",
+            "disabletoc": "1",
+        }
+        if sec_index:
+            params["section"] = sec_index
+
+        data = await self._request_json(source, params, is_parse=True)
+        if "error" in data:
+            err_info = str((data["error"] or {}).get("info") or "页面不存在")
+            return {"ok": False, "error": err_info, "not_found": True}
+
+        parsed = data.get("parse") or {}
+        canonical = str(parsed.get("title") or title)
+        raw_html = parsed.get("text")
+        if isinstance(raw_html, dict):
+            raw_html = raw_html.get("*") or ""
+        content_md, truncated = html_to_markdown(str(raw_html or ""), max_chars=max_chars)
+        toc = toc_preloaded or format_toc(parsed.get("sections") or [])
+        cats = [
+            str(c.get("category") or c.get("*") or "").replace("_", " ")
+            for c in (parsed.get("categories") or [])
+            if isinstance(c, dict) and not c.get("hidden")
+        ][:10]
+
+        return {
+            "ok": True,
+            "source_id": source.source_id,
+            "source_label": source.label,
+            "lang": source.lang,
+            "title": canonical,
+            "section": sec_req or "",
+            "revid": parsed.get("revid"),
+            "url": self.build_page_url(source, canonical),
+            "categories": cats,
+            "toc": toc[:40],
+            "content_markdown": content_md,
+            "truncated": truncated,
+        }
