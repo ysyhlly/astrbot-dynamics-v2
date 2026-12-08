@@ -9,6 +9,7 @@ from typing import Any
 
 from chat_dynamics.sdk import SQLiteStore
 
+from ..defaults import scopes_match
 from ..models import CharacterProfile, ImageJob, MediaPreference, StickerEntry
 
 
@@ -249,7 +250,13 @@ class VisualStore(SQLiteStore):
         page["items"] = [self._row_to_sticker(r).to_dict() for r in page["items"]]
         return page
 
-    def all_stickers(self, *, scope_modes: tuple[str, ...] | None = None, character: str = "") -> list[StickerEntry]:
+    def all_stickers(
+        self,
+        *,
+        scope_modes: tuple[str, ...] | None = None,
+        character: str = "",
+        origin_scope: str | None = None,
+    ) -> list[StickerEntry]:
         clauses: list[str] = []
         params: list[Any] = []
         if scope_modes:
@@ -259,13 +266,43 @@ class VisualStore(SQLiteStore):
         if character:
             clauses.append("character = ?")
             params.append(character)
+        if origin_scope is not None and not origin_scope:
+            clauses.append("scope_mode != 'group'")
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self.fetchall(f"SELECT * FROM stickers{where} ORDER BY updated_at DESC", params)
-        return [self._row_to_sticker(r) for r in rows]
+        items = [self._row_to_sticker(r) for r in rows]
+        if origin_scope:
+            items = [s for s in items if s.scope_mode != "group" or not s.origin_scope or scopes_match(s.origin_scope, origin_scope)]
+        return items
 
     def delete_sticker(self, sticker_id: str) -> bool:
         cur = self.execute("DELETE FROM stickers WHERE sticker_id = ?", (sticker_id,))
         return cur.rowcount > 0
+
+    def remove_sticker_from_characters(self, sticker_id: str) -> int:
+        updated = 0
+        for profile in self.list_characters():
+            if sticker_id in profile.references:
+                profile.references = [r for r in profile.references if r != sticker_id]
+                profile.updated_at = time.time()
+                self.upsert_character(profile)
+                updated += 1
+        return updated
+
+    def prune_old_receipts(self, *, retention_days: int = 30, max_records: int = 5000) -> int:
+        removed = 0
+        if retention_days > 0:
+            cutoff = time.time() - float(retention_days) * 86400.0
+            cur = self.execute("DELETE FROM media_receipts WHERE created_at < ?", (cutoff,))
+            removed += max(0, int(cur.rowcount or 0))
+        if max_records > 0:
+            cur2 = self.execute(
+                "DELETE FROM media_receipts WHERE id NOT IN "
+                "(SELECT id FROM media_receipts ORDER BY created_at DESC, id DESC LIMIT ?)",
+                (int(max_records),),
+            )
+            removed += max(0, int(cur2.rowcount or 0))
+        return removed
 
     def record_sticker_use(self, sticker_id: str, scope_key: str = "") -> None:
         now = time.time()
@@ -283,10 +320,10 @@ class VisualStore(SQLiteStore):
             )
 
     def recent_receipts(self, scope_key: str, *, since_ts: float) -> list[dict[str, Any]]:
-        return self.fetchall(
-            "SELECT * FROM media_receipts WHERE scope_key = ? AND created_at >= ? ORDER BY created_at DESC",
-            (scope_key, since_ts),
-        )
+        if not scope_key:
+            return []
+        rows = self.fetchall("SELECT * FROM media_receipts WHERE created_at >= ? ORDER BY created_at DESC", (since_ts,))
+        return [r for r in rows if scopes_match(str(r.get("scope_key") or ""), scope_key)]
 
     # ── Embeddings ────────────────────────────────────────────────────────
 
@@ -420,7 +457,13 @@ class VisualStore(SQLiteStore):
         return self._row_to_job(row) if row else None
 
     def list_jobs(
-        self, *, status: str = "", character_key: str = "", limit: int = 30, offset: int = 0
+        self,
+        *,
+        status: str = "",
+        character_key: str = "",
+        requester_scope: str = "",
+        limit: int = 30,
+        offset: int = 0,
     ) -> dict[str, Any]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -430,6 +473,9 @@ class VisualStore(SQLiteStore):
         if character_key:
             clauses.append("character_key = ?")
             params.append(character_key)
+        if requester_scope:
+            clauses.append("requester_scope = ?")
+            params.append(requester_scope)
         page = self.paginate(
             "generation_jobs",
             where=" AND ".join(clauses),
@@ -440,6 +486,16 @@ class VisualStore(SQLiteStore):
         )
         page["items"] = [self._row_to_job(r).to_dict() for r in page["items"]]
         return page
+
+    def prune_old_jobs(self, *, max_records: int = 500) -> int:
+        if max_records <= 0:
+            return 0
+        cur = self.execute(
+            "DELETE FROM generation_jobs WHERE job_id NOT IN "
+            "(SELECT job_id FROM generation_jobs ORDER BY created_at DESC LIMIT ?)",
+            (int(max_records),),
+        )
+        return max(0, int(cur.rowcount or 0))
 
     def delete_job(self, job_id: str) -> bool:
         cur = self.execute("DELETE FROM generation_jobs WHERE job_id = ?", (job_id,))
@@ -483,18 +539,15 @@ class VisualStore(SQLiteStore):
         return pref
 
     def get_preference(self, scope_key: str, persona_id: str = "") -> MediaPreference | None:
-        if persona_id:
-            row = self.fetchone(
-                "SELECT * FROM media_preferences WHERE scope_key = ? AND persona_id = ?",
-                (scope_key, persona_id),
-            )
+        for pid in ([persona_id, ""] if persona_id else [""]):
+            row = self.fetchone("SELECT * FROM media_preferences WHERE scope_key = ? AND persona_id = ?", (scope_key, pid))
             if row:
                 return self._row_to_pref(row)
-        row = self.fetchone(
-            "SELECT * FROM media_preferences WHERE scope_key = ? AND persona_id = ''",
-            (scope_key,),
-        )
-        return self._row_to_pref(row) if row else None
+            if scope_key:
+                for cand in self.fetchall("SELECT * FROM media_preferences WHERE persona_id = ?", (pid,)):
+                    if scopes_match(str(cand.get("scope_key") or ""), scope_key):
+                        return self._row_to_pref(cand)
+        return None
 
     def list_preferences(self) -> list[MediaPreference]:
         rows = self.fetchall("SELECT * FROM media_preferences ORDER BY updated_at DESC")

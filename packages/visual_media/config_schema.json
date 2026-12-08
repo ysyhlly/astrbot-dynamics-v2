@@ -29,7 +29,8 @@
             "probability": "按概率抽样",
             "cooldown": "按冷却间隔"
           },
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "steal_chance",
@@ -40,7 +41,8 @@
           "step": 0.05,
           "label": "自动收图概率",
           "hint": "概率模式下每张候选表情触发收录的概率（0~1）。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "phash_hamming_threshold",
@@ -78,7 +80,8 @@
           "default": false,
           "label": "启用入库内容审核",
           "hint": "自动收图时要求视觉模型先过滤违规或广告图片。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "audit_required",
@@ -97,7 +100,8 @@
           "step": 10,
           "label": "待审核池容量上限",
           "hint": "待审核队列允许保留的最大图片数量。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "qqofficial_steal_mode",
@@ -114,7 +118,8 @@
             "cdn_only": "仅 CDN 表情图",
             "gif_only": "仅动图 GIF"
           },
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "vision_provider_id",
@@ -122,7 +127,8 @@
           "default": "",
           "label": "表情标注视觉模型 ID",
           "hint": "用于自动识别图上文字与情绪标签的 VLM 提供商 ID（留空自动回退）。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "max_reg_num",
@@ -153,7 +159,8 @@
           "max": 2048,
           "step": 16,
           "label": "待审核池磁盘上限（MB）",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "eviction_usage_weight",
@@ -181,7 +188,8 @@
           "type": "bool",
           "default": true,
           "label": "允许外部表情包源导入",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "external_source_allow_http",
@@ -189,14 +197,16 @@
           "default": false,
           "label": "允许明文 HTTP 外部源",
           "hint": "仅在受信任局域网环境开启，默认强制 HTTPS。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "external_source_default_review",
           "type": "bool",
           "default": false,
           "label": "外部导入默认进入待审核",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "external_source_max_items",
@@ -206,7 +216,8 @@
           "max": 20000,
           "step": 50,
           "label": "单个外部源最大收录张数",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "external_source_max_image_mb",
@@ -216,7 +227,8 @@
           "max": 64,
           "step": 1,
           "label": "外部单图体积上限（MB）",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "crowd_curation_threshold",
@@ -227,7 +239,8 @@
           "step": 1,
           "label": "群聊众包审图成票阈值",
           "hint": "群成员投票达到该票数即可通过待审表情。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         }
       ]
     },
@@ -274,7 +287,8 @@
           "step": 0.05,
           "label": "常规对话附带表情概率",
           "hint": "自动模式下触发附加表情的基础概率（0~1）。",
-          "tier": "basic"
+          "tier": "basic",
+          "planned": true
         },
         {
           "key": "enable_embedding_search",
@@ -298,7 +312,8 @@
           "default": true,
           "label": "启用智能表情择优",
           "hint": "综合图上文字、标签、角色与场景短句进行多信号加权排序。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "sim_weight_preset",
@@ -324,7 +339,8 @@
           "type": "bool",
           "default": true,
           "label": "启用自然语境情绪理解",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "emotion_analysis_provider_id",
@@ -332,7 +348,8 @@
           "default": "",
           "label": "语境情绪分析模型 ID",
           "hint": "留空复用核心主模型。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "emotion_analysis_prompt",
@@ -340,7 +357,8 @@
           "default": "",
           "label": "自定义情绪分析提示词",
           "hint": "留空使用内置中文梗语境分析模板。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "repeat_guard_enabled",
@@ -368,7 +386,8 @@
           "max": 100,
           "step": 1,
           "label": "回执去重参考条数",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "less_interval_seconds",
@@ -378,28 +397,32 @@
           "max": 7200,
           "step": 30,
           "label": "少发模式最短发图间隔（秒）",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "auto_meme_cancel_on_new_message",
           "type": "bool",
           "default": true,
           "label": "新消息打断待发延迟表情",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "send_meme_as_qq_sticker",
           "type": "bool",
           "default": true,
           "label": "优先以 QQ 表情形态发送",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "send_meme_as_gif",
           "type": "bool",
           "default": false,
           "label": "静态表情转为 GIF 发送",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "meme_send_delay",
@@ -409,7 +432,8 @@
           "max": 60.0,
           "step": 0.5,
           "label": "回复后发表情延迟（秒）",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "meme_send_char_delay",
@@ -419,7 +443,8 @@
           "max": 1.0,
           "step": 0.02,
           "label": "按字数附加延迟（秒/字）",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "model_request_interval",
@@ -429,7 +454,8 @@
           "max": 60.0,
           "step": 0.5,
           "label": "视觉/标注请求最小间隔（秒）",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         }
       ]
     },
@@ -469,7 +495,8 @@
           "default": "4x4",
           "label": "默认网格切分预设",
           "hint": "生成多格表情合图或网格切图时默认参考的行列规格（如 3x3、4x4）。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "split_transparent_default",
@@ -524,21 +551,24 @@
           "type": "bool",
           "default": false,
           "label": "允许切图结果打包 ZIP",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "split_vision_provider_id",
           "type": "string",
           "default": "",
           "label": "辅助行列检测视觉提供商 ID",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "split_vision_model",
           "type": "string",
           "default": "",
           "label": "辅助行列检测视觉模型名",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         }
       ]
     },
@@ -643,7 +673,8 @@
           "type": "bool",
           "default": false,
           "label": "改图保留参考图原尺寸比例",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "max_inline_image_size_mb",
@@ -653,7 +684,8 @@
           "max": 20.0,
           "step": 0.2,
           "label": "参考图内联 Base64 阈值（MB）",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "total_timeout",
@@ -700,7 +732,8 @@
           "max": 500,
           "step": 4,
           "label": "全局生图任务队列上限",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "batch_max_images_per_task",
@@ -710,7 +743,8 @@
           "max": 40,
           "step": 1,
           "label": "单次批量任务最多张数",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "batch_max_tasks",
@@ -720,7 +754,8 @@
           "max": 100,
           "step": 1,
           "label": "批量队列最大任务条目数",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "batch_concurrency",
@@ -730,7 +765,8 @@
           "max": 10,
           "step": 1,
           "label": "批量生图并发度",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "history_enabled",
@@ -767,35 +803,40 @@
           "max": 720,
           "step": 1,
           "label": "后台任务记录保留小时数",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "background_failure_notify_llm",
           "type": "bool",
           "default": true,
           "label": "后台任务失败时回灌通知",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "show_duration_stats",
           "type": "bool",
           "default": true,
           "label": "展示生图耗时统计",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "show_retry_stats",
           "type": "bool",
           "default": true,
           "label": "展示重试次数统计",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "show_token_usage_stats",
           "type": "bool",
           "default": true,
           "label": "展示 Token 用量统计",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         }
       ]
     },
@@ -854,7 +895,8 @@
           "default": true,
           "label": "绑定角色参考图时默认隔离",
           "hint": "将标准参考图设为 reference 可见范围，避免被当成普通表情随机发出。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "max_character_refs",
@@ -871,14 +913,16 @@
           "type": "bool",
           "default": false,
           "label": "允许自动拉取发送者头像作参考",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "reference_cross_session",
           "type": "bool",
           "default": false,
           "label": "允许跨会话引用历史生成图",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "make_meme_daily_limit",
@@ -888,7 +932,8 @@
           "max": 200,
           "step": 1,
           "label": "单用户每日做表情额度",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         }
       ]
     },
@@ -924,7 +969,8 @@
           "max": 1024,
           "step": 32,
           "label": "联合回复预览最大边长（像素）",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "joint_reply_preview_format",
@@ -936,7 +982,8 @@
             "jpeg",
             "png"
           ],
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "joint_reply_preview_quality",
@@ -946,7 +993,8 @@
           "max": 100,
           "step": 5,
           "label": "联合回复预览压缩质量",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "joint_reply_preview_context_gate",
@@ -961,14 +1009,16 @@
           "type": "bool",
           "default": true,
           "label": "按群聊/人设持久化媒体偏好",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "decision_records_enabled",
           "type": "bool",
           "default": true,
           "label": "记录媒体决策与发图回执",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "record_retention_days",

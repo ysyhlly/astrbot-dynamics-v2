@@ -12,6 +12,7 @@ ACTIVITIES: dict[str, str] = {
     "writing": "独自写作",
     "gaming": "独自玩游戏",
     "resting": "休息",
+    "napping": "午休小憩",
     "sleeping": "睡觉",
     "eating": "用餐",
     "reading": "独自阅读",
@@ -38,9 +39,18 @@ CLIMATES: dict[str, tuple[float, float, float]] = {
     "cold": (1.0, 16.0, 0.30),
     "dry": (23.0, 10.0, 0.08),
 }
-CABIN_STYLES = ("cottage", "whale_coast", "witch_court", "minimal_study")
+GEO_PROVIDERS = ("auto", "amap", "osm", "manual")
+DEFAULT_POI_CATEGORIES: tuple[dict[str, str], ...] = (
+    {"kind": "cafe", "label": "咖啡馆", "amap_type": "050500", "osm_query": '["amenity"="cafe"]'},
+    {"kind": "bookstore", "label": "书店", "amap_type": "060400", "osm_query": '["shop"="books"]'},
+    {"kind": "park", "label": "公园", "amap_type": "110101", "osm_query": '["leisure"="park"]'},
+    {"kind": "restaurant", "label": "餐厅", "amap_type": "050100", "osm_query": '["amenity"="restaurant"]'},
+    {"kind": "convenience", "label": "便利店", "amap_type": "060200", "osm_query": '["shop"="convenience"]'},
+    {"kind": "library", "label": "图书馆", "amap_type": "140500", "osm_query": '["amenity"="library"]'},
+)
+HOBBY_PROFILES = ("none", "gardening_cooking")
 
-# Room Scene defaults
+# Room Scene & Unified Location defaults
 SCENE_ACTION_DURATIONS: dict[str, int] = {
     "enter": 30,
     "leave": 20,
@@ -51,6 +61,8 @@ SCENE_ACTION_DURATIONS: dict[str, int] = {
     "refill": 45,
     "rest": 900,
     "travel": 300,
+    "depart": 180,
+    "return_home": 180,
     "write": 600,
 }
 

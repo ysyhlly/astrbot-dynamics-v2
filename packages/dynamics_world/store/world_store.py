@@ -22,6 +22,7 @@ from ..models import (
     StagedInterest,
     WorldBook,
 )
+from .horizons_store import HorizonsRepository
 from .schema import SCHEMA_SQL, SCHEMA_V2_SQL, SCHEMA_V3_SQL, SCHEMA_V4_SQL
 
 
@@ -29,8 +30,9 @@ class WorldSQLiteStore(SQLiteStore):
     """Single SQLite store backing all Dynamics World & Horizons features."""
 
     def __init__(self, db_path: str | Path) -> None:
-        super().__init__(db_path, schema_version=4)
+        super().__init__(db_path, schema_version=5)
         self.init()
+        self._horizons = HorizonsRepository(self)
 
     def _apply_schema(self, conn: sqlite3.Connection, current_version: int) -> None:
         if current_version < 1:
@@ -41,18 +43,30 @@ class WorldSQLiteStore(SQLiteStore):
             conn.executescript(SCHEMA_V3_SQL)
         if current_version < 4:
             conn.executescript(SCHEMA_V4_SQL)
+        if current_version < 5:
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(postcards)").fetchall()}
+            if "meta_json" not in cols:
+                conn.execute("ALTER TABLE postcards ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'")
 
     def get_config_overrides(self) -> dict[str, Any]:
-        return {r["key"]: self.loads_json(r["value_json"], None) for r in self.fetchall("SELECT key, value_json FROM world_config")}
+        rows = self.fetchall("SELECT key, value_json FROM world_config WHERE key NOT LIKE '\\_%' ESCAPE '\\'")
+        return {r["key"]: self.loads_json(r["value_json"], None) for r in rows}
 
     def save_config_overrides(self, data: dict[str, Any]) -> None:
         now = time.time()
         with self.transaction() as conn:
-            conn.execute("DELETE FROM world_config")
+            conn.execute("DELETE FROM world_config WHERE key NOT LIKE '\\_%' ESCAPE '\\'")
             conn.executemany(
-                "INSERT INTO world_config VALUES (?, ?, ?)",
-                [(str(k), self.dumps_json(v), now) for k, v in data.items()],
+                "INSERT OR REPLACE INTO world_config VALUES (?, ?, ?)",
+                [(str(k), self.dumps_json(v), now) for k, v in data.items() if not str(k).startswith("_")],
             )
+
+    def get_internal_state(self, key: str, default: Any = None) -> Any:
+        r = self.fetchone("SELECT value_json FROM world_config WHERE key = ?", (f"_{key}",))
+        return self.loads_json(r["value_json"], default) if r else default
+
+    def set_internal_state(self, key: str, value: Any) -> None:
+        self.execute("INSERT OR REPLACE INTO world_config VALUES (?, ?, ?)", (f"_{key}", self.dumps_json(value), time.time()))
 
     # ---- Persona Discovery ----
 
@@ -142,12 +156,21 @@ class WorldSQLiteStore(SQLiteStore):
         return self.execute("DELETE FROM creative_projects WHERE project_id = ?", (project_id,)).rowcount > 0
 
     def save_postcard(self, item: dict[str, Any]) -> dict[str, Any]:
+        file_path = str(item.get("file_path") or "").strip()
+        job_id = str(item.get("job_id") or "").strip()
+        prompt = str(item.get("prompt") or "").strip()
+        raw_data_url = str(item.get("data_url") or "")
+        # Never persist Base64 PNG/image blobs in SQLite when file_path exists or blob exceeds tiny inline SVG size.
+        is_b64_image = raw_data_url.startswith("data:image/") and ";base64," in raw_data_url
+        stored_data_url = "" if (file_path or (is_b64_image and len(raw_data_url) > 16_384)) else raw_data_url
+        meta = {"file_path": file_path, "job_id": job_id, "prompt": prompt}
         self.execute(
-            "INSERT OR REPLACE INTO postcards VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO postcards(postcard_id, persona_id, shot, caption, renderer, mime, data_url, created_at, meta_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 item["postcard_id"], item["persona_id"], item.get("shot", "auto"), item.get("caption", ""),
                 item.get("renderer", "svg_fallback"), item.get("mime", "image/png"),
-                item["data_url"], float(item.get("created_at") or time.time()),
+                stored_data_url, float(item.get("created_at") or time.time()), self.dumps_json(meta),
             ),
         )
         self.execute(
@@ -158,10 +181,19 @@ class WorldSQLiteStore(SQLiteStore):
         return item
 
     def list_postcards(self, persona_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
-        return self.fetchall(
+        rows = self.fetchall(
             "SELECT * FROM postcards WHERE persona_id = ? ORDER BY created_at DESC LIMIT ?",
             (persona_id, max(1, min(limit, 50))),
         )
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            meta = self.loads_json(r.pop("meta_json", "{}"), {})
+            if isinstance(meta, dict):
+                r["file_path"] = str(meta.get("file_path") or "")
+                r["job_id"] = str(meta.get("job_id") or "")
+                r["prompt"] = str(meta.get("prompt") or "")
+            out.append(r)
+        return out
 
     def delete_postcard(self, postcard_id: str) -> bool:
         return self.execute("DELETE FROM postcards WHERE postcard_id = ?", (postcard_id,)).rowcount > 0
@@ -177,10 +209,11 @@ class WorldSQLiteStore(SQLiteStore):
         return intent
 
     def list_outreach(self, persona_id: str, *, status: str = "") -> list[dict[str, Any]]:
-        if status:
+        eff = "" if str(status or "").strip().lower() == "all" else str(status or "").strip()
+        if eff:
             return self.fetchall(
                 "SELECT * FROM outreach_intents WHERE persona_id = ? AND status = ? ORDER BY created_at DESC LIMIT 50",
-                (persona_id, status),
+                (persona_id, eff),
             )
         return self.fetchall(
             "SELECT * FROM outreach_intents WHERE persona_id = ? ORDER BY created_at DESC LIMIT 50",
@@ -295,212 +328,73 @@ class WorldSQLiteStore(SQLiteStore):
         )
         return state
 
-    # ---- Horizons (Per-Persona Isolated) ----
+    # ---- Horizons (Per-Persona Isolated, delegated to HorizonsRepository) ----
 
     def save_horizon_source(self, src: HorizonSource) -> HorizonSource:
-        self.execute(
-            "INSERT OR REPLACE INTO horizon_sources VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                src.source_id, src.persona_id, src.provider_id, src.source_kind, src.name,
-                self.dumps_json(src.config), self.dumps_json(src.cursor), int(src.enabled),
-                src.cooldown_until, src.last_polled_at, src.last_error, src.created_at,
-            ),
-        )
-        return src
+        return self._horizons.save_horizon_source(src)
 
     def list_horizon_sources(self, persona_id: str) -> list[HorizonSource]:
-        rows = self.fetchall(
-            "SELECT * FROM horizon_sources WHERE persona_id = ? ORDER BY created_at DESC",
-            (persona_id,),
-        )
-        return [
-            HorizonSource(
-                source_id=r["source_id"], persona_id=r["persona_id"], provider_id=r["provider_id"],
-                source_kind=r["source_kind"], name=r["name"],
-                config=self.loads_json(r["config_json"], {}), cursor=self.loads_json(r["cursor_json"], {}),
-                enabled=bool(r["enabled"]), cooldown_until=float(r["cooldown_until"]),
-                last_polled_at=float(r["last_polled_at"]), last_error=r["last_error"], created_at=float(r["created_at"]),
-            )
-            for r in rows
-        ]
+        return self._horizons.list_horizon_sources(persona_id)
 
     def get_horizon_source(self, source_id: str) -> HorizonSource | None:
-        r = self.fetchone("SELECT * FROM horizon_sources WHERE source_id = ?", (source_id,))
-        if not r:
-            return None
-        return HorizonSource(
-            source_id=r["source_id"], persona_id=r["persona_id"], provider_id=r["provider_id"],
-            source_kind=r["source_kind"], name=r["name"],
-            config=self.loads_json(r["config_json"], {}), cursor=self.loads_json(r["cursor_json"], {}),
-            enabled=bool(r["enabled"]), cooldown_until=float(r["cooldown_until"]),
-            last_polled_at=float(r["last_polled_at"]), last_error=r["last_error"], created_at=float(r["created_at"]),
-        )
+        return self._horizons.get_horizon_source(source_id)
 
     def delete_horizon_source(self, source_id: str) -> bool:
-        return self.execute("DELETE FROM horizon_sources WHERE source_id = ?", (source_id,)).rowcount > 0
+        return self._horizons.delete_horizon_source(source_id)
 
     def upsert_candidate(self, cand: HorizonCandidate) -> HorizonCandidate:
-        self.execute(
-            """INSERT INTO horizon_candidates VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(persona_id, source_id, external_id) DO UPDATE SET
-               title=excluded.title, summary=excluded.summary,
-               full_text=CASE WHEN excluded.full_text != '' THEN excluded.full_text ELSE horizon_candidates.full_text END,
-               content_ready=MAX(horizon_candidates.content_ready, excluded.content_ready)""",
-            (
-                cand.candidate_id, cand.persona_id, cand.source_id, cand.provider_id, cand.source_kind,
-                cand.external_id, cand.title, cand.creator, cand.summary, cand.url, cand.full_text,
-                int(cand.content_ready), cand.status, cand.published_at, self.dumps_json(cand.meta),
-            ),
-        )
-        return cand
+        return self._horizons.upsert_candidate(cand)
 
-    def list_candidates(self, persona_id: str, *, status: str = "new", limit: int = 30) -> list[HorizonCandidate]:
-        sql = "SELECT * FROM horizon_candidates WHERE persona_id = ?"
-        params: list[Any] = [persona_id]
-        if status:
-            sql += " AND status = ?"
-            params.append(status)
-        sql += " ORDER BY published_at DESC LIMIT ?"
-        params.append(max(1, min(limit, 200)))
-        rows = self.fetchall(sql, params)
-        return [
-            HorizonCandidate(
-                candidate_id=r["candidate_id"], persona_id=r["persona_id"], source_id=r["source_id"],
-                provider_id=r["provider_id"], source_kind=r["source_kind"], external_id=r["external_id"],
-                title=r["title"], creator=r["creator"], summary=r["summary"], url=r["url"],
-                full_text=r["full_text"], content_ready=bool(r["content_ready"]), status=r["status"],
-                published_at=float(r["published_at"]), meta=self.loads_json(r["meta_json"], {}),
-            )
-            for r in rows
-        ]
+    def count_candidates(self, persona_id: str, *, status: str = "new") -> int:
+        return self._horizons.count_candidates(persona_id, status=status)
+
+    def list_candidates(self, persona_id: str, *, status: str = "new", limit: int = 30, offset: int = 0) -> list[HorizonCandidate]:
+        return self._horizons.list_candidates(persona_id, status=status, limit=limit, offset=offset)
 
     def get_candidate(self, candidate_id: str) -> HorizonCandidate | None:
-        r = self.fetchone("SELECT * FROM horizon_candidates WHERE candidate_id = ?", (candidate_id,))
-        if not r:
-            return None
-        return HorizonCandidate(
-            candidate_id=r["candidate_id"], persona_id=r["persona_id"], source_id=r["source_id"],
-            provider_id=r["provider_id"], source_kind=r["source_kind"], external_id=r["external_id"],
-            title=r["title"], creator=r["creator"], summary=r["summary"], url=r["url"],
-            full_text=r["full_text"], content_ready=bool(r["content_ready"]), status=r["status"],
-            published_at=float(r["published_at"]), meta=self.loads_json(r["meta_json"], {}),
-        )
+        return self._horizons.get_candidate(candidate_id)
 
     def delete_candidate(self, candidate_id: str) -> bool:
-        return self.execute("DELETE FROM horizon_candidates WHERE candidate_id = ?", (candidate_id,)).rowcount > 0
+        return self._horizons.delete_candidate(candidate_id)
 
     def get_book_chapters_meta(self, book_id: str) -> dict[str, Any] | None:
-        r = self.fetchone("SELECT * FROM horizon_books WHERE book_id = ?", (book_id,))
-        if not r:
-            return None
-        chapters = self.loads_json(r["chapters_json"], [])
-        return {
-            "book_id": r["book_id"], "persona_id": r["persona_id"], "title": r["title"],
-            "author": r["author"], "source_kind": r["source_kind"], "status": r["status"],
-            "chapter_index": r["chapter_index"], "total_chapters": r["total_chapters"],
-            "continuity": self.loads_json(r["continuity_json"], {}), "updated_at": r["updated_at"],
-            "chapters_meta": [
-                {"index": i, "label": str(ch.get("label") or f"第{i + 1}章"), "chars": len(str(ch.get("text") or ""))}
-                for i, ch in enumerate(chapters) if isinstance(ch, dict)
-            ],
-        }
+        return self._horizons.get_book_chapters_meta(book_id)
 
     def delete_book(self, book_id: str) -> bool:
-        return self.execute("DELETE FROM horizon_books WHERE book_id = ?", (book_id,)).rowcount > 0
+        return self._horizons.delete_book(book_id)
 
     def delete_note(self, note_id: str) -> bool:
-        return self.execute("DELETE FROM reading_notes WHERE note_id = ?", (note_id,)).rowcount > 0
+        return self._horizons.delete_note(note_id)
 
     def boost_interest(self, interest_id: str, *, delta: float = 0.8) -> dict[str, Any] | None:
-        row = self.fetchone("SELECT * FROM staged_interests WHERE interest_id = ?", (interest_id,))
-        if not row:
-            return None
-        now = time.time()
-        new_heat = max(0.1, min(5.0, float(row["heat_score"]) + float(delta)))
-        self.execute(
-            "UPDATE staged_interests SET heat_score = ?, last_reinforced_at = ? WHERE interest_id = ?",
-            (new_heat, now, interest_id),
-        )
-        return {**row, "heat_score": new_heat, "last_reinforced_at": now}
+        return self._horizons.boost_interest(interest_id, delta=delta)
 
     def delete_interest(self, interest_id: str) -> bool:
-        return self.execute("DELETE FROM staged_interests WHERE interest_id = ?", (interest_id,)).rowcount > 0
+        return self._horizons.delete_interest(interest_id)
 
     def delete_discussion(self, topic_id: str) -> bool:
-        return self.execute("DELETE FROM discussion_topics WHERE topic_id = ?", (topic_id,)).rowcount > 0
+        return self._horizons.delete_discussion(topic_id)
 
     def update_discussion(self, topic_id: str, *, topic: str | None = None, question: str | None = None, status: str | None = None) -> dict[str, Any] | None:
-        row = self.fetchone("SELECT * FROM discussion_topics WHERE topic_id = ?", (topic_id,))
-        if not row:
-            return None
-        new_topic = row["topic"] if topic is None else str(topic).strip()[:40]
-        new_q = row["question"] if question is None else str(question).strip()[:120]
-        new_st = row["status"] if status is None else str(status).strip()
-        if new_st not in {"open", "used", "dismissed"}:
-            raise ValueError(f"Unsupported discussion status: {new_st}")
-        self.execute(
-            "UPDATE discussion_topics SET topic = ?, question = ?, status = ? WHERE topic_id = ?",
-            (new_topic, new_q, new_st, topic_id),
-        )
-        return {**row, "topic": new_topic, "question": new_q, "status": new_st}
+        return self._horizons.update_discussion(topic_id, topic=topic, question=question, status=status)
 
     def set_candidate_status(self, candidate_id: str, status: str) -> None:
-        self.execute("UPDATE horizon_candidates SET status = ? WHERE candidate_id = ?", (status, candidate_id))
+        self._horizons.set_candidate_status(candidate_id, status)
 
     def save_book(self, persona_id: str, book: dict[str, Any]) -> dict[str, Any]:
-        now = time.time()
-        self.execute(
-            "INSERT OR REPLACE INTO horizon_books VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                book["book_id"], persona_id, book["title"], book.get("author", ""),
-                book.get("source_kind", "ebook"), book.get("status", "reading"),
-                int(book.get("chapter_index", 0)), int(book.get("total_chapters", 0)),
-                self.dumps_json(book.get("continuity", {})), self.dumps_json(book.get("chapters", [])), now,
-            ),
-        )
-        return {**{k: v for k, v in book.items() if k != "chapters"}, "updated_at": now}
+        return self._horizons.save_book(persona_id, book)
 
     def list_books(self, persona_id: str) -> list[dict[str, Any]]:
-        """List book metadata WITHOUT loading large `chapters_json` blobs."""
-        rows = self.fetchall(
-            """SELECT book_id, persona_id, title, author, source_kind, status,
-                      chapter_index, total_chapters, continuity_json, updated_at
-               FROM horizon_books WHERE persona_id = ? ORDER BY updated_at DESC""",
-            (persona_id,),
-        )
-        return [
-            {
-                "book_id": r["book_id"], "persona_id": r["persona_id"], "title": r["title"],
-                "author": r["author"], "source_kind": r["source_kind"], "status": r["status"],
-                "chapter_index": r["chapter_index"], "total_chapters": r["total_chapters"],
-                "continuity": self.loads_json(r["continuity_json"], {}), "updated_at": r["updated_at"],
-            }
-            for r in rows
-        ]
+        return self._horizons.list_books(persona_id)
 
     def get_book_chapter(self, book_id: str, chapter_index: int) -> dict[str, str] | None:
-        row = self.fetchone("SELECT chapters_json FROM horizon_books WHERE book_id = ?", (book_id,))
-        if not row:
-            return None
-        chapters = self.loads_json(row["chapters_json"], [])
-        if 0 <= chapter_index < len(chapters) and isinstance(chapters[chapter_index], dict):
-            return chapters[chapter_index]
-        return None
+        return self._horizons.get_book_chapter(book_id, chapter_index)
 
-    def update_book_progress(
-        self, book_id: str, *, chapter_index: int, status: str, continuity: dict[str, Any]
-    ) -> None:
-        self.execute(
-            "UPDATE horizon_books SET chapter_index = ?, status = ?, continuity_json = ?, updated_at = ? WHERE book_id = ?",
-            (int(chapter_index), status, self.dumps_json(continuity), time.time(), book_id),
-        )
+    def update_book_progress(self, book_id: str, *, chapter_index: int, status: str, continuity: dict[str, Any]) -> None:
+        self._horizons.update_book_progress(book_id, chapter_index=chapter_index, status=status, continuity=continuity)
 
     def get_note(self, persona_id: str, note_id: str) -> ReadingNote | None:
-        row = self.fetchone(
-            "SELECT * FROM reading_notes WHERE persona_id = ? AND note_id = ?",
-            (persona_id, note_id),
-        )
-        return ReadingNote(**row) if row else None
+        return self._horizons.get_note(persona_id, note_id)
 
     def prune_old_records(
         self, persona_id: str, *, max_events: int = 200, max_candidates: int = 200, max_discussions: int = 60
@@ -523,71 +417,22 @@ class WorldSQLiteStore(SQLiteStore):
             )
 
     def save_note(self, note: ReadingNote) -> ReadingNote:
-        self.execute(
-            "INSERT OR REPLACE INTO reading_notes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                note.note_id, note.persona_id, note.candidate_id, note.source_kind, note.title, note.creator,
-                note.digest, note.reflection, note.watch_mode, note.review_state, note.review_reason,
-                note.fact_kind, note.created_at,
-            ),
-        )
-        return note
+        return self._horizons.save_note(note)
 
     def list_notes(self, persona_id: str, *, review_state: str = "", limit: int = 40) -> list[ReadingNote]:
-        sql = "SELECT * FROM reading_notes WHERE persona_id = ?"
-        params: list[Any] = [persona_id]
-        if review_state:
-            sql += " AND review_state = ?"
-            params.append(review_state)
-        sql += " ORDER BY created_at DESC LIMIT ?"
-        params.append(max(1, min(limit, 200)))
-        return [ReadingNote(**r) for r in self.fetchall(sql, params)]
+        return self._horizons.list_notes(persona_id, review_state=review_state, limit=limit)
 
     def count_notes_since(self, persona_id: str, since_ts: float) -> int:
-        row = self.fetchone(
-            "SELECT COUNT(*) AS cnt FROM reading_notes WHERE persona_id = ? AND created_at >= ?",
-            (persona_id, since_ts),
-        )
-        return int(row["cnt"]) if row else 0
+        return self._horizons.count_notes_since(persona_id, since_ts)
 
     def upsert_interest(self, interest: StagedInterest) -> StagedInterest:
-        self.execute(
-            """INSERT INTO staged_interests VALUES (?, ?, ?, ?, ?, ?)
-               ON CONFLICT(persona_id, topic) DO UPDATE SET
-               summary=excluded.summary, heat_score=MIN(5.0, staged_interests.heat_score + 0.6),
-               last_reinforced_at=excluded.last_reinforced_at""",
-            (
-                interest.interest_id, interest.persona_id, interest.topic,
-                interest.summary, interest.heat_score, interest.last_reinforced_at,
-            ),
-        )
-        return interest
+        return self._horizons.upsert_interest(interest)
 
     def list_interests(self, persona_id: str) -> list[StagedInterest]:
-        rows = self.fetchall(
-            "SELECT * FROM staged_interests WHERE persona_id = ? ORDER BY last_reinforced_at DESC LIMIT 30",
-            (persona_id,),
-        )
-        return [StagedInterest(**r) for r in rows]
+        return self._horizons.list_interests(persona_id)
 
     def save_discussion(self, disc: DiscussionTopic) -> DiscussionTopic:
-        self.execute(
-            "INSERT OR REPLACE INTO discussion_topics VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                disc.topic_id, disc.persona_id, disc.group_id, disc.note_id,
-                disc.topic, disc.question, disc.status, disc.created_at,
-            ),
-        )
-        return disc
+        return self._horizons.save_discussion(disc)
 
     def list_discussions(self, persona_id: str, *, group_id: str = "", status: str = "open") -> list[DiscussionTopic]:
-        sql = "SELECT * FROM discussion_topics WHERE persona_id = ?"
-        params: list[Any] = [persona_id]
-        if group_id:
-            sql += " AND (group_id = ? OR group_id = '')"
-            params.append(group_id)
-        if status:
-            sql += " AND status = ?"
-            params.append(status)
-        sql += " ORDER BY created_at DESC LIMIT 30"
-        return [DiscussionTopic(**r) for r in self.fetchall(sql, params)]
+        return self._horizons.list_discussions(persona_id, group_id=group_id, status=status)

@@ -50,5 +50,36 @@
     "type": "string",
     "default": "simulated",
     "options": ["simulated", "open_meteo"]
+  },
+  "geo_provider": {
+    "description": "现实地理与周边 POI 数据源（auto / amap / osm / manual）",
+    "type": "string",
+    "default": "auto",
+    "options": ["auto", "amap", "osm", "manual"]
+  },
+  "amap_api_key": {
+    "description": "高德 Web 服务 API Key（可选，留空自动降级 OSM）",
+    "type": "string",
+    "default": ""
+  },
+  "ecology_enabled_default": {
+    "description": "默认启用园艺与料理爱好模块（默认关闭，可在面板按角色开启）",
+    "type": "bool",
+    "default": false
+  },
+  "snapshot_enabled": {
+    "description": "启用生活随手拍（联动 visual_media，未安装自动降级纯文字）",
+    "type": "bool",
+    "default": true
+  },
+  "decision_context_enabled": {
+    "description": "向群间核心抉择模型注入精简世界状态",
+    "type": "bool",
+    "default": true
+  },
+  "legacy_cabin_commands_enabled": {
+    "description": "启用传统 /小屋 /投递 /浇水 /探访 斜杠指令（默认关闭，优先自然语言）",
+    "type": "bool",
+    "default": false
   }
 }

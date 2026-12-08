@@ -109,21 +109,26 @@ def inspect_image_bytes(data: bytes) -> tuple[int, int, str, str]:
         mime = sniff_image_mime(data)
         return 0, 0, mime.split("/", 1)[-1], ""
 
-    with Image.open(io.BytesIO(data)) as im:
-        width, height = im.size
-        fmt = (im.format or "PNG").lower()
-        if getattr(im, "is_animated", False):
-            return width, height, fmt, ""
-        gray = im.convert("L").resize((PHASH_SIZE + 1, PHASH_SIZE), Image.Resampling.BILINEAR)
-        getter = getattr(gray, "get_flattened_data", gray.getdata)
-        pixels = list(getter())
-        hash_int = 0
-        for row in range(PHASH_SIZE):
-            base = row * (PHASH_SIZE + 1)
-            for col in range(PHASH_SIZE):
-                hash_int = (hash_int << 1) | (1 if pixels[base + col] > pixels[base + col + 1] else 0)
-        hex_len = (PHASH_SIZE * PHASH_SIZE + 3) // 4
-        return width, height, fmt, format(hash_int, f"0{hex_len}x")
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            width, height = im.size
+            fmt = (im.format or "PNG").lower()
+            if fmt == "mpo":
+                fmt = "jpg"
+            if getattr(im, "is_animated", False):
+                return width, height, fmt, ""
+            gray = im.convert("L").resize((PHASH_SIZE + 1, PHASH_SIZE), Image.Resampling.BILINEAR)
+            getter = getattr(gray, "get_flattened_data", gray.getdata)
+            pixels = list(getter())
+            hash_int = 0
+            for row in range(PHASH_SIZE):
+                base = row * (PHASH_SIZE + 1)
+                for col in range(PHASH_SIZE):
+                    hash_int = (hash_int << 1) | (1 if pixels[base + col] > pixels[base + col + 1] else 0)
+            hex_len = (PHASH_SIZE * PHASH_SIZE + 3) // 4
+            return width, height, fmt, format(hash_int, f"0{hex_len}x")
+    except Exception as exc:
+        raise ValueError(f"不支持或已损坏的图片文件：{type(exc).__name__}") from exc
 
 
 def cosine_similarity(vec_a: list[float], vec_b: list[float]) -> float:

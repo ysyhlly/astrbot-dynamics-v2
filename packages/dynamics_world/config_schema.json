@@ -75,7 +75,8 @@
           "default": false,
           "label": "全部已接管群启用持续叙事",
           "hint": "开启后无需逐个填写群白名单，对所有已接管群聊生效。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "narrative_sessions",
@@ -83,7 +84,8 @@
           "default": [],
           "label": "持续叙事群会话白名单（UMO）",
           "hint": "填写完整群聊 UMO，仅当未开启「全部群启用」时生效。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "narrative_private_chat_enabled",
@@ -91,7 +93,8 @@
           "default": false,
           "label": "私聊纳入持续叙事证据",
           "hint": "开启后将匹配人格的私聊互动纳入主动关心与生活证据。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "narrative_retention_days",
@@ -102,7 +105,8 @@
           "step": 1,
           "label": "叙事与生活事件留存天数",
           "hint": "超过留存天数的终态事件与旧日志会在空闲周期分批清理。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "debug_mode",
@@ -110,7 +114,8 @@
           "default": false,
           "label": "调试日志模式",
           "hint": "输出更详尽的时钟切换、世界书匹配与见闻流水线调试日志。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         }
       ]
     },
@@ -132,7 +137,11 @@
           "key": "inject_mode",
           "type": "string",
           "default": "extra",
-          "options": ["extra", "both", "system"],
+          "options": [
+            "extra",
+            "both",
+            "system"
+          ],
           "labels": {
             "extra": "extra（仅额外上下文，保护前缀缓存）",
             "both": "both（角色卡入系统提示 + 世界书入额外上下文）",
@@ -227,7 +236,8 @@
           "step": 10,
           "label": "判定人格已注入的最小字符长度",
           "hint": "比对系统提示中是否已包含当前角色卡时的最小匹配长度。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "show_debug_in_status",
@@ -235,14 +245,15 @@
           "default": true,
           "label": "状态查询显示命中预览",
           "hint": "开启后在世界书状态与预览接口展示命中理由与文本预览。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "admin_only_writes",
           "type": "bool",
           "default": true,
           "label": "聊天写指令仅限管理员",
-          "hint": "限制通过聊天命令新建、修改或删除世界书与角色卡。",
+          "hint": "开启后仅管理员可在聊天中执行 /投递、/浇水、/共读进度（修改）、/见闻退订、/见闻恢复 等写状态指令。",
           "tier": "advanced"
         },
         {
@@ -275,7 +286,8 @@
           "default": "### 条目 {index}: {title}",
           "label": "条目小标题模板",
           "hint": "支持 {index}、{title}、{book}、{uid} 占位符。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "inject_scenario_line_format",
@@ -283,7 +295,8 @@
           "default": "- 适用场景: {scenarios}",
           "label": "条目适用场景行模板",
           "hint": "支持 {scenarios} 占位符，留空则省略。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "inject_behavior_line_format",
@@ -291,7 +304,8 @@
           "default": "- 行为变化: {behavior}",
           "label": "条目行为指引行模板",
           "hint": "支持 {behavior} 占位符，留空则省略。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "inject_entry_separator",
@@ -299,7 +313,8 @@
           "default": "",
           "label": "条目分隔文本",
           "hint": "留空默认以空行分隔各条目。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "inject_footer_with_scenario",
@@ -339,7 +354,8 @@
           "default": "【人设覆盖】上文若有「{name}」的其它设定，以本角色卡为准。",
           "label": "人设覆盖提示文案",
           "hint": "支持 {name} 占位符，留空则省略。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         }
       ]
     },
@@ -355,7 +371,8 @@
           "default": true,
           "label": "启用主动聊天候选",
           "hint": "根据近期生活动态与共同话题提出低频外联意图，受静默时段与核心冷却约束。",
-          "tier": "basic"
+          "tier": "basic",
+          "planned": true
         },
         {
           "key": "contextual_care_enabled",
@@ -363,7 +380,8 @@
           "default": true,
           "label": "启用情境主动关心",
           "hint": "针对群友提及的出行、不适或约定报平安生成定向关心意图。",
-          "tier": "basic"
+          "tier": "basic",
+          "planned": true
         },
         {
           "key": "social_chat_sessions",
@@ -371,7 +389,8 @@
           "default": [],
           "label": "主动聊天会话白名单（UMO）",
           "hint": "留空允许全部已接管会话；填写后仅匹配完整 UMO。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "contextual_care_sessions",
@@ -379,7 +398,8 @@
           "default": [],
           "label": "情境关心会话白名单（UMO）",
           "hint": "留空允许全部已接管会话；填写后仅匹配完整 UMO。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "narrative_global_hourly_budget",
@@ -390,7 +410,8 @@
           "step": 1,
           "label": "后台叙事每小时全局调用上限",
           "hint": "限制单角色全部后台叙事、外联与行动推演的每小时最高调用次数。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "narrative_outreach_hourly_budget",
@@ -412,7 +433,8 @@
           "step": 30,
           "label": "背景居民评估间隔（秒）",
           "hint": "世界内背景居民独立视角的评估周期。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "resident_hourly_budget",
@@ -423,7 +445,8 @@
           "step": 1,
           "label": "全体背景居民每小时共享推演上限",
           "hint": "所有背景居民共享同一上限，避免随人数线性增加成本。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "creative_max_active_projects",
@@ -453,7 +476,8 @@
           "default": "夏目安安",
           "label": "默认角色卡名称提示",
           "hint": "快捷应用或示例导入时的缺省角色卡名称。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "seed_worldbook_name",
@@ -461,21 +485,54 @@
           "default": "魔法少女的魔女审判 世界书",
           "label": "示例世界书默认名称",
           "hint": "管理员手动导入示例时使用的世界书名称。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         }
       ]
     },
     {
-      "id": "map_weather_cabin",
-      "title": "地图天气与小屋",
-      "description": "配置虚拟/现实天气引擎、3D 小屋默认画风、拍立得明信片冷却与访客策略。",
+      "id": "geo_life_snapshot",
+      "title": "现实地理、生活状态与随手拍",
+      "description": "配置现实城市坐标与双后端 POI（高德优先 / OSM 降级）、天气缓存、可选生活爱好、抉择上下文注入与 visual_media 随手拍。",
       "icon": "globe",
       "items": [
+        {
+          "key": "geo_provider",
+          "type": "string",
+          "default": "auto",
+          "options": [
+            "auto",
+            "amap",
+            "osm",
+            "manual"
+          ],
+          "labels": {
+            "auto": "auto（有高德 Key 优先高德，否则降级 OSM；首次需配置城市或手动刷新）",
+            "amap": "amap（高德 Web 服务 API，支持真实 POI 与路况）",
+            "osm": "osm（免费 OpenStreetMap Nominatim + Overpass）",
+            "manual": "manual（仅使用手动维护的常去地点）"
+          },
+          "label": "现实地理与 POI 数据源",
+          "hint": "配置城市或缓存过期后在后台异步刷新周边地点池，对话热路径零阻塞。",
+          "tier": "basic"
+        },
+        {
+          "key": "amap_api_key",
+          "type": "string",
+          "default": "",
+          "secret": true,
+          "label": "高德 Web 服务 API Key（可选）",
+          "hint": "填写后自动启用高德地理编码、周边真实 POI 与低频路况；留空时自动降级 OSM，接口严格脱敏。",
+          "tier": "basic"
+        },
         {
           "key": "weather_mode",
           "type": "string",
           "default": "simulated",
-          "options": ["simulated", "open_meteo"],
+          "options": [
+            "simulated",
+            "open_meteo"
+          ],
           "labels": {
             "simulated": "simulated（本地确定性气候模拟，零外网延迟）",
             "open_meteo": "open_meteo（Open-Meteo 实时天气，后台刷新）"
@@ -488,7 +545,12 @@
           "key": "weather_climate",
           "type": "string",
           "default": "temperate",
-          "options": ["temperate", "warm", "cold", "dry"],
+          "options": [
+            "temperate",
+            "warm",
+            "cold",
+            "dry"
+          ],
           "labels": {
             "temperate": "温带四季（temperate）",
             "warm": "温暖湿润（warm）",
@@ -500,19 +562,66 @@
           "tier": "basic"
         },
         {
-          "key": "default_cabin_style",
-          "type": "string",
-          "default": "cottage",
-          "options": ["cottage", "whale_coast", "witch_court", "minimal_study"],
-          "labels": {
-            "cottage": "森系木屋（cottage）",
-            "whale_coast": "鲸屿海岸（whale_coast）",
-            "witch_court": "魔女庭院（witch_court）",
-            "minimal_study": "极简书房（minimal_study）"
-          },
-          "label": "新角色默认 3D 小屋风格",
-          "hint": "已有角色保留各自已选风格，可在世界面板单独切换。",
+          "key": "ecology_enabled_default",
+          "type": "bool",
+          "default": false,
+          "label": "默认启用园艺与料理爱好模块",
+          "hint": "默认关闭以贴合通用城市人设；可在世界面板为特定角色单独开启花园与做饭动态。",
           "tier": "basic"
+        },
+        {
+          "key": "decision_context_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "向抉择模型注入精简世界状态",
+          "hint": "熟睡/赶路/专注时适度降低非点名插话意愿；群聊命中天气、刚去街区或送礼人时提升参与度。",
+          "tier": "basic"
+        },
+        {
+          "key": "snapshot_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "启用生活随手拍（联动 visual_media）",
+          "hint": "通过 SDK 松耦合调用 visual_media 生成第一人称生活随手拍；未安装 visual_media 时自动降级纯文字实况。",
+          "tier": "basic"
+        },
+        {
+          "key": "snapshot_proactive_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "高光事件低频主动附带随手拍",
+          "hint": "探索新地点、天气骤变或收到新礼物等高光时刻，受冷却与核心配额约束低频分享。",
+          "tier": "basic"
+        },
+        {
+          "key": "geo_poi_radius_m",
+          "type": "int",
+          "default": 2500,
+          "min": 500,
+          "max": 10000,
+          "step": 500,
+          "label": "周边真实 POI 探索半径（米）",
+          "hint": "围绕角色居住锚点拉取咖啡馆、书店、公园、餐厅与便利店的半径。",
+          "tier": "advanced"
+        },
+        {
+          "key": "geo_poi_cache_ttl_hours",
+          "type": "int",
+          "default": 24,
+          "min": 1,
+          "max": 168,
+          "step": 1,
+          "label": "周边地点池缓存时长（小时）",
+          "hint": "缓存有效期内不重复请求外部地理接口。",
+          "tier": "advanced"
+        },
+        {
+          "key": "geo_traffic_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "外出时低频查询周边路况（仅高德）",
+          "hint": "仅当配置高德 Key 且处于外出刷新周期时低频附带路况摘要。",
+          "tier": "advanced"
         },
         {
           "key": "weather_cache_ttl_seconds",
@@ -526,35 +635,41 @@
           "tier": "advanced"
         },
         {
-          "key": "visual_style_default",
+          "key": "snapshot_character_key",
           "type": "string",
-          "default": "generic",
-          "options": ["generic", "manosaba"],
-          "labels": {
-            "generic": "通用清雅风格（generic）",
-            "manosaba": "魔裁主题预设（manosaba）"
-          },
-          "label": "新世界默认视觉画风预设",
-          "hint": "决定新世界初始化时的配色与装饰基调。",
+          "default": "",
+          "label": "随手拍角色参考形象 Key（可选）",
+          "hint": "留空时自动按 persona_id 匹配 visual_media 角色档案，无匹配则纯文生图。",
           "tier": "advanced"
         },
         {
-          "key": "group_cabin_commands_enabled",
-          "type": "bool",
-          "default": true,
-          "label": "启用群友小屋互动指令",
-          "hint": "允许群友使用 /小屋、/小屋实况、/世界手账、/投递、/探访 等互动命令。",
-          "tier": "advanced"
-        },
-        {
-          "key": "cabin_postcard_cooldown_seconds",
+          "key": "snapshot_cooldown_seconds",
           "type": "int",
           "default": 180,
           "min": 30,
           "max": 1800,
           "step": 30,
-          "label": "实况拍立得明信片冷却（秒）",
-          "hint": "防止群聊高频渲染明信片导致资源占用飙升。",
+          "label": "群聊被动要图冷却（秒）",
+          "hint": "防止群聊高频触发随手拍生图消耗额度。",
+          "tier": "advanced"
+        },
+        {
+          "key": "snapshot_proactive_cooldown_seconds",
+          "type": "int",
+          "default": 14400,
+          "min": 600,
+          "max": 86400,
+          "step": 600,
+          "label": "高光事件主动随手拍冷却（秒）",
+          "hint": "默认 14400 秒（4 小时），避免频繁主动发图打扰群聊。",
+          "tier": "advanced"
+        },
+        {
+          "key": "legacy_cabin_commands_enabled",
+          "type": "bool",
+          "default": false,
+          "label": "启用传统小屋斜杠指令",
+          "hint": "默认关闭 /小屋、/投递、/浇水、/探访 等游戏味指令，推荐直接使用自然语言对话互动。",
           "tier": "advanced"
         },
         {
@@ -564,43 +679,8 @@
           "min": 60,
           "max": 3600,
           "step": 60,
-          "label": "院门信箱与探访单人冷却（秒）",
-          "hint": "单个群友投递信箱或花园探访的最小冷却间隔。",
-          "tier": "advanced"
-        },
-        {
-          "key": "default_visitor_policy",
-          "type": "string",
-          "default": "auto",
-          "options": ["auto", "pixel_avatar", "critter", "mailbox_only", "off"],
-          "labels": {
-            "auto": "自动适配（auto）",
-            "pixel_avatar": "像素访客小人（pixel_avatar）",
-            "critter": "信鸽松鼠小动物（critter）",
-            "mailbox_only": "仅允许信箱投递（mailbox_only）",
-            "off": "关闭访客与信箱（off）"
-          },
-          "label": "默认访客与信箱策略",
-          "hint": "封闭世界观自动采用小动物化身，开放世界采用像素访客。",
-          "tier": "advanced"
-        },
-        {
-          "key": "postcard_prefer_3d",
-          "type": "bool",
-          "default": true,
-          "label": "明信片优先 3D WebGL 渲染",
-          "hint": "Playwright 不可用或超时时自动降级为 Pillow 2D / SVG 明信片。",
-          "tier": "advanced"
-        },
-        {
-          "key": "postcard_cache_ttl_seconds",
-          "type": "int",
-          "default": 45,
-          "min": 0,
-          "max": 600,
-          "step": 15,
-          "label": "明信片渲染 LRU 缓存时长（秒）",
-          "hint": "相同世界状态与构图在缓存期内直接复用渲染结果。",
+          "label": "礼物与互动单人冷却（秒）",
+          "hint": "单个群友投递礼物或触发互动的最小冷却间隔。",
           "tier": "advanced"
         },
         {
@@ -609,7 +689,8 @@
           "default": true,
           "label": "允许控制台面板写入修改",
           "hint": "关闭后群间世界面板进入只读浏览模式。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         }
       ]
     },
@@ -631,7 +712,11 @@
           "key": "horizons_review_mode",
           "type": "string",
           "default": "llm",
-          "options": ["llm", "llm_then_human", "human"],
+          "options": [
+            "llm",
+            "llm_then_human",
+            "human"
+          ],
           "labels": {
             "llm": "llm（独立模型审查通过即生效，fail-closed）",
             "llm_then_human": "llm_then_human（模型初审后需人工复核）",
@@ -655,7 +740,8 @@
           "default": true,
           "label": "重要手记轻量同步至群间记忆",
           "hint": "以 external_media 身份同步至记忆模块，防止兴趣自然衰减后遗忘。",
-          "tier": "basic"
+          "tier": "basic",
+          "planned": true
         },
         {
           "key": "analysis_provider",
@@ -679,7 +765,8 @@
           "default": "",
           "label": "视频多模态精读模型（可选）",
           "hint": "留空时回退至精读分析模型（analysis_provider）。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "video_audio_stt_provider",
@@ -687,7 +774,8 @@
           "default": "",
           "label": "视频语音转写兜底模型（可选）",
           "hint": "无官方字幕时用于音轨转写兜底，留空禁用。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "allow_same_provider_for_review",
@@ -703,7 +791,8 @@
           "default": true,
           "label": "同模型时合并精读与自检调用",
           "hint": "开启后在单次结构化输出中完成摘要与合规自检以节省配额。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "horizons_model_timeout",
@@ -802,7 +891,8 @@
           "step": 6,
           "label": "待讨论话题保鲜期（小时）",
           "hint": "超时未聊起的外部见闻话题自动淡出。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "daily_model_call_quota",
@@ -813,7 +903,8 @@
           "step": 5,
           "label": "每角色每日见闻模型调用上限",
           "hint": "含挑拣、精读、独立审查与重试的每日硬预算。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "anli_daily_per_member",
@@ -846,7 +937,8 @@
           "step": 1,
           "label": "/安利 观后感回信最小延迟（小时）",
           "hint": "0 表示下一次清醒合适气氛即可自然聊起。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "bilibili_poll_jitter_max",
@@ -857,7 +949,8 @@
           "step": 0.1,
           "label": "B 站轮询随机抖动上限（秒）",
           "hint": "多源连续轮询之间的随机节流抖动，降低风控概率。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "video_native_max_duration_sec",
@@ -868,7 +961,8 @@
           "step": 30,
           "label": "原生视频直读最大时长（秒）",
           "hint": "不超过此时长的短视频优先采用 native_video 分级。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "video_native_max_mb",
@@ -879,7 +973,8 @@
           "step": 1,
           "label": "原生视频直传体积上限（MB）",
           "hint": "超出此体积自动降级至关键帧/缩略图与字幕模式。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "video_max_frames",
@@ -890,7 +985,8 @@
           "step": 1,
           "label": "视频关键帧最大采样数",
           "hint": "抽帧通道单次送入视觉模型的最大帧数。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "video_danmaku_enabled",
@@ -898,7 +994,8 @@
           "default": true,
           "label": "启用视频精选弹幕采样",
           "hint": "自动过滤无意义刷屏弹幕后附带少量高信息量弹幕。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "video_danmaku_max_items",
@@ -909,7 +1006,8 @@
           "step": 1,
           "label": "单视频弹幕采样上限",
           "hint": "最多提取并附带的脱敏弹幕条数。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "active_candidate_limit",
@@ -931,7 +1029,8 @@
           "step": 1,
           "label": "终态记录与大体积证据留存天数",
           "hint": "过期候选与终态讨论话题的自动回收周期。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         }
       ]
     }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from ..defaults import scopes_match
 from .visual_store import VisualStore
 
 BUILTIN_TEMPLATES: tuple[dict[str, Any], ...] = (
@@ -233,16 +234,47 @@ class GovernanceStore:
             (scope_type, scope_id, job_id, time.time()),
         )
 
-    def count_usage(self, *, scope_type: str = "", scope_id: str = "", since_ts: float = 0.0) -> int:
+    def delete_usage_by_job(self, job_id: str) -> int:
+        if not job_id:
+            return 0
+        cur = self.store.execute("DELETE FROM quota_usage WHERE job_id = ?", (job_id,))
+        return int(cur.rowcount or 0)
+
+    def _matching_usage_scopes(self, targets: set[str]) -> list[str]:
+        rows = self.store.fetchall("SELECT DISTINCT scope_id FROM quota_usage")
+        return [
+            str(r["scope_id"])
+            for r in rows
+            if any(scopes_match(str(r["scope_id"]), t) for t in targets)
+        ]
+
+    def count_usage(
+        self,
+        *,
+        scope_type: str = "",
+        scope_id: str = "",
+        scope_ids: set[str] | list[str] | tuple[str, ...] | None = None,
+        since_ts: float = 0.0,
+    ) -> int:
         clauses = ["created_at >= ?"]
         params: list[Any] = [since_ts]
         if scope_type:
             clauses.append("scope_type = ?")
             params.append(scope_type)
-        if scope_id:
-            clauses.append("scope_id = ?")
-            params.append(scope_id)
-        row = self.store.fetchone(f"SELECT COUNT(*) AS cnt FROM quota_usage WHERE {' AND '.join(clauses)}", params)
+        targets = (
+            {str(s).strip() for s in scope_ids if str(s or "").strip()}
+            if scope_ids is not None
+            else ({scope_id.strip()} if scope_id and scope_id.strip() else set())
+        )
+        if targets:
+            matched = self._matching_usage_scopes(targets)
+            if not matched:
+                return 0
+            ph = ",".join("?" for _ in matched)
+            clauses.append(f"scope_id IN ({ph})")
+            params.extend(matched)
+        expr = "COUNT(DISTINCT CASE WHEN job_id != '' THEN job_id ELSE CAST(id AS TEXT) END)"
+        row = self.store.fetchone(f"SELECT {expr} AS cnt FROM quota_usage WHERE {' AND '.join(clauses)}", params)
         return int(row["cnt"]) if row else 0
 
     def usage_by_scope(self, *, since_ts: float) -> list[dict[str, Any]]:
@@ -269,7 +301,11 @@ class GovernanceStore:
 
     def reset_usage(self, *, scope_id: str = "") -> int:
         if scope_id:
-            cur = self.store.execute("DELETE FROM quota_usage WHERE scope_id = ?", (scope_id,))
+            matched = self._matching_usage_scopes({scope_id.strip()})
+            if not matched:
+                return 0
+            ph = ",".join("?" for _ in matched)
+            cur = self.store.execute(f"DELETE FROM quota_usage WHERE scope_id IN ({ph})", matched)
         else:
             cur = self.store.execute("DELETE FROM quota_usage")
         return int(cur.rowcount or 0)

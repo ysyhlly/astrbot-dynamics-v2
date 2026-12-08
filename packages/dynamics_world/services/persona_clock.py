@@ -6,7 +6,7 @@ import re
 import time
 from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from ..defaults import (
     ACTIVITIES,
@@ -68,14 +68,33 @@ class PersonaClockService:
         self.max_active_projects: int = 4
         self.default_target_parts: int = 3
         self.outreach_hourly_budget: int = 6
+        self.narrative_provider_id: str = ""
 
     def apply_config(self, cfg: dict[str, Any]) -> None:
-        self.default_tz = str(cfg.get("timezone") or DEFAULT_TIMEZONE)
-        self.default_quiet_hours = str(cfg.get("quiet_hours") or DEFAULT_QUIET_HOURS)
+        old_tz, old_qh = self.default_tz, self.default_quiet_hours
+        new_tz = str(cfg.get("timezone") or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
+        new_qh = str(cfg.get("quiet_hours") or DEFAULT_QUIET_HOURS).strip() or DEFAULT_QUIET_HOURS
+        self.default_tz = new_tz
+        self.default_quiet_hours = new_qh
         self.idle_threshold_seconds = max(60.0, float(cfg.get("idle_threshold_seconds") or 900.0))
         self.max_active_projects = max(1, min(12, int(cfg.get("creative_max_active_projects") or 4)))
         self.default_target_parts = max(1, min(8, int(cfg.get("creative_default_target_parts") or 3)))
-        self.outreach_hourly_budget = max(0, int(cfg.get("narrative_outreach_hourly_budget") or 6))
+        raw_budget = cfg.get("narrative_outreach_hourly_budget")
+        self.outreach_hourly_budget = max(0, 6 if raw_budget is None or raw_budget == "" else int(raw_budget))
+        self.narrative_provider_id = str(cfg.get("narrative_provider_id") or "").strip()
+        if new_tz != old_tz or new_qh != old_qh:
+            for pid in self.store.list_personas():
+                clk = self.store.get_clock(pid)
+                changed = False
+                if new_tz != old_tz and (not clk.timezone or clk.timezone == old_tz):
+                    clk.timezone = new_tz
+                    changed = True
+                if new_qh != old_qh and (not clk.quiet_hours or clk.quiet_hours == old_qh):
+                    clk.quiet_hours = new_qh
+                    changed = True
+                if changed:
+                    clk.revision += 1
+                    self.store.save_clock(clk)
 
     def get_state(self, persona_id: str) -> PersonaClockState:
         clock = self.store.get_clock(persona_id)
@@ -122,7 +141,10 @@ class PersonaClockService:
         if timezone is not None:
             tz_clean = str(timezone).strip()[:80]
             if tz_clean:
-                ZoneInfo(tz_clean)
+                try:
+                    ZoneInfo(tz_clean)
+                except (ZoneInfoNotFoundError, ValueError):
+                    raise ValueError(f"未知时区：{tz_clean}") from None
                 clock.timezone = tz_clean
         if busy_seconds is not None:
             clock.busy_until = ts + max(0.0, float(busy_seconds))
@@ -154,6 +176,14 @@ class PersonaClockService:
     def _active_book_titles(self, persona_id: str) -> list[str]:
         return [str(b.get("title") or "").strip() for b in self.store.list_books(persona_id) if str(b.get("title") or "").strip()]
 
+    def get_active_slot(self, persona_id: str, *, now: float | None = None) -> dict[str, Any] | None:
+        ts = time.time() if now is None else float(now)
+        clock = self.get_state(persona_id)
+        return next(
+            (s for s in clock.daily_plan if isinstance(s, dict) and float(s.get("start") or 0) <= ts < float(s.get("end") or 0)),
+            None,
+        )
+
     def advance_tick_detailed(
         self,
         persona_id: str,
@@ -161,6 +191,10 @@ class PersonaClockService:
         now: float | None = None,
         idle_seconds: float = 0.0,
         weather_label: str = "",
+        nearby_pois: list[dict[str, Any]] | None = None,
+        city_name: str = "",
+        ecology_enabled: bool = False,
+        active_residents: list[str] | None = None,
     ) -> tuple[PersonaClockState, bool, bool]:
         """Advance clock state machine, roll over stale daily_plan, settle body & active slot; returns `(state, is_idle, rolled_over)`."""
         ts = time.time() if now is None else float(now)
@@ -172,6 +206,10 @@ class PersonaClockService:
             active_projects=self._active_project_titles(persona_id),
             book_titles=self._active_book_titles(persona_id),
             weather_label=weather_label,
+            nearby_pois=nearby_pois,
+            city_name=city_name,
+            ecology_enabled=ecology_enabled,
+            active_residents=active_residents,
         )
         quiet = is_in_quiet_hours(ts, clock.quiet_hours, clock.timezone)
         if quiet:
@@ -223,12 +261,35 @@ class PersonaClockService:
         now: float | None = None,
         idle_seconds: float = 0.0,
         weather_label: str = "",
+        nearby_pois: list[dict[str, Any]] | None = None,
+        city_name: str = "",
+        ecology_enabled: bool = False,
+        active_residents: list[str] | None = None,
     ) -> tuple[PersonaClockState, bool]:
         """Advance clock state machine on `on_idle_tick`; returns `(state, entered_idle_awake)`."""
-        clock, is_idle, _ = self.advance_tick_detailed(persona_id, now=now, idle_seconds=idle_seconds, weather_label=weather_label)
+        clock, is_idle, _ = self.advance_tick_detailed(
+            persona_id,
+            now=now,
+            idle_seconds=idle_seconds,
+            weather_label=weather_label,
+            nearby_pois=nearby_pois,
+            city_name=city_name,
+            ecology_enabled=ecology_enabled,
+            active_residents=active_residents,
+        )
         return clock, is_idle
 
-    def regenerate_today_plan(self, persona_id: str, *, now: float | None = None, weather_label: str = "") -> PersonaClockState:
+    def regenerate_today_plan(
+        self,
+        persona_id: str,
+        *,
+        now: float | None = None,
+        weather_label: str = "",
+        nearby_pois: list[dict[str, Any]] | None = None,
+        city_name: str = "",
+        ecology_enabled: bool = False,
+        active_residents: list[str] | None = None,
+    ) -> PersonaClockState:
         """Force-generate a fresh daily schedule for today, preserving older agenda history."""
         ts = time.time() if now is None else float(now)
         clock = self.get_state(persona_id)
@@ -239,6 +300,10 @@ class PersonaClockService:
             book_titles=self._active_book_titles(persona_id),
             weather_label=weather_label,
             force=True,
+            nearby_pois=nearby_pois,
+            city_name=city_name,
+            ecology_enabled=ecology_enabled,
+            active_residents=active_residents,
         )
         quiet = is_in_quiet_hours(ts, clock.quiet_hours, clock.timezone)
         settle_body_and_active_slot(clock, now=ts, is_quiet=quiet, weather_label=weather_label, rolled_over=True)

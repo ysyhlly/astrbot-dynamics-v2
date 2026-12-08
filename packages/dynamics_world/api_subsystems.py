@@ -1,4 +1,4 @@
-"""REST API handlers for World v4 subsystems (residents, ecology, activity, keepsakes, avatars, commands)."""
+"""REST API handlers for World subsystems (residents, ecology, activity, keepsakes, commands)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,15 @@ from .services.commands_tools import WorldCommandService
 from .services.subsystems import WorldSubsystemsService
 
 
+def _as_int(val: Any, default: int) -> int:
+    if isinstance(val, bool) or val is None or val == "":
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def _merge(params: dict[str, Any] | None, body: dict[str, Any] | None, kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     q = dict(params or kwargs.get("query") or {})
     b = dict(body or {})
@@ -22,7 +31,7 @@ def _merge(params: dict[str, Any] | None, body: dict[str, Any] | None, kwargs: d
 
 
 class WorldSubsystemsAPIHandlers:
-    """Registers and handles `/api/dynamics/world/{residents,ecology,activity,keepsakes,avatars,commands}`."""
+    """Registers and handles `/api/dynamics/world/{residents,ecology,activity,keepsakes,commands}`."""
 
     def __init__(
         self,
@@ -39,15 +48,13 @@ class WorldSubsystemsAPIHandlers:
 
     def register(self) -> None:
         routes = [
-            ("GET", f"{API_PREFIX}/residents", self.get_residents, "获取背景居民、访客邀请与访客策略"),
-            ("POST", f"{API_PREFIX}/residents", self.mutate_residents, "启停/编辑背景居民、处理访客邀请或更新访客策略"),
-            ("GET", f"{API_PREFIX}/ecology", self.get_ecology, "获取院落花圃、菜畦、储藏室与近期料理"),
-            ("POST", f"{API_PREFIX}/ecology", self.mutate_ecology, "给花园浇水或制作料理花茶"),
-            ("GET", f"{API_PREFIX}/activity", self.get_activity, "分页筛选世界动态回执流（创作/房间/居民/移动/管理）"),
-            ("GET", f"{API_PREFIX}/keepsakes", self.get_keepsakes, "获取小屋纪念品陈列槽位与历史归档"),
-            ("POST", f"{API_PREFIX}/keepsakes", self.mutate_keepsakes, "陈列、归档、恢复或删除纪念品"),
-            ("GET", f"{API_PREFIX}/avatars", self.get_avatars, "获取 3D 形象模型目录与当前角色选择"),
-            ("POST", f"{API_PREFIX}/avatars", self.mutate_avatars, "切换、登记或删除 3D 形象模型"),
+            ("GET", f"{API_PREFIX}/residents", self.get_residents, "获取群外亲友、社交圈与邀约记录"),
+            ("POST", f"{API_PREFIX}/residents", self.mutate_residents, "启停/编辑群外亲友或处理邀约"),
+            ("GET", f"{API_PREFIX}/ecology", self.get_ecology, "获取可选生活爱好（园艺/料理）状态"),
+            ("POST", f"{API_PREFIX}/ecology", self.mutate_ecology, "启停园艺料理爱好、浇水或制作料理花茶"),
+            ("GET", f"{API_PREFIX}/activity", self.get_activity, "分页筛选世界动态回执流（创作/房间/亲友/出行/管理）"),
+            ("GET", f"{API_PREFIX}/keepsakes", self.get_keepsakes, "获取礼物与身边物件列表及归档"),
+            ("POST", f"{API_PREFIX}/keepsakes", self.mutate_keepsakes, "记录、归档、恢复或删除礼物与身边物件"),
             ("GET", f"{API_PREFIX}/commands", self.get_commands, "获取群间世界与见闻已注册的聊天命令与 LLM 工具清单"),
         ]
         for method, path, fn, summary in routes:
@@ -64,7 +71,9 @@ class WorldSubsystemsAPIHandlers:
         if action == "toggle_resident":
             data = self.subsystems.toggle_resident(pid, str(b.get("resident_id") or b.get("id") or ""), bool(b.get("enabled", True)))
         elif action == "upsert_resident":
-            payload = b.get("resident") if isinstance(b.get("resident"), dict) else b
+            payload = dict(b.get("resident")) if isinstance(b.get("resident"), dict) else dict(b)
+            if "relation" in b and "relation" not in payload:
+                payload["relation"] = b["relation"]
             data = self.subsystems.upsert_resident(pid, payload)
         elif action == "delete_resident":
             data = self.subsystems.delete_resident(pid, str(b.get("resident_id") or b.get("id") or ""))
@@ -91,7 +100,13 @@ class WorldSubsystemsAPIHandlers:
         q, b = _merge(params, body, kwargs)
         pid = self._resolve_pid(q, b)
         action = str(b.get("action") or "water").strip().lower()
-        if action == "water":
+        if action == "toggle":
+            if "enabled" in b:
+                enabled = bool(b.get("enabled"))
+            else:
+                enabled = not bool(self.subsystems.get_ecology(pid).get("enabled", False))
+            data = self.subsystems.set_ecology_enabled(pid, enabled)
+        elif action == "water":
             data = self.subsystems.water_garden(pid, actor=str(b.get("actor") or "管理员"))
         elif action == "cook":
             data = self.subsystems.cook_meal(pid, title=str(b.get("title") or ""), kind=str(b.get("kind") or "meal"))
@@ -108,8 +123,8 @@ class WorldSubsystemsAPIHandlers:
                 pid,
                 category=str(q.get("category") or "all"),
                 query=str(q.get("q") or ""),
-                limit=int(q.get("limit") or 30),
-                offset=int(q.get("offset") or 0),
+                limit=_as_int(q.get("limit"), 30),
+                offset=_as_int(q.get("offset"), 0),
             ),
         }
 
@@ -126,37 +141,31 @@ class WorldSubsystemsAPIHandlers:
                 pid,
                 title=str(b.get("title") or ""),
                 summary=str(b.get("summary") or b.get("note") or ""),
-                slot=str(b.get("slot") or "table_snack"),
-                kind=str(b.get("kind") or "parcel"),
+                slot=str(b.get("slot") or ""),
+                kind=str(b.get("kind") or "gift"),
                 sender=str(b.get("sender") or ""),
                 color=str(b.get("color") or "#88a280"),
             )
         elif action == "archive":
-            data = self.subsystems.archive_keepsake(pid, slot=str(b.get("slot") or ""))
+            data = self.subsystems.archive_keepsake(
+                pid,
+                item_id=str(b.get("item_id") or b.get("id") or ""),
+                slot=str(b.get("slot") or ""),
+            )
         elif action == "restore":
-            data = self.subsystems.restore_keepsake(pid, item_id=str(b.get("item_id") or b.get("id") or ""), target_slot=str(b.get("slot") or ""))
+            data = self.subsystems.restore_keepsake(
+                pid,
+                item_id=str(b.get("item_id") or b.get("id") or ""),
+                target_slot=str(b.get("slot") or ""),
+            )
         elif action == "delete":
-            data = self.subsystems.delete_keepsake(pid, item_id=str(b.get("item_id") or b.get("id") or ""), slot=str(b.get("slot") or ""))
+            data = self.subsystems.delete_keepsake(
+                pid,
+                item_id=str(b.get("item_id") or b.get("id") or ""),
+                slot=str(b.get("slot") or ""),
+            )
         else:
             raise ValueError(f"Unsupported keepsakes action: {action}")
-        return {"ok": True, "data": data}
-
-    async def get_avatars(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
-        q, b = _merge(params, body, kwargs)
-        return {"ok": True, "data": self.subsystems.get_avatars(self._resolve_pid(q, b))}
-
-    async def mutate_avatars(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
-        q, b = _merge(params, body, kwargs)
-        pid = self._resolve_pid(q, b)
-        action = str(b.get("action") or "select").strip().lower()
-        if action == "select":
-            data = self.subsystems.select_avatar(pid, b)
-        elif action == "register":
-            data = self.subsystems.register_avatar(pid, b)
-        elif action == "delete":
-            data = self.subsystems.delete_avatar(pid, str(b.get("model_id") or b.get("id") or ""))
-        else:
-            raise ValueError(f"Unsupported avatars action: {action}")
         return {"ok": True, "data": data}
 
     async def get_commands(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:

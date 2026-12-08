@@ -35,7 +35,6 @@ from dynamics_world.adapters import (
 from dynamics_world.adapters.ssrf import safe_http_get
 from dynamics_world.main import DynamicsWorldRuntime
 from dynamics_world.models import compute_decayed_heat
-from dynamics_world.services.postcard import PostcardRenderer
 
 
 @pytest.fixture
@@ -297,28 +296,30 @@ def test_bilibili_up_wbi_subtitles_video_media_and_ebook_continuity(runtime: Dyn
     assert "深海" in books_after[0]["continuity"]["summary"]
 
 
-def test_stream_delta_postcard_lru_sync_third_party_and_validation(runtime: DynamicsWorldRuntime, tmp_path: Path) -> None:
+def test_stream_delta_snapshot_fallback_sync_third_party_and_validation(runtime: DynamicsWorldRuntime) -> None:
     hub = get_hub()
     pid = "alice"
-    assert runtime.geo_weather.azgaar_available() and runtime.postcard.cabin3d_available()
+    assert runtime.static_mounts == {}
+    assert runtime.geo_weather.get_map(pid)["map_type"] == "real"
 
     # Incremental world stream (`since_seq`)
     s0 = asyncio.run(hub.panel.dispatch("GET", "/api/dynamics/world/stream", query={"persona_id": pid}))
     seq0 = s0["data"]["seq"]
-    asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/scene", body={"persona_id": pid, "cabin_style": "whale_coast"}))
+    asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/scene", body={"persona_id": pid, "kind": "enter", "target": "bedroom"}))
     s1 = asyncio.run(hub.panel.dispatch("GET", "/api/dynamics/world/stream", query={"persona_id": pid, "since_seq": seq0}))
-    assert s1["data"]["seq"] > seq0 and any(e["type"] == "scene.cabin_style" for e in s1["data"]["events"])
+    assert s1["data"]["seq"] > seq0 and any(e["type"] == "scene.action" for e in s1["data"]["events"])
 
-    # Missing latitude on real map raises ValueError (400), NOT KeyError (500)
+    # Missing city & coordinates on real map raises ValueError (400), NOT KeyError (500)
     with pytest.raises(ValueError):
-        asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/map", body={"persona_id": pid, "mode": "real", "name": "Tokyo"}))
+        asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/map", body={"persona_id": pid, "action": "configure_real", "geocode": False}))
 
-    # Postcard bounded LRU cache (max_cache_entries=2)
-    renderer = PostcardRenderer(cabin3d_dir=tmp_path, max_cache_entries=2)
+    # SnapshotService gracefully degrades to text_only when visual_media is not registered
     snap = asyncio.run(runtime.api.build_snapshot(pid))
-    for hint in ("全景 图1", "近景 图2", "院门 图3"):
-        asyncio.run(renderer.render(snap, shot_hint=hint, prefer_3d=False))
-    assert len(renderer._cache) == 2
+    rendered = asyncio.run(runtime.snapshot.capture(snap, shot_hint="书桌一角"))
+    assert rendered["renderer"] == "text_only"
+    assert rendered["mime"] == "text/plain"
+    assert rendered["caption"] and rendered["prompt"]
+    assert rendered["data_url"] == ""
 
     # Sync 3rd-party `world.horizon_source` adapter respects explicit opt-in & works without `await dict` error!
     ext = register_extension("ext_sync", "1.0.0", title="Sync Source")
@@ -375,29 +376,14 @@ def test_weather_refresh_queue_dedup_hourly_prune_and_stream_reset(runtime: Dyna
     assert len(runtime.clock.list_events(pid, limit=300)) <= 200
 
 
-def test_release_pages_static_assets_fallback(tmp_path: Path) -> None:
-    from dynamics_world.api import resolve_static_assets_dir
-    from dynamics_world.services.geography_weather import GeographyWeatherService
-    from dynamics_world.store import WorldSQLiteStore
-
-    # Release-zip layout: only `pages/{azgaar,cabin3d}`, no `static_assets/`
-    fake_pkg = tmp_path / "astrbot_plugin_dynamics_world"
-    (fake_pkg / "pages" / "azgaar").mkdir(parents=True)
-    (fake_pkg / "pages" / "azgaar" / "index.html").write_text("<html></html>", encoding="utf-8")
-    (fake_pkg / "pages" / "cabin3d").mkdir(parents=True)
-    (fake_pkg / "pages" / "cabin3d" / "cabin3d.min.js").write_text("// bundle", encoding="utf-8")
-
-    resolved = resolve_static_assets_dir(fake_pkg)
-    assert resolved == fake_pkg / "pages"
-
-    store = WorldSQLiteStore(tmp_path / "rel.db")
-    try:
-        geo = GeographyWeatherService(store, azgaar_dir=resolved / "azgaar")
-        card = PostcardRenderer(cabin3d_dir=resolved / "cabin3d")
-        assert geo.azgaar_available() is True
-        assert card.cabin3d_available() is True
-    finally:
-        store.close()
+def test_no_static_mounts_and_snapshot_availability_flag(runtime: DynamicsWorldRuntime) -> None:
+    hub = get_hub()
+    assert runtime.static_mounts == {}
+    ov = asyncio.run(hub.panel.dispatch("GET", "/api/dynamics/world/overview", query={"persona_id": "alice"}))["data"]
+    assert ov["static_mounts"] == {}
+    assert ov["snapshot_available"] is False
+    assert ov["ecology_enabled"] is False
+    assert "cabin_style" not in ov
 
 
 def test_load_order_bootstrap_and_startools_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -454,9 +440,7 @@ def test_load_order_bootstrap_and_startools_data_dir(tmp_path: Path, monkeypatch
     assert "LOAD_ORDER_OK" in proc.stdout
 
 
-def test_overview_personas_auto_select_and_sandbox_shims(runtime: DynamicsWorldRuntime) -> None:
-    from dynamics_world.api import STATIC_ASSETS_DIR
-
+def test_overview_personas_auto_select_and_clean_static_mounts(runtime: DynamicsWorldRuntime) -> None:
     hub = get_hub()
     # Seed a real migrated persona (`wb_natsuume_anan`) while `default` has no data
     runtime.clock.transition("wb_natsuume_anan", mood="平静", location="书房")
@@ -465,17 +449,11 @@ def test_overview_personas_auto_select_and_sandbox_shims(runtime: DynamicsWorldR
     assert ov_empty["ok"] is True
     assert ov_empty["data"]["persona_id"] == "wb_natsuume_anan"
     assert "wb_natsuume_anan" in ov_empty["data"]["personas"]
+    assert ov_empty["data"]["static_mounts"] == {}
+    assert ov_empty["data"]["ecology_enabled"] is False
 
     ov_default = asyncio.run(hub.panel.dispatch("GET", "/api/dynamics/world/overview", query={"persona_id": "default"}))
     assert ov_default["data"]["persona_id"] == "wb_natsuume_anan"
-
-    # Verify Azgaar and Cabin3D HTML install sandbox storage/history shims BEFORE module scripts
-    for rel in ("azgaar/index.html", "cabin3d/index.html"):
-        html_text = (STATIC_ASSETS_DIR / rel).read_text(encoding="utf-8")
-        shim_pos = html_text.find("makeMemStorage")
-        mod_pos = html_text.find('type="module"')
-        assert shim_pos > 0 and mod_pos > 0 and shim_pos < mod_pos, f"{rel} missing pre-module sandbox shim"
-        assert "localStorage" in html_text and "replaceState" in html_text
 
 
 

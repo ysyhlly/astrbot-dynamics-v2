@@ -6,7 +6,7 @@ import json
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from chat_dynamics.sdk import ConfigSchemaManager
 
@@ -121,10 +121,48 @@ class WorldConfigService:
         self.defaults = self.manager.defaults()
         self._on_apply = on_apply
         self._base = self.manager.normalize(dict(initial_config or {}))
+        self._migrate_legacy_overrides_if_needed()
+
+    @staticmethod
+    def _is_masked_or_empty_secret(val: Any) -> bool:
+        if val is None:
+            return True
+        txt = str(val).strip()
+        return not txt or set(txt) <= {"•", "*"}
+
+    def _migrate_legacy_overrides_if_needed(self) -> None:
+        if self.store.get_internal_state("diff_version", 0) == 2:
+            return
+        stored = self.store.get_config_overrides()
+        if not stored:
+            return
+        if stored.get("_diff_version") == 2:
+            self.store.set_internal_state("diff_version", 2)
+            return
+        migrated: dict[str, Any] = {}
+        items_map = self.manager.items_by_key
+        for k, v in stored.items():
+            if k == "_diff_version" or k not in items_map or str(k).endswith("__clear"):
+                continue
+            if k in self.manager.secret_keys and self._is_masked_or_empty_secret(v):
+                continue
+            coerced = self.manager.normalize({**self._base, k: v}, existing=self._base).get(k)
+            if coerced != self._base.get(k):
+                migrated[k] = coerced
+        self.store.save_config_overrides({"_diff_version": 2, **migrated})
+        self.store.set_internal_state("diff_version", 2)
 
     def effective(self) -> dict[str, Any]:
-        stored = self.store.get_config_overrides()
-        return self.manager.normalize({**self._base, **stored}, existing=self._base)
+        raw_stored = self.store.get_config_overrides()
+        stored = {k: v for k, v in raw_stored.items() if k != "_diff_version" and not str(k).endswith("__clear")}
+        merged_raw: dict[str, Any] = {**self._base, **stored}
+        for skey in self.manager.secret_keys:
+            if skey in stored and str(stored[skey] or "") == "":
+                merged_raw[f"{skey}__clear"] = True
+        try:
+            return self.manager.normalize(merged_raw, existing=self._base, allow_empty_secrets=True)
+        except TypeError:
+            return self.manager.normalize(merged_raw, existing=self._base)
 
     def payload(self) -> dict[str, Any]:
         api_data = self.manager.to_api_payload(self.effective())
@@ -132,23 +170,71 @@ class WorldConfigService:
         return api_data
 
     def update(self, incoming: dict[str, Any]) -> dict[str, Any]:
+        self._migrate_legacy_overrides_if_needed()
         cur = self.effective()
-        if "timezone" in incoming and str(incoming["timezone"] or "").strip():
-            ZoneInfo(str(incoming["timezone"]).strip())
-        merged = self.manager.merge_patch(cur, incoming)
-        self.store.save_config_overrides(merged)
+        raw = dict(incoming or {})
+        raw.pop("_diff_version", None)
+        clear_keys: set[str] = set()
+        for k in list(raw.keys()):
+            if k.endswith("__clear"):
+                val = raw.pop(k)
+                if val is True or str(val).strip().lower() in {"1", "true", "yes", "on"}:
+                    clear_keys.add(k[:-7])
+        if "timezone" in raw and str(raw["timezone"] or "").strip():
+            tz_val = str(raw["timezone"]).strip()
+            try:
+                ZoneInfo(tz_val)
+            except (ZoneInfoNotFoundError, ValueError):
+                raise ValueError(f"未知时区：{tz_val}") from None
+        merged = self.manager.merge_patch(cur, raw)
+        items_map = self.manager.items_by_key
+        for ck in clear_keys:
+            if ck in items_map:
+                merged[ck] = ""
+        # Persist ONLY explicitly modified diff keys against AstrBot _base
+        stored = {
+            k: v
+            for k, v in self.store.get_config_overrides().items()
+            if k != "_diff_version" and not str(k).endswith("__clear")
+        }
+        for k in (*raw.keys(), *clear_keys):
+            if k not in items_map:
+                continue
+            if merged[k] == self._base.get(k):
+                stored.pop(k, None)
+            else:
+                stored[k] = merged[k]
+        self.store.save_config_overrides({"_diff_version": 2, **stored})
+        self.store.set_internal_state("diff_version", 2)
         if self._on_apply is not None:
             self._on_apply(merged)
         return self.payload()
 
     def reset(self, group_id: str | None = None) -> dict[str, Any]:
+        self._migrate_legacy_overrides_if_needed()
         cur = self.effective()
         updated = self.manager.reset_group(cur, group_id or None)
         if not group_id:
-            self._base = self.manager.defaults()
-            self.store.save_config_overrides({})
+            new_stored = {
+                k: updated[k]
+                for k in self.manager.items_by_key
+                if updated.get(k) != self._base.get(k)
+            }
+            self.store.save_config_overrides({"_diff_version": 2, **new_stored})
         else:
-            self.store.save_config_overrides(updated)
+            stored = {
+                k: v
+                for k, v in self.store.get_config_overrides().items()
+                if k != "_diff_version" and not str(k).endswith("__clear")
+            }
+            grp_keys = {it["key"] for g in self.manager.groups if g["id"] == group_id for it in g["items"]}
+            for k in grp_keys:
+                if updated.get(k) == self._base.get(k):
+                    stored.pop(k, None)
+                else:
+                    stored[k] = updated[k]
+            self.store.save_config_overrides({"_diff_version": 2, **stored})
+        self.store.set_internal_state("diff_version", 2)
         if self._on_apply is not None:
             self._on_apply(updated)
         return self.payload()

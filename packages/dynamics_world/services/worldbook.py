@@ -80,11 +80,16 @@ def import_character_card_payload(raw: str | dict[str, Any]) -> tuple[CharacterC
     if obj.get("spec") == "chara_card_v2" or (isinstance(obj.get("data"), dict) and obj.get("spec_version")):
         data = obj["data"]
         card = CharacterCard.from_dict(data)
+        if not card.group_addendum:
+            ext = data.get("extensions") if isinstance(data.get("extensions"), dict) else {}
+            wb_ext = ext.get("astrbot_worldbook") if isinstance(ext.get("astrbot_worldbook"), dict) else {}
+            if wb_ext.get("group_addendum"):
+                card.group_addendum = str(wb_ext["group_addendum"]).strip()
         card.source = "tavern_v2"
         char_book = data.get("character_book")
     else:
         card = CharacterCard.from_dict(obj)
-        card.source = "tavern_v1" if "first_mes" in obj else str(obj.get("source") or "plugin")
+        card.source = str(obj.get("source") or "").strip() or ("tavern_v1" if "first_mes" in obj else "plugin")
         char_book = obj.get("character_book")
 
     embedded: WorldBook | None = None
@@ -125,11 +130,15 @@ class WorldBookService:
     def apply_config(self, cfg: dict[str, Any]) -> None:
         self.enabled = bool(cfg.get("worldbook_enabled", True))
         mode = str(cfg.get("inject_mode") or "extra").strip().lower()
-        self.inject_mode = mode if mode in {"extra", "system"} else "extra"
+        self.inject_mode = mode if mode in {"extra", "both", "system"} else "extra"
         self.max_entries = max(1, int(cfg.get("worldbook_max_entries") or DEFAULT_MAX_ENTRIES))
-        self.max_constant_entries = max(0, int(cfg.get("max_constant_entries") or DEFAULT_MAX_CONSTANT_ENTRIES))
+        raw_mc = cfg.get("max_constant_entries")
+        self.max_constant_entries = max(
+            0, DEFAULT_MAX_CONSTANT_ENTRIES if raw_mc is None or raw_mc == "" else int(raw_mc)
+        )
         self.max_chars = max(200, int(cfg.get("worldbook_max_chars") or DEFAULT_MAX_INJECT_CHARS))
-        self.scan_history_turns = max(0, int(cfg.get("scan_history_turns") or 4))
+        raw_sht = cfg.get("scan_history_turns")
+        self.scan_history_turns = max(0, 4 if raw_sht is None or raw_sht == "" else int(raw_sht))
         raw_roles = str(cfg.get("scan_roles") or "user,assistant,system")
         self.scan_roles = {r.strip().lower() for r in raw_roles.split(",") if r.strip()} or {"user", "assistant", "system"}
         self.scan_include_prompt = bool(cfg.get("scan_include_prompt", True))
@@ -159,7 +168,24 @@ class WorldBookService:
         return "\n".join(parts) if parts else str(trigger_text or "")
 
     def save_card(self, payload: dict[str, Any]) -> dict[str, Any]:
-        card, embedded = import_character_card_payload(payload)
+        eff_payload = dict(payload) if isinstance(payload, dict) else payload
+        if isinstance(eff_payload, dict) and not (
+            eff_payload.get("spec") == "chara_card_v2"
+            or (isinstance(eff_payload.get("data"), dict) and eff_payload.get("spec_version"))
+        ):
+            cid = str(eff_payload.get("id") or eff_payload.get("card_id") or "").strip()
+            if cid and "id" not in eff_payload:
+                eff_payload["id"] = cid
+            existing = self.store.get_card(cid) if cid else None
+            if existing is not None:
+                merged = existing.to_dict()
+                for k, v in eff_payload.items():
+                    if k == "action" or (k in {"id", "card_id"} and not str(v or "").strip()):
+                        continue
+                    merged[k] = v
+                merged["id"] = existing.id
+                eff_payload = merged
+        card, embedded = import_character_card_payload(eff_payload)
         if embedded is not None:
             self.store.save_worldbook(embedded)
         self.store.save_card(card)
@@ -167,6 +193,9 @@ class WorldBookService:
 
     def build_card_prompt(self, card: CharacterCard, *, is_group: bool = False) -> str:
         parts: list[str] = []
+        label_key = "inject_card_label_group" if is_group else "inject_card_label"
+        if label := self.templates.get(label_key, "").strip():
+            parts.append(label.replace("{name}", card.name))
         if card.system_prompt:
             parts.append(card.system_prompt)
         else:
@@ -215,12 +244,17 @@ class WorldBookService:
                     e.enabled = bool(entry_data["enabled"]) if "enabled" in entry_data else (not e.enabled)
                     break
         else:
-            entry = WorldEntry.from_dict(entry_data)
-            idx = next((i for i, e in enumerate(book.entries) if e.uid == entry.uid), -1)
+            idx = next((i for i, e in enumerate(book.entries) if uid and e.uid == uid), -1)
             if idx >= 0:
-                book.entries[idx] = entry
+                merged = book.entries[idx].to_dict()
+                for k, v in entry_data.items():
+                    if k == "action" or (k in {"uid", "id"} and not str(v or "").strip()):
+                        continue
+                    merged[k] = v
+                merged["uid"] = book.entries[idx].uid
+                book.entries[idx] = WorldEntry.from_dict(merged)
             else:
-                book.entries.append(entry)
+                book.entries.append(WorldEntry.from_dict(entry_data))
         self.store.save_worldbook(book)
         return book.to_dict()
 
@@ -286,6 +320,7 @@ class WorldBookService:
 
         auto_scenario = max(votes.items(), key=lambda kv: kv[1])[0] if (not active_scenario and self.auto_scenario and votes) else ""
         if auto_scenario:
+            candidates = [c for c in candidates if _scenario_allows(c.entry, auto_scenario)]
             seen_uids = {c.entry.uid for c in candidates}
             for book in books:
                 if not book.enabled:

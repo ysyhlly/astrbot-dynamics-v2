@@ -1,28 +1,56 @@
-"""Chat commands and LLM tool handlers for Dynamics World & Horizons v2."""
+"""Chat commands and natural LLM tool handlers for Dynamics World & Horizons v2."""
 
 from __future__ import annotations
 
-import re
 import time
 from typing import Any
 
-from ..models import HorizonCandidate, new_uid
+from ..models import new_uid
 from .config_service import WorldConfigService
+from .event_helpers import (
+    cmd_plain,
+    collect_schedule_context,
+    postcard_reply,
+    resolve_world_event_meta,
+    snapshot_reply,
+    stop_event,
+    strip_cmd_prefix,
+    suppress_llm,
+    sync_scene_with_clock,
+)
 from .geography_weather import GeographyWeatherService
 from .horizons import HorizonsService
 from .persona_clock import PersonaClockService
-from .postcard import PostcardRenderer
 from .scenes_stream import SceneService
+from .snapshot_service import SnapshotService, strip_inline_media
 from .subsystems import WorldSubsystemsService
 from .works_schedule import WorksScheduleService
+from .world_tools import (
+    build_world_catalog,
+    run_cmd_anli,
+    run_cmd_co_reading_progress,
+    run_tool_explore_nearby_places,
+    run_tool_get_world_state,
+    run_tool_manage_home_or_hobby,
+    run_tool_query_horizons_topics,
+    run_tool_take_life_snapshot,
+)
 from .worldbook import WorldBookService
 
-_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
-_CHAPTER_RE = re.compile(r"(?:第\s*)?(\d+)\s*(?:章|话|节|回)?")
+__all__ = [
+    "WorldCommandService",
+    "cmd_plain",
+    "postcard_reply",
+    "resolve_world_event_meta",
+    "snapshot_reply",
+    "stop_event",
+    "strip_cmd_prefix",
+    "suppress_llm",
+]
 
 
 class WorldCommandService:
-    """Testable business logic for all v1 World & Horizons chat commands and LLM tools."""
+    """Testable business logic for World & Horizons chat commands and natural LLM tools."""
 
     def __init__(
         self,
@@ -31,7 +59,7 @@ class WorldCommandService:
         worldbook: WorldBookService,
         geo_weather: GeographyWeatherService,
         scenes: SceneService,
-        postcard: PostcardRenderer,
+        snapshot: SnapshotService,
         horizons: HorizonsService,
         works_schedule: WorksScheduleService,
         subsystems: WorldSubsystemsService,
@@ -41,15 +69,29 @@ class WorldCommandService:
         self.worldbook = worldbook
         self.geo_weather = geo_weather
         self.scenes = scenes
-        self.postcard = postcard
+        self.snapshot = snapshot
         self.horizons = horizons
         self.works_schedule = works_schedule
         self.subsystems = subsystems
         self.config_service = config_service
-        self._postcard_cooldowns: dict[str, float] = {}
+        self._snapshot_cooldowns: dict[str, float] = {}
         self._mailbox_cooldowns: dict[str, float] = {}
         self._anli_daily: dict[tuple[str, str], int] = {}
-        self._opt_outs: dict[str, set[str]] = {}
+        saved_opt = self.clock.store.get_internal_state("horizons_opt_outs", {})
+        self._opt_outs: dict[str, set[str]] = (
+            {str(k): {str(x) for x in v if str(x)} for k, v in saved_opt.items() if isinstance(v, list)}
+            if isinstance(saved_opt, dict)
+            else {}
+        )
+
+    def _save_opt_outs(self) -> None:
+        payload = {k: sorted(v) for k, v in self._opt_outs.items() if v}
+        self.clock.store.set_internal_state("horizons_opt_outs", payload)
+
+    def _check_write_permission(self, is_admin: bool) -> str | None:
+        if bool(self._cfg().get("admin_only_writes", False)) and not is_admin:
+            return "当前已开启「聊天写指令仅限管理员」，普通成员暂无法执行该操作。"
+        return None
 
     def resolve_persona_id(self, persona_id: str = "") -> str:
         raw = str(persona_id or "").strip()
@@ -66,62 +108,77 @@ class WorldCommandService:
     def _cfg(self) -> dict[str, Any]:
         return self.config_service.effective()
 
-    def _check_group_cabin_allowed(self, is_group: bool) -> str | None:
-        cfg = self._cfg()
-        if not bool(cfg.get("enabled", True)):
+    def _check_world_enabled(self) -> str | None:
+        if not bool(self._cfg().get("enabled", True)):
             return "群间世界当前已停用。"
-        if is_group and not bool(cfg.get("group_cabin_commands_enabled", True)):
-            return "当前群聊已关闭小屋互动命令。"
         return None
 
+    def _check_legacy_cabin_allowed(self, is_group: bool) -> str | None:
+        if err := self._check_world_enabled():
+            return err
+        cfg = self._cfg()
+        if not bool(cfg.get("legacy_cabin_commands_enabled", False)):
+            return "传统小屋指令默认已关闭，直接用自然语言和角色聊天互动就可以啦（如需开启请在「群间世界」控制台设置中开启「启用传统小屋斜杠指令」）。"
+        return None
+
+    def _format_unified_location(self, persona_id: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        clk = self.clock.get_state(persona_id)
+        scene = self.scenes.get_scene(persona_id)
+        geo_getter = getattr(self.geo_weather, "get_geo_cached", None)
+        geo = geo_getter(persona_id) if callable(geo_getter) else self.geo_weather.get_map(persona_id)
+        city = str(geo.get("city") or "").strip()
+        district = str(geo.get("district") or "").strip()
+        mode = str(scene.get("location_mode") or "home").strip().lower()
+        if mode == "outing":
+            place = str(scene.get("active_place_name") or clk.location or "外出中").strip()
+            area = "·".join(p for p in (city, district) if p)
+            loc = f"外出 · {area} {place}".strip() if (area and area not in place) else f"外出 · {place}"
+        else:
+            rooms = scene.get("rooms") if isinstance(scene.get("rooms"), dict) else {}
+            cur_room = str(scene.get("current_room") or "").strip()
+            rname = str(rooms.get(cur_room, {}).get("name") or "") if isinstance(rooms.get(cur_room), dict) else ""
+            rname = rname or (clk.location if clk.location and clk.location != "小屋" else "家里")
+            loc = f"居家 · {rname}" + (f"（{city}）" if city else "")
+        return loc, scene, geo
+
     def catalog(self) -> dict[str, Any]:
-        """Return structured metadata of all active World & Horizons commands and LLM tools."""
-        commands = [
-            {"name": "世界手账", "aliases": ["今日手账", "world_journal"], "usage": "/世界手账", "scope": "world", "desc": "查看今日角色日程、生理状态、创作与近况"},
-            {"name": "小屋实况", "aliases": ["cabin"], "usage": "/小屋实况 [视角]", "scope": "world", "desc": "拍摄并返回角色小屋实况明信片"},
-            {"name": "小屋", "aliases": ["小屋帮助", "cabin_help"], "usage": "/小屋", "scope": "world", "desc": "显示群间世界与小屋互动命令帮助"},
-            {"name": "投递", "aliases": [], "usage": "/投递 <物品名称> [留言]", "scope": "world", "desc": "向小屋信箱投递包裹或纪念品"},
-            {"name": "浇水", "aliases": ["water", "花园浇水"], "usage": "/浇水", "scope": "world", "desc": "为院落花圃与菜畦浇水促进生长"},
-            {"name": "书架", "aliases": ["bookshelf", "小屋书架"], "usage": "/书架", "scope": "world", "desc": "查看阅读书架、写作手稿与近期笔记"},
-            {"name": "探访", "aliases": [], "usage": "/探访", "scope": "world", "desc": "查看小屋访客策略、背景居民与邀请动态"},
-            {"name": "群间世界", "aliases": ["dworld"], "usage": "/群间世界 [列表|角色卡|推进]", "scope": "admin", "desc": "查看或推进群间世界状态（管理员）"},
-            {"name": "安利", "aliases": ["anli", "推荐"], "usage": "/安利 <链接或书名/话题>", "scope": "horizons", "desc": "向角色见闻队列投递安利内容"},
-            {"name": "见闻退订", "aliases": [], "usage": "/见闻退订 [话题名]", "scope": "horizons", "desc": "退订本群见闻主动分享或屏蔽指定话题"},
-            {"name": "见闻恢复", "aliases": [], "usage": "/见闻恢复 [话题名]", "scope": "horizons", "desc": "恢复本群见闻主动分享或取消屏蔽话题"},
-            {"name": "共读进度", "aliases": ["共读", "reading_progress"], "usage": "/共读进度 [书名] [第X章]", "scope": "horizons", "desc": "查看或同步书架连载共读进度"},
-        ]
-        tools = [
-            {"name": "get_dynamics_world_state", "scope": "world", "desc": "获取角色当前作息状态、天气、今日日程、创作与花园概览"},
-            {"name": "deliver_cabin_mailbox", "scope": "world", "desc": "将群友赠送的小礼物或包裹记录到小屋纪念品陈列"},
-            {"name": "visit_cabin_garden", "scope": "world", "desc": "查看小屋花圃菜畦状态，或为花园浇水"},
-            {"name": "capture_cabin_postcard", "scope": "world", "desc": "拍摄一张当前小屋实况拍立得明信片并返回文字描述"},
-            {"name": "query_horizons_topics", "scope": "horizons", "desc": "查询角色近期见闻阅读笔记、阶段兴趣与待聊话题"},
-            {"name": "recommend_horizon_content", "scope": "horizons", "desc": "将用户推荐的链接或主题加入见闻候选阅读队列"},
-        ]
-        return {"commands": commands, "tools": tools, "commands_count": len(commands), "tools_count": len(tools)}
+        """Return structured metadata of all World & Horizons commands and natural LLM tools."""
+        return build_world_catalog(legacy_on=bool(self._cfg().get("legacy_cabin_commands_enabled", False)))
 
     # ---- World Chat Commands ----
 
-    def cmd_cabin_help(self) -> str:
-        lines = ["【群间世界 · 小屋与见闻指令】"]
+    def cmd_cabin_help(self, *, is_group: bool = False) -> str:
+        if err := self._check_legacy_cabin_allowed(is_group):
+            return err
+        lines = ["【群间世界与见闻指令】"]
         for c in self.catalog()["commands"]:
-            lines.append(f"• {c['usage']} — {c['desc']}")
+            if c.get("enabled", True):
+                lines.append(f"• {c['usage']} — {c['desc']}")
         return "\n".join(lines)
 
     def cmd_world_journal(self, *, persona_id: str = "") -> str:
+        if err := self._check_world_enabled():
+            return err
         pid = self.resolve_persona_id(persona_id)
         clk = self.clock.get_state(pid)
         sched = self.works_schedule.get_schedule(pid)
         works = self.works_schedule.get_works(pid)
         weather, _ = self.geo_weather.get_weather_cached(pid)
         cur_w = weather.get("current") or {}
+        loc_disp, scene, geo = self._format_unified_location(pid)
         body = sched["body"]
         lines = [
             f"【今日世界手账 · {sched['selected_date']}】",
-            f"状态：{clk.state} · {clk.activity_label}｜地点：{clk.location}｜心情：{clk.mood}",
+            f"状态：{clk.state} · {clk.activity_label}｜位置：{loc_disp}｜心情：{clk.mood}",
         ]
         if cur_w.get("label"):
             lines.append(f"天气：{cur_w['label']} {cur_w.get('temperature', '--')}°C")
+        carrying = [str(x) for x in (scene.get("carrying") or []) if str(x).strip()]
+        if carrying:
+            lines.append("随身：" + "、".join(carrying[:4]))
+        traffic = geo.get("traffic_hint") if isinstance(geo.get("traffic_hint"), dict) else {}
+        if scene.get("location_mode") == "outing" and traffic.get("summary"):
+            lines.append(f"路况：{traffic['summary']}")
         if body.get("energy") is not None:
             e = round(float(body["energy"]) * 100) if float(body["energy"]) <= 1.0 else round(float(body["energy"]))
             lines.append(f"体能精力：{e}%｜状态注记：{'、'.join(body.get('reasons') or ['平稳'])}")
@@ -131,54 +188,101 @@ class WorldCommandService:
         if plan:
             lines.append("今日日程：" + "；".join(f"{p.get('start_label', '')} {p.get('activity', '')}".strip() for p in plan[:5]))
         if works["projects"]:
-            lines.append("写作作品：" + "、".join(f"《{p['title']}》({p.get('chapters_count', 0)}章)" for p in works["projects"][:3]))
+            lines.append("写作作品：" + "、".join(f"《{p['title']}》({p.get('chapter_count', 0)}章)" for p in works["projects"][:3]))
         return "\n".join(lines)
 
-    async def cmd_cabin_postcard(
+    async def cmd_life_snapshot(
         self,
         *,
         persona_id: str = "",
         shot_hint: str = "",
         umo: str = "",
+        sender_id: str = "",
         is_group: bool = False,
+        bypass_cooldown: bool = False,
+        cooldown_key: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
-        if err := self._check_group_cabin_allowed(is_group):
+        if err := self._check_world_enabled():
             return {"ok": False, "text": err}
-        ts = time.time() if now is None else float(now)
         cfg = self._cfg()
-        cd = max(0.0, float(cfg.get("cabin_postcard_cooldown_seconds") or 180))
-        key = umo or "global"
-        last = self._postcard_cooldowns.get(key, 0.0)
-        if cd > 0 and (ts - last) < cd:
+        ts = time.time() if now is None else float(now)
+        raw_cd = cfg.get("snapshot_cooldown_seconds")
+        cd = max(0.0, 180.0 if raw_cd is None or raw_cd == "" else float(raw_cd))
+        key = cooldown_key or umo or "global"
+        last = self._snapshot_cooldowns.get(key, 0.0)
+        if not bypass_cooldown and cd > 0 and (ts - last) < cd:
             rem = int(cd - (ts - last)) + 1
-            return {"ok": False, "text": f"小屋相机冷却中，请 {rem} 秒后再拍。"}
+            return {"ok": False, "text": f"随手拍冷却中，请 {rem} 秒后再试。"}
+
         pid = self.resolve_persona_id(persona_id)
         clk = self.clock.get_state(pid)
-        scene = self.scenes.get_scene(pid)
+        loc_disp, scene, geo = self._format_unified_location(pid)
         weather = await self.geo_weather.get_weather(pid)
         card = self.worldbook.store.get_card_by_persona(pid)
-        snap = {
+        snap_input = {
             "persona_id": pid,
             "character": card.to_dict() if card else {"name": pid},
             "clock": clk.to_dict(),
             "scene": scene,
+            "map": geo,
             "weather": weather,
         }
-        rendered = await self.postcard.render(snap, shot_hint=shot_hint, prefer_3d=bool(cfg.get("postcard_prefer_3d", True)))
+        rendered = await self.snapshot.capture(
+            snap_input,
+            shot_hint=shot_hint,
+            requester_scope=umo,
+            requester_user=sender_id,
+            now=ts,
+        )
         saved = {
-            "postcard_id": new_uid("pc_"),
+            "postcard_id": new_uid("snap_"),
             "persona_id": pid,
             "created_at": ts,
             **rendered,
         }
-        self.clock.store.save_postcard(saved)
-        self._postcard_cooldowns[key] = ts
+        self.clock.store.save_postcard(strip_inline_media(saved))
+        if not bypass_cooldown:
+            self._snapshot_cooldowns[key] = ts
+        renderer = str(rendered.get("renderer") or "text_only")
+        caption = str(rendered.get("caption") or "").strip()
+        text = f"【生活随手拍】{caption}\n位置：{loc_disp}｜状态：{clk.activity_label}"
+        if renderer == "text_only":
+            text += "（纯文字实况）"
         return {
             "ok": True,
-            "text": f"【小屋实况明信片】{rendered.get('caption', '')}\n地点：{clk.location}｜活动：{clk.activity_label}｜渲染：{rendered.get('renderer', 'svg')}",
+            "text": text,
+            "snapshot": saved,
             "postcard": saved,
         }
+
+    # Compatibility alias
+    cmd_cabin_postcard = cmd_life_snapshot
+
+    def _record_gift_internal(
+        self,
+        *,
+        title: str,
+        note: str,
+        sender_name: str,
+        sender_id: str,
+        persona_id: str,
+        now: float | None = None,
+        enforce_cooldown: bool = True,
+    ) -> str:
+        ts = time.time() if now is None else float(now)
+        cd = max(0.0, float(self._cfg().get("cabin_mailbox_cooldown_seconds") or 300))
+        key = sender_id or sender_name
+        if enforce_cooldown and cd > 0 and (ts - self._mailbox_cooldowns.get(key, 0.0)) < cd:
+            rem = int(cd - (ts - self._mailbox_cooldowns[key])) + 1
+            return f"礼物投递冷却中，请 {rem} 秒后再试。"
+        pid = self.resolve_persona_id(persona_id)
+        clean_title = str(title or "").strip()[:40]
+        clean_note = str(note or "").strip()[:180] or f"由 {sender_name} 送出的礼物。"
+        self.subsystems.place_keepsake(pid, title=clean_title, summary=clean_note, kind="gift", sender=sender_name)
+        if enforce_cooldown:
+            self._mailbox_cooldowns[key] = ts
+        return f"已收下 {sender_name} 送的「{clean_title}」，记在身边物件里啦！"
 
     def cmd_cabin_deliver(
         self,
@@ -188,31 +292,32 @@ class WorldCommandService:
         sender_id: str = "",
         persona_id: str = "",
         is_group: bool = False,
+        is_admin: bool = True,
         now: float | None = None,
     ) -> str:
-        if err := self._check_group_cabin_allowed(is_group):
+        if err := self._check_legacy_cabin_allowed(is_group):
+            return err
+        if err := self._check_write_permission(is_admin):
             return err
         clean = str(text or "").strip()
         if not clean:
             return "用法：/投递 <物品名称> [附言]"
-        ts = time.time() if now is None else float(now)
-        cd = max(0.0, float(self._cfg().get("cabin_mailbox_cooldown_seconds") or 300))
-        key = sender_id or sender_name
-        if cd > 0 and (ts - self._mailbox_cooldowns.get(key, 0.0)) < cd:
-            rem = int(cd - (ts - self._mailbox_cooldowns[key])) + 1
-            return f"信箱投递冷却中，请 {rem} 秒后再试。"
         parts = clean.split(None, 1)
         title = parts[0][:40]
-        note = parts[1][:180] if len(parts) > 1 else f"由 {sender_name} 投递到小屋信箱。"
-        pid = self.resolve_persona_id(persona_id)
-        self.subsystems.place_keepsake(pid, title=title, summary=note, slot="table_snack", kind="parcel", sender=sender_name)
-        self._mailbox_cooldowns[key] = ts
-        return f"已将「{title}」投递到小屋信箱并摆上桌面啦！"
+        note = parts[1][:180] if len(parts) > 1 else f"由 {sender_name} 送出的礼物。"
+        return self._record_gift_internal(
+            title=title, note=note, sender_name=sender_name, sender_id=sender_id, persona_id=persona_id, now=now,
+        )
 
-    def cmd_cabin_water(self, *, sender_name: str = "群友", persona_id: str = "", is_group: bool = False) -> str:
-        if err := self._check_group_cabin_allowed(is_group):
+    def cmd_cabin_water(self, *, sender_name: str = "群友", persona_id: str = "", is_group: bool = False, is_admin: bool = True) -> str:
+        if err := self._check_legacy_cabin_allowed(is_group):
+            return err
+        if err := self._check_write_permission(is_admin):
             return err
         pid = self.resolve_persona_id(persona_id)
+        eco_state = self.subsystems.get_ecology(pid)
+        if not bool(eco_state.get("enabled", False)):
+            return "当前角色未开启园艺/料理爱好，可在「群间世界」控制台按需启用。"
         eco = self.subsystems.water_garden(pid, actor=sender_name)
         fb, vp = eco["flowerbed"], eco["veg_patch"]
         return (
@@ -222,13 +327,15 @@ class WorldCommandService:
         )
 
     def cmd_cabin_bookshelf(self, *, persona_id: str = "") -> str:
+        if err := self._check_world_enabled():
+            return err
         pid = self.resolve_persona_id(persona_id)
         books = self.horizons.store.list_books(pid)
         works = self.works_schedule.get_works(pid)["projects"]
         notes = self.horizons.store.list_notes(pid, review_state="approved", limit=5)
-        lines = ["【小屋书架与手稿】"]
+        lines = ["【书架与手稿】"]
         if works:
-            lines.append("• 写作手稿：" + "、".join(f"《{w['title']}》({w.get('chapters_count', 0)}章/{w.get('status', '')})" for w in works[:5]))
+            lines.append("• 写作手稿：" + "、".join(f"《{w['title']}》({w.get('chapter_count', 0)}章/{w.get('status', '')})" for w in works[:5]))
         if books:
             lines.append("• 阅读书架：" + "、".join(f"《{b['title']}》(第{b.get('chapter_index', 0)}/{b.get('total_chapters', 0)}章)" for b in books[:5]))
         if notes:
@@ -238,33 +345,60 @@ class WorldCommandService:
         return "\n".join(lines)
 
     def cmd_cabin_visit(self, *, persona_id: str = "", is_group: bool = False) -> str:
-        if err := self._check_group_cabin_allowed(is_group):
+        if err := self._check_legacy_cabin_allowed(is_group):
             return err
         pid = self.resolve_persona_id(persona_id)
         bundle = self.subsystems.get_residents_bundle(pid)
-        policy = bundle["visitor_policy"]["mode"]
-        enabled_res = [r["name"] for r in bundle["residents"] if r.get("enabled")]
+        enabled_res = [
+            f"{r['name']}({r.get('relation') or r.get('profile', {}).get('relation') or '亲友'})"
+            for r in bundle["residents"]
+            if r.get("enabled")
+        ]
         recent_inv = bundle["invitations"][:3]
         lines = [
-            f"【小屋探访 · 策略：{policy}】",
-            f"活跃邻居（{len(enabled_res)}/{bundle['stats']['total']}）：{'、'.join(enabled_res[:8]) or '暂无'}",
+            f"【群外社交圈与亲友动态】（{len(enabled_res)}/{bundle['stats']['total']} 活跃）",
+            f"亲友名单：{'、'.join(enabled_res[:8]) or '暂无'}",
         ]
         if recent_inv:
-            lines.append("近期邀请：" + "；".join(f"{i['host_name']}→{i['guest_name']}({i['status']})" for i in recent_inv))
+            lines.append("近期邀约：" + "；".join(f"{i['host_name']}→{i['guest_name']}({i['status']})" for i in recent_inv))
         return "\n".join(lines)
+
+    def _sync_scene_with_clock(self, persona_id: str, clock_state: Any, *, now: float) -> None:
+        sync_scene_with_clock(self.scenes, self.geo_weather, persona_id, clock_state, now=now)
 
     def cmd_world_admin(self, *, text: str = "", persona_id: str = "") -> str:
         pid = self.resolve_persona_id(persona_id)
         arg = str(text or "").strip()
         if arg in {"推进", "tick"}:
-            st, is_idle = self.clock.advance_tick(pid)
+            ts = time.time()
+            weather, _ = self.geo_weather.get_weather_cached(pid, now=ts)
+            w_lbl = str((weather.get("current") or {}).get("label") or "")
+            sctx = collect_schedule_context(self.geo_weather, self.subsystems, pid)
+            st, is_idle = self.clock.advance_tick(
+                pid,
+                now=ts,
+                weather_label=w_lbl,
+                nearby_pois=sctx["nearby_pois"],
+                city_name=sctx["city_name"],
+                ecology_enabled=sctx["ecology_enabled"],
+                active_residents=sctx["active_residents"],
+            )
+            self._sync_scene_with_clock(pid, st, now=ts)
             return f"已推进角色时钟：{st.state} · {st.activity_label}（idle={is_idle}）"
         if arg in {"列表", "list"}:
             books = self.worldbook.store.list_worldbooks()
             cards = self.worldbook.store.list_cards()
             return f"世界书（{len(books)}）：{'、'.join(b.name for b in books[:8]) or '无'}\n角色卡（{len(cards)}）：{'、'.join(c.name for c in cards[:8]) or '无'}"
+        if arg in {"角色卡", "cards", "card"}:
+            cards = self.worldbook.store.list_cards()
+            if not cards:
+                return "当前尚未导入任何角色卡。"
+            return "【已登记角色卡】\n" + "\n".join(
+                f"• {c.name}（persona={c.persona_id or '未绑定'}｜来源={c.source}）" for c in cards[:10]
+            )
         clk = self.clock.get_state(pid)
-        return f"群间世界 v2 运行中｜角色：{pid}｜状态：{clk.state}({clk.activity_label})｜世界书：{len(self.worldbook.store.list_worldbooks())} 本"
+        loc_disp, _, _ = self._format_unified_location(pid)
+        return f"群间世界 v2 运行中｜角色：{pid}｜状态：{clk.state}({clk.activity_label})｜位置：{loc_disp}｜世界书：{len(self.worldbook.store.list_worldbooks())} 本"
 
     # ---- Horizons Chat Commands ----
 
@@ -278,62 +412,38 @@ class WorldCommandService:
         persona_id: str = "",
         now: float | None = None,
     ) -> str:
-        clean = str(text or "").strip()
-        if not clean:
-            return "用法：/安利 <链接 或 书名/想安利的内容>"
-        cfg = self._cfg()
-        ts = time.time() if now is None else float(now)
-        day_key = time.strftime("%Y-%m-%d", time.localtime(ts))
-        m_limit = max(1, int(cfg.get("anli_daily_per_member") or 10))
-        g_limit = max(1, int(cfg.get("anli_daily_per_group") or 30))
-        mk = (day_key, f"m:{sender_id}")
-        gk = (day_key, f"g:{group_id or 'private'}")
-        if self._anli_daily.get(mk, 0) >= m_limit:
-            return f"你今天已经安利了 {m_limit} 次，明天再继续吧。"
-        if group_id and self._anli_daily.get(gk, 0) >= g_limit:
-            return f"本群今日安利名额（{g_limit}）已满，明天再投递吧。"
-        pid = self.resolve_persona_id(persona_id)
-        m_url = _URL_RE.search(clean)
-        url = m_url.group(0) if m_url else ""
-        title = clean.replace(url, "").strip()[:80] or (url[:80] if url else clean[:80])
-        cand = HorizonCandidate(
-            persona_id=pid,
-            source_id="anli",
-            provider_id="clippings",
-            source_kind="clippings",
-            external_id=new_uid("anli_"),
-            title=title,
-            creator=sender_name,
-            summary=f"来自 {sender_name} 的安利：{clean[:240]}",
-            url=url,
-            full_text=clean[:2000],
-            content_ready=True,
-            status="new",
-            published_at=ts,
-            meta={"recommended_by": sender_name, "group_id": group_id},
+        return run_cmd_anli(
+            self, text=text, sender_id=sender_id, sender_name=sender_name, group_id=group_id, persona_id=persona_id, now=now,
         )
-        self.horizons.store.upsert_candidate(cand)
-        self._anli_daily[mk] = self._anli_daily.get(mk, 0) + 1
-        if group_id:
-            self._anli_daily[gk] = self._anli_daily.get(gk, 0) + 1
-        return f"收到来自 {sender_name} 的安利「{title}」，已加入待阅读见闻队列！"
 
-    def cmd_horizons_opt_out(self, *, text: str = "", scope_key: str = "global") -> str:
+    def cmd_horizons_opt_out(self, *, text: str = "", scope_key: str = "global", is_admin: bool = True) -> str:
+        if err := self._check_world_enabled():
+            return err
+        if err := self._check_write_permission(is_admin):
+            return err
         topic = str(text or "").strip()[:60]
         bucket = self._opt_outs.setdefault(scope_key, set())
         if topic:
             bucket.add(topic)
-            return f"已为你屏蔽见闻话题「{topic}」。"
+            self._save_opt_outs()
+            return f"已为本会话屏蔽见闻话题「{topic}」。"
         bucket.add("*")
+        self._save_opt_outs()
         return "已暂停本会话的见闻主动分享，随时可用 /见闻恢复 重新开启。"
 
-    def cmd_horizons_opt_in(self, *, text: str = "", scope_key: str = "global") -> str:
+    def cmd_horizons_opt_in(self, *, text: str = "", scope_key: str = "global", is_admin: bool = True) -> str:
+        if err := self._check_world_enabled():
+            return err
+        if err := self._check_write_permission(is_admin):
+            return err
         topic = str(text or "").strip()[:60]
         bucket = self._opt_outs.setdefault(scope_key, set())
         if topic:
             bucket.discard(topic)
-            return f"已恢复见闻话题「{topic}」。"
+            self._save_opt_outs()
+            return f"已恢复本会话见闻话题「{topic}」。"
         bucket.clear()
+        self._save_opt_outs()
         return "已恢复本会话的见闻主动分享！"
 
     def is_opted_out(self, scope_key: str, topic: str = "") -> bool:
@@ -342,73 +452,88 @@ class WorldCommandService:
             return False
         return "*" in bucket or (bool(topic) and topic in bucket)
 
-    def cmd_co_reading_progress(self, *, text: str = "", persona_id: str = "") -> str:
-        pid = self.resolve_persona_id(persona_id)
-        books = self.horizons.store.list_books(pid)
-        if not books:
-            return "书架上还没有连载或电子书。"
-        arg = str(text or "").strip()
-        if not arg:
-            return "【共读进度】\n" + "\n".join(
-                f"• 《{b['title']}》：第 {b.get('chapter_index', 0)} / {b.get('total_chapters', 0)} 章（{b.get('status', 'reading')}）"
-                for b in books[:6]
-            )
-        m = _CHAPTER_RE.search(arg)
-        target_ch = int(m.group(1)) if m else None
-        title_hint = _CHAPTER_RE.sub("", arg).strip()
-        book = next((b for b in books if title_hint and title_hint in b["title"]), books[0])
-        if target_ch is not None:
-            book["chapter_index"] = max(0, target_ch)
-            self.horizons.store.save_book(pid, book)
-            return f"已更新《{book['title']}》共读进度至第 {book['chapter_index']} 章！"
-        return f"《{book['title']}》当前共读进度：第 {book.get('chapter_index', 0)} / {book.get('total_chapters', 0)} 章。"
+    def muted_topics(self, scope_key: str) -> set[str]:
+        bucket = self._opt_outs.get(scope_key)
+        return {t for t in bucket if t != "*"} if bucket else set()
 
-    # ---- LLM Tools ----
+    def cmd_co_reading_progress(self, *, text: str = "", persona_id: str = "", is_admin: bool = True) -> str:
+        return run_cmd_co_reading_progress(self, text=text, persona_id=persona_id, is_admin=is_admin)
+
+    # ---- Natural LLM Tools (delegated to world_tools.py) ----
 
     def tool_get_world_state(self, *, persona_id: str = "") -> str:
-        pid = self.resolve_persona_id(persona_id)
-        journal = self.cmd_world_journal(persona_id=pid)
-        eco = self.subsystems.get_ecology(pid)
-        ks = self.subsystems.get_keepsakes(pid)
-        slot_titles = [s.get("title", "") for s in ks["slot_list"][:4] if s.get("title")]
-        extra = (
-            f"\n花园：花圃({eco['flowerbed']['stage']}) / 菜畦({eco['veg_patch']['stage']})"
-            f"\n桌面与窗台陈列：{'、'.join(slot_titles) or '暂无'}"
-        )
-        return journal + extra
+        return run_tool_get_world_state(self, persona_id=persona_id)
 
-    def tool_deliver_mailbox(self, *, title: str, message: str = "", sender_name: str = "群友", persona_id: str = "") -> str:
-        return self.cmd_cabin_deliver(text=f"{title} {message}".strip(), sender_name=sender_name, persona_id=persona_id)
+    def tool_receive_gift_or_item(
+        self,
+        *,
+        title: str,
+        message: str = "",
+        sender_name: str = "群友",
+        sender_id: str = "",
+        persona_id: str = "",
+        now: float | None = None,
+    ) -> str:
+        if err := self._check_world_enabled():
+            return err
+        if not str(title or "").strip():
+            return "请告诉我收到的物品名称。"
+        return self._record_gift_internal(
+            title=title,
+            note=message,
+            sender_name=sender_name,
+            sender_id=sender_id or f"tool:{sender_name}",
+            persona_id=persona_id,
+            now=now,
+            enforce_cooldown=True,
+        )
+
+    tool_deliver_mailbox = tool_receive_gift_or_item
+
+    async def tool_take_life_snapshot(
+        self,
+        *,
+        shot_hint: str = "",
+        persona_id: str = "",
+        umo: str = "",
+        sender_id: str = "",
+        now: float | None = None,
+    ) -> str:
+        return await run_tool_take_life_snapshot(
+            self, shot_hint=shot_hint, persona_id=persona_id, umo=umo, sender_id=sender_id, now=now,
+        )
+
+    tool_capture_postcard = tool_take_life_snapshot
+
+    def tool_explore_nearby_places(self, *, query: str = "", kind: str = "", persona_id: str = "") -> str:
+        return run_tool_explore_nearby_places(self, query=query, kind=kind, persona_id=persona_id)
+
+    def tool_manage_home_or_hobby(
+        self, *, action: str = "inspect", target: str = "", actor: str = "角色", persona_id: str = ""
+    ) -> str:
+        return run_tool_manage_home_or_hobby(self, action=action, target=target, actor=actor, persona_id=persona_id)
 
     def tool_visit_garden(self, *, action: str = "inspect", actor: str = "角色", persona_id: str = "") -> str:
-        if str(action or "").strip().lower() in {"water", "浇水"}:
-            return self.cmd_cabin_water(sender_name=actor, persona_id=persona_id)
-        pid = self.resolve_persona_id(persona_id)
-        eco = self.subsystems.get_ecology(pid)
-        fb, vp = eco["flowerbed"], eco["veg_patch"]
-        pantry = "、".join(f"{k}×{v}" for k, v in eco["pantry"].items() if int(v or 0) > 0) or "空"
-        return f"花园实况：花圃 {fb['stage']}({round(float(fb['progress'])*100)}%)；菜畦 {vp['stage']}({round(float(vp['progress'])*100)}%)；储藏室：{pantry}"
-
-    async def tool_capture_postcard(self, *, shot_hint: str = "", persona_id: str = "") -> str:
-        res = await self.cmd_cabin_postcard(persona_id=persona_id, shot_hint=shot_hint, now=time.time() + 999999.0)
-        return str(res.get("text") or "明信片生成失败。")
+        return self.tool_manage_home_or_hobby(action=action, actor=actor, persona_id=persona_id)
 
     def tool_query_horizons_topics(self, *, persona_id: str = "", group_id: str = "", query: str = "") -> str:
-        pid = self.resolve_persona_id(persona_id)
-        notes = self.horizons.store.list_notes(pid, review_state="approved", limit=6)
-        interests = self.horizons.list_interests(pid)
-        topics = self.horizons.store.list_discussions(pid, group_id=group_id, status="open")
-        q = str(query or "").strip().lower()
-        if q:
-            notes = [n for n in notes if q in n.title.lower() or q in n.digest.lower() or q in n.reflection.lower()] or notes[:3]
-        lines = ["【近期见闻与兴趣】"]
-        if interests:
-            lines.append("• 关注话题：" + "、".join(f"{i['topic']}({i['decayed_heat']})" for i in interests[:5]))
-        if notes:
-            lines.append("• 近期读完：" + "；".join(f"《{n.title}》：{n.reflection[:60] or n.digest[:60]}" for n in notes[:4]))
-        if topics:
-            lines.append("• 待聊问题：" + "；".join(t.question[:70] for t in topics[:3]))
-        return "\n".join(lines) if len(lines) > 1 else "近期还没有已审通过的见闻笔记。"
+        return run_tool_query_horizons_topics(self, persona_id=persona_id, group_id=group_id, query=query)
 
-    def tool_recommend_horizon(self, *, content: str, sender_name: str = "群友", persona_id: str = "") -> str:
-        return self.cmd_anli(text=content, sender_id=f"tool:{sender_name}", sender_name=sender_name, persona_id=persona_id)
+    def tool_recommend_horizon(
+        self,
+        *,
+        content: str,
+        sender_name: str = "群友",
+        sender_id: str = "",
+        group_id: str = "",
+        persona_id: str = "",
+        now: float | None = None,
+    ) -> str:
+        return self.cmd_anli(
+            text=content,
+            sender_id=sender_id or f"tool:{sender_name}",
+            sender_name=sender_name,
+            group_id=group_id,
+            persona_id=persona_id,
+            now=now,
+        )

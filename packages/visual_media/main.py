@@ -16,30 +16,23 @@ if "chat_dynamics.sdk" not in sys.modules:
 
 from .defaults import PLUGIN_VERSION
 from .runtime import VisualMediaRuntime
+from .services import commands as _cmd
+
+_extract_after_cmd, _extract_first_image_bytes = _cmd.extract_after_cmd, _cmd.extract_first_image_bytes
+_scope_from_event, _sender_from_event = _cmd.scope_from_event, _cmd.sender_from_event
+_stop_event, _suppress_llm, reply_result = _cmd.stop_event, _cmd.suppress_llm, _cmd.reply_result
 
 try:
-    from astrbot.api.event import AstrMessageEvent, filter
+    from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+    from astrbot.api.message_components import Image, Plain
     from astrbot.api.star import Context, Star, StarTools, register
 except ImportError:  # pragma: no cover - standalone / unit test runtime
-    AstrMessageEvent = Any  # type: ignore[misc, assignment]
-    Context = Any  # type: ignore[misc, assignment]
+    AstrMessageEvent = Context = Any  # type: ignore[misc, assignment]
+    Image = Plain = MessageChain = None  # type: ignore[assignment]
 
     class _FallbackFilter:
-        @staticmethod
-        def llm_tool(name: str = ""):
-            def _decorator(fn: Any) -> Any:
-                fn._astrbot_llm_tool_name = name or fn.__name__
-                return fn
-
-            return _decorator
-
-        @staticmethod
-        def command(name: str = ""):
-            def _decorator(fn: Any) -> Any:
-                fn._astrbot_command_name = name or fn.__name__
-                return fn
-
-            return _decorator
+        llm_tool = staticmethod(lambda name="": (lambda fn: (setattr(fn, "_astrbot_llm_tool_name", name or fn.__name__) or fn)))
+        command = staticmethod(lambda name="": (lambda fn: (setattr(fn, "_astrbot_command_name", name or fn.__name__) or fn)))
 
     filter = _FallbackFilter()  # type: ignore[assignment]
 
@@ -48,24 +41,13 @@ except ImportError:  # pragma: no cover - standalone / unit test runtime
             self.context = context
 
     class StarTools:  # type: ignore[no-redef]
-        @staticmethod
-        def get_data_dir(name: str) -> Path:
-            return Path(".") / "data" / name
+        get_data_dir = staticmethod(lambda name: Path(".") / "data" / name)
 
-    def register(*_args: Any, **_kwargs: Any):  # type: ignore[no-redef]
-        return lambda cls: cls
-
-
-def _scope_from_event(event: Any) -> str:
-    return str(getattr(event, "unified_msg_origin", "") or "").strip()
+    register = lambda *_a, **_kw: (lambda cls: cls)  # type: ignore[no-redef]  # noqa: E731
 
 
 def _reply_result(event: Any, res: dict[str, Any]) -> Any:
-    if res.get("image_path") and callable(getattr(event, "image_result", None)):
-        return event.image_result(str(res["image_path"]))
-    if callable(getattr(event, "plain_result", None)):
-        return event.plain_result(str(res.get("text") or ""))
-    return res
+    return reply_result(event, res, image_cls=Image, plain_cls=Plain)
 
 
 @register("astrbot_plugin_visual_media", "ysyhlly", "群间视觉 v2：表情包图库、切图、角色参考与多模态生图。", PLUGIN_VERSION)
@@ -83,75 +65,182 @@ class VisualMediaPlugin(Star):
     async def terminate(self) -> None:
         self.runtime.stop()
 
+    async def _run_simple(self, event: Any, res_coro: Any):
+        _suppress_llm(event)
+        try:
+            yield _reply_result(event, await res_coro)
+        finally:
+            _stop_event(event)
+
     @filter.command("视觉帮助")
     async def cmd_visual_help(self, event: AstrMessageEvent):
         assert self.runtime.commands is not None
-        yield _reply_result(event, {"ok": True, "text": self.runtime.commands.help_text()})
+        _suppress_llm(event)
+        try:
+            yield _reply_result(event, {"ok": True, "text": self.runtime.commands.help_text()})
+        finally:
+            _stop_event(event)
 
     @filter.command("找表情")
     async def cmd_find_sticker(self, event: AstrMessageEvent, query: str = ""):
         assert self.runtime.commands is not None
-        yield _reply_result(event, await self.runtime.commands.cmd_search_sticker(event, query))
+        _suppress_llm(event)
+        try:
+            res = await self.runtime.commands.cmd_search_sticker(event, _extract_after_cmd(event, query))
+            if not await _cmd.try_deliver_sticker_result(event, res, context=self.context):
+                yield _reply_result(event, res)
+        finally:
+            _stop_event(event)
 
     @filter.command("生图")
     async def cmd_generate(self, event: AstrMessageEvent, prompt: str = ""):
         assert self.runtime.commands is not None
-        yield _reply_result(event, await self.runtime.commands.cmd_generate(event, prompt))
+        _suppress_llm(event)
+        try:
+            fp = _extract_after_cmd(event, prompt)
+            if fp and self.runtime.commands.precheck_generate(event, fp) is None and callable(getattr(event, "plain_result", None)):
+                yield event.plain_result("🎨 正在绘制图片，请稍候...")
+            yield _reply_result(event, await self.runtime.commands.cmd_generate(event, fp))
+        finally:
+            _stop_event(event)
 
     @filter.command("改图")
     async def cmd_edit(self, event: AstrMessageEvent, prompt: str = ""):
         assert self.runtime.commands is not None
-        yield _reply_result(event, await self.runtime.commands.cmd_edit(event, prompt))
+        _suppress_llm(event)
+        try:
+            fp, img_bytes = _extract_after_cmd(event, prompt), await _extract_first_image_bytes(event)
+            if fp and self.runtime.commands.precheck_edit(event, fp, has_image=bool(img_bytes)) is None and callable(getattr(event, "plain_result", None)):
+                yield event.plain_result("🖌️ 正在修改图片，请稍候...")
+            yield _reply_result(event, await self.runtime.commands.cmd_edit(event, fp, image_bytes=img_bytes))
+        finally:
+            _stop_event(event)
 
     @filter.command("角色生图")
     async def cmd_char_gen(self, event: AstrMessageEvent, character: str = "", prompt: str = ""):
         assert self.runtime.commands is not None
-        yield _reply_result(event, await self.runtime.commands.cmd_character_generate(event, character, prompt))
+        _suppress_llm(event)
+        try:
+            rest = _extract_after_cmd(event, f"{character} {prompt}".strip())
+            parts = rest.split(None, 1) if rest else []
+            ck, fp = (parts[0] if parts else character), (parts[1] if len(parts) > 1 else (prompt if not parts else ""))
+            if ck and fp and self.runtime.commands.precheck_character_generate(event, ck, fp) is None and callable(getattr(event, "plain_result", None)):
+                yield event.plain_result(f"🎨 正在为角色「{ck}」绘制图片，请稍候...")
+            yield _reply_result(event, await self.runtime.commands.cmd_character_generate(event, ck, fp))
+        finally:
+            _stop_event(event)
 
     @filter.command("视觉角色")
     async def cmd_list_chars(self, event: AstrMessageEvent):
         assert self.runtime.commands is not None
-        yield _reply_result(event, await self.runtime.commands.cmd_list_characters())
+        async for item in self._run_simple(event, self.runtime.commands.cmd_list_characters()):
+            yield item
+
+    @filter.command("视觉模板")
+    async def cmd_list_templates(self, event: AstrMessageEvent):
+        assert self.runtime.commands is not None
+        async for item in self._run_simple(event, self.runtime.commands.cmd_list_templates()):
+            yield item
+
+    @filter.command("切图")
+    async def cmd_split(self, event: AstrMessageEvent, grid: str = ""):
+        assert self.runtime.commands is not None
+        async for item in self._run_simple(
+            event, self.runtime.commands.cmd_split(event, _extract_after_cmd(event, grid), image_bytes=await _extract_first_image_bytes(event))
+        ):
+            yield item
+
+    def _is_core_turn(self, event: Any) -> bool:
+        fn = getattr(self.runtime.handle, "has_active_turn", None)
+        return bool(callable(fn) and fn(_scope_from_event(event)))
+
+    async def _deliver_tool_job(self, event: Any, res: dict[str, Any]) -> dict[str, Any]:
+        job = res.get("job") or {}
+        paths = list(job.get("output_paths") or []) if res.get("ok") else []
+        staged = bool(paths) and self._is_core_turn(event)
+        delivered = bool(paths) and await _cmd.send_tool_images(
+            event, paths, image_cls=Image, chain_cls=MessageChain, context=self.context,
+            handle=self.runtime.handle, metadata={"job_id": str(job.get("job_id") or "")},
+        )
+        return _cmd.sanitize_tool_result(res, delivered=delivered, staged=staged and delivered)
 
     @filter.llm_tool(name="visual_search_stickers")
     async def visual_search_stickers(self, event: AstrMessageEvent, query: str, character: str = "", limit: int = 5) -> dict[str, Any]:
-        """按情绪、图上文字、标签或角色检索表情包图库。"""
+        """按情绪、图上文字、标签或角色检索表情包图库。
+
+        Args:
+            query(string): 检索关键词、情绪或图上文字。
+            character(string): 可选的角色标识过滤。
+            limit(number): 返回条数上限（1-12）。
+        """
         assert self.runtime.tools is not None
         return await self.runtime.tools.tool_search_stickers(query, character=character, limit=limit, scope_key=_scope_from_event(event))
 
     @filter.llm_tool(name="visual_send_sticker")
     async def visual_send_sticker(self, event: AstrMessageEvent, sticker_id: str) -> dict[str, Any]:
-        """按 sticker_id 发送图库表情包，并记录防重复回执。"""
+        """按 sticker_id 发送图库表情包到当前会话，并记录防重复回执。
+
+        Args:
+            sticker_id(string): 由 visual_search_stickers 返回的表情包 ID。
+        """
         assert self.runtime.tools is not None
-        return await self.runtime.tools.tool_send_sticker(sticker_id, scope_key=_scope_from_event(event))
+        res = await self.runtime.tools.tool_send_sticker(sticker_id, scope_key=_scope_from_event(event))
+        staged = bool(res.get("ok")) and self._is_core_turn(event)
+        delivered = bool(res.get("ok")) and await _cmd.send_tool_images(
+            event, [str(res.get("file_path") or "")], image_cls=Image, chain_cls=MessageChain,
+            context=self.context, as_sticker=True, handle=self.runtime.handle, sticker_id=str(res.get("sticker_id") or ""),
+        )
+        return _cmd.sanitize_tool_result(res, delivered=delivered, staged=staged and delivered)
 
     @filter.llm_tool(name="visual_generate_image")
     async def visual_generate_image(
         self, event: AstrMessageEvent, prompt: str, character_key: str = "", template_id: str = "", aspect_ratio: str = "", resolution: str = ""
     ) -> dict[str, Any]:
-        """根据文本提示词、可选角色参考形象或提示词模板生成图片。"""
+        """根据文本提示词、可选角色参考形象或提示词模板生成图片并发送到当前会话。
+
+        Args:
+            prompt(string): 画面内容描述提示词。
+            character_key(string): 可选的角色参考标识。
+            template_id(string): 可选的提示词模板 ID。
+            aspect_ratio(string): 可选画面比例（如 1:1、16:9、3:4）。
+            resolution(string): 可选分辨率（1K/2K/4K）。
+        """
         assert self.runtime.tools is not None
-        return await self.runtime.tools.tool_generate_image(
-            prompt, character_key=character_key, template_id=template_id, aspect_ratio=aspect_ratio, resolution=resolution, scope_key=_scope_from_event(event)
+        res = await self.runtime.tools.tool_generate_image(
+            prompt, character_key=character_key, template_id=template_id, aspect_ratio=aspect_ratio,
+            resolution=resolution, scope_key=_scope_from_event(event), requester_user=_sender_from_event(event),
         )
+        return await self._deliver_tool_job(event, res)
 
     @filter.llm_tool(name="visual_edit_image")
     async def visual_edit_image(self, event: AstrMessageEvent, prompt: str, reference_ids: list[str] | None = None, character_key: str = "") -> dict[str, Any]:
-        """根据自然语言指令编辑图库参考图片。"""
+        """根据自然语言指令编辑图库参考图片并将结果发送到当前会话。
+
+        Args:
+            prompt(string): 具体的图像修改指令。
+            reference_ids(array): 可选的参考表情包/图片 ID 列表。
+            character_key(string): 可选的角色参考标识。
+        """
         assert self.runtime.tools is not None
-        return await self.runtime.tools.tool_edit_image(prompt, reference_ids=reference_ids, character_key=character_key, scope_key=_scope_from_event(event))
+        res = await self.runtime.tools.tool_edit_image(
+            prompt, reference_ids=reference_ids, character_key=character_key,
+            scope_key=_scope_from_event(event), requester_user=_sender_from_event(event),
+        )
+        return await self._deliver_tool_job(event, res)
 
     @filter.llm_tool(name="visual_list_characters")
     async def visual_list_characters(self, event: AstrMessageEvent) -> dict[str, Any]:
         """查询已保存的角色档案与参考形象列表。"""
-        _ = event
         assert self.runtime.tools is not None
         return await self.runtime.tools.tool_list_characters()
 
     @filter.llm_tool(name="visual_list_templates")
     async def visual_list_templates(self, event: AstrMessageEvent, category: str = "") -> dict[str, Any]:
-        """查询可用的图像生成提示词模板列表。"""
-        _ = event
+        """查询可用的图像生成提示词模板列表。
+
+        Args:
+            category(string): 可选的模板分类过滤。
+        """
         assert self.runtime.tools is not None
         return await self.runtime.tools.tool_list_templates(category=category)
 

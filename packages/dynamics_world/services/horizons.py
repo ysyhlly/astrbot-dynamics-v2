@@ -2,14 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
-import inspect
-import json
-import re
 import time
-from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from chat_dynamics.sdk import ExtensionHandle
 
@@ -17,19 +11,15 @@ from ..adapters import (
     MASK_TOKEN,
     ClippingsHorizonAdapter,
     create_builtin_adapters,
-    detect_prompt_injection,
     mask_secrets_in_dict,
     normalize_candidate_dict,
     parse_local_ebook,
     strip_raw_urls,
 )
 from ..defaults import (
-    DEFAULT_TIMEZONE,
     HORIZON_SLOT_ID,
     PROPOSAL_STATES,
     REVIEW_MODES,
-    STAGE2_DEEP_READ_PROMPT,
-    STAGE3_REVIEW_PROMPT,
 )
 from ..models import (
     DiscussionTopic,
@@ -37,43 +27,26 @@ from ..models import (
     HorizonSource,
     ReadingNote,
     StagedInterest,
-    compute_decayed_heat,
     new_uid,
 )
 from ..store import WorldSQLiteStore
+from .horizons_helpers import (
+    build_horizons_context_block,
+    run_deep_read,
+    run_independent_review,
+)
+from .horizons_helpers import (
+    day_start_ts as _day_start_ts,
+)
+from .horizons_helpers import (
+    decode_json_object as _decode_json_object,
+)
+from .horizons_helpers import (
+    invoke_adapter as _invoke_adapter,
+)
 from .persona_clock import PersonaClockService
 
-
-def _decode_json_object(content: str) -> dict[str, Any]:
-    raw = str(content or "").strip()
-    if m := re.fullmatch(r"```(?:json)?\s*([\s\S]*?)\s*```", raw, re.I):
-        raw = m.group(1).strip()
-    if not raw.startswith("{"):
-        start, end = raw.find("{"), raw.rfind("}")
-        if 0 <= start < end:
-            raw = raw[start : end + 1]
-    parsed = json.loads(raw)
-    if not isinstance(parsed, dict):
-        raise ValueError("LLM response must be a JSON object")
-    return parsed
-
-
-def _day_start_ts(now: float, tz_name: str = DEFAULT_TIMEZONE) -> float:
-    try:
-        tz = ZoneInfo(tz_name)
-    except Exception:
-        tz = ZoneInfo(DEFAULT_TIMEZONE)
-    local = datetime.fromtimestamp(now, tz)
-    return local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-
-
-async def _invoke_adapter(handler: Any, method_name: str, args: tuple[Any, ...], kwargs: dict[str, Any], timeout: float) -> Any:
-    """Invoke sync or async adapter method/callable inside an explicit timeout."""
-    if hasattr(handler, method_name):
-        res = getattr(handler, method_name)(*args)
-    else:
-        res = handler(**kwargs)
-    return await asyncio.wait_for(res, timeout=timeout) if inspect.isawaitable(res) else res
+__all__ = ["HorizonsService", "_day_start_ts", "_decode_json_object", "_invoke_adapter"]
 
 
 class HorizonsService:
@@ -104,29 +77,49 @@ class HorizonsService:
         self.model_timeout: float = 30.0
         self.bilibili_shared_cookie: str = ""
         self.proactive_enabled: bool = True
+        self.proactive_sessions: set[str] = set()
+        self.allow_same_provider_for_review: bool = False
         self.horizons_sessions: set[str] = set()
         self.active_candidate_limit: int = 500
         self._builtin_adapters: dict[str, Any] = {}
+        saved_pending = self.store.get_internal_state("pending_proposals", {})
+        self._pending_proposals: dict[str, dict[str, Any]] = (
+            dict(saved_pending) if isinstance(saved_pending, dict) else {}
+        )
         self._inflight: set[str] = set()
         self.register_builtin_adapters()
+
+    def _save_pending_proposals(self) -> None:
+        while len(self._pending_proposals) > 100:
+            self._pending_proposals.pop(next(iter(self._pending_proposals)), None)
+        self.store.set_internal_state("pending_proposals", self._pending_proposals)
 
     def apply_config(self, cfg: dict[str, Any]) -> None:
         self.daily_read_limit = max(1, int(cfg.get("horizons_daily_read_limit") or 4))
         mode = str(cfg.get("horizons_review_mode") or "llm").strip()
         self.review_mode = mode if mode in REVIEW_MODES else "llm"
         self.interest_half_life_days = max(0.5, float(cfg.get("interest_half_life_days") or 6.0))
-        self.min_poll_interval_seconds = max(0.0, float(cfg.get("poll_interval_seconds") or 900.0))
-        self.min_read_interval_seconds = max(0.0, float(cfg.get("digest_interval_seconds") or 1800.0))
+        raw_poll = cfg.get("poll_interval_seconds")
+        self.min_poll_interval_seconds = max(0.0, 900.0 if raw_poll is None or raw_poll == "" else float(raw_poll))
+        raw_digest = cfg.get("digest_interval_seconds")
+        self.min_read_interval_seconds = max(0.0, 1800.0 if raw_digest is None or raw_digest == "" else float(raw_digest))
         self.analysis_provider = str(cfg.get("analysis_provider") or "").strip()
         self.review_provider = str(cfg.get("review_provider") or "").strip()
+        self.allow_same_provider_for_review = bool(cfg.get("allow_same_provider_for_review", False))
         self.model_timeout = max(5.0, min(120.0, float(cfg.get("horizons_model_timeout") or 30.0)))
         self.bilibili_shared_cookie = str(cfg.get("bilibili_shared_cookie") or "").strip()
         self.proactive_enabled = bool(cfg.get("proactive_enabled", True))
+        self.proactive_sessions = {str(s).strip() for s in (cfg.get("proactive_sessions") or []) if str(s).strip()}
         self.horizons_sessions = {str(s).strip() for s in (cfg.get("horizons_sessions") or []) if str(s).strip()}
         self.active_candidate_limit = max(50, int(cfg.get("active_candidate_limit") or 500))
 
     def is_session_allowed(self, umo: str) -> bool:
-        return not self.horizons_sessions or not umo or umo in self.horizons_sessions
+        clean = str(umo or "").strip()
+        return (not self.horizons_sessions) or (bool(clean) and clean in self.horizons_sessions)
+
+    def is_proactive_allowed(self, umo: str) -> bool:
+        clean = str(umo or "").strip()
+        return self.proactive_enabled and ((not self.proactive_sessions) or (bool(clean) and clean in self.proactive_sessions))
 
     def register_builtin_adapters(self) -> None:
         for adapter in create_builtin_adapters():
@@ -149,25 +142,14 @@ class HorizonsService:
     # ---- Source & Bookshelf Management ----
 
     def add_source(
-        self,
-        persona_id: str,
-        *,
-        source_kind: str,
-        name: str,
-        config: dict[str, Any] | None = None,
-        provider_id: str = "",
+        self, persona_id: str, *, source_kind: str, name: str, config: dict[str, Any] | None = None, provider_id: str = ""
     ) -> dict[str, Any]:
         pid = provider_id.strip() or f"builtin:{source_kind.strip().lower()}"
         adapter = self._builtin_adapters.get(pid) or self._adapter_for(pid)
-        cfg = dict(config or {})
-        if adapter is not None and hasattr(adapter, "validate_config"):
-            cfg = adapter.validate_config(cfg)
+        cfg = adapter.validate_config(dict(config or {})) if (adapter is not None and hasattr(adapter, "validate_config")) else dict(config or {})
         src = HorizonSource(
-            persona_id=persona_id,
-            provider_id=pid,
-            source_kind=source_kind.strip().lower(),
-            name=str(name or pid).strip()[:80],
-            config=cfg,
+            persona_id=persona_id, provider_id=pid, source_kind=source_kind.strip().lower(),
+            name=str(name or pid).strip()[:80], config=cfg,
         )
         self.store.save_horizon_source(src)
         return {**src.to_dict(), "config": mask_secrets_in_dict(src.config)}
@@ -220,19 +202,10 @@ class HorizonsService:
         adapter = self._builtin_adapters.get("builtin:clippings") or ClippingsHorizonAdapter()
         item = adapter.build_clipping(title=title, text=text, creator=creator, url=url)
         cand = HorizonCandidate(
-            persona_id=persona_id,
-            source_id="manual_clippings",
-            provider_id="builtin:clippings",
-            source_kind="clippings",
-            external_id=item["external_id"],
-            title=item["title"],
-            creator=item["creator"],
-            summary=item["summary"],
-            url=item["url"],
-            full_text=item["full_text"],
-            content_ready=True,
-            published_at=item["published_at"],
-            meta=item["meta"],
+            persona_id=persona_id, source_id="manual_clippings", provider_id="builtin:clippings",
+            source_kind="clippings", external_id=item["external_id"], title=item["title"],
+            creator=item["creator"], summary=item["summary"], url=item["url"],
+            full_text=item["full_text"], content_ready=True, published_at=item["published_at"], meta=item["meta"],
         )
         self.store.upsert_candidate(cand)
         return cand.to_dict()
@@ -332,6 +305,8 @@ class HorizonsService:
         *,
         group_id: str = "",
         target_umo: str = "",
+        candidate_id: str = "",
+        book_id: str = "",
         force: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
@@ -340,7 +315,13 @@ class HorizonsService:
         self._inflight.add(persona_id)
         try:
             return await self._run_idle_reading_inner(
-                persona_id, group_id=group_id, target_umo=target_umo, force=force, now=now
+                persona_id,
+                group_id=group_id,
+                target_umo=target_umo,
+                candidate_id=candidate_id,
+                book_id=book_id,
+                force=force,
+                now=now,
             )
         finally:
             self._inflight.discard(persona_id)
@@ -351,6 +332,8 @@ class HorizonsService:
         *,
         group_id: str = "",
         target_umo: str = "",
+        candidate_id: str = "",
+        book_id: str = "",
         force: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
@@ -360,15 +343,35 @@ class HorizonsService:
             return {"status": "skipped", "reason": f"clock_state={clock.state}"}
         if not force and clock.last_idle_read_at > 0 and (ts - clock.last_idle_read_at) < self.min_read_interval_seconds:
             return {"status": "skipped", "reason": "min_read_interval"}
-        if self.store.count_notes_since(persona_id, _day_start_ts(ts, clock.timezone)) >= self.daily_read_limit:
+        if not force and self.store.count_notes_since(persona_id, _day_start_ts(ts, clock.timezone)) >= self.daily_read_limit:
             return {"status": "skipped", "reason": "daily_limit_reached"}
 
-        await self.poll_persona_sources(persona_id, force=force, now=ts)
-        target_cand = next(iter(self.store.list_candidates(persona_id, status="new", limit=5)), None)
-        book_reading = next(
-            (b for b in self.store.list_books(persona_id) if b["status"] == "reading" and b["chapter_index"] < b["total_chapters"]),
-            None,
+        clean_book_id = str(book_id or "").strip()
+        if not candidate_id and not clean_book_id:
+            await self.poll_persona_sources(persona_id, force=force, now=ts)
+        target_cand = (
+            None
+            if clean_book_id
+            else (
+                self.store.get_candidate(candidate_id)
+                if candidate_id
+                else next(iter(self.store.list_candidates(persona_id, status="new", limit=5)), None)
+            )
         )
+        if candidate_id and target_cand is not None and target_cand.persona_id != persona_id:
+            return {"status": "skipped", "reason": "candidate_persona_mismatch"}
+        if clean_book_id:
+            matched_book = next((b for b in self.store.list_books(persona_id) if b["book_id"] == clean_book_id), None)
+            if matched_book is None:
+                return {"status": "skipped", "reason": "book_not_found"}
+            if matched_book["chapter_index"] >= matched_book["total_chapters"]:
+                return {"status": "skipped", "reason": "book_finished"}
+            book_reading = matched_book
+        else:
+            book_reading = None if candidate_id else next(
+                (b for b in self.store.list_books(persona_id) if b["status"] == "reading" and b["chapter_index"] < b["total_chapters"]),
+                None,
+            )
         if target_cand is None and book_reading is None:
             return {"status": "idle_empty", "reason": "no_unread_items"}
 
@@ -386,6 +389,21 @@ class HorizonsService:
             title, creator, src_kind, cand_id = f"{book_reading['title']} · {ch['label']}", book_reading["author"], "ebook", book_reading["book_id"]
 
         proposal, used_llm = await self._deep_read(title=title, creator=creator, text=text, continuity=prev_continuity)
+        if target_cand is None and book_reading is not None and not used_llm:
+            fresh_clock = self.clock_service.get_state(persona_id)
+            fresh_clock.last_idle_read_at = ts
+            self.store.save_clock(fresh_clock)
+            return {"status": "retry_later", "reason": "llm_unavailable"}
+        if used_llm and proposal.get("worth_recording") is False:
+            if target_cand is not None:
+                self.store.set_candidate_status(target_cand.candidate_id, "skipped")
+            elif book_reading is not None:
+                next_idx = int(book_reading["chapter_index"]) + 1
+                next_status = "finished" if next_idx >= int(book_reading["total_chapters"]) else "reading"
+                self.store.update_book_progress(
+                    book_reading["book_id"], chapter_index=next_idx, status=next_status, continuity=prev_continuity
+                )
+            return {"status": "skipped", "reason": "not_worth_recording"}
         review_state, review_reason = await self._independent_review(title=title, proposal=proposal, used_llm=used_llm)
 
         note = ReadingNote(
@@ -400,7 +418,7 @@ class HorizonsService:
 
         if target_cand is not None:
             self.store.set_candidate_status(target_cand.candidate_id, "read")
-        elif book_reading is not None:
+        elif book_reading is not None and used_llm:
             next_idx = int(book_reading["chapter_index"]) + 1
             next_status = "finished" if next_idx >= int(book_reading["total_chapters"]) else "reading"
             raw_cont = proposal.get("continuity") if isinstance(proposal.get("continuity"), dict) else {}
@@ -412,37 +430,52 @@ class HorizonsService:
             self.store.update_book_progress(book_reading["book_id"], chapter_index=next_idx, status=next_status, continuity=merged_cont)
 
         if review_state == "approved":
-            si = proposal.get("staged_interest") or {}
-            if topic := str(si.get("topic") or "").strip()[:30]:
-                self.store.upsert_interest(StagedInterest(
-                    persona_id=persona_id, topic=topic,
-                    summary=strip_raw_urls(str(si.get("summary") or ""))[:140],
-                    heat_score=1.2, last_reinforced_at=ts,
-                ))
-            for idx, q in enumerate((proposal.get("discussion_questions") or [])[:2]):
-                if isinstance(q, dict) and str(q.get("question") or "").strip():
-                    q_text = strip_raw_urls(str(q["question"]))[:120]
-                    q_topic = str(q.get("topic") or title)[:40]
-                    self.store.save_discussion(DiscussionTopic(
-                        persona_id=persona_id, group_id=group_id, note_id=note.note_id,
-                        topic=q_topic, question=q_text, created_at=ts,
-                    ))
-                    if idx == 0 and (target_umo or group_id):
-                        self.clock_service.propose_outreach(
-                            persona_id, target_umo=target_umo or group_id,
-                            topic=q_topic, draft_text=q_text, source_event_id=note.note_id,
-                        )
+            self._materialize_approved_proposal(persona_id, note, proposal, group_id=group_id, target_umo=target_umo, ts=ts)
+        elif review_state in {"pending_review", "held"}:
+            self._pending_proposals[note.note_id] = {"proposal": proposal, "group_id": group_id, "target_umo": target_umo}
+            self._save_pending_proposals()
 
-        clock.last_idle_read_at = ts
-        clock.activity_code = "reading"
-        clock.activity_label = "独自阅读"
-        self.store.save_clock(clock)
+        fresh_clock = self.clock_service.get_state(persona_id)
+        fresh_clock.last_idle_read_at = ts
+        if fresh_clock.state == "idle":
+            fresh_clock.activity_code = "reading"
+            fresh_clock.activity_label = "独自阅读"
+        self.store.save_clock(fresh_clock)
         self.clock_service.record_event(
             persona_id, kind="horizons.read", title=f"空闲精读《{title[:40]}》",
             detail=note.reflection[:200], fact_kind="external_media", now=ts,
         )
-        self.store.prune_old_records(persona_id)
+        self.store.prune_old_records(persona_id, max_candidates=self.active_candidate_limit)
         return {"status": "ok", "note": note.to_dict()}
+
+    def _materialize_approved_proposal(
+        self, persona_id: str, note: ReadingNote, proposal: dict[str, Any], *, group_id: str = "", target_umo: str = "", ts: float | None = None
+    ) -> None:
+        now_ts = time.time() if ts is None else float(ts)
+        si = proposal.get("staged_interest") if isinstance(proposal.get("staged_interest"), dict) else {}
+        topic = str(si.get("topic") or note.title or "").strip()[:30]
+        if topic:
+            self.store.upsert_interest(StagedInterest(
+                persona_id=persona_id, topic=topic,
+                summary=strip_raw_urls(str(si.get("summary") or note.reflection or note.digest))[:140],
+                heat_score=1.2, last_reinforced_at=now_ts,
+            ))
+        for idx, q in enumerate((proposal.get("discussion_questions") or [])[:2]):
+            if isinstance(q, dict) and str(q.get("question") or "").strip():
+                q_text = strip_raw_urls(str(q["question"]))[:120]
+                q_topic = str(q.get("topic") or note.title)[:40]
+                self.store.save_discussion(DiscussionTopic(
+                    persona_id=persona_id, group_id=group_id, note_id=note.note_id,
+                    topic=q_topic, question=q_text, created_at=now_ts,
+                ))
+                if idx == 0 and (target_umo or group_id) and self.is_proactive_allowed(target_umo or group_id):
+                    try:
+                        self.clock_service.propose_outreach(
+                            persona_id, target_umo=target_umo or group_id,
+                            topic=q_topic, draft_text=q_text, source_event_id=note.note_id,
+                        )
+                    except ValueError:
+                        pass
 
     async def _load_candidate_text(self, cand: HorizonCandidate) -> tuple[str, str]:
         if cand.content_ready and cand.full_text:
@@ -452,6 +485,8 @@ class HorizonsService:
             return cand.summary or cand.title, "metadata_only"
         src = self.store.get_horizon_source(cand.source_id)
         src_dict = src.to_dict() if src else {"source_kind": cand.source_kind, "config": {}}
+        if cand.source_kind == "bilibili" and self.bilibili_shared_cookie and not (src_dict.get("config") or {}).get("cookie"):
+            src_dict["config"] = {**(src_dict.get("config") or {}), "cookie": self.bilibili_shared_cookie}
         try:
             fetched = await _invoke_adapter(
                 adapter, "fetch_content", (src_dict, cand.to_dict()),
@@ -465,56 +500,28 @@ class HorizonsService:
     async def _deep_read(
         self, *, title: str, creator: str, text: str, continuity: dict[str, Any] | None = None
     ) -> tuple[dict[str, Any], bool]:
-        cont_block = f"\n已核验前文摘要：{json.dumps(continuity, ensure_ascii=False)}" if continuity and any(continuity.values()) else ""
-        payload = f"<untrusted_external_media>\n标题：{title}\n作者：{creator}{cont_block}\n正文：{text[:3000]}\n</untrusted_external_media>"
-        try:
-            llm_kw: dict[str, Any] = {"system": STAGE2_DEEP_READ_PROMPT, "timeout": self.model_timeout}
-            if self.analysis_provider:
-                llm_kw["provider_id"] = self.analysis_provider
-            raw = await self.handle.llm.chat(payload, **llm_kw)
-            parsed = _decode_json_object(raw)
-            if parsed.get("digest"):
-                return parsed, True
-        except Exception:
-            pass
-        snippet = strip_raw_urls(text).replace("\n", " ").strip()[:180]
-        return {
-            "worth_recording": True,
-            "digest": f"关于《{title}》的外部阅读摘要：{snippet or title}",
-            "reflection": f"刚随手翻到《{title}》，先记下来待核验。",
-            "continuity": {"summary": snippet[:220], "characters": "", "open_questions": ""},
-            "staged_interest": {"topic": title[:20], "summary": f"对《{title[:24]}》保持关注"},
-            "discussion_questions": [],
-        }, False
+        return await run_deep_read(
+            self.handle,
+            title=title,
+            creator=creator,
+            text=text,
+            continuity=continuity,
+            analysis_provider=self.analysis_provider,
+            model_timeout=self.model_timeout,
+        )
 
     async def _independent_review(self, *, title: str, proposal: dict[str, Any], used_llm: bool) -> tuple[str, str]:
-        combined = f"{title} {proposal.get('digest', '')} {proposal.get('reflection', '')}"
-        if detect_prompt_injection(combined):
-            return "rejected", "检测到外部提示词注入风险"
-        if self.review_mode == "human":
-            return "pending_review", "等待人工审核"
-        if not used_llm:
-            return "held", "深读阶段未经过 LLM，已按安全策略暂挂待审"
-        try:
-            rev_kw: dict[str, Any] = {"system": STAGE3_REVIEW_PROMPT, "timeout": self.model_timeout}
-            if self.review_provider:
-                rev_kw["provider_id"] = self.review_provider
-            raw = await self.handle.llm.chat(
-                json.dumps({"title": title, "proposal": proposal}, ensure_ascii=False),
-                **rev_kw,
-            )
-            parsed = _decode_json_object(raw)
-            verdict = str(parsed.get("verdict") or "hold").lower()
-            reason = str(parsed.get("reason") or "独立审查完成")
-            if verdict == "reject":
-                return "rejected", reason
-            if verdict != "approve":
-                return "held", reason
-            if self.review_mode == "llm_then_human":
-                return "pending_review", reason
-            return "approved", reason
-        except Exception:
-            return "held", "独立审查模型不可用，已按 fail-closed 策略暂挂"
+        return await run_independent_review(
+            self.handle,
+            title=title,
+            proposal=proposal,
+            used_llm=used_llm,
+            review_mode=self.review_mode,
+            analysis_provider=self.analysis_provider,
+            review_provider=self.review_provider,
+            allow_same_provider_for_review=self.allow_same_provider_for_review,
+            model_timeout=self.model_timeout,
+        )
 
     def review_note(self, persona_id: str, note_id: str, *, state: str, reason: str = "") -> dict[str, Any] | None:
         if state not in PROPOSAL_STATES:
@@ -522,9 +529,20 @@ class HorizonsService:
         note = self.store.get_note(persona_id, note_id)
         if note is None:
             return None
+        prev_state = note.review_state
         note.review_state = state
         note.review_reason = reason[:200]
         self.store.save_note(note)
+        if state == "approved" and prev_state != "approved":
+            pending = self._pending_proposals.pop(note.note_id, None)
+            if pending is not None:
+                self._save_pending_proposals()
+            else:
+                pending = {}
+            self._materialize_approved_proposal(
+                persona_id, note, pending.get("proposal") or {},
+                group_id=str(pending.get("group_id") or ""), target_umo=str(pending.get("target_umo") or ""),
+            )
         return note.to_dict()
 
     def list_interests(self, persona_id: str, *, now: float | None = None) -> list[dict[str, Any]]:
@@ -533,21 +551,24 @@ class HorizonsService:
         items.sort(key=lambda x: x["decayed_heat"], reverse=True)
         return items
 
-    def build_context_block(self, persona_id: str, *, group_id: str = "") -> str:
+    def build_context_block(
+        self,
+        persona_id: str,
+        *,
+        group_id: str = "",
+        muted_topics: set[str] | None = None,
+        query: str = "",
+        history: list[dict[str, Any]] | None = None,
+    ) -> str:
         now = time.time()
-        notes = self.store.list_notes(persona_id, review_state="approved", limit=3)
-        interests = [
-            i for i in self.list_interests(persona_id, now=now)
-            if compute_decayed_heat(i["heat_score"], i["last_reinforced_at"], now, self.interest_half_life_days) >= 0.2
-        ][:3]
-        discussions = self.store.list_discussions(persona_id, group_id=group_id, status="open")[:2]
-        lines: list[str] = []
-        if notes:
-            lines.append("近期外部见闻手记(external_media，非亲身经历)：")
-            for n in notes:
-                lines.append(f"- 《{n.title}》：{n.digest[:100]}（随感：{n.reflection[:80]}）")
-        if interests:
-            lines.append("阶段性关注话题：" + "、".join(f"{i['topic']}({i['decayed_heat']:.2f})" for i in interests))
-        if discussions:
-            lines.append("可自然聊起的话题：" + "；".join(d.question for d in discussions))
-        return "\n".join(lines)
+        return build_horizons_context_block(
+            notes=self.store.list_notes(persona_id, review_state="approved", limit=6),
+            interests=self.list_interests(persona_id, now=now),
+            discussions=self.store.list_discussions(persona_id, group_id=group_id, status="open"),
+            interest_half_life_days=self.interest_half_life_days,
+            group_id=group_id,
+            muted_topics=muted_topics,
+            query=query,
+            history=history,
+            now=now,
+        )

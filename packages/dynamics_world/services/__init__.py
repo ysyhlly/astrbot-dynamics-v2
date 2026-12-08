@@ -2,11 +2,12 @@
 
 from .commands_tools import WorldCommandService
 from .config_service import HORIZON_SOURCE_TEMPLATES, WorldConfigService
+from .context_builder import WorldContextBuilder
 from .geography_weather import GeographyWeatherService, distance_km, simulate_weather
 from .horizons import HorizonsService
 from .persona_clock import PersonaClockService, is_in_quiet_hours, parse_quiet_hours
-from .postcard import PostcardRenderer, parse_shot_override
 from .scenes_stream import SceneService, WorldEventBus
+from .snapshot_service import SnapshotService, parse_shot_override
 from .subsystems import WorldSubsystemsService, classify_activity_category
 from .works_schedule import WorksScheduleService
 from .worldbook import WorldBookService, import_character_card_payload
@@ -16,11 +17,12 @@ __all__ = [
     "GeographyWeatherService",
     "HorizonsService",
     "PersonaClockService",
-    "PostcardRenderer",
     "SceneService",
+    "SnapshotService",
     "WorldBookService",
     "WorldCommandService",
     "WorldConfigService",
+    "WorldContextBuilder",
     "WorldEventBus",
     "WorldSubsystemsService",
     "WorksScheduleService",

@@ -36,10 +36,10 @@ def test_v3_to_v4_live_upgrade_and_subsystems_rest_apis(tmp_path: Path) -> None:
     hub = get_hub()
     rt = DynamicsWorldRuntime(db_path=db_file)
     try:
-        # 1. Residents, Invitations, Visitor Policy (with omitted persona_id auto-resolving to real persona!)
+        # 1. Residents & Invitations (with relation field & omitted persona_id auto-resolving to real persona!)
         r1 = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/residents", body={
             "action": "upsert_resident",
-            "resident": {"id": "res_ema", "name": "樱羽艾玛", "description": "明亮亲近人的少女"},
+            "resident": {"id": "res_ema", "name": "樱羽艾玛", "relation": "朋友", "description": "明亮亲近人的少女"},
         }))["data"]
         assert r1["persona_id"] == pid and r1["stats"]["total"] == 1 and r1["stats"]["enabled"] == 1
 
@@ -60,66 +60,59 @@ def test_v3_to_v4_live_upgrade_and_subsystems_rest_apis(tmp_path: Path) -> None:
         }))["data"]
         assert r4["invitations"][0]["status"] == "accepted"
 
-        r5 = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/residents", body={
-            "action": "set_visitor_policy", "mode": "pixel_avatar",
-        }))["data"]
-        assert r5["visitor_policy"]["mode"] == "pixel_avatar"
-
-        # 2. Ecology: water -> progress increases (and eventually blooms/harvests) + cook consumes pantry
+        # 2. Ecology: defaults to enabled=False, toggle ON -> water -> progress increases + cook
         eco0 = asyncio.run(hub.panel.dispatch("GET", "/api/dynamics/world/ecology", query={}))["data"]
-        assert eco0["persona_id"] == pid
-        p0 = eco0["flowerbed"]["progress"]
+        assert eco0["persona_id"] == pid and eco0["enabled"] is False
+        eco_on = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/ecology", body={"action": "toggle", "enabled": True}))["data"]
+        assert eco_on["enabled"] is True
+        p0 = eco_on["flowerbed"]["progress"]
         eco1 = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/ecology", body={"action": "water", "actor": "安安"}))["data"]
         assert eco1["flowerbed"]["progress"] > p0
         eco2 = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/ecology", body={"action": "cook", "kind": "tea"}))["data"]
         assert len(eco2["recent_meals"]) == 1 and eco2["recent_meals"][0]["kind"] == "tea"
 
-        # 3. Keepsakes slots + archive lifecycle
+        # 3. Keepsakes slotless items + archive/restore lifecycle
         ks1 = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/keepsakes", body={
-            "action": "place", "title": "晨露花束", "slot": "windowsill_vase", "kind": "bouquet",
+            "action": "place", "title": "晨露花束", "kind": "bouquet", "sender": "小明",
         }))["data"]
-        assert ks1["slots"]["windowsill_vase"]["title"] == "晨露花束"
+        assert any(it["title"] == "晨露花束" for it in ks1["items"])
         ks2 = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/keepsakes", body={
-            "action": "place", "title": "晚安薄荷束", "slot": "windowsill_vase", "kind": "bouquet",
+            "action": "place", "title": "晚安薄荷束", "kind": "bouquet", "sender": "小红",
         }))["data"]
-        assert ks2["slots"]["windowsill_vase"]["title"] == "晚安薄荷束"
-        assert len(ks2["archive"]) == 1 and ks2["archive"][0]["title"] == "晨露花束"
-        archived_id = ks2["archive"][0]["id"]
+        # Slotless keepsakes keep both active items without evicting!
+        assert len(ks2["items"]) == 2
+        first_id = next(it["id"] for it in ks2["items"] if it["title"] == "晨露花束")
+        ks_arch = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/keepsakes", body={
+            "action": "archive", "item_id": first_id,
+        }))["data"]
+        assert any(it["id"] == first_id for it in ks_arch["archive"])
         ks3 = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/keepsakes", body={
-            "action": "restore", "item_id": archived_id,
+            "action": "restore", "item_id": first_id,
         }))["data"]
-        assert ks3["slots"]["windowsill_vase"]["title"] == "晨露花束"
+        assert any(it["id"] == first_id for it in ks3["items"])
 
-        # 4. Avatars catalog + selection
-        av0 = asyncio.run(hub.panel.dispatch("GET", "/api/dynamics/world/avatars", query={}))["data"]
-        assert av0["selection"]["model_id"] == "builtin"
-        av1 = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/avatars", body={
-            "action": "register", "model_id": "anan_pixel", "name": "夏目安安·像素版", "format": "ysm",
-        }))["data"]
-        assert any(m["model_id"] == "anan_pixel" for m in av1["models"])
-        av2 = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/avatars", body={
-            "action": "select", "model_id": "anan_pixel", "texture_index": 2,
-        }))["data"]
-        assert av2["selection"]["model_id"] == "anan_pixel" and av2["selection"]["texture_index"] == 2
+        # 4. 3D Avatars route has been removed
+        assert hub.panel.resolve_route("GET", "/api/dynamics/world/avatars") is None
+        assert hub.panel.resolve_route("POST", "/api/dynamics/world/avatars") is None
 
         # 5. Paginated Activity Feed with categories & search
-        rt.subsystems.record_activity(pid, kind="movement.arrived", summary="抵达海湾码头", source="map")
+        rt.subsystems.record_activity(pid, kind="movement.arrived", summary="抵达愚园路咖啡馆", source="map")
         rt.subsystems.record_activity(pid, kind="project.write", summary="续写手稿第3章", source="receipt")
         act_all = asyncio.run(hub.panel.dispatch("GET", "/api/dynamics/world/activity", query={"category": "all", "limit": 5, "offset": 0}))["data"]
         assert act_all["total"] >= 6 and len(act_all["items"]) == 5
         assert act_all["counts"]["residents"] >= 3 and act_all["counts"]["room"] >= 3
         assert act_all["counts"]["movement"] >= 1 and act_all["counts"]["projects"] >= 1
         act_mov = asyncio.run(hub.panel.dispatch("GET", "/api/dynamics/world/activity", query={"category": "movement"}))["data"]
-        assert act_mov["total"] == 1 and "海湾码头" in act_mov["items"][0]["summary"]
+        assert act_mov["total"] == 1 and "愚园路咖啡馆" in act_mov["items"][0]["summary"]
 
         # 6. Overview exposes new summary counts & /commands returns catalog
         ov = asyncio.run(hub.panel.dispatch("GET", "/api/dynamics/world/overview", query={}))["data"]
         assert ov["residents_count"] == 1 and ov["invitations_count"] == 1
-        assert ov["visitor_policy"] == "pixel_avatar"
+        assert ov["ecology_enabled"] is True
         assert ov["keepsakes_count"] >= 2 and ov["activity_count"] >= 6
-        assert ov["commands_count"] == 12 and ov["tools_count"] == 6
+        assert ov["commands_count"] == 12 and ov["tools_count"] == 7
         cmds = asyncio.run(hub.panel.dispatch("GET", "/api/dynamics/world/commands", query={}))["data"]
-        assert len(cmds["commands"]) == 12 and len(cmds["tools"]) == 6
+        assert len(cmds["commands"]) == 12 and len(cmds["tools"]) == 7
     finally:
         rt.dispose()
 
@@ -135,20 +128,29 @@ def test_world_and_horizons_commands_and_llm_tools(tmp_path: Path) -> None:
             digest="介绍了发光水母", reflection="好想画下来", review_state="approved",
         ))
 
-        assert "小屋与见闻指令" in rt.commands.cmd_cabin_help()
+        # Legacy cabin commands are disabled by default with polite natural-language hint
+        assert "自然语言" in rt.commands.cmd_cabin_help()
+        assert "自然语言" in rt.commands.cmd_cabin_deliver(text="草莓大福", sender_id="u1", persona_id=pid, now=1000.0)
+        assert "自然语言" in rt.commands.cmd_cabin_water(sender_name="小雪", persona_id=pid)
+        assert "自然语言" in rt.commands.cmd_cabin_visit(persona_id=pid)
+
+        # Primary commands work by default
         assert "今日世界手账" in rt.commands.cmd_world_journal(persona_id=pid)
-        assert "浇水完成" in rt.commands.cmd_cabin_water(sender_name="小雪", persona_id=pid)
         assert "银河铁道之夜" in rt.commands.cmd_cabin_bookshelf(persona_id=pid)
-        assert "小屋探访" in rt.commands.cmd_cabin_visit(persona_id=pid)
         assert "已推进角色时钟" in rt.commands.cmd_world_admin(text="推进", persona_id=pid)
+        snap = asyncio.run(rt.commands.cmd_life_snapshot(persona_id=pid, shot_hint="书桌", umo="g1", now=2000.0))
+        assert snap["ok"] is True and "生活随手拍" in snap["text"]
+
+        # Enabling legacy_cabin_commands_enabled + ecology unlocks legacy commands
+        rt.config_service.update({"legacy_cabin_commands_enabled": True})
+        rt.subsystems.set_ecology_enabled(pid, True)
+        assert "群间世界与见闻指令" in rt.commands.cmd_cabin_help()
+        assert "浇水完成" in rt.commands.cmd_cabin_water(sender_name="小雪", persona_id=pid)
+        assert "群外社交圈" in rt.commands.cmd_cabin_visit(persona_id=pid)
 
         # Mailbox delivery + cooldown enforcement
-        assert "已将「草莓大福」" in rt.commands.cmd_cabin_deliver(text="草莓大福 下午茶点心", sender_id="u1", persona_id=pid, now=1000.0)
+        assert "已收下" in rt.commands.cmd_cabin_deliver(text="草莓大福 下午茶点心", sender_id="u1", persona_id=pid, now=1000.0)
         assert "冷却中" in rt.commands.cmd_cabin_deliver(text="抹茶卷", sender_id="u1", persona_id=pid, now=1010.0)
-
-        # Postcard command
-        pc = asyncio.run(rt.commands.cmd_cabin_postcard(persona_id=pid, shot_hint="书桌", umo="g1", now=2000.0))
-        assert pc["ok"] is True and "小屋实况明信片" in pc["text"]
 
         # Anli command + per-member daily quota
         assert "加入待阅读见闻队列" in rt.commands.cmd_anli(text="https://example.com/a 好文章", sender_id="u1", persona_id=pid, now=3000.0)
@@ -159,20 +161,24 @@ def test_world_and_horizons_commands_and_llm_tools(tmp_path: Path) -> None:
         assert "第 5 章" in rt.commands.cmd_co_reading_progress(text="银河铁道 第5章", persona_id=pid)
         assert rt.horizons.store.list_books(pid)[0]["chapter_index"] == 5
 
-        # Opt-out suppresses horizons block in before_reply_context; opt-in restores it
+        # Opt-out suppresses horizons block in before_reply_context; opt-in restores it on relevant cues
         rt.commands.cmd_horizons_opt_out(scope_key="qq:group:100")
-        ctx_out = asyncio.run(rt.before_reply_context(ReplyContext(umo="qq:group:100", group_id="100", persona_id=pid, trigger_text="hi")))
+        ctx_out = asyncio.run(rt.before_reply_context(ReplyContext(umo="qq:group:100", group_id="100", persona_id=pid, trigger_text="深海生物图鉴")))
         assert not any("[world_horizons]" in b for b in ctx_out.system_blocks)
         rt.commands.cmd_horizons_opt_in(scope_key="qq:group:100")
-        ctx_in = asyncio.run(rt.before_reply_context(ReplyContext(umo="qq:group:100", group_id="100", persona_id=pid, trigger_text="hi")))
+        ctx_irrel = asyncio.run(rt.before_reply_context(ReplyContext(umo="qq:group:100", group_id="100", persona_id=pid, trigger_text="hi")))
+        assert not any("[world_horizons]" in b for b in ctx_irrel.system_blocks)
+        ctx_in = asyncio.run(rt.before_reply_context(ReplyContext(umo="qq:group:100", group_id="100", persona_id=pid, trigger_text="最近看了什么深海生物")))
         assert any("[world_horizons]" in b for b in ctx_in.system_blocks)
 
-        # All 6 LLM tools
-        assert "花园：" in rt.commands.tool_get_world_state(persona_id=pid)
-        assert "花园实况" in rt.commands.tool_visit_garden(action="inspect", persona_id=pid)
+        # All 7 natural LLM tools
+        assert "园艺/料理爱好" in rt.commands.tool_get_world_state(persona_id=pid)
+        assert "已收下" in rt.commands.tool_receive_gift_or_item(title="保温杯", message="多喝热水", sender_name="小明", persona_id=pid)
+        assert "周边地点与路况" in rt.commands.tool_explore_nearby_places(persona_id=pid)
+        assert "爱好实况" in rt.commands.tool_manage_home_or_hobby(action="inspect", persona_id=pid)
         assert "深海生物图鉴" in rt.commands.tool_query_horizons_topics(persona_id=pid)
         assert "加入待阅读见闻队列" in rt.commands.tool_recommend_horizon(content="猫咪纪录片", sender_name="助手", persona_id=pid)
-        assert "小屋实况明信片" in asyncio.run(rt.commands.tool_capture_postcard(persona_id=pid))
+        assert "生活随手拍" in asyncio.run(rt.commands.tool_take_life_snapshot(persona_id=pid))
     finally:
         rt.dispose()
 

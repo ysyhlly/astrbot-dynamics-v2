@@ -22,11 +22,21 @@ _XAI_ASPECT_RATIOS: frozenset[str] = frozenset(
     }
 )
 _XAI_QUALITIES: frozenset[str] = frozenset({"low", "medium", "auto"})
+_RETRYABLE_STATUSES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
 
 _DASHSCOPE_SYNC_PATH = "/api/v1/services/aigc/multimodal-generation/generation"
 _DASHSCOPE_ASYNC_T2I_PATH = "/api/v1/services/aigc/text2image/image-synthesis"
 _DASHSCOPE_ASYNC_I2I_PATH = "/api/v1/services/aigc/image2image/image-synthesis"
 _DASHSCOPE_ASYNC_PREFIXES = ("wanx", "wan2.1", "wan2.2", "wan2.5", "flux", "stable-diffusion")
+_QWEN_IMAGE_V1_SIZES: dict[str, str] = {
+    "1:1": "1328*1328",
+    "16:9": "1664*928",
+    "9:16": "928*1664",
+    "4:3": "1472*1140",
+    "3:4": "1140*1472",
+    "3:2": "1584*1056",
+    "2:3": "1056*1584",
+}
 _DASHSCOPE_SIZE_TABLE: dict[tuple[str, str], str] = {
     ("4K", "1:1"): "4096*4096",
     ("4K", "16:9"): "4096*2304",
@@ -94,14 +104,62 @@ async def _download_to_dir(session: Any, url: str, output_dir: Path, *, proxy: s
     return await asyncio.to_thread(_save_bytes, raw, output_dir)
 
 
+async def safe_response_json(resp: Any) -> Any:
+    """Safely parse JSON body without crashing on HTML/plain-text gateway errors."""
+    try:
+        return await resp.json(content_type=None)
+    except Exception:
+        text_fn = getattr(resp, "text", None)
+        if callable(text_fn):
+            try:
+                raw = str(await text_fn() or "").strip()
+                if raw:
+                    return {"_raw_text": raw[:300]}
+            except Exception:
+                pass
+        read_fn = getattr(resp, "read", None)
+        if callable(read_fn):
+            try:
+                raw_b = await read_fn()
+                if raw_b:
+                    return {"_raw_text": bytes(raw_b).decode("utf-8", errors="replace").strip()[:300]}
+            except Exception:
+                pass
+        return {"_raw_text": f"non-JSON HTTP {getattr(resp, 'status', '?')}"}
+
+
+def _extract_error_msg(data: Any) -> str:
+    if isinstance(data, dict):
+        if "_raw_text" in data:
+            return str(data["_raw_text"])
+        err = data.get("error")
+        if isinstance(err, dict) and err.get("message"):
+            return str(err["message"])
+        if data.get("message"):
+            return str(data["message"])
+        if data.get("code"):
+            return str(data["code"])
+        if err is not None:
+            return str(err)
+    return str(data)[:300]
+
+
 def _normalize_xai_base(raw_base: str) -> str:
     text = str(raw_base or "").strip().rstrip("/")
     if not text:
         return XAI_API_BASE
+    for suffix in ("/images/generations", "/images/edits"):
+        if text.endswith(suffix):
+            text = text[: -len(suffix)].rstrip("/")
     parsed = urllib.parse.urlsplit(text)
     if parsed.scheme and parsed.netloc:
         path = parsed.path.rstrip("/")
-        norm_path = "/v1" if not path or path.startswith("/v1") else path
+        if not path:
+            norm_path = "/v1"
+        elif path.endswith("/v1") or "/v1/" in f"{path}/":
+            norm_path = path
+        else:
+            norm_path = f"{path}/v1"
         return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, norm_path, "", "")).rstrip("/")
     return text if text.endswith("/v1") else f"{text}/v1"
 
@@ -118,12 +176,15 @@ def _normalize_dashscope_base(raw_base: str) -> str:
 
 
 def _resolve_dashscope_size(aspect_ratio: str, resolution: str, model: str, *, has_ref: bool) -> str:
+    model_lc = (model or "").strip().lower()
+    ratio = (aspect_ratio or "1:1").strip().replace("×", ":").replace("x", ":")
+    if model_lc in {"qwen-image", "qwen-image-plus"}:
+        return _QWEN_IMAGE_V1_SIZES.get(ratio, "1328*1328")
     tier = (resolution or "2K").strip().upper()
     if tier not in _DASHSCOPE_TIER_PIXELS:
         tier = "2K"
-    if tier == "4K" and (has_ref or not (model or "").lower().startswith("wan2.7-image-pro")):
+    if tier == "4K" and (has_ref or not model_lc.startswith("wan2.7-image-pro")):
         tier = "2K"
-    ratio = (aspect_ratio or "1:1").strip().replace("×", ":").replace("x", ":")
     if (tier, ratio) in _DASHSCOPE_SIZE_TABLE:
         return _DASHSCOPE_SIZE_TABLE[(tier, ratio)]
     parts = ratio.split(":", 1)
@@ -154,6 +215,8 @@ class XAIImageBackend:
         timeout: float = DEFAULT_JOB_TIMEOUT,
         output_dir: str | Path = ".",
         proxy: str = "",
+        max_attempts: int = 3,
+        smart_retry: bool = True,
     ) -> None:
         self.api_base = _normalize_xai_base(api_base)
         self.api_key = (api_key or "").strip()
@@ -161,6 +224,8 @@ class XAIImageBackend:
         self.timeout = max(5.0, float(timeout))
         self.output_dir = Path(output_dir)
         self.proxy = (proxy or "").strip()
+        self.max_attempts = max(1, min(10, int(max_attempts)))
+        self.smart_retry = bool(smart_retry)
 
     async def generate(self, req: ImageGenRequest) -> ImageGenResult:
         if not self.api_key:
@@ -203,13 +268,25 @@ class XAIImageBackend:
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         proxy = self.proxy or None
         timeout_cfg = aiohttp.ClientTimeout(total=self.timeout)
+        attempts = self.max_attempts if self.smart_retry else 1
+        data: Any = None
         async with aiohttp.ClientSession(timeout=timeout_cfg) as session:
-            async with session.post(url, headers=headers, json=payload, proxy=proxy) as resp:
-                data = await resp.json(content_type=None)
-                if resp.status >= 400:
-                    err = data.get("error") if isinstance(data, dict) else data
-                    msg = err.get("message") if isinstance(err, dict) else str(err)
-                    raise RuntimeError(f"xAI image API error ({resp.status}): {msg}")
+            for attempt in range(attempts):
+                try:
+                    async with session.post(url, headers=headers, json=payload, proxy=proxy) as resp:
+                        data = await safe_response_json(resp)
+                        if resp.status >= 400:
+                            msg = _extract_error_msg(data)
+                            if resp.status in _RETRYABLE_STATUSES and attempt < attempts - 1:
+                                await asyncio.sleep(min(6.0, 0.8 * (2**attempt)))
+                                continue
+                            raise RuntimeError(f"xAI image API error ({resp.status}): {msg}")
+                        break
+                except (aiohttp.ClientError, TimeoutError):
+                    if attempt < attempts - 1:
+                        await asyncio.sleep(min(6.0, 0.8 * (2**attempt)))
+                        continue
+                    raise
             return await self._parse_response(session, data, model=model, output_dir=out_dir, proxy=proxy)
 
     async def _parse_response(
@@ -255,6 +332,8 @@ class DashScopeImageBackend:
         output_dir: str | Path = ".",
         proxy: str = "",
         poll_interval: float = 1.5,
+        max_attempts: int = 3,
+        smart_retry: bool = True,
     ) -> None:
         self.api_base = _normalize_dashscope_base(api_base)
         self.api_key = (api_key or "").strip()
@@ -263,6 +342,8 @@ class DashScopeImageBackend:
         self.output_dir = Path(output_dir)
         self.proxy = (proxy or "").strip()
         self.poll_interval = max(0.01, float(poll_interval))
+        self.max_attempts = max(1, min(10, int(max_attempts)))
+        self.smart_retry = bool(smart_retry)
 
     @staticmethod
     def _use_async_mode(model: str, options: dict[str, Any]) -> bool:
@@ -279,11 +360,12 @@ class DashScopeImageBackend:
         out_dir = Path(req.output_dir) if req.output_dir else self.output_dir
         ref_uris = await asyncio.to_thread(_read_ref_data_uris, req.reference_paths, 4)
         proxy = self.proxy or None
+        deadline = time.monotonic() + self.timeout
         timeout_cfg = aiohttp.ClientTimeout(total=self.timeout)
         async with aiohttp.ClientSession(timeout=timeout_cfg) as session:
             if self._use_async_mode(model, req.options):
                 return await self._generate_async(
-                    session, req, model=model, ref_uris=ref_uris, output_dir=out_dir, proxy=proxy
+                    session, req, model=model, ref_uris=ref_uris, output_dir=out_dir, proxy=proxy, deadline=deadline
                 )
             return await self._generate_sync(
                 session, req, model=model, ref_uris=ref_uris, output_dir=out_dir, proxy=proxy
@@ -318,11 +400,26 @@ class DashScopeImageBackend:
 
         payload = {"model": model, "input": {"messages": [{"role": "user", "content": content}]}, "parameters": params}
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
-        async with session.post(url, headers=headers, json=payload, proxy=proxy) as resp:
-            data = await resp.json(content_type=None)
-            if resp.status >= 400 or (isinstance(data, dict) and data.get("code")):
-                msg = (data.get("message") or data.get("code")) if isinstance(data, dict) else str(data)
-                raise RuntimeError(f"DashScope sync API error ({resp.status}): {msg}")
+        attempts = self.max_attempts if self.smart_retry else 1
+        data: Any = None
+        for attempt in range(attempts):
+            try:
+                async with session.post(url, headers=headers, json=payload, proxy=proxy) as resp:
+                    data = await safe_response_json(resp)
+                    if resp.status >= 400 or (isinstance(data, dict) and data.get("code")):
+                        msg = _extract_error_msg(data)
+                        if resp.status in _RETRYABLE_STATUSES and attempt < attempts - 1:
+                            await asyncio.sleep(min(6.0, 0.8 * (2**attempt)))
+                            continue
+                        raise RuntimeError(f"DashScope sync API error ({resp.status}): {msg}")
+                    break
+            except Exception as exc:
+                if isinstance(exc, RuntimeError):
+                    raise
+                if attempt < attempts - 1:
+                    await asyncio.sleep(min(6.0, 0.8 * (2**attempt)))
+                    continue
+                raise
 
         remote_urls: list[str] = []
         texts: list[str] = []
@@ -354,8 +451,13 @@ class DashScopeImageBackend:
         ref_uris: list[str],
         output_dir: Path,
         proxy: str | None,
+        deadline: float | None = None,
     ) -> ImageGenResult:
+        import aiohttp
+
         is_edit = bool(ref_uris) or req.mode == "edit"
+        if is_edit and not ref_uris:
+            raise ValueError("DashScope image edit requires at least one reference image.")
         url = f"{self.api_base}{_DASHSCOPE_ASYNC_I2I_PATH if is_edit else _DASHSCOPE_ASYNC_T2I_PATH}"
         input_obj: dict[str, Any] = {"prompt": req.prompt}
         if is_edit and ref_uris:
@@ -373,28 +475,62 @@ class DashScopeImageBackend:
             "Content-Type": "application/json",
             "X-DashScope-Async": "enable",
         }
-        async with session.post(
-            url, headers=headers, json={"model": model, "input": input_obj, "parameters": params}, proxy=proxy
-        ) as resp:
-            sub = await resp.json(content_type=None)
-            if resp.status >= 400 or (isinstance(sub, dict) and sub.get("code")):
-                msg = (sub.get("message") or sub.get("code")) if isinstance(sub, dict) else str(sub)
-                raise RuntimeError(f"DashScope async submit error ({resp.status}): {msg}")
+        attempts = self.max_attempts if self.smart_retry else 1
+        sub: Any = None
+        for attempt in range(attempts):
+            try:
+                async with session.post(
+                    url, headers=headers, json={"model": model, "input": input_obj, "parameters": params}, proxy=proxy
+                ) as resp:
+                    sub = await safe_response_json(resp)
+                    if resp.status >= 400 or (isinstance(sub, dict) and sub.get("code")):
+                        msg = _extract_error_msg(sub)
+                        if resp.status in _RETRYABLE_STATUSES and attempt < attempts - 1:
+                            await asyncio.sleep(min(6.0, 0.8 * (2**attempt)))
+                            continue
+                        raise RuntimeError(f"DashScope async submit error ({resp.status}): {msg}")
+                    break
+            except Exception as exc:
+                if isinstance(exc, RuntimeError):
+                    raise
+                if attempt < attempts - 1:
+                    await asyncio.sleep(min(6.0, 0.8 * (2**attempt)))
+                    continue
+                raise
 
         task_id = str(((sub.get("output") or {}).get("task_id") or "") if isinstance(sub, dict) else "").strip()
         if not task_id:
             raise RuntimeError("DashScope async submit did not return task_id.")
 
-        deadline = time.monotonic() + self.timeout
+        eff_deadline = deadline if deadline is not None else (time.monotonic() + self.timeout)
         poll_url = f"{self.api_base}/api/v1/tasks/{task_id}"
         poll_headers = {"Authorization": f"Bearer {self.api_key}"}
+        last_status = "PENDING"
         while True:
-            async with session.get(poll_url, headers=poll_headers, proxy=proxy) as presp:
-                pdata = await presp.json(content_type=None)
-                if presp.status >= 400:
-                    raise RuntimeError(f"DashScope task poll error ({presp.status}): {pdata}")
+            rem = eff_deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"DashScope async task timed out ({task_id}, status={last_status}).")
+            try:
+                poll_timeout = aiohttp.ClientTimeout(total=max(1.0, rem))
+                async with session.get(poll_url, headers=poll_headers, proxy=proxy, timeout=poll_timeout) as presp:
+                    pdata = await safe_response_json(presp)
+                    if presp.status >= 400:
+                        if presp.status in _RETRYABLE_STATUSES and time.monotonic() < eff_deadline:
+                            await asyncio.sleep(min(self.poll_interval, max(0.01, eff_deadline - time.monotonic())))
+                            continue
+                        raise RuntimeError(f"DashScope task poll error ({presp.status}): {_extract_error_msg(pdata)}")
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                if time.monotonic() >= eff_deadline:
+                    raise TimeoutError(f"DashScope async task timed out ({task_id}, last_err={type(exc).__name__}).") from exc
+                await asyncio.sleep(min(self.poll_interval, max(0.01, eff_deadline - time.monotonic())))
+                continue
+
             output = pdata.get("output") if isinstance(pdata, dict) else {}
             status = str((output or {}).get("task_status") or "").upper()
+            if status:
+                last_status = status
             if status == "SUCCEEDED":
                 urls = [
                     str(r["url"])
@@ -414,9 +550,9 @@ class DashScopeImageBackend:
             if status in {"FAILED", "CANCELED", "UNKNOWN"}:
                 msg = (output or {}).get("message") or (output or {}).get("code") or status
                 raise RuntimeError(f"DashScope async task failed ({task_id}): {msg}")
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"DashScope async task timed out ({task_id}, status={status}).")
-            await asyncio.sleep(min(self.poll_interval, max(0.01, deadline - time.monotonic())))
+            if time.monotonic() >= eff_deadline:
+                raise TimeoutError(f"DashScope async task timed out ({task_id}, status={last_status}).")
+            await asyncio.sleep(min(self.poll_interval, max(0.01, eff_deadline - time.monotonic())))
 
 
-__all__ = ["DashScopeImageBackend", "XAIImageBackend", "normalize_image_provider"]
+__all__ = ["DashScopeImageBackend", "XAIImageBackend", "normalize_image_provider", "safe_response_json"]

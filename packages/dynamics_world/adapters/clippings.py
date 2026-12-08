@@ -63,7 +63,13 @@ def extract_article_from_html(html_text: str, *, max_chars: int = 4000) -> dict[
     parser = _ArticleParser()
     parser.feed(str(html_text or ""))
     title = clean_inline_field("".join(parser.title_parts), max_chars=160)
-    raw_prose = "".join(parser.article_chunks) if len("".join(parser.article_chunks).strip()) >= 80 else "".join(parser.body_chunks)
+    article_text = "".join(parser.article_chunks).strip()
+    body_text = "".join(parser.body_chunks).strip()
+    raw_prose = (
+        article_text
+        if (len(article_text) >= 80 or (article_text and len(article_text) >= len(body_text)))
+        else body_text
+    )
     text = clean_external_text(raw_prose, max_chars=max_chars, strip_tags=False)
     return {"title": title or "网页剪报", "text": text}
 
@@ -77,10 +83,23 @@ class ClippingsHorizonAdapter:
     description = "手动文本剪报与防 SSRF 的单篇网页正文提取。"
 
     def validate_config(self, config: Mapping[str, Any]) -> dict[str, Any]:
+        raw_urls = config.get("urls")
+        url_candidates: list[str] = []
+        if isinstance(raw_urls, str):
+            url_candidates.extend(
+                part.strip()
+                for chunk in raw_urls.replace("，", ",").splitlines()
+                for part in chunk.split(",")
+                if part.strip()
+            )
+        elif isinstance(raw_urls, (list, tuple, set)):
+            url_candidates.extend(str(u).strip() for u in raw_urls if str(u or "").strip())
+        single_url = str(config.get("url") or "").strip()
+        if single_url and single_url not in url_candidates:
+            url_candidates.append(single_url)
         urls = [
-            validate_url_sync(str(u), allow_private=False, require_dns=False)
-            for u in (config.get("urls") or [])
-            if str(u or "").strip()
+            validate_url_sync(u, allow_private=False, require_dns=False)
+            for u in url_candidates
         ]
         return {"urls": urls[:20], "notes": clean_external_text(config.get("notes") or "", max_chars=2000)}
 

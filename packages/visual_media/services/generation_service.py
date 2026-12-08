@@ -15,6 +15,7 @@ from ..defaults import DEFAULT_JOB_TIMEOUT, MAX_CHARACTER_REFS, SUPPORTED_ASPECT
 from ..models import CharacterProfile, ImageGenRequest, ImageGenResult, ImageJob
 from ..store import VisualStore
 from .image_backends import BuiltinImageBackend, CharacterChecker
+from .image_protocols_extra import _XAI_ASPECT_RATIOS
 from .sticker_library import StickerLibraryService
 
 _KEY_RE = re.compile(r"^[\w-]{1,64}$")
@@ -52,15 +53,40 @@ class GenerationService:
         self.templates = templates
         self.limits = limits
         self._config_getter = config_getter
+        self._job_meta_cache: dict[str, dict[str, Any]] = {}
+        self._recent_jobs: dict[str, ImageJob] = {}
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._stopped: bool = False
+        self._gen_sem: asyncio.Semaphore | None = None
+        self._gen_sem_limit: int = 0
+        self._gen_sem_loop_id: int = 0
 
         self.handle.register_slot(
-            "visual.image_backend",
-            BUILTIN_PROVIDER_ID,
-            self.backend,
+            "visual.image_backend", BUILTIN_PROVIDER_ID, self.backend,
             label="内置多模态生图后端（Google / OpenAI / xAI / 阿里云 DashScope）",
             description="默认多模态图像生成与编辑后端，支持 Google/OpenAI/xAI/DashScope 协议、参考图与角色形象核对。",
             is_builtin=True,
         )
+
+    def stop(self) -> None:
+        self._stopped = True
+        for task in list(self._bg_tasks):
+            if not task.done():
+                task.cancel()
+        self._bg_tasks.clear()
+
+    def _is_disposed(self) -> bool:
+        return self._stopped or bool(getattr(self.handle, "disposed", False))
+
+    def _remember_job(self, job: ImageJob, *, persist: bool) -> None:
+        if len(self._recent_jobs) >= 64 and job.job_id not in self._recent_jobs:
+            self._recent_jobs.pop(next(iter(self._recent_jobs)), None)
+        self._recent_jobs[job.job_id] = job
+        if persist and not self._is_disposed():
+            self.store.upsert_job(job)
+
+    def get_job(self, job_id: str) -> ImageJob | None:
+        return self.store.get_job(job_id) or self._recent_jobs.get(job_id)
 
     def _cfg(self) -> dict[str, Any]:
         val = self._config_getter() if callable(self._config_getter) else None
@@ -85,13 +111,49 @@ class GenerationService:
             raise ValueError("Character reference must have scope_mode 'public' or 'reference'.")
         return self._validate_allowed_path(entry.file_path)
 
+    def _get_gen_semaphore(self) -> asyncio.Semaphore:
+        limit = max(1, min(16, int(self._cfg().get("generation_max_concurrency", 3) or 3)))
+        loop_id = id(asyncio.get_running_loop())
+        if self._gen_sem is None or self._gen_sem_limit != limit or self._gen_sem_loop_id != loop_id:
+            self._gen_sem = asyncio.Semaphore(limit)
+            self._gen_sem_limit = limit
+            self._gen_sem_loop_id = loop_id
+        return self._gen_sem
+
+    def _prune_generated_cache_and_history(self) -> None:
+        cfg = self._cfg()
+        max_mb = float(cfg.get("image_cache_max_size_mb", 256.0) or 0.0)
+        if max_mb > 0 and self.output_dir.is_dir():
+            max_bytes = int(max_mb * 1024 * 1024)
+            files = sorted(
+                (p for p in self.output_dir.iterdir() if p.is_file() and not p.name.startswith(".")),
+                key=lambda p: p.stat().st_mtime,
+            )
+            total = sum(p.stat().st_size for p in files)
+            for p in files:
+                if total <= max_bytes:
+                    break
+                try:
+                    sz = p.stat().st_size
+                    p.unlink(missing_ok=True)
+                    total -= sz
+                except OSError:
+                    continue
+        max_recs = int(cfg.get("history_max_records", 500) or 0)
+        if max_recs > 0:
+            self.store.prune_old_jobs(max_records=max_recs)
+
+    def _max_refs_limit(self) -> int:
+        return max(1, min(12, int(self._cfg().get("max_character_refs", MAX_CHARACTER_REFS) or MAX_CHARACTER_REFS)))
+
     async def save_character(self, data: dict[str, Any]) -> CharacterProfile:
         key = str(data.get("key") or "").strip()
         if not _KEY_RE.fullmatch(key):
             raise ValueError("Character key must be 1-64 alphanumeric/underscore/hyphen characters.")
         raw_refs = data.get("references") or []
-        if not isinstance(raw_refs, list) or len(raw_refs) > MAX_CHARACTER_REFS:
-            raise ValueError(f"At most {MAX_CHARACTER_REFS} reference images allowed.")
+        max_refs = self._max_refs_limit()
+        if not isinstance(raw_refs, list) or len(raw_refs) > max_refs:
+            raise ValueError(f"At most {max_refs} reference images allowed.")
         refs = list(dict.fromkeys(str(r).strip() for r in raw_refs if str(r or "").strip()))
         for ref_id in refs:
             self.resolve_reference_path(ref_id)
@@ -197,7 +259,7 @@ class GenerationService:
         temp_file: Path | None = None
         used_prompt = prompt
         if job_id:
-            job = self.store.get_job(job_id)
+            job = self.get_job(job_id)
             if job is None:
                 raise KeyError(f"Generation job not found: {job_id}")
             target_paths = list(job.output_paths)
@@ -220,29 +282,31 @@ class GenerationService:
         else:
             raise ValueError("Provide job_id, sticker_id, or image_base64 to test character consistency.")
 
-        prev_enabled = self.checker.enabled
-        self.checker.enabled = True
         try:
-            return await self.checker.check(profile, target_paths, ref_paths, used_prompt)
+            return await self.checker.check(profile, target_paths, ref_paths, used_prompt, force_enable=True)
         finally:
-            self.checker.enabled = prev_enabled
             if temp_file is not None:
                 await asyncio.to_thread(temp_file.unlink, True)
 
     async def retry_job(self, job_id: str, *, background: bool = False) -> ImageJob:
-        old = self.store.get_job(job_id)
+        old = self.get_job(job_id)
         if old is None:
             raise KeyError(f"Generation job not found: {job_id}")
+        meta = self._job_meta_cache.get(job_id) or {}
         return await self.submit_job(
             prompt=old.prompt,
             mode=old.mode,
             character_key=old.character_key,
+            template_id=str(meta.get("template_id") or ""),
             reference_paths=old.reference_paths,
             aspect_ratio=old.aspect_ratio,
             resolution=old.resolution,
+            provider=str(meta.get("provider") or ""),
             model=old.model,
             requester_scope=old.requester_scope,
+            requester_user=str(meta.get("requester_user") or ""),
             background=background,
+            options=dict(meta.get("options") or {}) or None,
         )
 
     def delete_job(self, job_id: str, *, remove_files: bool = False) -> bool:
@@ -346,9 +410,11 @@ class GenerationService:
                 raise PermissionError(deny_reason)
 
         job_mode = "edit" if mode == "edit" else "generate"
+        eff_provider = normalize_image_provider(provider or self.backend.provider, default="google")
         raw_ar = aspect_ratio or tpl_ar or str(cfg.get("default_aspect_ratio") or "1:1")
         raw_res = resolution or tpl_res or str(cfg.get("default_resolution") or "1K")
-        ar = raw_ar if raw_ar in SUPPORTED_ASPECT_RATIOS else "1:1"
+        valid_ars = _XAI_ASPECT_RATIOS if eff_provider == "xai" else SUPPORTED_ASPECT_RATIOS
+        ar = raw_ar if raw_ar in valid_ars else "1:1"
         res = raw_res if raw_res in {"1K", "2K", "4K"} else "1K"
 
         profile = self.store.get_character(character_key) if character_key else None
@@ -361,104 +427,139 @@ class GenerationService:
         composed_prompt = self._compose_prompt(effective_prompt, profile)
         now = time.time()
         job = ImageJob(
-            job_id=f"job_{uuid.uuid4().hex[:12]}",
-            mode=job_mode,
-            status="queued",
-            prompt=effective_prompt,
-            character_key=character_key,
-            provider_id=self.handle.slots.get_active("visual.image_backend"),
-            model=model or self.backend.model,
-            aspect_ratio=ar,
-            resolution=res,
-            reference_paths=refs,
-            requester_scope=requester_scope,
-            created_at=now,
-            updated_at=now,
+            job_id=f"job_{uuid.uuid4().hex[:12]}", mode=job_mode, status="queued", prompt=effective_prompt,
+            character_key=character_key, provider_id=self.handle.slots.get_active("visual.image_backend"),
+            model=model or self.backend.model, aspect_ratio=ar, resolution=res, reference_paths=refs,
+            requester_scope=requester_scope, created_at=now, updated_at=now,
         )
-        self.store.upsert_job(job)
+        self._remember_job(job, persist=bool(cfg.get("history_enabled", True)))
+        if len(self._job_meta_cache) >= 200:
+            self._job_meta_cache.pop(next(iter(self._job_meta_cache)), None)
+        self._job_meta_cache[job.job_id] = {
+            "provider": provider, "requester_user": requester_user, "template_id": template_id, "options": dict(merged_options),
+        }
+
+        req = ImageGenRequest(
+            prompt=composed_prompt, mode=job_mode, reference_paths=refs, character_key=character_key,
+            aspect_ratio=ar, resolution=res, provider=normalize_image_provider(provider, default="") if provider else "",
+            model=model, output_dir=str(self.output_dir), options=merged_options,
+        )
+
         if self.limits is not None:
             self.limits.record_job(group_id=requester_scope, user_id=requester_user, job_id=job.job_id)
 
-        req = ImageGenRequest(
-            prompt=composed_prompt,
-            mode=job_mode,
-            reference_paths=refs,
-            character_key=character_key,
-            aspect_ratio=ar,
-            resolution=res,
-            provider=normalize_image_provider(provider, default="") if provider else "",
-            model=model,
-            output_dir=str(self.output_dir),
-            options=merged_options,
-        )
-
         if background:
-            bg_timeout = max(float(getattr(self.backend, "timeout", DEFAULT_JOB_TIMEOUT)), 0.05)
-            accepted = self.handle.llm.submit_background(
-                lambda: self._execute_job(job, req, profile, run_character_check),
-                name=f"visual:{job.job_id}",
-                timeout=bg_timeout,
-            )
+            should_check = self.checker.enabled if run_character_check is None else bool(run_character_check)
+            base_timeout = max(float(getattr(self.backend, "timeout", DEFAULT_JOB_TIMEOUT)), 0.05)
+            has_check = should_check and profile is not None and bool(refs)
+            check_buf = (self.checker.timeout + 15.0) if has_check else 0.0
+            auto_redraw = bool(cfg.get("character_check_auto_redraw", True))
+            bg_timeout = 2.0 * base_timeout + 2.0 * check_buf if (has_check and auto_redraw) else base_timeout + check_buf
+
+            def _on_drop() -> None:
+                if self.limits is not None and not self._is_disposed():
+                    self.limits.release_job(job.job_id)
+                if job.status in {"queued", "running"}:
+                    job.status, job.error, job.updated_at = "failed", "background_cancelled", time.time()
+                    self._remember_job(job, persist=bool(cfg.get("history_enabled", True)))
+
+            async def _run_bg() -> ImageJob:
+                if self._is_disposed():
+                    return job
+                task = asyncio.current_task()
+                if task is not None:
+                    self._bg_tasks.add(task)
+                try:
+                    return await self._execute_job(
+                        job, req, profile, run_character_check, requester_user=requester_user, quota_reserved=True
+                    )
+                finally:
+                    if task is not None:
+                        self._bg_tasks.discard(task)
+
+            try:
+                accepted = self.handle.llm.submit_background(
+                    _run_bg, name=f"visual:{job.job_id}", timeout=bg_timeout, on_drop=_on_drop
+                )
+            except TypeError:
+                accepted = self.handle.llm.submit_background(_run_bg, name=f"visual:{job.job_id}", timeout=bg_timeout)
             if not accepted:
-                job.status = "failed"
-                job.error = "background_queue_full"
-                job.updated_at = time.time()
-                self.store.upsert_job(job)
+                if self.limits is not None and not self._is_disposed():
+                    self.limits.release_job(job.job_id)
+                job.status, job.error, job.updated_at = "failed", "background_queue_full", time.time()
+                self._remember_job(job, persist=bool(cfg.get("history_enabled", True)))
             return job
 
-        return await self._execute_job(job, req, profile, run_character_check)
+        return await self._execute_job(
+            job, req, profile, run_character_check, requester_user=requester_user, quota_reserved=True
+        )
 
     async def _execute_job(
-        self,
-        job: ImageJob,
-        req: ImageGenRequest,
-        profile: CharacterProfile | None,
-        run_character_check: bool | None,
-        *,
-        timeout_override: float | None = None,
+        self, job: ImageJob, req: ImageGenRequest, profile: CharacterProfile | None, run_character_check: bool | None,
+        *, requester_user: str = "", timeout_override: float | None = None, quota_reserved: bool = False,
     ) -> ImageJob:
-        job.status = "running"
-        job.updated_at = time.time()
-        self.store.upsert_job(job)
+        cfg = self._cfg()
+        save_history = bool(cfg.get("history_enabled", True))
+        if self._is_disposed():
+            return job
+        job.status, job.updated_at = "running", time.time()
+        self._remember_job(job, persist=save_history)
 
         invoke_timeout = (
-            float(timeout_override)
-            if timeout_override is not None
+            float(timeout_override) if timeout_override is not None
             else max(float(getattr(self.backend, "timeout", DEFAULT_JOB_TIMEOUT)), 0.05)
         )
         try:
-            raw_result = await self.handle.slots.invoke(
-                "visual.image_backend", req, timeout=invoke_timeout
-            )
+            async with self._get_gen_semaphore():
+                raw_result = await self.handle.slots.invoke("visual.image_backend", req, timeout=invoke_timeout)
             result = self._normalize_result(raw_result)
-            job.status = "completed"
-            job.output_paths = list(result.output_paths)
+            job.status, job.output_paths = "completed", list(result.output_paths)
             job.text_response = result.text_response
-            job.provider_id = result.provider_id or job.provider_id
-            job.model = result.model or job.model
+            job.provider_id, job.model = result.provider_id or job.provider_id, result.model or job.model
+
+            if self.limits is not None and not quota_reserved and not self._is_disposed():
+                self.limits.record_job(group_id=job.requester_scope, user_id=requester_user, job_id=job.job_id)
 
             should_check = self.checker.enabled if run_character_check is None else bool(run_character_check)
-            if should_check and profile is not None and job.output_paths and job.reference_paths:
-                prev_enabled = self.checker.enabled
-                self.checker.enabled = True
-                try:
-                    job.check_result = await self.checker.check(
-                        profile, job.output_paths, job.reference_paths, job.prompt
+            if should_check and profile is not None and job.output_paths and job.reference_paths and not self._is_disposed():
+                check_res = await self.checker.check(profile, job.output_paths, job.reference_paths, job.prompt, force_enable=True)
+                job.check_result = check_res
+                if check_res.get("status") == "mismatch" and bool(cfg.get("character_check_auto_redraw", True)) and check_res.get("issues"):
+                    issues_hint = "; ".join(str(x) for x in check_res["issues"][:4])
+                    redraw_req = ImageGenRequest(
+                        prompt=f"{req.prompt}\n\nFix character identity mismatches: {issues_hint}",
+                        mode=req.mode, reference_paths=req.reference_paths, character_key=req.character_key,
+                        aspect_ratio=req.aspect_ratio, resolution=req.resolution, provider=req.provider,
+                        model=req.model, output_dir=req.output_dir, options=req.options,
                     )
-                finally:
-                    self.checker.enabled = prev_enabled
+                    try:
+                        async with self._get_gen_semaphore():
+                            redraw_raw = await self.handle.slots.invoke("visual.image_backend", redraw_req, timeout=invoke_timeout)
+                        redraw_res = self._normalize_result(redraw_raw)
+                        if redraw_res.output_paths:
+                            job.output_paths = list(redraw_res.output_paths)
+                            job.text_response = redraw_res.text_response or job.text_response
+                            recheck = await self.checker.check(profile, job.output_paths, job.reference_paths, job.prompt, force_enable=True)
+                            recheck["auto_redrawn"] = True
+                            job.check_result = recheck
+                    except Exception:
+                        pass
+            if not self._is_disposed():
+                await asyncio.to_thread(self._prune_generated_cache_and_history)
         except asyncio.CancelledError:
-            job.status = "failed"
-            job.error = "timeout"
-            job.updated_at = time.time()
-            self.store.upsert_job(job)
+            if not (job.status == "completed" and job.output_paths):
+                if self.limits is not None and quota_reserved and not self._is_disposed():
+                    self.limits.release_job(job.job_id)
+                job.status, job.error = "failed", "timeout"
             raise
         except Exception as exc:
-            job.status = "failed"
-            job.error = str(exc)[:500]
+            if not (job.status == "completed" and job.output_paths):
+                if self.limits is not None and quota_reserved and not self._is_disposed():
+                    self.limits.release_job(job.job_id)
+                job.status, job.error = "failed", str(exc)[:500]
         finally:
             job.updated_at = time.time()
-            self.store.upsert_job(job)
+            self._remember_job(job, persist=save_history)
         return job
 
     @staticmethod

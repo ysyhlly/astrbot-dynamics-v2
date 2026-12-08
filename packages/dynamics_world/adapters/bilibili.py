@@ -65,6 +65,8 @@ def parse_bilibili_video_ref(raw: Any) -> dict[str, Any] | None:
     text = str(raw or "").strip()
     if not text:
         return None
+    if url_m := re.search(r"https?://[^\s<>\"'\]）)]+", text):
+        text = url_m.group(0).rstrip(".,;:!?，。；：！？")
     if "://" not in text and "/" not in text:
         if m := re.fullmatch(r"(BV[0-9A-Za-z]{10})", text):
             return {"bvid": m.group(1), "aid": None, "page": 1, "canonical_url": f"https://www.bilibili.com/video/{m.group(1)}"}
@@ -83,6 +85,8 @@ def parse_bilibili_video_ref(raw: Any) -> dict[str, Any] | None:
         return {"bvid": m.group(1), "aid": None, "page": max(1, page), "canonical_url": f"https://www.bilibili.com/video/{m.group(1)}"}
     if m := _AVID_RE.search(sp.path):
         return {"bvid": "", "aid": int(m.group(1)), "page": max(1, page), "canonical_url": f"https://www.bilibili.com/video/av{m.group(1)}"}
+    if host == "b23.tv" and sp.path.strip("/"):
+        return {"bvid": "", "aid": None, "page": max(1, page), "short_url": text, "canonical_url": text}
     return None
 
 
@@ -199,8 +203,11 @@ class BilibiliHorizonAdapter:
         if not cid:
             return ""
         try:
-            q = f"bvid={bvid}&cid={cid}"
-            resp = await safe_http_get(f"{BILI_PLAYER_WBI_URL}?{q}", headers=headers, timeout=min(timeout, 4.0))
+            params: dict[str, Any] = {"bvid": bvid, "cid": cid}
+            img_k, sub_k = await self._get_wbi_keys(headers, timeout=min(timeout, 4.0))
+            if img_k and sub_k:
+                params = sign_wbi_params(params, img_k, sub_k)
+            resp = await safe_http_get(f"{BILI_PLAYER_WBI_URL}?{urlencode(params)}", headers=headers, timeout=min(timeout, 4.0))
             if resp.status != 200:
                 return ""
             subs = (((json.loads(resp.text() or "{}")).get("data") or {}).get("subtitle") or {}).get("subtitles") or []
@@ -237,6 +244,20 @@ class BilibiliHorizonAdapter:
         cookie = sanitize_readonly_cookie(str(cfg.get("cookie") or ""))
         if cookie:
             headers["Cookie"] = cookie
+        if ref and not (ref.get("bvid") or ref.get("aid")) and ref.get("short_url"):
+            try:
+                short_resp = await safe_http_get(str(ref["short_url"]), headers=headers, timeout=min(timeout, 6.0))
+                resolved = parse_bilibili_video_ref(short_resp.url or "")
+                if not resolved or not (resolved.get("bvid") or resolved.get("aid")):
+                    body_txt = short_resp.text() or ""
+                    if mb := _BVID_RE.search(body_txt):
+                        resolved = {"bvid": mb.group(1), "aid": None, "page": 1}
+                    elif ma := _AVID_RE.search(body_txt):
+                        resolved = {"bvid": "", "aid": int(ma.group(1)), "page": 1}
+                if resolved and (resolved.get("bvid") or resolved.get("aid")):
+                    ref = resolved
+            except Exception:
+                pass
 
         if ref and (ref.get("bvid") or ref.get("aid")):
             q = f"bvid={ref['bvid']}" if ref.get("bvid") else f"aid={ref['aid']}"

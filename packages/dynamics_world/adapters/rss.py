@@ -92,14 +92,16 @@ class RSSHorizonAdapter:
         return {"items": items[: cfg["limit"]], "next_cursor": next_cursor, "cooldown_until": 0.0, "status": "ok"}
 
     async def fetch_content(self, source: Mapping[str, Any], candidate: Mapping[str, Any], *, timeout: float = 15.0) -> dict[str, Any]:
-        if candidate.get("full_text"):
+        cfg = source.get("config") if isinstance(source.get("config"), Mapping) else {}
+        fetch_full = bool(cfg.get("fetch_full_article", True))
+        if candidate.get("full_text") and (candidate.get("content_ready") or not fetch_full):
             return {"full_text": clean_external_text(candidate["full_text"], max_chars=4000), "content_origin": "rss"}
         url = str(candidate.get("url") or "").strip()
         if not url:
-            return {"full_text": clean_external_text(candidate.get("summary") or "", max_chars=2000), "content_origin": "rss_summary"}
+            return {"full_text": clean_external_text(candidate.get("full_text") or candidate.get("summary") or "", max_chars=2000), "content_origin": "rss_summary"}
         resp = await safe_http_get(url, timeout=timeout)
         text = clean_external_text(resp.text(), max_chars=4000, strip_tags=True)
-        return {"full_text": text or str(candidate.get("summary") or ""), "content_origin": "rss_article"}
+        return {"full_text": text or str(candidate.get("full_text") or candidate.get("summary") or ""), "content_origin": "rss_article"}
 
     async def __call__(self, action: str = "poll", **kwargs: Any) -> dict[str, Any]:
         if action == "fetch":

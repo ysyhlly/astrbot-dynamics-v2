@@ -344,9 +344,27 @@ class WorksScheduleService:
             "schedule_count": len(day_plan) or len(agenda_items),
         }
 
-    def mutate_schedule(self, persona_id: str, *, action: str, item: dict[str, Any], weather_label: str = "") -> dict[str, Any]:
+    def mutate_schedule(
+        self,
+        persona_id: str,
+        *,
+        action: str,
+        item: dict[str, Any],
+        weather_label: str = "",
+        nearby_pois: list[dict[str, Any]] | None = None,
+        city_name: str = "",
+        ecology_enabled: bool = False,
+        active_residents: list[str] | None = None,
+    ) -> dict[str, Any]:
         if action == "regenerate":
-            self.clock_service.regenerate_today_plan(persona_id, weather_label=weather_label)
+            self.clock_service.regenerate_today_plan(
+                persona_id,
+                weather_label=weather_label,
+                nearby_pois=nearby_pois,
+                city_name=city_name,
+                ecology_enabled=ecology_enabled,
+                active_residents=active_residents,
+            )
             return self.get_schedule(persona_id)
 
         clock = self.clock_service.get_state(persona_id)
@@ -379,10 +397,11 @@ class WorksScheduleService:
             "fact_kind": str(item.get("fact_kind") or "plan"),
         }
         clock.plan_date = clock.plan_date or date_str
-        updated_plan = [x for x in clock.daily_plan if str(x.get("id") or "") != entry["id"]]
-        updated_plan.append(entry)
-        updated_plan.sort(key=lambda x: float(x.get("start") or 0.0))
-        clock.daily_plan = updated_plan
+        if date_str == clock.plan_date:
+            updated_plan = [x for x in clock.daily_plan if str(x.get("id") or "") != entry["id"]]
+            updated_plan.append(entry)
+            updated_plan.sort(key=lambda x: float(x.get("start") or 0.0))
+            clock.daily_plan = updated_plan
         updated_agenda = [x for x in clock.agenda if str(x.get("id") or "") != entry["id"]]
         updated_agenda.append(entry)
         clock.agenda = updated_agenda[-400:]

@@ -25,6 +25,7 @@ from ..defaults import (
     PHASH_HAMMING_THRESHOLD,
     VALID_FREQUENCIES,
     VALID_SCOPE_MODES,
+    scopes_match,
 )
 from ..models import MediaPreference, StickerEntry, StickerSearchResult
 from ..store import VisualStore
@@ -86,6 +87,8 @@ class StickerLibraryService:
         file_path: str | Path | None = None,
     ) -> tuple[bytes, str]:
         if image_bytes is not None:
+            if not isinstance(image_bytes, (bytes, bytearray, memoryview)):
+                raise ValueError("image_bytes must be raw bytes.")
             data = bytes(image_bytes)
             ext = ""
         elif image_base64:
@@ -102,9 +105,10 @@ class StickerLibraryService:
             raise ValueError("Provide image_bytes, image_base64, or file_path.")
         if not data:
             raise ValueError("Empty sticker image data.")
-        max_bytes = min(MAX_IMAGE_BYTES, max(1, int(self._cfg().get("upload_max_mb", 20))) * 1024 * 1024)
+        max_mb = max(1, min(64, int(self._cfg().get("upload_max_mb", 20) or 20)))
+        max_bytes = max(MAX_IMAGE_BYTES if max_mb >= 20 else 0, max_mb * 1024 * 1024)
         if len(data) > max_bytes:
-            raise ValueError(f"Image exceeds max size ({max_bytes} bytes).")
+            raise ValueError(f"图片体积超过上限（{max_mb} MB）。")
         return data, ext
 
     async def collect_sticker(
@@ -135,9 +139,14 @@ class StickerLibraryService:
             image_base64=image_base64,
             file_path=file_path,
         )
+        scope = scope_mode if scope_mode in VALID_SCOPE_MODES else "public"
         sha256 = hashlib.sha256(data).hexdigest()
         existing = self.store.get_sticker_by_sha256(sha256)
         if existing is not None:
+            if scope == "public" and existing.scope_mode in {"group", "pending"}:
+                existing.scope_mode = "public"
+                existing.updated_at = time.time()
+                self.store.upsert_sticker(existing)
             return existing, False
 
         width, height, fmt, phash = await asyncio.to_thread(inspect_image_bytes, data)
@@ -148,12 +157,20 @@ class StickerLibraryService:
         )
         if phash and not allow_visual_dup:
             for item in self.store.all_stickers():
-                if item.phash and hamming_distance(phash, item.phash) <= eff_threshold:
-                    return item, False
+                if not item.phash or hamming_distance(phash, item.phash) > eff_threshold:
+                    continue
+                if scope == "public" and item.scope_mode != "public":
+                    continue
+                if scope == "group" and item.scope_mode != "public" and not (
+                    item.scope_mode == "group" and (not item.origin_scope or not origin_scope or scopes_match(item.origin_scope, origin_scope))
+                ):
+                    continue
+                if scope in {"reference", "pending"} and item.scope_mode != scope:
+                    continue
+                return item, False
 
-        scope = scope_mode if scope_mode in VALID_SCOPE_MODES else "public"
         ext = ext_hint or fmt or "png"
-        if ext == "jpeg":
+        if ext in {"jpeg", "mpo"}:
             ext = "jpg"
         sticker_id = f"stk_{uuid.uuid4().hex[:12]}"
         dest = self.stickers_dir / f"{sticker_id}.{ext}"
@@ -161,29 +178,49 @@ class StickerLibraryService:
 
         now = time.time()
         entry = StickerEntry(
-            sticker_id=sticker_id,
-            sha256=sha256,
-            file_path=str(dest),
+            sticker_id=sticker_id, sha256=sha256, file_path=str(dest),
             category=(str(category or "general").strip() or "general")[:32],
             description=str(description or "").strip()[:MAX_DESC_CHARS],
             overlay_text=str(overlay_text or "").strip()[:MAX_OVERLAY_CHARS],
             tags=normalize_labels(tags, max_items=MAX_TAGS),
             scenes=normalize_labels(scenes, max_items=MAX_SCENES),
             emotions=normalize_labels(emotions, max_items=MAX_EMOTIONS),
-            character=str(character or "").strip()[:64],
-            scope_mode=scope,
-            origin_scope=str(origin_scope or "").strip()[:128],
-            phash=phash,
-            width=width,
-            height=height,
-            img_format=fmt or ext,
-            byte_size=len(data),
-            created_at=now,
-            updated_at=now,
+            character=str(character or "").strip()[:64], scope_mode=scope,
+            origin_scope=str(origin_scope or "").strip()[:128], phash=phash,
+            width=width, height=height, img_format=fmt or ext, byte_size=len(data),
+            created_at=now, updated_at=now,
         )
         self.store.upsert_sticker(entry)
         await self.refresh_embedding(entry)
+        await asyncio.to_thread(self._enforce_storage_limits, entry.sticker_id, scope in {"group", "pending"})
         return entry, True
+
+    def _enforce_storage_limits(self, keep_id: str = "", enforce_count: bool = False) -> None:
+        cfg = self._cfg()
+        raw_disk, raw_reg = cfg.get("max_disk_mb"), cfg.get("max_reg_num")
+        max_disk_mb = 256 if raw_disk is None or raw_disk == "" else int(raw_disk)
+        max_reg = (100 if raw_reg is None or raw_reg == "" else int(raw_reg)) if enforce_count else 0
+        if max_disk_mb <= 0 and max_reg <= 0:
+            return
+        candidates = [
+            e for e in self.store.all_stickers(scope_modes=("group",) if enforce_count else ("public", "group"))
+            if not e.is_favorite and e.sticker_id != keep_id
+        ]
+        if not candidates:
+            return
+        raw_w = cfg.get("eviction_usage_weight")
+        w_use = 0.7 if raw_w is None or raw_w == "" else max(0.0, min(1.0, float(raw_w)))
+        now, max_u = time.time(), max((e.use_count for e in candidates), default=1) or 1
+        candidates.sort(
+            key=lambda e: w_use * (e.use_count / max_u) + (1.0 - w_use) / (1.0 + max(0.0, (now - (e.last_used_at or e.created_at)) / 86400.0))
+        )
+        total_bytes = sum(e.byte_size for e in self.store.all_stickers())
+        max_bytes, count = (max_disk_mb * 1024 * 1024 if max_disk_mb > 0 else 0), len(candidates)
+        for item in candidates:
+            if not ((max_bytes > 0 and total_bytes > max_bytes) or (max_reg > 0 and count > max_reg)):
+                break
+            if self.delete_sticker(item.sticker_id, remove_file=True):
+                total_bytes, count = max(0, total_bytes - item.byte_size), count - 1
 
     async def refresh_embedding(self, entry: StickerEntry) -> bool:
         if not self.enable_embeddings or self.llm is None:
@@ -232,6 +269,8 @@ class StickerLibraryService:
         if entry is None:
             return False
         deleted = self.store.delete_sticker(sticker_id)
+        if deleted:
+            self.store.remove_sticker_from_characters(sticker_id)
         if deleted and remove_file and entry.file_path:
             path = Path(entry.file_path)
             if path.is_file() and path.resolve().is_relative_to(self.stickers_dir.resolve()):
@@ -277,7 +316,11 @@ class StickerLibraryService:
         use_embeddings: bool = True,
     ) -> list[StickerSearchResult]:
         """Hybrid tag/BM25 + optional semantic embedding search with repetition cooldown."""
-        entries = self.store.all_stickers(scope_modes=scope_modes, character=character)
+        entries = self.store.all_stickers(
+            scope_modes=scope_modes,
+            character=character,
+            origin_scope=scope_key if ("group" in scope_modes and scope_key) else (None if "group" not in scope_modes else ""),
+        )
         if not entries:
             return []
 
@@ -302,19 +345,17 @@ class StickerLibraryService:
         cfg = self._cfg()
         repeat_guard = bool(cfg.get("repeat_guard_enabled", True))
         similar_demotion = bool(cfg.get("similar_demotion_enabled", True))
-        similar_dist = int(cfg.get("similar_distance", PHASH_HAMMING_THRESHOLD))
+        raw_sd, raw_rw = cfg.get("similar_distance"), cfg.get("repeat_window_seconds")
+        similar_dist = 8 if raw_sd is None or raw_sd == "" else int(raw_sd)
+        repeat_win = 1800.0 if raw_rw is None or raw_rw == "" else float(raw_rw)
         preset = str(cfg.get("sim_weight_preset", "balanced"))
-        lex_w, emb_w = {
-            "keyword": (0.75, 0.25),
-            "semantic": (0.35, 0.65),
-            "strict": (0.80, 0.20),
-        }.get(preset, (0.55, 0.45))
+        lex_w, emb_w = {"keyword": (0.75, 0.25), "semantic": (0.35, 0.65), "strict": (0.80, 0.20)}.get(preset, (0.55, 0.45))
 
         recent_ids: set[str] = set()
         recent_phashes: list[str] = []
         if scope_key and repeat_guard:
             policy = self.get_policy(scope_key, persona_id)
-            window_s = max(float(policy.cooldown_seconds), float(cfg.get("repeat_window_seconds", 0)) if policy.cooldown_seconds <= 0 else 0.0)
+            window_s = max(float(policy.cooldown_seconds), repeat_win)
             since_ts = time.time() - max(0.0, window_s)
             for rec in self.store.recent_receipts(scope_key, since_ts=since_ts):
                 recent_ids.add(rec["sticker_id"])
@@ -348,7 +389,7 @@ class StickerLibraryService:
 
             if not q_clean:
                 score = 0.2 + (0.1 if entry.is_favorite else 0.0)
-            if entry.is_favorite:
+            elif entry.is_favorite and score > 0.0:
                 score += 0.05
 
             # Penalize recently sent stickers or visually similar ones in this scope
@@ -363,15 +404,9 @@ class StickerLibraryService:
                 score *= 0.25
 
             if score > 0.0:
-                results.append(
-                    StickerSearchResult(
-                        sticker=entry,
-                        score=score,
-                        lexical_score=lexical,
-                        embedding_score=emb_score,
-                        matched_terms=overlap[:6],
-                    )
-                )
+                results.append(StickerSearchResult(
+                    sticker=entry, score=score, lexical_score=lexical, embedding_score=emb_score, matched_terms=overlap[:6],
+                ))
 
         results.sort(key=lambda r: (r.score, r.sticker.is_favorite, -r.sticker.use_count), reverse=True)
         return results[: max(1, min(int(limit), 50))]
@@ -521,42 +556,32 @@ class StickerLibraryService:
         if pref is not None:
             return pref
         return MediaPreference(
-            scope_key=scope_key or "global",
-            persona_id=persona_id,
-            frequency=self.default_frequency,
-            allow_stickers=self.default_frequency != "off",
-            allow_generation=True,
-            auto_collect=False,
-            cooldown_seconds=DEFAULT_COOLDOWN_SECONDS,
+            scope_key=scope_key or "global", persona_id=persona_id, frequency=self.default_frequency,
+            allow_stickers=self.default_frequency != "off", allow_generation=True,
+            auto_collect=False, cooldown_seconds=DEFAULT_COOLDOWN_SECONDS,
         )
 
     def set_policy(
-        self,
-        *,
-        scope_key: str,
-        persona_id: str = "",
-        frequency: str = "auto",
-        allow_stickers: bool = True,
-        allow_generation: bool = True,
-        auto_collect: bool = False,
-        cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
-        preferred_character: str = "",
+        self, *, scope_key: str, persona_id: str = "", frequency: str = "auto", allow_stickers: bool = True,
+        allow_generation: bool = True, auto_collect: bool = False,
+        cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS, preferred_character: str = "",
     ) -> MediaPreference:
         if not scope_key.strip():
             raise ValueError("scope_key is required.")
         freq = frequency if frequency in VALID_FREQUENCIES else "auto"
         pref = MediaPreference(
-            scope_key=scope_key.strip()[:128],
-            persona_id=str(persona_id or "").strip()[:64],
-            frequency=freq,
-            allow_stickers=bool(allow_stickers) and freq != "off",
-            allow_generation=bool(allow_generation),
-            auto_collect=bool(auto_collect),
+            scope_key=scope_key.strip()[:128], persona_id=str(persona_id or "").strip()[:64],
+            frequency=freq, allow_stickers=bool(allow_stickers) and freq != "off",
+            allow_generation=bool(allow_generation), auto_collect=bool(auto_collect),
             cooldown_seconds=max(0.0, min(86400.0, float(cooldown_seconds))),
-            preferred_character=str(preferred_character or "").strip()[:64],
-            updated_at=time.time(),
+            preferred_character=str(preferred_character or "").strip()[:64], updated_at=time.time(),
         )
         return self.store.upsert_preference(pref)
 
     def record_sent(self, sticker_id: str, scope_key: str = "") -> None:
         self.store.record_sticker_use(sticker_id, scope_key=scope_key)
+        cfg = self._cfg()
+        self.store.prune_old_receipts(
+            retention_days=int(cfg.get("record_retention_days", 30) or 30),
+            max_records=int(cfg.get("max_records", 5000) or 5000),
+        )

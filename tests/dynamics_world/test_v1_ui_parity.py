@@ -82,36 +82,55 @@ def test_world_cards_export_worldbook_entry_clock_events_outreach_projects(runti
     assert asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/projects", body={"persona_id": pid, "action": "delete", "project_id": proj["project_id"]}))["data"]["deleted"] is True
 
 
-def test_map_azgaar_places_keepsakes_and_postcard_gallery(runtime: DynamicsWorldRuntime) -> None:
+def test_map_real_geo_places_keepsakes_and_snapshot_gallery(runtime: DynamicsWorldRuntime) -> None:
     hub = get_hub()
     pid = "wb_anan"
 
-    # Azgaar upload / export / place upsert & delete / reset
-    up = asyncio.run(hub.panel.dispatch(
+    # Real geo configure / place upsert & delete / reset
+    cfg_geo = asyncio.run(hub.panel.dispatch(
         "POST", "/api/dynamics/world/map",
-        body={"persona_id": pid, "action": "upload_azgaar", "seed": "anan-seed", "map_data": "AZGAAR_MAP_RAW_DATA"},
+        body={
+            "persona_id": pid,
+            "action": "configure_real",
+            "city": "上海",
+            "district": "静安区",
+            "name": "静安寺附近住处",
+            "latitude": 31.223,
+            "longitude": 121.445,
+            "geocode": False,
+            "refresh_pois": False,
+        },
     ))["data"]
-    assert up["seed"] == "anan-seed" and up["azgaar_map_size"] == len("AZGAAR_MAP_RAW_DATA")
-    exp = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/map", body={"persona_id": pid, "action": "export_azgaar"}))["data"]
-    assert exp["map_data"] == "AZGAAR_MAP_RAW_DATA"
-    m_place = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/map", body={"persona_id": pid, "action": "upsert_place", "place_id": "cafe", "name": "海风咖啡馆", "x": 520, "y": 410}))["data"]
+    assert cfg_geo["map_type"] == "real" and cfg_geo["city"] == "上海"
+    m_place = asyncio.run(hub.panel.dispatch(
+        "POST", "/api/dynamics/world/map",
+        body={"persona_id": pid, "action": "upsert_place", "place_id": "cafe", "name": "海风咖啡馆", "x": 121.441, "y": 31.221, "kind": "cafe"},
+    ))["data"]
     assert any(p["id"] == "cafe" for p in m_place["places"])
     m_del = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/map", body={"persona_id": pid, "action": "delete_place", "place_id": "cafe"}))["data"]
     assert all(p["id"] != "cafe" for p in m_del["places"])
     m_rst = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/map", body={"persona_id": pid, "action": "reset"}))["data"]
-    assert m_rst["map_type"] == "virtual"
+    assert m_rst["map_type"] == "real"
 
-    # Keepsake add + delete
-    asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/scene", body={"persona_id": pid, "keepsake": {"title": "贝壳标本", "note": "海边拾得"}}))
-    sc_after = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/scene", body={"persona_id": pid, "keepsake_action": "delete", "title": "贝壳标本"}))["data"]
-    assert sc_after["keepsakes"] == []
+    # Keepsake add + delete via slotless keepsakes API
+    ks_added = asyncio.run(hub.panel.dispatch(
+        "POST", "/api/dynamics/world/keepsakes",
+        body={"persona_id": pid, "action": "place", "title": "贝壳标本", "summary": "海边拾得"},
+    ))["data"]
+    assert any(it["title"] == "贝壳标本" for it in ks_added["items"])
+    item_id = next(it["id"] for it in ks_added["items"] if it["title"] == "贝壳标本")
+    ks_after = asyncio.run(hub.panel.dispatch(
+        "POST", "/api/dynamics/world/keepsakes",
+        body={"persona_id": pid, "action": "delete", "item_id": item_id},
+    ))["data"]
+    assert all(it["id"] != item_id for it in ks_after["items"])
 
-    # Postcard render persists to gallery + list + delete
-    pc = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/postcard", body={"persona_id": pid, "shot_hint": "全景 黄昏海湾", "prefer_3d": False}))["data"]
-    assert pc["postcard_id"] and pc["data_base64"]
-    gal = asyncio.run(hub.panel.dispatch("GET", "/api/dynamics/world/postcards", query={"persona_id": pid}))["data"]["items"]
+    # Snapshot capture persists to gallery + list + delete (both /snapshot & /postcard aliases)
+    pc = asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/snapshot", body={"persona_id": pid, "shot_hint": "窗外雨景"}))["data"]
+    assert pc["postcard_id"] and pc["renderer"] == "text_only" and pc["caption"]
+    gal = asyncio.run(hub.panel.dispatch("GET", "/api/dynamics/world/snapshots", query={"persona_id": pid}))["data"]["items"]
     assert len(gal) == 1 and gal[0]["postcard_id"] == pc["postcard_id"]
-    assert asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/postcards", body={"action": "delete", "postcard_id": pc["postcard_id"]}))["data"]["deleted"] is True
+    assert asyncio.run(hub.panel.dispatch("POST", "/api/dynamics/world/snapshots", body={"action": "delete", "postcard_id": pc["postcard_id"]}))["data"]["deleted"] is True
 
 
 def test_horizons_full_parity_sources_bookshelf_candidates_notes_discussions_interests(runtime: DynamicsWorldRuntime) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,23 @@ def _as_int(value: Any, default: int) -> int:
         return default
 
 
+def _as_float(value: Any, default: float) -> float:
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _validate_image_bytes_param(val: Any) -> bytes | None:
+    if val is None:
+        return None
+    if not isinstance(val, (bytes, bytearray, memoryview)):
+        raise ValueError("image_bytes must be raw bytes; send image_base64 over JSON.")
+    return bytes(val)
+
+
 def register_visual_api(
     handle: ExtensionHandle,
     *,
@@ -83,6 +101,12 @@ def register_visual_api(
         api_prefix=API_PREFIX,
     )
 
+    dup_cache: dict[str, Any] = {"count": 0, "ts": 0.0, "stickers": -1, "threshold": -1}
+
+    def _default_phash_threshold() -> int:
+        raw = library._cfg().get("phash_hamming_threshold")
+        return max(0, min(128, PHASH_HAMMING_THRESHOLD if raw is None or raw == "" else _as_int(raw, PHASH_HAMMING_THRESHOLD)))
+
     async def get_overview(
         query: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
@@ -93,13 +117,18 @@ def register_visual_api(
         counts["templates"] = len(templates.list_templates()) if templates is not None else 0
         counts["quota_rules"] = len(limits.list_state()["rules"]) if limits is not None else 0
         facets = store.facet_counts()
+        now = time.monotonic()
+        th = _default_phash_threshold()
+        if dup_cache["stickers"] != counts["stickers"] or dup_cache["threshold"] != th or (now - dup_cache["ts"]) > 60.0:
+            dup_count = len(await asyncio.to_thread(library.find_duplicate_clusters, threshold=th))
+            dup_cache.update({"count": dup_count, "ts": now, "stickers": counts["stickers"], "threshold": th})
         return {
             "status": "ok",
             "counts": counts,
             "facets": facets,
             "active_image_backend": handle.slots.get_active("visual.image_backend"),
             "categories": list(DEFAULT_CATEGORIES),
-            "duplicate_clusters": len(library.find_duplicate_clusters()),
+            "duplicate_clusters": int(dup_cache["count"]),
         }
 
     async def list_stickers(
@@ -128,7 +157,7 @@ def register_visual_api(
         if p.get("file_path"):
             raise ValueError("REST API does not accept raw file_path; send image_base64.")
         entry, created = await library.collect_sticker(
-            image_bytes=p.get("image_bytes"),
+            image_bytes=_validate_image_bytes_param(p.get("image_bytes")),
             image_base64=str(p.get("image_base64") or ""),
             category=str(p.get("category") or "general"),
             description=str(p.get("description") or ""),
@@ -219,7 +248,7 @@ def register_visual_api(
                 continue
             try:
                 entry, created = await library.collect_sticker(
-                    image_bytes=raw.get("image_bytes"),
+                    image_bytes=_validate_image_bytes_param(raw.get("image_bytes")),
                     image_base64=str(raw.get("image_base64") or ""),
                     category=str(raw.get("category") or default_cat),
                     description=str(raw.get("description") or ""),
@@ -278,8 +307,10 @@ def register_visual_api(
         **kwargs: Any,
     ) -> dict[str, Any]:
         p = _merge_params(query, body, kwargs)
-        threshold = max(0, min(128, _as_int(p.get("threshold"), PHASH_HAMMING_THRESHOLD)))
-        clusters = library.duplicate_clusters_detailed(threshold=threshold)
+        raw_th = p.get("threshold")
+        default_th = _default_phash_threshold()
+        threshold = max(0, min(128, default_th if raw_th is None or raw_th == "" else _as_int(raw_th, default_th)))
+        clusters = await asyncio.to_thread(library.duplicate_clusters_detailed, threshold=threshold)
         return {"status": "ok", "threshold": threshold, "count": len(clusters), "clusters": clusters}
 
     async def merge_duplicates(
@@ -320,24 +351,33 @@ def register_visual_api(
         p = _merge_params(query, body, kwargs)
         if p.get("file_path") or p.get("output_dir"):
             raise ValueError("REST API does not accept raw file_path or output_dir; use image_base64 and save_to_library.")
-        rows = _as_int(p.get("rows"), 0) or None
-        cols = _as_int(p.get("cols"), 0) or None
+        raw_rows = _as_int(p.get("rows"), 0)
+        raw_cols = _as_int(p.get("cols"), 0)
+        rows = max(1, min(12, raw_rows)) if raw_rows > 0 else None
+        cols = max(1, min(12, raw_cols)) if raw_cols > 0 else None
         cfg = library._cfg()
-        transparent = _as_bool(p.get("transparent"), bool(cfg.get("split_transparent_default", False)))
+        transparent = _as_bool(p.get("transparent"), bool(cfg.get("split_transparent_default", True)))
         save_to_lib = _as_bool(p.get("save_to_library"), False)
         include_preview = _as_bool(p.get("include_preview_base64"), not save_to_lib)
+        raw_tol = p.get("tolerance")
+        raw_pad = p.get("padding")
+        raw_mg = p.get("max_grid")
+        cfg_tol = 24 if cfg.get("split_bg_tolerance") is None else int(cfg["split_bg_tolerance"])
+        cfg_pad = 4 if cfg.get("split_padding_px") is None else int(cfg["split_padding_px"])
+        cfg_mg = 6 if cfg.get("split_max_grid") is None else int(cfg["split_max_grid"])
 
         pieces = await asyncio.to_thread(
             splitter.split,
-            image_bytes=p.get("image_bytes"),
+            image_bytes=_validate_image_bytes_param(p.get("image_bytes")),
             image_base64=str(p.get("image_base64") or ""),
             mode=str(p.get("mode") or cfg.get("default_split_mode") or "auto"),
             rows=rows,
             cols=cols,
             transparent=transparent,
-            tolerance=_as_int(p.get("tolerance"), int(cfg.get("split_bg_tolerance", 24))),
-            padding=_as_int(p.get("padding"), int(cfg.get("split_padding_px", 4))),
-            max_grid=_as_int(p.get("max_grid"), int(cfg.get("split_max_grid", 6))),
+            tolerance=max(0, min(100, cfg_tol if raw_tol is None or raw_tol == "" else _as_int(raw_tol, cfg_tol))),
+            padding=max(0, min(40, cfg_pad if raw_pad is None or raw_pad == "" else _as_int(raw_pad, cfg_pad))),
+            max_grid=max(2, min(12, cfg_mg if raw_mg is None or raw_mg == "" else _as_int(raw_mg, cfg_mg))),
+            min_area_ratio=max(0.0005, min(0.05, _as_float(p.get("min_area_ratio"), _as_float(cfg.get("split_min_area_ratio"), 0.004)))),
         )
         items: list[dict[str, Any]] = []
         for piece in pieces:
@@ -401,9 +441,9 @@ def register_visual_api(
         def _read_preview() -> bytes:
             path = Path(entry.file_path).resolve()
             if not path.is_relative_to(library.data_dir.resolve()):
-                raise PermissionError("Sticker preview path outside plugin data directory.")
+                raise ValueError("Sticker preview path outside plugin data directory.")
             if not path.is_file():
-                raise FileNotFoundError(f"Sticker file missing: {sticker_id}")
+                raise KeyError(f"Sticker file missing: {sticker_id}")
             return path.read_bytes()
 
         raw = await asyncio.to_thread(_read_preview)

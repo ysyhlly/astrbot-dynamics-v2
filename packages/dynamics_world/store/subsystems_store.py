@@ -290,11 +290,12 @@ class WorldSubsystemsStore:
 
     def save_keepsakes(self, persona_id: str, revision: int, slots: dict[str, Any], archive: list[dict[str, Any]]) -> dict[str, Any]:
         now = time.time()
+        kept_archive = archive[:120]
         self.store.execute(
             "INSERT OR REPLACE INTO world_keepsakes(persona_id, revision, slots_json, archive_json, updated_at) VALUES (?, ?, ?, ?, ?)",
-            (persona_id, int(revision), self.store.dumps_json(slots), self.store.dumps_json(archive[-120:]), now),
+            (persona_id, int(revision), self.store.dumps_json(slots), self.store.dumps_json(kept_archive), now),
         )
-        return {"persona_id": persona_id, "revision": int(revision), "slots": slots, "archive": archive[-120:], "updated_at": now}
+        return {"persona_id": persona_id, "revision": int(revision), "slots": slots, "archive": kept_archive, "updated_at": now}
 
     # ---- Avatar Models & Selection ----
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Callable
 from typing import Any
 
 from chat_dynamics.sdk import ExtensionHandle
@@ -26,12 +27,37 @@ def _pid(q: dict[str, Any], b: dict[str, Any]) -> str:
     return str(b.get("persona_id") or q.get("persona_id") or "default").strip() or "default"
 
 
+def _as_int(val: Any, default: int) -> int:
+    if isinstance(val, bool) or val is None or val == "":
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_float(val: Any, default: float) -> float:
+    if isinstance(val, bool) or val is None or val == "":
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
 class HorizonsAPIHandlers:
     """Registers and serves all `/api/dynamics/world/horizons/*` REST endpoints."""
 
-    def __init__(self, handle: ExtensionHandle, horizons: HorizonsService) -> None:
+    def __init__(
+        self,
+        handle: ExtensionHandle,
+        horizons: HorizonsService,
+        *,
+        resolve_persona_id: Callable[[dict[str, Any], dict[str, Any]], str] | None = None,
+    ) -> None:
         self.handle = handle
         self.horizons = horizons
+        self._resolve_pid = resolve_persona_id or _pid
 
     def register(self) -> None:
         routes = [
@@ -57,23 +83,33 @@ class HorizonsAPIHandlers:
 
     async def list_sources(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
-        pid = _pid(q, b)
+        pid = self._resolve_pid(q, b)
         return {"ok": True, "data": {"items": self.horizons.list_sources(pid), "slot": self.handle.slots.slot_snapshot(HORIZON_SLOT_ID)}}
 
     async def mutate_source(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
-        pid = _pid(q, b)
+        pid = self._resolve_pid(q, b)
         action = str(b.get("action") or "add")
         if action == "delete":
-            return {"ok": True, "data": {"deleted": self.horizons.delete_source(str(b.get("source_id") or ""))}}
+            sid = str(b.get("source_id") or "")
+            existing = self.horizons.store.get_horizon_source(sid)
+            if existing is not None and existing.persona_id != pid:
+                raise KeyError("Horizon source not found")
+            return {"ok": True, "data": {"deleted": self.horizons.delete_source(sid)}}
         if action in {"update", "toggle"}:
+            sid = str(b.get("source_id") or "")
+            existing = self.horizons.store.get_horizon_source(sid)
+            if existing is None or existing.persona_id != pid:
+                raise KeyError("Horizon source not found")
             updated = self.horizons.update_source(
-                str(b.get("source_id") or ""),
+                sid,
                 name=b.get("name"),
                 config=b.get("config") if isinstance(b.get("config"), dict) else None,
                 enabled=b.get("enabled"),
             )
-            return {"ok": updated is not None, "data": updated}
+            if updated is None:
+                raise KeyError("Horizon source not found")
+            return {"ok": True, "data": updated}
         if action == "poll":
             return {"ok": True, "data": await self.horizons.poll_persona_sources(pid, force=True)}
         src = self.horizons.add_source(
@@ -88,14 +124,14 @@ class HorizonsAPIHandlers:
     async def add_clipping(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
         cand = self.horizons.add_clipping(
-            _pid(q, b), title=str(b.get("title") or "手动剪报"), text=str(b.get("text") or ""),
+            self._resolve_pid(q, b), title=str(b.get("title") or "手动剪报"), text=str(b.get("text") or ""),
             creator=str(b.get("creator") or "剪报"), url=str(b.get("url") or ""),
         )
         return {"ok": True, "data": cand}
 
     async def list_bookshelf(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
-        return {"ok": True, "data": {"items": self.horizons.store.list_books(_pid(q, b))}}
+        return {"ok": True, "data": {"items": self.horizons.store.list_books(self._resolve_pid(q, b))}}
 
     async def list_book_chapters(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
@@ -108,7 +144,7 @@ class HorizonsAPIHandlers:
     async def get_book_chapter(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
         book_id = str(q.get("book_id") or b.get("book_id") or "").strip()
-        index = int(q.get("index") if q.get("index") is not None else (b.get("index") or 0))
+        index = _as_int(q.get("index") if q.get("index") is not None else b.get("index"), 0)
         ch = self.horizons.store.get_book_chapter(book_id, index)
         if ch is None:
             raise KeyError(f"Chapter {index} not found in book {book_id}")
@@ -116,24 +152,33 @@ class HorizonsAPIHandlers:
 
     async def mutate_bookshelf(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
-        pid = _pid(q, b)
+        pid = self._resolve_pid(q, b)
         action = str(b.get("action") or "upload")
         if action == "delete":
-            return {"ok": True, "data": {"deleted": self.horizons.store.delete_book(str(b.get("book_id") or ""))}}
+            book_id = str(b.get("book_id") or "").strip()
+            meta = self.horizons.store.get_book_chapters_meta(book_id)
+            if meta is not None and str(meta.get("persona_id") or "") != pid:
+                raise KeyError(f"Book not found: {book_id}")
+            return {"ok": True, "data": {"deleted": self.horizons.store.delete_book(book_id)}}
         if action == "update_progress":
             book_id = str(b.get("book_id") or "").strip()
             meta = self.horizons.store.get_book_chapters_meta(book_id)
-            if meta is None:
+            if meta is None or str(meta.get("persona_id") or "") != pid:
                 raise KeyError(f"Book not found: {book_id}")
             status = str(b.get("status") or meta["status"])
             if status not in BOOK_STATUSES:
                 raise ValueError(f"不支持的书籍状态：{status}")
-            ch_idx = max(0, min(int(b.get("chapter_index", meta["chapter_index"])), int(meta["total_chapters"])))
+            ch_idx = max(0, min(_as_int(b.get("chapter_index"), int(meta["chapter_index"])), int(meta["total_chapters"])))
             cont = b.get("continuity") if isinstance(b.get("continuity"), dict) else meta["continuity"]
             self.horizons.store.update_book_progress(book_id, chapter_index=ch_idx, status=status, continuity=cont)
             return {"ok": True, "data": {"book_id": book_id, "chapter_index": ch_idx, "status": status, "continuity": cont}}
         if action == "read_next":
-            res = await self.horizons.run_idle_reading_cycle(pid, group_id=str(b.get("group_id") or ""), force=True)
+            res = await self.horizons.run_idle_reading_cycle(
+                pid,
+                group_id=str(b.get("group_id") or ""),
+                book_id=str(b.get("book_id") or "").strip(),
+                force=True,
+            )
             return {"ok": True, "data": res}
 
         filename = str(b.get("filename") or "book.txt")
@@ -158,16 +203,23 @@ class HorizonsAPIHandlers:
 
     async def list_candidates(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
+        pid = self._resolve_pid(q, b)
         status = str(q.get("status") if q.get("status") is not None else "new")
-        limit = int(q.get("limit") or 50)
-        items = [c.to_dict() for c in self.horizons.store.list_candidates(_pid(q, b), status=status, limit=limit)]
-        return {"ok": True, "data": {"items": items}}
+        limit = max(1, min(_as_int(q.get("limit"), 50), 200))
+        offset = max(0, _as_int(q.get("offset"), 0))
+        items = [c.to_dict() for c in self.horizons.store.list_candidates(pid, status=status, limit=limit, offset=offset)]
+        total = self.horizons.store.count_candidates(pid, status=status)
+        return {"ok": True, "data": {"items": items, "total": total, "limit": limit, "offset": offset}}
 
     async def mutate_candidate(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
-        pid = _pid(q, b)
+        pid = self._resolve_pid(q, b)
         cid = str(b.get("candidate_id") or "").strip()
         action = str(b.get("action") or "dismiss")
+        if action in {"delete", "dismiss", "restore"}:
+            existing_c = self.horizons.store.get_candidate(cid)
+            if existing_c is not None and existing_c.persona_id != pid:
+                raise KeyError(f"Candidate not found: {cid}")
         if action == "delete":
             return {"ok": True, "data": {"deleted": self.horizons.store.delete_candidate(cid)}}
         if action == "dismiss":
@@ -177,13 +229,13 @@ class HorizonsAPIHandlers:
             self.horizons.store.set_candidate_status(cid, "new")
             return {"ok": True, "data": {"candidate_id": cid, "status": "new"}}
         if action == "read_now":
-            res = await self.horizons.run_idle_reading_cycle(pid, group_id=str(b.get("group_id") or ""), force=True)
+            res = await self.horizons.run_idle_reading_cycle(pid, group_id=str(b.get("group_id") or ""), candidate_id=cid, force=True)
             return {"ok": True, "data": res}
         raise ValueError(f"Unsupported candidate action: {action}")
 
     async def list_notes(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
-        pid = _pid(q, b)
+        pid = self._resolve_pid(q, b)
         group_id = str(q.get("group_id") or b.get("group_id") or "")
         return {
             "ok": True,
@@ -197,32 +249,39 @@ class HorizonsAPIHandlers:
 
     async def mutate_notes(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
-        pid = _pid(q, b)
+        pid = self._resolve_pid(q, b)
         action = str(b.get("action") or "read_now")
         if action == "review":
             updated = self.horizons.review_note(
                 pid, str(b.get("note_id") or ""), state=str(b.get("state") or "approved"), reason=str(b.get("reason") or "")
             )
-            return {"ok": updated is not None, "data": updated}
+            if updated is None:
+                raise KeyError("Reading note not found")
+            return {"ok": True, "data": updated}
         if action == "edit":
             updated = self.horizons.edit_note(
                 pid, str(b.get("note_id") or ""), title=b.get("title"), digest=b.get("digest"), reflection=b.get("reflection")
             )
-            return {"ok": updated is not None, "data": updated}
+            if updated is None:
+                raise KeyError("Reading note not found")
+            return {"ok": True, "data": updated}
         if action == "delete":
-            return {"ok": True, "data": {"deleted": self.horizons.store.delete_note(str(b.get("note_id") or ""))}}
+            nid = str(b.get("note_id") or "")
+            if self.horizons.store.get_note(pid, nid) is None:
+                return {"ok": True, "data": {"deleted": False}}
+            return {"ok": True, "data": {"deleted": self.horizons.store.delete_note(nid)}}
         result = await self.horizons.run_idle_reading_cycle(pid, group_id=str(b.get("group_id") or ""), force=bool(b.get("force", True)))
         return {"ok": True, "data": result}
 
     async def list_discussions(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
         status = str(q.get("status") if q.get("status") is not None else "")
-        items = [d.to_dict() for d in self.horizons.store.list_discussions(_pid(q, b), group_id=str(q.get("group_id") or ""), status=status)]
+        items = [d.to_dict() for d in self.horizons.store.list_discussions(self._resolve_pid(q, b), group_id=str(q.get("group_id") or ""), status=status)]
         return {"ok": True, "data": {"items": items}}
 
     async def mutate_discussion(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
-        pid = _pid(q, b)
+        pid = self._resolve_pid(q, b)
         action = str(b.get("action") or "create")
         if action == "delete":
             return {"ok": True, "data": {"deleted": self.horizons.store.delete_discussion(str(b.get("topic_id") or ""))}}
@@ -230,7 +289,9 @@ class HorizonsAPIHandlers:
             updated = self.horizons.store.update_discussion(
                 str(b.get("topic_id") or ""), topic=b.get("topic"), question=b.get("question"), status=b.get("status")
             )
-            return {"ok": updated is not None, "data": updated}
+            if updated is None:
+                raise KeyError("Discussion topic not found")
+            return {"ok": True, "data": updated}
         question = str(b.get("question") or "").strip()[:120]
         if not question:
             raise ValueError("待讨论问题不能为空")
@@ -242,23 +303,25 @@ class HorizonsAPIHandlers:
 
     async def list_interests(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
-        return {"ok": True, "data": {"items": self.horizons.list_interests(_pid(q, b))}}
+        return {"ok": True, "data": {"items": self.horizons.list_interests(self._resolve_pid(q, b))}}
 
     async def mutate_interest(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
-        pid = _pid(q, b)
+        pid = self._resolve_pid(q, b)
         action = str(b.get("action") or "upsert")
         if action == "delete":
             return {"ok": True, "data": {"deleted": self.horizons.store.delete_interest(str(b.get("interest_id") or ""))}}
         if action == "boost":
-            updated = self.horizons.store.boost_interest(str(b.get("interest_id") or ""), delta=float(b.get("delta", 0.8)))
-            return {"ok": updated is not None, "data": updated}
+            updated = self.horizons.store.boost_interest(str(b.get("interest_id") or ""), delta=_as_float(b.get("delta"), 0.8))
+            if updated is None:
+                raise KeyError("Staged interest not found")
+            return {"ok": True, "data": updated}
         topic = str(b.get("topic") or "").strip()[:30]
         if not topic:
             raise ValueError("兴趣话题不能为空")
         item = self.horizons.store.upsert_interest(StagedInterest(
             persona_id=pid, topic=topic, summary=str(b.get("summary") or "").strip()[:140],
-            heat_score=max(0.1, min(5.0, float(b.get("heat_score", 1.2)))),
+            heat_score=max(0.1, min(5.0, _as_float(b.get("heat_score"), 1.2))),
         ))
         return {"ok": True, "data": item.to_dict(half_life_days=self.horizons.interest_half_life_days)}
 

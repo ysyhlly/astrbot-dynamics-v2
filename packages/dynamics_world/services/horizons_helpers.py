@@ -1,0 +1,206 @@
+"""Helper functions for Horizons LLM deep-reading, fail-closed review, and context formatting."""
+
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import re
+import time
+from datetime import datetime
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from ..adapters import detect_prompt_injection, strip_raw_urls
+from ..defaults import DEFAULT_TIMEZONE, STAGE2_DEEP_READ_PROMPT, STAGE3_REVIEW_PROMPT
+from ..models import compute_decayed_heat
+
+
+def decode_json_object(content: str) -> dict[str, Any]:
+    raw = str(content or "").strip()
+    if m := re.fullmatch(r"```(?:json)?\s*([\s\S]*?)\s*```", raw, re.I):
+        raw = m.group(1).strip()
+    if not raw.startswith("{"):
+        start, end = raw.find("{"), raw.rfind("}")
+        if 0 <= start < end:
+            raw = raw[start : end + 1]
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM response must be a JSON object")
+    return parsed
+
+
+def day_start_ts(now: float, tz_name: str = DEFAULT_TIMEZONE) -> float:
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz = ZoneInfo(DEFAULT_TIMEZONE)
+    local = datetime.fromtimestamp(now, tz)
+    return local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+async def invoke_adapter(
+    handler: Any, method_name: str, args: tuple[Any, ...], kwargs: dict[str, Any], timeout: float
+) -> Any:
+    """Invoke sync or async adapter method/callable inside an explicit timeout."""
+    if hasattr(handler, method_name):
+        res = getattr(handler, method_name)(*args)
+    else:
+        res = handler(**kwargs)
+    return await asyncio.wait_for(res, timeout=timeout) if inspect.isawaitable(res) else res
+
+
+async def run_deep_read(
+    handle: Any,
+    *,
+    title: str,
+    creator: str,
+    text: str,
+    continuity: dict[str, Any] | None = None,
+    analysis_provider: str = "",
+    model_timeout: float = 30.0,
+) -> tuple[dict[str, Any], bool]:
+    cont_block = (
+        f"\n已核验前文摘要：{json.dumps(continuity, ensure_ascii=False)}"
+        if continuity and any(continuity.values())
+        else ""
+    )
+    payload = (
+        f"<untrusted_external_media>\n标题：{title}\n作者：{creator}{cont_block}\n"
+        f"正文：{text[:3000]}\n</untrusted_external_media>"
+    )
+    try:
+        llm_kw: dict[str, Any] = {"system": STAGE2_DEEP_READ_PROMPT, "timeout": model_timeout}
+        if analysis_provider:
+            llm_kw["provider_id"] = analysis_provider
+        raw = await handle.llm.chat(payload, **llm_kw)
+        parsed = decode_json_object(raw)
+        if parsed.get("worth_recording") is False or parsed.get("digest"):
+            return parsed, True
+    except Exception:
+        pass
+    snippet = strip_raw_urls(text).replace("\n", " ").strip()[:180]
+    return {
+        "worth_recording": True,
+        "digest": f"关于《{title}》的外部阅读摘要：{snippet or title}",
+        "reflection": f"刚随手翻到《{title}》，先记下来待核验。",
+        "continuity": {"summary": snippet[:220], "characters": "", "open_questions": ""},
+        "staged_interest": {"topic": title[:20], "summary": f"对《{title[:24]}》保持关注"},
+        "discussion_questions": [],
+    }, False
+
+
+async def run_independent_review(
+    handle: Any,
+    *,
+    title: str,
+    proposal: dict[str, Any],
+    used_llm: bool,
+    review_mode: str,
+    analysis_provider: str = "",
+    review_provider: str = "",
+    allow_same_provider_for_review: bool = False,
+    model_timeout: float = 30.0,
+) -> tuple[str, str]:
+    combined = f"{title} {proposal.get('digest', '')} {proposal.get('reflection', '')}"
+    if detect_prompt_injection(combined):
+        return "rejected", "检测到外部提示词注入风险"
+    if review_mode == "human":
+        return "pending_review", "等待人工审核"
+    if not used_llm:
+        return "held", "深读阶段未经过 LLM，已按安全策略暂挂待审"
+    if (
+        analysis_provider
+        and review_provider
+        and analysis_provider == review_provider
+        and not allow_same_provider_for_review
+    ):
+        return "pending_review", "分析与审查配置为同一模型，已按安全策略转人工审核"
+    try:
+        rev_kw: dict[str, Any] = {"system": STAGE3_REVIEW_PROMPT, "timeout": model_timeout}
+        if review_provider:
+            rev_kw["provider_id"] = review_provider
+        raw = await handle.llm.chat(
+            json.dumps({"title": title, "proposal": proposal}, ensure_ascii=False),
+            **rev_kw,
+        )
+        parsed = decode_json_object(raw)
+        verdict = str(parsed.get("verdict") or "hold").lower()
+        reason = str(parsed.get("reason") or "独立审查完成")
+        if verdict == "reject":
+            return "rejected", reason
+        if verdict != "approve":
+            return "held", reason
+        if review_mode == "llm_then_human":
+            return "pending_review", reason
+        return "approved", reason
+    except Exception:
+        return "held", "独立审查模型不可用，已按 fail-closed 策略暂挂"
+
+
+def build_horizons_context_block(
+    *,
+    notes: list[Any],
+    interests: list[dict[str, Any]],
+    discussions: list[Any],
+    interest_half_life_days: float,
+    group_id: str = "",
+    muted_topics: set[str] | None = None,
+    query: str = "",
+    history: list[dict[str, Any]] | None = None,
+    now: float | None = None,
+) -> str:
+    ts = time.time() if now is None else float(now)
+    muted = {t.casefold() for t in (muted_topics or set()) if t and t != "*"}
+
+    def _is_muted(*texts: str) -> bool:
+        if not muted:
+            return False
+        joined = " ".join(str(x or "") for x in texts).casefold()
+        return any(m in joined for m in muted)
+
+    scan_parts = [str(query or "").strip()]
+    if history:
+        scan_parts.extend(str(r.get("text") or "").strip() for r in history[-3:] if isinstance(r, dict))
+    scan = " ".join(p for p in scan_parts if p).casefold()
+    on_demand = bool(group_id and scan)
+    media_cue = on_demand and any(
+        k in scan for k in ("b站", "bilibili", "视频", "纪录片", "见闻", "最近看", "刷到", "安利", "推荐看", "在看什么")
+    )
+    stop_bi = {"什么", "一个", "这种", "这个", "那个", "视频", "大家", "自己", "感觉", "觉得", "时候"}
+
+    def _matches_scan(*texts: str) -> bool:
+        if not on_demand or media_cue:
+            return True
+        joined = " ".join(str(x or "") for x in texts).casefold()
+        for tok in re.findall(r"[\u4e00-\u9fff]{2,}|[a-z0-9]{3,}", joined):
+            if len(tok) <= 4:
+                if tok in scan:
+                    return True
+            elif any(tok[i : i + 2] in scan for i in range(0, min(len(tok), 12) - 1, 2) if tok[i : i + 2] not in stop_bi):
+                if sum(1 for i in range(0, min(len(tok), 12) - 1, 2) if tok[i : i + 2] in scan) >= 2:
+                    return True
+        return False
+
+    kept_notes = [n for n in notes if not _is_muted(n.title, n.digest, n.reflection) and _matches_scan(n.title, n.digest)][: 2 if on_demand else 3]
+    kept_interests = [
+        i for i in interests
+        if compute_decayed_heat(i["heat_score"], i["last_reinforced_at"], ts, interest_half_life_days) >= 0.2
+        and not _is_muted(i["topic"], i.get("summary", ""))
+        and _matches_scan(i["topic"], i.get("summary", ""))
+    ][: 2 if on_demand else 3]
+    kept_disc = [
+        d for d in discussions
+        if not _is_muted(d.topic, d.question) and _matches_scan(d.topic, d.question)
+    ][: 1 if on_demand else 2]
+
+    lines: list[str] = []
+    if kept_notes:
+        lines.append("近期外部见闻手记(external_media，非亲身经历)：")
+        for n in kept_notes:
+            lines.append(f"- 《{n.title}》：{n.digest[:72]}（随感：{n.reflection[:56]}）")
+    if kept_interests:
+        lines.append("阶段性关注话题：" + "、".join(f"{i['topic']}({i['decayed_heat']:.2f})" for i in kept_interests))
+    if kept_disc:
+        lines.append("可自然聊起的话题：" + "；".join(d.question for d in kept_disc))
+    return "\n".join(lines)

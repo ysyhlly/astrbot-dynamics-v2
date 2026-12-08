@@ -25,6 +25,8 @@ def _load_image_rgba(
     from PIL import Image
 
     if image_bytes is not None:
+        if not isinstance(image_bytes, (bytes, bytearray, memoryview)):
+            raise ValueError("image_bytes must be raw bytes.")
         raw = bytes(image_bytes)
     elif image_base64:
         text = image_base64.strip()
@@ -40,8 +42,11 @@ def _load_image_rgba(
         raise ValueError("Provide image_bytes, image_base64, or file_path.")
     if not raw or len(raw) > MAX_IMAGE_BYTES:
         raise ValueError("Sticker sheet is empty or exceeds max allowed size.")
-    with Image.open(io.BytesIO(raw)) as im:
-        return im.convert("RGBA")
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            return im.convert("RGBA")
+    except Exception as exc:
+        raise ValueError(f"不支持或已损坏的表情合图文件：{type(exc).__name__}") from exc
 
 
 def _sample_border_color(rgba) -> tuple[int, int, int, int]:
@@ -370,29 +375,43 @@ def _trim_and_transparent(crop, *, transparent: bool, tolerance: int = 24):
     """Optionally remove border-connected background pixels and trim empty margins."""
     if not transparent:
         return crop
-    fg = _flood_fill_background(crop, tolerance=tolerance)
+    from PIL import Image
+
     w, h = crop.size
-    out = crop.copy()
-    px = out.load()
-    min_x, min_y, max_x, max_y = w, h, -1, -1
-    for y in range(h):
+    if w < 2 or h < 2:
+        return crop
+    # Downscale large crops for fast bounded-RAM background flood-fill, then upscale mask
+    work = crop
+    if max(w, h) > 512:
+        scale = 512.0 / max(w, h)
+        work = crop.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.BILINEAR)
+    ww, wh = work.size
+    fg = _flood_fill_background(work, tolerance=tolerance)
+    fg_count = sum(sum(row) for row in fg)
+    # Guard against full-bleed / tight stickers whose foreground color was sampled as background
+    if fg_count < max(4, int(ww * wh * 0.02)):
+        return crop
+
+    mask_bytes = bytearray(ww * wh)
+    for y in range(wh):
         frow = fg[y]
-        for x in range(w):
-            if not frow[x]:
-                r, g, b, _ = px[x, y]
-                px[x, y] = (r, g, b, 0)
-            else:
-                if x < min_x:
-                    min_x = x
-                if x > max_x:
-                    max_x = x
-                if y < min_y:
-                    min_y = y
-                if y > max_y:
-                    max_y = y
-    if max_x >= min_x and max_y >= min_y:
+        off = y * ww
+        for x in range(ww):
+            if frow[x]:
+                mask_bytes[off + x] = 255
+    fg_mask = Image.frombytes("L", (ww, wh), bytes(mask_bytes))
+    if (ww, wh) != (w, h):
+        fg_mask = fg_mask.resize((w, h), Image.Resampling.NEAREST)
+
+    out = crop.copy()
+    alpha = out.getchannel("A")
+    new_alpha = Image.composite(alpha, Image.new("L", (w, h), 0), fg_mask)
+    out.putalpha(new_alpha)
+    bbox = fg_mask.getbbox()
+    if bbox is not None:
         pad = 2
-        return out.crop((max(0, min_x - pad), max(0, min_y - pad), min(w, max_x + 1 + pad), min(h, max_y + 1 + pad)))
+        x0, y0, x1, y1 = bbox
+        return out.crop((max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad)))
     return out
 
 
@@ -412,22 +431,40 @@ class StickerSplitter:
         tolerance: int = 24,
         padding: int = 4,
         max_grid: int = 6,
+        min_area_ratio: float = 0.004,
         output_dir: str | Path | None = None,
     ) -> list[SplitSticker]:
         split_mode = mode if mode in VALID_SPLIT_MODES else "auto"
+        rows = max(1, min(12, int(rows))) if rows is not None else None
+        cols = max(1, min(12, int(cols))) if cols is not None else None
+        max_grid = max(2, min(12, int(max_grid)))
+        tolerance = max(0, min(100, int(tolerance)))
+        padding = max(0, min(40, int(padding)))
+        min_area_ratio = max(0.0005, min(0.05, float(min_area_ratio)))
         rgba = _load_image_rgba(image_bytes=image_bytes, image_base64=image_base64, file_path=file_path)
 
         if split_mode == "grid" or (rows is not None and cols is not None):
             boxes = _detect_grid_boxes(rgba, rows=rows, cols=cols, max_grid=max_grid)
         elif split_mode == "contour":
-            boxes, _ = _extract_contour_boxes(rgba, tolerance=tolerance, padding=padding)
+            boxes, _ = _extract_contour_boxes(
+                rgba, tolerance=tolerance, padding=padding, min_area_ratio=min_area_ratio
+            )
             if not boxes:
                 boxes = [(0, 0, rgba.width, rgba.height)]
         else:
-            # Auto: prefer contour when >= 2 clean components exist; otherwise refine grid
-            contour_boxes, _ = _extract_contour_boxes(rgba, tolerance=tolerance, padding=padding)
+            # Auto: prefer contour when 1..36 clean components exist; avoid forcefully slicing single stickers
+            contour_boxes, _ = _extract_contour_boxes(
+                rgba, tolerance=tolerance, padding=padding, min_area_ratio=min_area_ratio
+            )
             if 2 <= len(contour_boxes) <= 36:
                 boxes = contour_boxes
+            elif len(contour_boxes) == 1:
+                bx0, by0, bx1, by1 = contour_boxes[0]
+                area_ratio = ((bx1 - bx0) * (by1 - by0)) / max(1, rgba.width * rgba.height)
+                if area_ratio < 0.85:
+                    boxes = contour_boxes
+                else:
+                    boxes = _detect_grid_boxes(rgba, rows=rows, cols=cols, max_grid=max_grid)
             else:
                 boxes = _detect_grid_boxes(rgba, rows=rows, cols=cols, max_grid=max_grid)
 

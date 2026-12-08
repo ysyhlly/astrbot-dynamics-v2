@@ -19,7 +19,12 @@ from .services import (
     StickerLibraryService,
 )
 from .services.sticker_utils import sniff_image_mime
+from .services.templates_limits import format_deny_reason
 from .store import VisualStore
+
+
+class _QuotaDeniedError(ValueError, PermissionError):
+    """Maps quota/policy denials to HTTP 400 in dispatch_http while remaining a PermissionError."""
 
 
 def _merge(
@@ -50,6 +55,15 @@ def _as_bool(value: Any, default: bool = False) -> bool:
 def _as_int(value: Any, default: int) -> int:
     try:
         return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_float(value: Any, default: float) -> float:
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
     except (TypeError, ValueError):
         return default
 
@@ -176,22 +190,26 @@ def register_studio_routes(
         if p.get("reference_paths"):
             raise ValueError("REST API does not accept raw reference_paths; use reference_ids or character_key.")
         run_check = p.get("run_character_check")
-        job = await generation.submit_job(
-            prompt=str(p.get("prompt") or ""),
-            mode=str(p.get("mode") or "generate"),
-            character_key=str(p.get("character_key") or "").strip(),
-            template_id=str(p.get("template_id") or "").strip(),
-            reference_ids=p.get("reference_ids"),
-            aspect_ratio=str(p.get("aspect_ratio") or ""),
-            resolution=str(p.get("resolution") or ""),
-            provider=str(p.get("provider") or ""),
-            model=str(p.get("model") or ""),
-            requester_scope=str(p.get("requester_scope") or ""),
-            requester_user=str(p.get("requester_user") or ""),
-            background=_as_bool(p.get("background"), False),
-            run_character_check=None if run_check is None else _as_bool(run_check),
-            options=p.get("options") if isinstance(p.get("options"), dict) else None,
-        )
+        try:
+            job = await generation.submit_job(
+                prompt=str(p.get("prompt") or ""),
+                mode=str(p.get("mode") or "generate"),
+                character_key=str(p.get("character_key") or "").strip(),
+                template_id=str(p.get("template_id") or "").strip(),
+                reference_ids=p.get("reference_ids"),
+                aspect_ratio=str(p.get("aspect_ratio") or ""),
+                resolution=str(p.get("resolution") or ""),
+                provider=str(p.get("provider") or ""),
+                model=str(p.get("model") or ""),
+                requester_scope=str(p.get("requester_scope") or ""),
+                requester_user=str(p.get("requester_user") or ""),
+                background=_as_bool(p.get("background"), False),
+                run_character_check=None if run_check is None else _as_bool(run_check),
+                options=p.get("options") if isinstance(p.get("options"), dict) else None,
+            )
+        except PermissionError as exc:
+            raw = str(exc)
+            raise _QuotaDeniedError(f"{format_deny_reason(raw)} ({raw})") from exc
         return {"status": "ok", "job": job.to_dict()}
 
     async def get_job_preview(
@@ -202,18 +220,18 @@ def register_studio_routes(
         p = _merge(query, body, kwargs)
         job_id = str(p.get("job_id") or "").strip()
         index = max(0, _as_int(p.get("index"), 0))
-        job = store.get_job(job_id)
+        job = generation.get_job(job_id)
         if job is None:
             raise KeyError(f"Generation job not found: {job_id}")
         if not job.output_paths or index >= len(job.output_paths):
-            raise FileNotFoundError(f"Job output image not found: {job_id}#{index}")
+            raise KeyError(f"Job output image not found: {job_id}#{index}")
 
         def _read_output() -> tuple[bytes, str]:
             path = Path(job.output_paths[index]).resolve()
             if not path.is_relative_to(library.data_dir.resolve()):
-                raise PermissionError("Job output path outside plugin data directory.")
+                raise ValueError("Job output path outside plugin data directory.")
             if not path.is_file():
-                raise FileNotFoundError(f"Output image file missing: {job_id}#{index}")
+                raise KeyError(f"Output image file missing: {job_id}#{index}")
             data = path.read_bytes()
             return data, sniff_image_mime(data, path.suffix.lstrip("."))
 
@@ -236,7 +254,11 @@ def register_studio_routes(
         job_id = str(p.get("job_id") or "").strip()
         if not job_id:
             raise ValueError("job_id is required.")
-        job = await generation.retry_job(job_id, background=_as_bool(p.get("background"), False))
+        try:
+            job = await generation.retry_job(job_id, background=_as_bool(p.get("background"), False))
+        except PermissionError as exc:
+            raw = str(exc)
+            raise _QuotaDeniedError(f"{format_deny_reason(raw)} ({raw})") from exc
         return {"status": "ok", "job": job.to_dict()}
 
     async def delete_job(
@@ -259,11 +281,11 @@ def register_studio_routes(
         p = _merge(query, body, kwargs)
         job_id = str(p.get("job_id") or "").strip()
         index = max(0, _as_int(p.get("index"), 0))
-        job = store.get_job(job_id)
+        job = generation.get_job(job_id)
         if job is None:
             raise KeyError(f"Generation job not found: {job_id}")
         if not job.output_paths or index >= len(job.output_paths):
-            raise FileNotFoundError(f"Job output image not found: {job_id}#{index}")
+            raise KeyError(f"Job output image not found: {job_id}#{index}")
         entry, created = await library.collect_sticker(
             file_path=job.output_paths[index],
             category=str(p.get("category") or "general"),
@@ -303,7 +325,7 @@ def register_studio_routes(
             allow_stickers=_as_bool(p.get("allow_stickers"), True),
             allow_generation=_as_bool(p.get("allow_generation"), True),
             auto_collect=_as_bool(p.get("auto_collect"), False),
-            cooldown_seconds=float(p.get("cooldown_seconds", 120.0)),
+            cooldown_seconds=_as_float(p.get("cooldown_seconds"), 120.0),
             preferred_character=str(p.get("preferred_character") or ""),
         )
         return {"status": "ok", "preference": pref.to_dict()}

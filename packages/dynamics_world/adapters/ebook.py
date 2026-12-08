@@ -10,8 +10,9 @@ import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
+from .clippings import extract_article_from_html
 from .ssrf import (
     clean_external_text,
     clean_inline_field,
@@ -83,6 +84,33 @@ def _split_text_chapters(text: str, *, chunk_chars: int = 2400) -> list[dict[str
     return chapters[:400]
 
 
+def _natural_sort_key(name: str) -> list[Any]:
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", str(name or ""))]
+
+
+def _epub_spine_order(zf: zipfile.ZipFile, infos: list[zipfile.ZipInfo]) -> list[str]:
+    opf = next((i for i in infos if i.filename.lower().endswith(".opf") and not i.is_dir()), None)
+    if opf is None or opf.file_size > 2 * 1024 * 1024:
+        return []
+    try:
+        xml_txt = zf.read(opf).decode("utf-8", errors="replace")
+        if _XML_ENTITY_RE.search(xml_txt):
+            return []
+        root = ET.fromstring(xml_txt)
+    except Exception:
+        return []
+    base = opf.filename.rsplit("/", 1)[0] + "/" if "/" in opf.filename else ""
+    manifest: dict[str, str] = {}
+    for el in root.iter():
+        if el.tag.lower().endswith("item") and el.attrib.get("id") and el.attrib.get("href"):
+            manifest[el.attrib["id"]] = base + el.attrib["href"].lstrip("/")
+    ordered: list[str] = []
+    for el in root.iter():
+        if el.tag.lower().endswith("itemref") and el.attrib.get("idref") in manifest:
+            ordered.append(manifest[el.attrib["idref"]])
+    return ordered
+
+
 def _parse_epub_bytes(raw_bytes: bytes, *, chunk_chars: int = 2400) -> list[dict[str, str]]:
     chapters: list[dict[str, str]] = []
     total_read = 0
@@ -90,10 +118,12 @@ def _parse_epub_bytes(raw_bytes: bytes, *, chunk_chars: int = 2400) -> list[dict
         infos = zf.infolist()
         if len(infos) > MAX_EPUB_MEMBERS:
             raise ValueError("EPUB 成员数超出安全上限")
-        html_members = sorted(
-            (i for i in infos if i.filename.lower().endswith((".xhtml", ".html", ".htm")) and not i.is_dir()),
-            key=lambda i: i.filename,
-        )
+        by_name = {i.filename: i for i in infos if i.filename.lower().endswith((".xhtml", ".html", ".htm")) and not i.is_dir()}
+        spine_paths = _epub_spine_order(zf, infos)
+        html_members: list[zipfile.ZipInfo] = [by_name[p] for p in spine_paths if p in by_name]
+        seen = {m.filename for m in html_members}
+        remaining = sorted((i for fn, i in by_name.items() if fn not in seen), key=lambda i: _natural_sort_key(i.filename))
+        html_members.extend(remaining)
         for info in html_members:
             if info.file_size > 4 * 1024 * 1024:
                 continue
@@ -126,7 +156,10 @@ class EbookHorizonAdapter:
             out["url"] = validate_url_sync(str(config.get("url") or config.get("opds_url") or ""), allow_private=False, require_dns=False)
         elif provider in {"wikisource", "gutendex"}:
             out["query"] = clean_inline_field(config.get("query") or "science", max_chars=80)
-            out["lang"] = clean_inline_field(config.get("lang") or "zh", max_chars=12)
+            lang = clean_inline_field(config.get("lang") or "zh", max_chars=12).lower()
+            if not re.fullmatch(r"[a-z0-9-]{2,12}", lang):
+                raise ValueError(f"无效语言代码：{lang}")
+            out["lang"] = lang
         return out
 
     async def poll(self, source: Mapping[str, Any], cursor: Mapping[str, Any] | None = None, *, timeout: float = 15.0) -> dict[str, Any]:
@@ -188,7 +221,8 @@ class EbookHorizonAdapter:
                 continue
             title = next(("".join(c.itertext()).strip() for c in entry if c.tag.lower().endswith("title")), "OPDS Book")
             summary = next(("".join(c.itertext()).strip() for c in entry if c.tag.lower().endswith("summary")), "")
-            link = next((c.attrib.get("href", "") for c in entry if c.tag.lower().endswith("link") and c.attrib.get("href")), "")
+            raw_link = next((c.attrib.get("href", "") for c in entry if c.tag.lower().endswith("link") and c.attrib.get("href")), "")
+            link = urljoin(cfg["url"], raw_link) if raw_link else ""
             items.append(normalize_candidate_dict(
                 external_id=f"ebook:opds:{hashlib.sha256(title.encode()).hexdigest()[:12]}",
                 source_kind="ebook", title=title, creator="OPDS", summary=summary, url=link,
@@ -203,6 +237,18 @@ class EbookHorizonAdapter:
         if not url:
             return {"full_text": clean_external_text(candidate.get("summary") or "", max_chars=2000), "content_origin": "ebook_summary"}
         resp = await safe_http_get(url, timeout=timeout)
+        ctype = resp.header("content-type", "").lower()
+        body_head = resp.body[:256].lstrip().lower()
+        is_html = ("html" in ctype) or body_head.startswith((b"<!doctype html", b"<html", b"<head", b"<body"))
+        if is_html and resp.body[:4] != b"PK\x03\x04":
+            art = extract_article_from_html(resp.text(), max_chars=3600)
+            extracted = art.get("text") or clean_external_text(strip_html(resp.text()), max_chars=3600, strip_tags=False)
+            return {
+                "full_text": extracted or clean_external_text(candidate.get("summary") or "", max_chars=2000),
+                "content_origin": "ebook_remote_html",
+                "chapter_label": art.get("title") or str(candidate.get("title") or "正文"),
+                "total_chapters": 1,
+            }
         parsed = parse_local_ebook(f"{candidate.get('title', 'book')}.txt", resp.body, chunk_chars=3000)
         first = parsed["chapters"][0]
         return {

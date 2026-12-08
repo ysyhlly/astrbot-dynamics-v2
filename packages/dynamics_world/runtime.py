@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ from chat_dynamics.sdk import (
     register_extension,
 )
 
-from .api import STATIC_ASSETS_DIR, WorldAPI
+from .api import WorldAPI
 from .defaults import (
     API_PREFIX,
     DEFAULT_MAX_ENTRIES,
@@ -30,17 +31,21 @@ from .services import (
     GeographyWeatherService,
     HorizonsService,
     PersonaClockService,
-    PostcardRenderer,
     SceneService,
+    SnapshotService,
     WorksScheduleService,
     WorldBookService,
     WorldCommandService,
     WorldConfigService,
+    WorldContextBuilder,
     WorldEventBus,
     WorldSubsystemsService,
 )
-from .services.subsystems import VISITOR_POLICY_MODES
+from .services.bg_tasks import WorldBackgroundTasks
+from .services.event_helpers import collect_schedule_context, sync_scene_with_clock
 from .store import WorldSQLiteStore
+
+logger = logging.getLogger("dynamics_world.runtime")
 
 
 def derive_group_id(umo: str, metadata: dict[str, Any] | None = None) -> str:
@@ -53,59 +58,97 @@ def derive_group_id(umo: str, metadata: dict[str, Any] | None = None) -> str:
 
 
 class DynamicsWorldRuntime:
-    """Unified v2 runtime wiring PersonaClock, WorldBook, Geo/Weather, Scenes, Subsystems, Horizons, and Commands."""
+    """Unified v2 runtime wiring PersonaClock, WorldBook, Real Geo/Weather, Scenes, Subsystems, Snapshots, Horizons, and Commands."""
 
     def __init__(self, *, db_path: str | Path, config: dict[str, Any] | None = None) -> None:
         self.config = dict(config or {})
         self.store = WorldSQLiteStore(db_path)
         self.handle: ExtensionHandle = register_extension(
-            PLUGIN_ID, PLUGIN_VERSION, title="群间世界", official=True, api_prefix=API_PREFIX,
-            description="统一角色时钟与叙事、角色卡与世界书、虚拟/现实双地图与天气、3D 小屋、居民花园、明信片及多源见闻自主精读",
+            PLUGIN_ID,
+            PLUGIN_VERSION,
+            title="群间世界",
+            official=True,
+            api_prefix=API_PREFIX,
+            description="统一角色时钟与叙事、角色卡与世界书、现实地理与天气、居家/外出状态、亲友礼物、随手拍及多源见闻自主精读",
         )
         self.bus = WorldEventBus()
         self.config_service = WorldConfigService(self.store, initial_config=self.config, on_apply=self._apply_live_config)
         self.config = self.config_service.effective()
         tz = str(self.config.get("timezone") or DEFAULT_TIMEZONE)
         self.clock = PersonaClockService(
-            self.store, default_tz=tz, default_quiet_hours=str(self.config.get("quiet_hours") or DEFAULT_QUIET_HOURS),
+            self.store,
+            default_tz=tz,
+            default_quiet_hours=str(self.config.get("quiet_hours") or DEFAULT_QUIET_HOURS),
         )
         self.worldbook = WorldBookService(
             self.store,
             max_entries=int(self.config.get("worldbook_max_entries") or DEFAULT_MAX_ENTRIES),
             max_chars=int(self.config.get("worldbook_max_chars") or DEFAULT_MAX_INJECT_CHARS),
         )
-        self.geo_weather = GeographyWeatherService(self.store, azgaar_dir=STATIC_ASSETS_DIR / "azgaar", default_tz=tz)
-        self.scenes = SceneService(self.store, self.bus, default_cabin_style=str(self.config.get("default_cabin_style") or "cottage"))
-        self.postcard = PostcardRenderer(cabin3d_dir=STATIC_ASSETS_DIR / "cabin3d")
+        self.geo_weather = GeographyWeatherService(self.store, default_tz=tz)
+        self.scenes = SceneService(self.store, self.bus)
         self.horizons = HorizonsService(
-            self.store, self.clock, self.handle,
+            self.store,
+            self.clock,
+            self.handle,
             daily_read_limit=int(self.config.get("horizons_daily_read_limit") or 4),
             review_mode=str(self.config.get("horizons_review_mode") or "llm"),
             interest_half_life_days=float(self.config.get("interest_half_life_days") or 6.0),
         )
         self.works_schedule = WorksScheduleService(self.store, self.clock)
-        self.subsystems = WorldSubsystemsService(
-            self.store, self.bus, default_visitor_policy=str(self.config.get("default_visitor_policy") or "auto"),
+        self.subsystems = WorldSubsystemsService(self.store, self.bus)
+        self.snapshot = SnapshotService(
+            self.handle,
+            store=self.store,
+            clock=self.clock,
+            geo_weather=self.geo_weather,
+            scenes=self.scenes,
+            subsystems=self.subsystems,
+            worldbook=self.worldbook,
+        )
+        self.context_builder = WorldContextBuilder(
+            clock=self.clock,
+            geo_weather=self.geo_weather,
+            scenes=self.scenes,
+            subsystems=self.subsystems,
         )
         self.commands = WorldCommandService(
-            clock=self.clock, worldbook=self.worldbook, geo_weather=self.geo_weather, scenes=self.scenes,
-            postcard=self.postcard, horizons=self.horizons, works_schedule=self.works_schedule,
-            subsystems=self.subsystems, config_service=self.config_service,
+            clock=self.clock,
+            worldbook=self.worldbook,
+            geo_weather=self.geo_weather,
+            scenes=self.scenes,
+            snapshot=self.snapshot,
+            horizons=self.horizons,
+            works_schedule=self.works_schedule,
+            subsystems=self.subsystems,
+            config_service=self.config_service,
         )
         self._apply_live_config(self.config)
         self.api = WorldAPI(
-            self.handle, clock=self.clock, worldbook=self.worldbook, geo_weather=self.geo_weather,
-            scenes=self.scenes, postcard=self.postcard, horizons=self.horizons, config_service=self.config_service,
-            subsystems=self.subsystems, works_schedule=self.works_schedule, commands=self.commands,
+            self.handle,
+            clock=self.clock,
+            worldbook=self.worldbook,
+            geo_weather=self.geo_weather,
+            scenes=self.scenes,
+            snapshot=self.snapshot,
+            horizons=self.horizons,
+            config_service=self.config_service,
+            subsystems=self.subsystems,
+            works_schedule=self.works_schedule,
+            commands=self.commands,
         )
         self.static_mounts = self.api.register()
         self._queued_reads: set[str] = set()
         self._queued_weather: set[str] = set()
+        self._queued_pois: set[str] = set()
         self._queued_schedule_llm: set[str] = set()
+        self._queued_highlights: set[str] = set()
         self._pending_schedule_llm: dict[str, tuple[float, str]] = {}
+        self._last_active_session: dict[str, tuple[str, str]] = {}
         self._last_prune: dict[str, float] = {}
         self._last_idle_tick_at: float = 0.0
         self._heartbeat_task: asyncio.Task[Any] | None = None
+        self._bg = WorldBackgroundTasks(self)
         self._bind_hooks()
 
     def _apply_live_config(self, cfg: dict[str, Any]) -> None:
@@ -114,17 +157,18 @@ class DynamicsWorldRuntime:
         self.worldbook.apply_config(cfg)
         self.geo_weather.apply_config(cfg)
         self.horizons.apply_config(cfg)
-        style = str(cfg.get("default_cabin_style") or "cottage").strip()
-        if style:
-            self.scenes.default_cabin_style = style
-        vp = str(cfg.get("default_visitor_policy") or "auto").strip()
-        if vp in VISITOR_POLICY_MODES:
-            self.subsystems.default_visitor_policy = vp
+        self.snapshot.apply_config(cfg)
+        if "ecology_enabled_default" in cfg:
+            self.subsystems.default_ecology_enabled = bool(cfg.get("ecology_enabled_default", False))
+        sub_apply = getattr(self.subsystems, "apply_config", None)
+        if callable(sub_apply):
+            sub_apply(cfg)
 
     def _bind_hooks(self) -> None:
         self.handle.on("on_turn_ingested", self.on_turn_ingested, priority=40)
         self.handle.on("on_idle_tick", self.on_idle_tick, priority=30)
         self.handle.on("on_persona_changed", self.on_persona_changed, priority=30)
+        self.handle.use("before_decision_context", self.before_decision_context, priority=30)
         self.handle.use("before_reply_context", self.before_reply_context, priority=30)
 
     def _is_enabled(self) -> bool:
@@ -149,79 +193,48 @@ class DynamicsWorldRuntime:
         backends = getattr(gw, "_backends", None)
         return bool(isinstance(backends, dict) and backends.get("chat"))
 
+    def _collect_schedule_context(self, persona_id: str) -> dict[str, Any]:
+        return collect_schedule_context(self.geo_weather, self.subsystems, persona_id)
+
+    def _sync_scene_with_clock(self, persona_id: str, clock_state: Any, *, now: float) -> None:
+        sync_scene_with_clock(self.scenes, self.geo_weather, persona_id, clock_state, now=now)
+
+    def _schedule_highlight_share(
+        self,
+        persona_id: str,
+        *,
+        highlight_kind: str,
+        highlight_text: str,
+        target_umo: str = "",
+        group_id: str = "",
+        now: float | None = None,
+    ) -> bool:
+        return self._bg.schedule_highlight_share(
+            persona_id,
+            highlight_kind=highlight_kind,
+            highlight_text=highlight_text,
+            target_umo=target_umo,
+            group_id=group_id,
+            now=now,
+        )
+
     def _schedule_weather_refresh(self, persona_id: str, now: float | None = None) -> bool:
-        if persona_id in self._queued_weather or not self._has_running_loop():
-            return False
-        self._queued_weather.add(persona_id)
+        return self._bg.schedule_weather_refresh(persona_id, now=now)
 
-        async def _job() -> None:
-            try:
-                await self.geo_weather.get_weather(persona_id, force_refresh=True, now=now)
-            finally:
-                self._queued_weather.discard(persona_id)
-
-        if not self.handle.llm.submit_background(_job, name=f"world_weather:{persona_id}", timeout=15.0, plugin_id=PLUGIN_ID):
-            self._queued_weather.discard(persona_id)
-            return False
-        return True
+    def _schedule_poi_refresh(
+        self,
+        persona_id: str,
+        *,
+        include_traffic: bool = False,
+        now: float | None = None,
+    ) -> bool:
+        return self._bg.schedule_poi_refresh(persona_id, include_traffic=include_traffic, now=now)
 
     def _schedule_idle_read(self, persona_id: str, group_id: str, umo: str, now: float) -> bool:
-        if persona_id in self._queued_reads or persona_id in self.horizons._inflight or not self._has_running_loop():
-            return False
-        if not self.horizons.is_session_allowed(umo):
-            return False
-        self._queued_reads.add(persona_id)
-        bg_timeout = max(30.0, min(180.0, float(self.config.get("narrative_timeout_seconds") or 90) + 30.0))
-
-        async def _job() -> None:
-            try:
-                await self.horizons.run_idle_reading_cycle(persona_id, group_id=group_id, target_umo=umo, now=now)
-            finally:
-                self._queued_reads.discard(persona_id)
-
-        if not self.handle.llm.submit_background(_job, name=f"world_idle_read:{persona_id}", timeout=bg_timeout, plugin_id=PLUGIN_ID):
-            self._queued_reads.discard(persona_id)
-            return False
-        return True
+        return self._bg.schedule_idle_read(persona_id, group_id, umo, now)
 
     def _schedule_llm_schedule_enrich(self, persona_id: str, now: float, weather_label: str) -> bool:
-        if persona_id in self._queued_schedule_llm:
-            return False
-        if not self._has_running_loop():
-            self._pending_schedule_llm[persona_id] = (now, weather_label)
-            return False
-        if not self._has_chat_llm():
-            return False
-        self._pending_schedule_llm.pop(persona_id, None)
-        self._queued_schedule_llm.add(persona_id)
-
-        async def _job() -> None:
-            try:
-                from .services.schedule_rollover import enrich_daily_plan_with_llm
-
-                card = self.worldbook.store.get_card_by_persona(persona_id)
-                recent = [e["title"] for e in self.clock.list_events(persona_id, limit=5)]
-                ok = await enrich_daily_plan_with_llm(
-                    self.handle,
-                    self.clock,
-                    persona_id,
-                    now=now,
-                    card_name=card.name if card else persona_id,
-                    card_desc=card.description if card else "",
-                    active_projects=self.clock._active_project_titles(persona_id),
-                    weather_label=weather_label,
-                    recent_titles=recent,
-                )
-                if ok:
-                    st, _ = self.clock.advance_tick(persona_id, now=now, weather_label=weather_label)
-                    self.bus.publish(persona_id, "schedule.updated", {"plan_date": st.plan_date, "count": len(st.daily_plan)})
-            finally:
-                self._queued_schedule_llm.discard(persona_id)
-
-        if not self.handle.llm.submit_background(_job, name=f"world_schedule:{persona_id}", timeout=30.0, plugin_id=PLUGIN_ID):
-            self._queued_schedule_llm.discard(persona_id)
-            return False
-        return True
+        return self._bg.schedule_llm_schedule_enrich(persona_id, now, weather_label)
 
     def _target_personas(self, event_persona_id: str = "") -> list[str]:
         known = [p for p in self.store.list_personas() if p]
@@ -232,6 +245,20 @@ class DynamicsWorldRuntime:
             non_default = [p for p in known if p != "default"]
             return non_default or known
         return [ev_pid or "default"]
+
+    def _should_background_refresh_pois(self, persona_id: str, now: float) -> bool:
+        needs_poi_fn = getattr(self.geo_weather, "needs_poi_refresh", None)
+        if not callable(needs_poi_fn) or not needs_poi_fn(persona_id, now=now):
+            return False
+        geo_getter = getattr(self.geo_weather, "get_geo_cached", None)
+        geo = geo_getter(persona_id) if callable(geo_getter) else self.geo_weather.get_map(persona_id)
+        meta = geo.get("poi_cache_meta") if isinstance(geo.get("poi_cache_meta"), dict) else {}
+        if str(meta.get("status") or "") == "uninitialized":
+            has_amap = bool(str(self.config.get("amap_api_key") or "").strip())
+            explicit_prov = str(self.config.get("geo_provider") or "auto").strip().lower() in {"amap", "osm"}
+            if not (has_amap or explicit_prov):
+                return False
+        return True
 
     def catch_up_all_personas(self, *, now: float | None = None) -> list[str]:
         """Advance all known personas immediately (startup catch-up / fallback heartbeat)."""
@@ -247,12 +274,29 @@ class DynamicsWorldRuntime:
         for pid in active_targets:
             weather, wx_stale = self.geo_weather.get_weather_cached(pid, now=ts)
             w_lbl = str((weather.get("current") or {}).get("label") or "")
-            clock_state, _, rolled_over = self.clock.advance_tick_detailed(pid, now=ts, weather_label=w_lbl)
+            sched_ctx = self._collect_schedule_context(pid)
+            clock_state, _, rolled_over = self.clock.advance_tick_detailed(
+                pid,
+                now=ts,
+                weather_label=w_lbl,
+                nearby_pois=sched_ctx["nearby_pois"],
+                city_name=sched_ctx["city_name"],
+                ecology_enabled=sched_ctx["ecology_enabled"],
+                active_residents=sched_ctx["active_residents"],
+            )
+            self._sync_scene_with_clock(pid, clock_state, now=ts)
             self.bus.publish(pid, "clock.tick", clock_state.to_dict())
             if rolled_over:
                 self._schedule_llm_schedule_enrich(pid, ts, w_lbl)
             if wx_stale:
                 self._schedule_weather_refresh(pid, now=ts)
+            if self._should_background_refresh_pois(pid, ts):
+                scene_now = self.scenes.get_scene(pid)
+                self._schedule_poi_refresh(
+                    pid,
+                    include_traffic=(str(scene_now.get("location_mode") or "") == "outing"),
+                    now=ts,
+                )
             updated.append(pid)
         return updated
 
@@ -271,10 +315,15 @@ class DynamicsWorldRuntime:
         async def _loop() -> None:
             while True:
                 await asyncio.sleep(max(5.0, float(interval_seconds)))
+                if self.handle.disposed:
+                    break
                 if not self._is_enabled():
                     continue
                 if (time.time() - self._last_idle_tick_at) >= max(4.0, float(interval_seconds) - 5.0):
-                    self.catch_up_all_personas()
+                    try:
+                        self.catch_up_all_personas()
+                    except Exception as exc:
+                        logger.warning("World heartbeat catch_up_all_personas failed: %s", exc)
 
         self._heartbeat_task = loop.create_task(_loop(), name="dynamics_world_clock_heartbeat")
         return True
@@ -288,22 +337,37 @@ class DynamicsWorldRuntime:
     async def on_turn_ingested(self, event: TurnEvent) -> None:
         if not self._is_enabled():
             return
+        pid = self._resolve_event_persona(event.persona_id)
+        if event.umo:
+            self._last_active_session[pid] = (event.umo, derive_group_id(event.umo, event.metadata))
         if not event.is_bot:
-            self.clock.note_interaction(self._resolve_event_persona(event.persona_id), now=event.timestamp)
+            self.clock.note_interaction(pid, now=event.timestamp)
 
     async def on_idle_tick(self, event: IdleTickEvent) -> None:
-        """Fast clock tick (<10ms); advances all known personas & schedules background reading/weather/schedule."""
+        """Fast clock tick (<10ms); advances all known personas & schedules background reading/weather/POI/schedule."""
         if not self._is_enabled():
             return
         self._last_idle_tick_at = time.time()
         self.start_heartbeat()
         targets = self._target_personas(event.persona_id)
+        ev_gid = derive_group_id(event.umo, event.metadata)
         for persona_id in targets:
+            if event.umo:
+                self._last_active_session[persona_id] = (event.umo, ev_gid)
             weather, wx_stale = self.geo_weather.get_weather_cached(persona_id, now=event.now)
             w_lbl = str((weather.get("current") or {}).get("label") or "")
+            sched_ctx = self._collect_schedule_context(persona_id)
             clock_state, is_idle, rolled_over = self.clock.advance_tick_detailed(
-                persona_id, now=event.now, idle_seconds=event.idle_seconds, weather_label=w_lbl,
+                persona_id,
+                now=event.now,
+                idle_seconds=event.idle_seconds,
+                weather_label=w_lbl,
+                nearby_pois=sched_ctx["nearby_pois"],
+                city_name=sched_ctx["city_name"],
+                ecology_enabled=sched_ctx["ecology_enabled"],
+                active_residents=sched_ctx["active_residents"],
             )
+            self._sync_scene_with_clock(persona_id, clock_state, now=event.now)
             self.bus.publish(persona_id, "clock.tick", clock_state.to_dict())
             if rolled_over:
                 self._schedule_llm_schedule_enrich(persona_id, event.now, w_lbl)
@@ -313,6 +377,13 @@ class DynamicsWorldRuntime:
                 self.subsystems.repo.prune_activity(persona_id)
             if wx_stale:
                 self._schedule_weather_refresh(persona_id, now=event.now)
+            if self._should_background_refresh_pois(persona_id, event.now):
+                scene_now = self.scenes.get_scene(persona_id)
+                self._schedule_poi_refresh(
+                    persona_id,
+                    include_traffic=(str(scene_now.get("location_mode") or "") == "outing"),
+                    now=event.now,
+                )
             if is_idle and self.config.get("enable_idle_reading", True):
                 self._schedule_idle_read(persona_id, derive_group_id(event.umo, event.metadata), event.umo, event.now)
 
@@ -321,18 +392,51 @@ class DynamicsWorldRuntime:
             return
         persona_id = self._resolve_event_persona(event.new_persona_id)
         self.clock.record_event(
-            persona_id, kind="persona.changed",
-            title=f"切换角色：{event.old_persona_id or '无'} -> {persona_id}", now=event.timestamp,
+            persona_id,
+            kind="persona.changed",
+            title=f"切换角色：{event.old_persona_id or '无'} -> {persona_id}",
+            now=event.timestamp,
         )
 
+    async def before_decision_context(self, dec_input: Any) -> Any:
+        """Pure-local zero-I/O world state injection for `chat_dynamics` decider (<=500ms budget)."""
+        if not self._is_enabled() or not bool(self.config.get("decision_context_enabled", True)):
+            return dec_input
+        context_blocks = getattr(dec_input, "context_blocks", None)
+        if not isinstance(context_blocks, dict):
+            return dec_input
+        persona_id = self._resolve_event_persona(str(getattr(dec_input, "persona_id", "") or ""))
+        context_blocks["world_state"] = self.context_builder.build_decision_snapshot(
+            persona_id,
+            sender_name=str(getattr(dec_input, "sender_name", "") or ""),
+            text=str(getattr(dec_input, "text", "") or ""),
+        )
+        return dec_input
+
     async def before_reply_context(self, ctx: ReplyContext) -> ReplyContext:
-        """Strictly local/non-blocking context injection (safe inside 5s EventBus middleware budget)."""
+        """Strictly local/non-blocking layered context injection (safe inside 5s EventBus middleware budget)."""
         if not self._is_enabled():
             return ctx
         persona_id = self._resolve_event_persona(ctx.persona_id)
+        wb_mode = self.worldbook.inject_mode
+        ctx.extra["worldbook_inject_mode"] = wb_mode
+        ctx.extra["world_card_placement"] = "system" if wb_mode in {"both", "system"} else "extra"
+        ctx.extra["worldbook_placement"] = "system" if wb_mode == "system" else "extra"
         if card := self.worldbook.store.get_card_by_persona(persona_id):
             ctx.add_block("world_card", self.worldbook.build_card_prompt(card, is_group=bool(ctx.group_id)))
-        ctx.add_block("world_clock", self.clock.build_context_block(persona_id))
+
+        for tag, content in self.context_builder.build_reply_context_blocks(
+            persona_id,
+            sender_name=ctx.sender_name,
+            trigger_text=ctx.trigger_text,
+            history=ctx.history,
+        ):
+            ctx.add_block(tag, content)
+
+        _, wx_stale = self.geo_weather.get_weather_cached(persona_id)
+        if wx_stale:
+            self._schedule_weather_refresh(persona_id)
+
         if self.worldbook.enabled:
             scan_text = self.worldbook.build_scan_text(ctx.trigger_text, ctx.history)
             wb_match = self.worldbook.match(
@@ -342,18 +446,17 @@ class DynamicsWorldRuntime:
             )
             if wb_text := self.worldbook.format_injection(wb_match):
                 ctx.add_block("worldbook", wb_text)
-        weather, wx_stale = self.geo_weather.get_weather_cached(persona_id)
-        if wx_stale:
-            self._schedule_weather_refresh(persona_id)
-        cur = weather.get("current") or {}
-        if cur.get("label"):
-            ctx.add_block("world_weather", f"当前天气：{cur['label']} {cur.get('temperature', '--')}°C")
+
         if self.horizons.is_session_allowed(ctx.umo) and not self.commands.is_opted_out(ctx.umo or ctx.group_id):
-            if horizons_text := self.horizons.build_context_block(persona_id, group_id=ctx.group_id):
+            muted = self.commands.muted_topics(ctx.umo or ctx.group_id)
+            if horizons_text := self.horizons.build_context_block(
+                persona_id, group_id=ctx.group_id, muted_topics=muted, query=ctx.trigger_text, history=ctx.history
+            ):
                 ctx.add_block("world_horizons", horizons_text)
         return ctx
 
     def dispose(self) -> None:
         self.stop_heartbeat()
+        self._bg.cancel_local_tasks()
         self.handle.dispose()
         self.store.close()

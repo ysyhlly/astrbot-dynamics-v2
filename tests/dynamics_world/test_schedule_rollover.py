@@ -57,7 +57,7 @@ def test_midnight_rollover_quiet_hours_sleep_and_history_preservation(tmp_path: 
         assert updated.state == "sleep"
         assert updated.activity_code == "sleeping"
         assert updated.activity_label == "深夜熟睡"
-        assert updated.location == "小屋卧室"
+        assert updated.location == "卧室"
         assert updated.outfit == "睡衣"
         assert "熟睡" in updated.subjective_state and "昨天中午" not in updated.subjective_state
         # Energy recovered during ~2.4h of sleep (> 72.0); reasons clean list[str]

@@ -17,6 +17,7 @@ from .defaults import (
     build_visual_config_payload,
     load_config_overrides,
     mask_visual_config,
+    normalize_base_visual_config,
 )
 from .services import (
     BuiltinImageBackend,
@@ -29,7 +30,7 @@ from .services import (
     VisualCommandService,
     VisualToolSuite,
 )
-from .store import GovernanceStore, VisualStore
+from .store import GovernanceStore, StickerFeedbackStore, VisualStore
 
 
 class VisualMediaRuntime:
@@ -39,10 +40,12 @@ class VisualMediaRuntime:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self._config_path = self.data_dir / "visual_config.json"
-        self.config = load_config_overrides(self._config_path, config)
+        self._base_config = normalize_base_visual_config(config)
+        self.config = load_config_overrides(self._config_path, self._base_config)
         self.handle: ExtensionHandle | None = None
         self.store = VisualStore(self.data_dir / "visual_media.sqlite3")
         self.gov_store = GovernanceStore(self.store)
+        self.feedback_store = StickerFeedbackStore(self.store)
         self.library: StickerLibraryService | None = None
         self.splitter = StickerSplitter()
         self.templates: PromptTemplateService | None = None
@@ -63,6 +66,7 @@ class VisualMediaRuntime:
     def start(self) -> ExtensionHandle:
         self.store.init()
         self.gov_store.ensure_tables()
+        self.feedback_store.ensure_tables()
         handle = register_extension(
             plugin_id=PLUGIN_ID,
             version=PLUGIN_VERSION,
@@ -92,6 +96,8 @@ class VisualMediaRuntime:
             timeout=float(self.config.get("total_timeout", DEFAULT_JOB_TIMEOUT)),
             output_dir=self.data_dir / "generated",
             proxy=str(self.config.get("proxy", "")),
+            max_attempts=int(self.config.get("max_attempts_per_key", 3)),
+            smart_retry=bool(self.config.get("enable_smart_retry", True)),
         )
         checker = CharacterChecker(
             llm=handle.llm,
@@ -117,6 +123,7 @@ class VisualMediaRuntime:
             self.generation,
             auto_collect_default=bool(self.config.get("auto_collect_stickers", False)),
             config_getter=cfg_get,
+            feedback_store=self.feedback_store,
         )
         self.tools.register_hooks()
         self.commands = VisualCommandService(self.library, self.splitter, self.generation)
@@ -134,6 +141,8 @@ class VisualMediaRuntime:
         return handle
 
     def stop(self) -> None:
+        if self.generation is not None:
+            self.generation.stop()
         if self.handle is not None:
             self.handle.dispose()
             self.handle = None
