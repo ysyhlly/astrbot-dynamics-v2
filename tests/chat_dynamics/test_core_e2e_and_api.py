@@ -100,6 +100,7 @@ def test_e2e_umo_isolation_middleware_and_events(tmp_path: Path) -> None:
                 umo="qq:group:200", group_id="200", user_id="u2", sender_name="Bob",
                 text="嗯嗯", persona_id="p_beta", bot_id="bot", immediate=True,
             )
+            await asyncio.gather(*list(scheduler.debounce._background_tasks), return_exceptions=True)
             assert ok1 is True and ok2 is True
             assert len(sent) >= 1
             assert all(u == "qq:group:100" for u, _, _ in sent)
@@ -292,10 +293,10 @@ def test_plugin_entrypoint_lifecycle_and_filter_first(tmp_path: Path) -> None:
             def get_self_id(self) -> str:
                 return "bot"
 
-            def is_at_or_wake_command(self) -> bool:
-                return True
+            is_at_or_wake_command = True
 
         await plugin.on_message(FakeEvent())
+        await asyncio.gather(*list(plugin.scheduler.debounce._background_tasks), return_exceptions=True)
         assert len(sent) == 1
         assert sent[0][0] == "qq:group:42"
 
@@ -405,7 +406,7 @@ def test_real_astrbot_context_contract_routes_static_persona_and_attachments(tmp
         # Default host embedding provider fallback works when provider_id is omitted.
         assert await hub.llm.embed(["hello world"]) == [[0.5, 0.5]]
 
-        # 3. Filter-First ingress: suppresses only default LLM via should_call_llm(False) WITHOUT stopping sibling plugins!
+        # 3. Filter-First ingress: suppresses only default LLM via should_call_llm(True) WITHOUT stopping sibling plugins!
         class Reply:
             id = "prev_msg_1"
 
@@ -417,10 +418,10 @@ def test_real_astrbot_context_contract_routes_static_persona_and_attachments(tmp
                 self.message_str = text
                 self.unified_msg_origin = "qq:group:99"
                 self.message_obj = type("Obj", (), {"message_id": msg_id, "message": comps})()
-                self._wake = wake
+                self.is_at_or_wake_command = wake
                 self._comps = comps
                 self.stopped = False
-                self.llm_enabled: bool | None = None
+                self.call_llm = False
 
             def get_group_id(self) -> str:
                 return "99"
@@ -437,11 +438,8 @@ def test_real_astrbot_context_contract_routes_static_persona_and_attachments(tmp
             def get_messages(self) -> list:
                 return self._comps
 
-            def is_at_or_wake_command(self) -> bool:
-                return self._wake
-
-            def should_call_llm(self, flag: bool) -> None:
-                self.llm_enabled = flag
+            def should_call_llm(self, call_llm: bool) -> None:
+                self.call_llm = call_llm
 
             def stop_event(self) -> None:
                 self.stopped = True
@@ -449,24 +447,28 @@ def test_real_astrbot_context_contract_routes_static_persona_and_attachments(tmp
         # Image-only message is NOT dropped, suppresses default LLM without stop_event(), and forwards metadata.
         img_ev = FakeMsgEvent("", wake=False, comps=[Image()], msg_id="msg_img_1")
         await plugin.on_message(img_ev)
-        assert img_ev.llm_enabled is False
+        assert img_ev.call_llm is True
         assert img_ev.stopped is False  # Other AstrBot plugins still receive group messages!
         assert len(ingested_events) == 1
         assert ingested_events[0].persona_id == "persona_kiki"
         assert ingested_events[0].message_id == "msg_img_1"
         assert ingested_events[0].metadata["image_attachments"][0]["file_path"] == "/tmp/incoming.png"
 
-        # Addressed message resolves UMO provider, injects host persona + history, and sends sticker attachment.
+        # Addressed message resolves UMO provider, injects host persona + history, and sends text & sticker separately.
         chat_ev = FakeMsgEvent("喝茶吗？", wake=True, comps=[Reply()], msg_id="msg_chat_2")
         await plugin.on_message(chat_ev)
-        assert chat_ev.llm_enabled is False and chat_ev.stopped is False
+        while plugin.scheduler.debounce._background_tasks:
+            await asyncio.gather(*list(plugin.scheduler.debounce._background_tasks), return_exceptions=True)
+        assert chat_ev.call_llm is True and chat_ev.stopped is False
         reply_calls = [c for c in llm_calls if "Kiki" in c["system_prompt"]]
         assert len(reply_calls) == 1
         assert reply_calls[0]["provider_id"] == "umo_provider:qq:group:99"
         assert "[Recent Conversation]" in reply_calls[0]["prompt"]
-        assert len(sent_messages) == 1
-        assert isinstance(sent_messages[0][1], dict)
-        assert sent_messages[0][1]["attachments"][0]["file_path"] == "/tmp/tea.png"
+        assert len(sent_messages) == 2
+        assert sent_messages[0] == ("qq:group:99", "好呀，喝茶去！")
+        assert isinstance(sent_messages[1][1], dict)
+        assert sent_messages[1][1]["text"] == ""
+        assert sent_messages[1][1]["attachments"][0]["file_path"] == "/tmp/tea.png"
 
         # 4. IdleTickEvent carries metadata["group_id"] for per-group extension features (World discussions).
         await plugin.scheduler.tick_idle()
@@ -481,10 +483,12 @@ def test_real_astrbot_context_contract_routes_static_persona_and_attachments(tmp
         for i in range(3):
             ev = FakeMsgEvent(f"再问一次 {i}", wake=True, comps=[], msg_id=f"msg_bad_{i}")
             await plugin.on_message(ev)
+            while plugin.scheduler.debounce._background_tasks:
+                await asyncio.gather(*list(plugin.scheduler.debounce._background_tasks), return_exceptions=True)
 
         assert hub.slots.is_circuit_open("chat.decider", "bad_decider") is True
         assert hub.slots.is_circuit_open("chat.pacer", "bad_pacer") is True
-        assert len(sent_messages) == 4
+        assert len(sent_messages) == 8  # 4 replies x (text bubble + separate sticker bubble)
 
         # 6. Disposing extension causes its mounted exact AstrBot route to return 404 cleanly.
         ext.dispose()
@@ -726,7 +730,7 @@ def test_core_full_schema_matrix_replay_and_peek_context(tmp_path: Path) -> None
 
             # Reset ONLY pacing group -> chars_per_second reverts to default, presence_knob stays lively!
             st, grp_reset = await web.dispatch_http("POST", "/api/dynamics/core/config/reset", body={"group_id": "pacing"})
-            assert st == 200 and grp_reset["config"]["chars_per_second"] == 25.0
+            assert st == 200 and grp_reset["config"]["chars_per_second"] == 10.0
             assert grp_reset["config"]["presence_knob"] == "lively"
 
             # 2. Multi-group status matrix
@@ -1026,5 +1030,400 @@ def test_background_idle_heartbeat_without_messages_and_clean_cancel(tmp_path: P
             ext.dispose()
             if not plugin.handle.disposed:
                 await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_native_llm_suppression_private_group_shadow_and_passthrough(tmp_path: Path) -> None:
+    """Regression test for AstrBot call_llm=True suppression across private chat, @mention, shadow overrides, and passthroughs."""
+    async def run() -> None:
+        reset_hub()
+        sent: list[tuple[str, str]] = []
+        ingested: list = []
+
+        class FakeCtx:
+            async def llm_generate(self, **_kw):
+                return type("Resp", (), {"completion_text": "吾辈在呢。"})()
+
+            async def send_message(self, umo: str, msg):
+                sent.append((umo, str(msg)))
+
+        plugin = ChatDynamicsPlugin(
+            FakeCtx(),
+            config={
+                "enable": True,
+                "takeover_all": True,
+                "exclude_groups": ["g_excluded"],
+                "private_chat_enabled": True,
+                "shadow_mode": False,
+                "debounce_seconds": 0.05,
+            },
+            data_dir=tmp_path,
+        )
+        plugin.scheduler._sleep = lambda _s: asyncio.sleep(0)  # type: ignore[assignment]
+        listener = register_extension("suppression_probe", "2.0.0", title="Probe")
+        listener.on("on_turn_ingested", lambda ev: ingested.append(ev))
+
+        class AstrEvent:
+            """Mirrors real AstrBot AstrMessageEvent: call_llm starts False; should_call_llm(True) suppresses default LLM."""
+
+            def __init__(
+                self,
+                text: str,
+                *,
+                group_id: str = "",
+                sender_id: str = "u_user",
+                wake: bool = True,
+                msg_id: str = "m1",
+            ):
+                self.message_str = text
+                self._group_id = group_id
+                self._sender_id = sender_id
+                self.unified_msg_origin = f"qq:GroupMessage:{group_id}" if group_id else f"qq:FriendMessage:{sender_id}"
+                self.message_obj = type("Obj", (), {"message_id": msg_id, "message": []})()
+                self.is_at_or_wake_command = wake
+                self.call_llm = False
+                self.stopped = False
+
+            def get_group_id(self) -> str:
+                return self._group_id
+
+            def get_sender_id(self) -> str:
+                return self._sender_id
+
+            def get_sender_name(self) -> str:
+                return "User"
+
+            def get_self_id(self) -> str:
+                return "bot"
+
+            def get_messages(self) -> list:
+                return []
+
+            def should_call_llm(self, call_llm: bool) -> None:
+                self.call_llm = call_llm
+
+            def stop_event(self) -> None:
+                self.stopped = True
+
+        try:
+            # 1. Private chat: suppresses native LLM (call_llm=True), does NOT stop_event, and does NOT fake group @mention.
+            dm_ev = AstrEvent("安安", group_id="", wake=True, msg_id="dm_1")
+            await plugin.on_message(dm_ev)
+            await asyncio.gather(*list(plugin.scheduler.debounce._background_tasks), return_exceptions=True)
+            assert dm_ev.call_llm is True
+            assert dm_ev.stopped is False
+            assert len(sent) == 1 and sent[-1][0] == "qq:FriendMessage:u_user"
+            assert ingested[-1].mentions_bot is False
+
+            # 2. Group @mention / wake (bool is_at_or_wake_command=True): suppresses native LLM AND marks mentions_bot=True.
+            grp_ev = AstrEvent("在吗", group_id="g_active", wake=True, msg_id="grp_1")
+            await plugin.on_message(grp_ev)
+            await asyncio.gather(*list(plugin.scheduler.debounce._background_tasks), return_exceptions=True)
+            assert grp_ev.call_llm is True
+            assert grp_ev.stopped is False
+            assert len(sent) == 2 and sent[-1][0] == "qq:GroupMessage:g_active"
+            assert ingested[-1].mentions_bot is True
+
+            # 3. Slash command in active scope suppresses host default LLM (call_llm=True) without stopping
+            #    sibling @filter.command handlers (stopped=False) and without ingesting into chat_dynamics.
+            cmd_ev = AstrEvent("/dynamics status", group_id="", wake=True, msg_id="cmd_1")
+            await plugin.on_message(cmd_ev)
+            assert cmd_ev.call_llm is True and cmd_ev.stopped is False
+            assert len(sent) == 2
+
+            # Excluded group and bot-self message must NOT suppress native LLM.
+
+            excl_ev = AstrEvent("hello", group_id="g_excluded", wake=True, msg_id="excl_1")
+            await plugin.on_message(excl_ev)
+            assert excl_ev.call_llm is False and excl_ev.stopped is False
+
+            self_ev = AstrEvent("echo", group_id="g_active", sender_id="bot", wake=True, msg_id="self_1")
+            await plugin.on_message(self_ev)
+            assert self_ev.call_llm is False and self_ev.stopped is False
+
+            # 4. Per-group shadow_mode=True override (under global shadow_mode=False): does NOT suppress native LLM.
+            plugin.store.set_kv("group_profiles", {"g_shadow": {"shadow_mode": True}})
+            g_sh_ev = AstrEvent("在吗", group_id="g_shadow", wake=True, msg_id="g_sh_1")
+            await plugin.on_message(g_sh_ev)
+            assert g_sh_ev.call_llm is False and g_sh_ev.stopped is False
+            assert len(sent) == 2  # No plugin reply sent in shadow group.
+
+            # 5. Global shadow_mode=True: private chat and normal groups are NOT suppressed,
+            #    while per-group shadow_mode=False override IS suppressed and replies.
+            plugin.scheduler.apply_config(
+                CoreConfig.from_mapping({**plugin.scheduler.config.to_dict(), "shadow_mode": True}),
+                persist=False,
+            )
+            plugin.store.set_kv("group_profiles", {"g_override_on": {"shadow_mode": False}})
+
+            dm_sh = AstrEvent("安安", group_id="", wake=True, msg_id="dm_sh_1")
+            await plugin.on_message(dm_sh)
+            assert dm_sh.call_llm is False and dm_sh.stopped is False
+
+            g_ov = AstrEvent("在吗", group_id="g_override_on", wake=True, msg_id="g_ov_1")
+            await plugin.on_message(g_ov)
+            await asyncio.gather(*list(plugin.scheduler.debounce._background_tasks), return_exceptions=True)
+            assert g_ov.call_llm is True and g_ov.stopped is False
+            assert len(sent) == 3 and sent[-1][0] == "qq:GroupMessage:g_override_on"
+
+            # 6. Fallback when should_call_llm() is absent: call_llm attr fallback, then stop_event() fallback.
+            plugin.scheduler.apply_config(
+                CoreConfig.from_mapping({**plugin.scheduler.config.to_dict(), "shadow_mode": False}),
+                persist=False,
+            )
+
+            class AttrOnlyEvent(AstrEvent):
+                should_call_llm = None  # type: ignore[assignment]
+
+            attr_ev = AttrOnlyEvent("安安", group_id="", wake=True, msg_id="attr_1")
+            await plugin.on_message(attr_ev)
+            assert attr_ev.call_llm is True and attr_ev.stopped is False
+
+            class StopOnlyEvent:
+                message_str = "安安"
+                unified_msg_origin = "qq:FriendMessage:u_stop"
+                message_obj = type("Obj", (), {"message_id": "stop_1", "message": []})()
+                is_at_or_wake_command = True
+                stopped = False
+
+                def get_group_id(self) -> str:
+                    return ""
+
+                def get_sender_id(self) -> str:
+                    return "u_stop"
+
+                def get_sender_name(self) -> str:
+                    return "StopUser"
+
+                def get_self_id(self) -> str:
+                    return "bot"
+
+                def get_messages(self) -> list:
+                    return []
+
+                def stop_event(self) -> None:
+                    self.stopped = True
+
+            stop_ev = StopOnlyEvent()
+            await plugin.on_message(stop_ev)
+            assert stop_ev.stopped is True
+        finally:
+            listener.dispose()
+            await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_core_experience_fixes_regression_suite(tmp_path: Path) -> None:
+    """Regression tests for CORE-01/02/03/05/06/07/08/09/10/13/14/16/17/18 and XMOD-01/02/03."""
+    import json
+
+    from chat_dynamics.models import DecisionInput, GroupChatMode, RoomTelemetrics, RoutingResult
+    from chat_dynamics.services import BuiltinPacer, BuiltinParticipationDecider, ConversationDAG, ConversationRouter
+    from chat_dynamics.services.console_ops import load_full_core_config, run_turn_replay, save_full_core_config
+
+    raw_schema = json.loads(
+        (Path(__file__).resolve().parents[2] / "packages" / "chat_dynamics" / "config_schema.json").read_text("utf-8-sig")
+    )
+
+    async def run() -> None:
+        reset_hub()
+        sent: list[tuple[str, str]] = []
+        agent_calls: list[dict] = []
+
+        class FakeCtx:
+            async def tool_loop_agent(self, *, chat_provider_id: str = "", prompt: str = "", system_prompt: str = "", image_urls=None, **_kw):
+                agent_calls.append({"pid": chat_provider_id, "prompt": prompt, "sys": system_prompt, "images": image_urls})
+                if "TRIGGER_FAIL" in prompt:
+                    raise TimeoutError("upstream slow")
+                return type("AgentRes", (), {"completion_text": "工具回复成功！"})()
+
+            async def llm_generate(self, *, prompt: str = "", **_kw):
+                if "TRIGGER_FAIL" in prompt:
+                    raise TimeoutError("upstream slow")
+                return type("Resp", (), {"completion_text": "回退回复"})()
+
+            async def send_message(self, umo: str, msg) -> None:
+                sent.append((umo, str(msg)))
+
+        plugin = ChatDynamicsPlugin(
+            FakeCtx(),
+            config={
+                "enable": True,
+                "takeover_all": True,
+                "private_chat_enabled": True,
+                "bot_names": ["AI", "小安"],
+                "debounce_seconds": 3.5,
+            },
+            data_dir=tmp_path,
+        )
+        plugin.scheduler._sleep = lambda _s: asyncio.sleep(0)  # type: ignore[assignment]
+        steam_ext = register_extension("steam_monitor", "2.1.0", title="Steam 监控", official=True)
+
+        try:
+            # 1. CORE-03/CORE-10: default boot preserves aligned extended_cooldown >= 5.0 & max_cap >= 10.0; max_fragments=1 does NOT crush debounce!
+            assert plugin.scheduler.debounce.extended_cooldown >= 5.0
+            assert plugin.scheduler.debounce.max_cap >= 10.0
+            save_full_core_config(plugin.scheduler, {"max_fragments": 1, "inter_burst_interval": 0.0, "chars_per_second": 60.0})
+            assert plugin.scheduler.pacer.default_max_fragments == 1
+            assert plugin.scheduler.debounce.max_fragments == 32
+            assert plugin.scheduler.pacer.inter_burst_delay(fragment_text="测试一下", mode=GroupChatMode.CHILL_FADE) == 0.0
+            # CORE-21: single '$' price does not disable segmentation
+            pacer = BuiltinPacer()
+            assert pacer._preserve_structure("这个游戏只要 $5 就能买到！") is False
+            assert pacer._preserve_structure("公式是 $E=mc^2$ 哦") is True
+
+            # 2. CORE-05/06/07: lively threshold not killed by 70%, _STOP_RE doesn't kill tech @bot, bot_names word-boundary & non-explicit
+            async def mock_jev(_s, _q):
+                return {
+                    "join": {"type": "noul", "noul": 0.62},
+                    "action": {"type": "choice", "choice": "reply", "confidence": 0.55, "probabilities": {"ignore": 0.1, "acknowledge": 0.1, "clarify": 0.1, "reply": 0.55, "close": 0.15}},
+                    "state": {"type": "choice", "choice": "casual", "confidence": 0.8, "probabilities": {"observing": 0.04, "casual": 0.8, "focused": 0.04, "supportive": 0.04, "playful": 0.04, "disengaging": 0.04}},
+                    "length": {"type": "choice", "choice": "normal", "confidence": 0.8, "probabilities": {"brief": 0.1, "normal": 0.8, "detailed": 0.1}},
+                    "reason": {"type": "choice", "choice": "open_group_topic", "confidence": 0.8, "probabilities": {k: (0.86 if k == "open_group_topic" else 0.02) for k in ("addressed_request", "addressed_question", "ongoing_thread", "open_group_topic", "social_signal", "other_recipient", "boundary_or_sensitive", "low_value_chatter")}},
+                }
+
+            dec = BuiltinParticipationDecider(plugin.handle.llm, backend="jev", jev_evaluator=mock_jev)
+            inp_lively = DecisionInput(
+                umo="qq:g1", group_id="g1", user_id="u1", sender_name="Alice",
+                text="周末大家去看展吗？", msg_id="m_l1", persona_id="p1",
+                vibe_mode=GroupChatMode.CHILL_FADE, telemetrics=RoomTelemetrics(),
+                routing=RoutingResult(), presence_knob="lively",
+            )
+            assert (await dec.decide(inp_lively)).should_reply is True
+            inp_docker = DecisionInput(
+                umo="qq:g1", group_id="g1", user_id="u1", sender_name="Alice",
+                text="docker stop 和 kill 有什么区别？", msg_id="m_st1", persona_id="p1",
+                vibe_mode=GroupChatMode.SERIOUS_INQUIRY, telemetrics=RoomTelemetrics(),
+                routing=RoutingResult(explicit_mention=True, bot_is_addressee=True),
+                explicit_mention=True, presence_knob="ghost",
+            )
+            assert (await dec.decide(inp_docker)).should_reply is True
+            inp_stop = DecisionInput(
+                umo="qq:g1", group_id="g1", user_id="u1", sender_name="Alice",
+                text="闭嘴", msg_id="m_st2", persona_id="p1",
+                vibe_mode=GroupChatMode.CHILL_FADE, telemetrics=RoomTelemetrics(),
+                routing=RoutingResult(), presence_knob="lively",
+            )
+            assert (await dec.decide(inp_stop)).should_reply is False
+
+            dag = ConversationDAG("qq:g1")
+            router = ConversationRouter()
+            n_email = dag.add_message(msg_id="n1", user_id="u1", sender_name="Alice", text="check my email detail", timestamp=10.0)
+            r_email, _, _ = router.route_deterministic(dag, n_email, bot_id="bot", bot_names=("AI", "小安"))
+            assert r_email.explicit_mention is False and r_email.vocative_mention is False
+            n_voc = dag.add_message(msg_id="n2", user_id="u1", sender_name="Alice", text="我跟小安说好了", timestamp=11.0)
+            r_voc, _, _ = router.route_deterministic(dag, n_voc, bot_id="bot", bot_names=("AI", "小安"))
+            assert r_voc.explicit_mention is False and r_voc.vocative_mention is True
+
+            # 3. CORE-01 + CORE-02 + CORE-16 (None group_id -> private chat, tool_loop_agent + image_urls + failure notice)
+            class Image:
+                url = "https://example.com/cat.png"
+
+            class NoneGroupEvent:
+                def __init__(self, text: str, comps: list | None = None, msg_id: str = "pm1") -> None:
+                    self.message_str = text
+                    self.unified_msg_origin = "qq:FriendMessage:u_pm"
+                    self.message_obj = type("O", (), {"message_id": msg_id, "message": comps or []})()
+                    self._comps = comps or []
+                    self.call_llm = False
+
+                def get_group_id(self):
+                    return None
+
+                def get_sender_id(self):
+                    return "u_pm"
+
+                def get_sender_name(self):
+                    return "小明"
+
+                def get_self_id(self):
+                    return "bot"
+
+                def get_messages(self):
+                    return self._comps
+
+                def should_call_llm(self, val: bool):
+                    self.call_llm = val
+
+            await plugin.on_message(NoneGroupEvent("看看这只猫", [Image()], msg_id="pm1"))
+            await asyncio.gather(*list(plugin.scheduler.debounce._background_tasks), return_exceptions=True)
+            assert len(agent_calls) == 1
+            assert agent_calls[0]["images"] == ["https://example.com/cat.png"]
+            assert any("工具回复成功" in m for _, m in sent)
+
+            # Failure on explicit/private turn sends friendly notice instead of dead silence
+            before_n = len(sent)
+            await plugin.on_message(NoneGroupEvent("TRIGGER_FAIL", [], msg_id="pm2"))
+            await asyncio.gather(*list(plugin.scheduler.debounce._background_tasks), return_exceptions=True)
+            assert len(sent) == before_n + 1 and "走神" in sent[-1][1]
+
+            # 4. XMOD-01: console_show_message_content=False masks text; True reveals it
+            st_d, detail_hidden = await plugin.web_host.dispatch_http("GET", "/api/dynamics/core/session", query={"umo": "qq:FriendMessage:u_pm"})
+            assert st_d == 200 and "正文已隐藏" in detail_hidden["recent_nodes"][0]["text"]
+            save_full_core_config(plugin.scheduler, {"console_show_message_content": True})
+            st_d2, detail_shown = await plugin.web_host.dispatch_http("GET", "/api/dynamics/core/session", query={"umo": "qq:FriendMessage:u_pm"})
+            assert st_d2 == 200 and "看看这只猫" in detail_shown["recent_nodes"][0]["text"]
+
+            # 5. CORE-10: per-group shadow_mode blocks proactive outreach
+            plugin.store.set_kv("group_profiles", {"g_sh": {"shadow_mode": True, "presence_knob": "lively"}})
+            out_sh = await plugin.scheduler.send_proactive_outreach(umo="qq:group:g_sh", group_id="g_sh", text="早安")
+            assert out_sh["sent"] is False and out_sh["reason"] == "shadow_mode"
+
+            # 6. CORE-14 + CORE-18 + XMOD-03: presence reset preserves shadow_mode; reset requires confirm; /群间帮助 differs; commands catalog has steam & no ghosts
+            class CmdEv:
+                def __init__(self, gid: str = "g_sh") -> None:
+                    self._gid = gid
+                    self.unified_msg_origin = f"qq:group:{gid}"
+                def is_admin(self): return True
+                def get_group_id(self): return self._gid
+                def get_sender_id(self): return "u_admin"
+                def plain_result(self, text: str): return text
+
+            async def _collect(agen) -> str:
+                return "\n".join([str(c) async for c in agen])
+
+            res_pr = await _collect(plugin.cmd_dynamics(CmdEv("g_sh"), "presence", "reset"))
+            assert "已保留观察模式" in res_pr
+            assert plugin.scheduler.is_shadow_mode_for("g_sh") is True
+
+            warn_rst = await _collect(plugin.cmd_dynamics(CmdEv("g_sh"), "reset", ""))
+            assert "confirm" in warn_rst
+            ok_rst = await _collect(plugin.cmd_dynamics(CmdEv("g_sh"), "reset", "confirm"))
+            assert "已重置" in ok_rst
+
+            help_txt = await _collect(plugin.cmd_qunjian_help(CmdEv("g_sh")))
+            assert "使用帮助" in help_txt and "/steam" in help_txt
+
+            st_cat, cat = await plugin.web_host.dispatch_http("GET", "/api/dynamics/core/commands")
+            assert st_cat == 200
+            cmd_names = {c["command"] for c in cat["commands"]}
+            tool_names = {t["name"] for t in cat["llm_tools"]}
+            assert "/steam" in cmd_names and "/世界" not in cmd_names and "/表情" not in cmd_names
+            assert "query_steam_playing" in tool_names and "memory_search" not in tool_names
+
+            # 7. CORE-17: Turn Replay A/B respects draft max_fragment_chars & threshold
+            rep = await run_turn_replay(
+                plugin.scheduler,
+                {
+                    "text": "帮我看看这段话",
+                    "explicit_mention": True,
+                    "sample_reply": "第一句非常长的内容在这里测试一下长度切分效果。第二句继续补充一些具体的实现细节给群友参考。第三句再来补充一些额外说明。",
+                    "draft_config": {"max_fragments": 4, "max_fragment_chars": 40, "debounce_seconds": 1.0},
+                },
+            )
+            assert rep["changed"] is True
+
+            # 8. XMOD-01 schema planned check
+            full_cfg = load_full_core_config(plugin.scheduler)
+            assert len(full_cfg) == 152
+            assert "private_reply_provider_id" in full_cfg
+            planned_items = [it["key"] for g in raw_schema["groups"] for it in g["items"] if it.get("planned") is True]
+            assert "daily_rhythm_enabled" in planned_items and "console_show_message_content" not in planned_items
+            assert "quote_reply_threshold" not in planned_items and "name_reply_threshold" not in planned_items
+        finally:
+            steam_ext.dispose()
+            await plugin.terminate()
 
     asyncio.run(run())

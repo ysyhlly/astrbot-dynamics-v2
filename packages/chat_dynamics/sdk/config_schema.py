@@ -151,7 +151,14 @@ class ConfigSchemaManager:
     def defaults(self) -> dict[str, Any]:
         return {key: copy.deepcopy(item.get("default")) for key, item in self._items.items()}
 
-    def normalize(self, raw: Mapping[str, Any] | None, *, existing: Mapping[str, Any] | None = None, mask_secrets: bool = False) -> dict[str, Any]:
+    def normalize(
+        self,
+        raw: Mapping[str, Any] | None,
+        *,
+        existing: Mapping[str, Any] | None = None,
+        mask_secrets: bool = False,
+        allow_empty_secrets: bool = False,
+    ) -> dict[str, Any]:
         """Coerce types, clamp ranges, validate options, strip unknown keys, and protect secrets."""
         base = self.defaults()
         if existing:
@@ -160,15 +167,32 @@ class ConfigSchemaManager:
                     base[key] = _coerce_value(existing[key], item)
         src, out = raw or {}, {}
         for key, item in self._items.items():
-            if key not in src:
+            if item["secret"]:
+                if _coerce_bool(src.get(f"{key}__clear"), False):
+                    val = ""
+                elif key not in src:
+                    val = base[key]
+                else:
+                    inc = "" if src[key] is None else str(src[key])
+                    is_mask = bool(inc) and (inc == SECRET_MASK or set(inc) <= {"•", "*"})
+                    if is_mask:
+                        val = base[key]
+                    elif not inc:
+                        val = "" if allow_empty_secrets else base[key]
+                    else:
+                        val = _coerce_value(src[key], item)
+            elif key not in src:
                 val = base[key]
-            elif item["secret"]:
-                inc = "" if src[key] is None else str(src[key])
-                val = base[key] if (not inc or inc == SECRET_MASK or set(inc) <= {"•", "*"}) else _coerce_value(src[key], item)
             else:
                 val = _coerce_value(src[key], item)
             out[key] = (SECRET_MASK if str(val or "") else "") if (mask_secrets and item["secret"]) else val
         return out
+
+    def diff_from_base(self, current: Mapping[str, Any], base: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Return only schema keys whose normalized values differ from ``base`` (or defaults)."""
+        norm = self.normalize(current, allow_empty_secrets=True)
+        ref = self.normalize(base, allow_empty_secrets=True) if base is not None else self.defaults()
+        return {key: norm[key] for key in self._items if norm[key] != ref[key]}
 
     def merge_patch(self, current: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
         """Apply a partial config update onto ``current`` while preserving untouched secrets."""

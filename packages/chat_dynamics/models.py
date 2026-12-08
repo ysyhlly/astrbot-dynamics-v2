@@ -13,6 +13,7 @@ from .defaults import (
     DEFAULT_DEBOUNCE_SECONDS,
     DEFAULT_EXTENDED_COOLDOWN,
 )
+from .sdk.config_schema import _coerce_bool
 
 
 class GroupChatMode(str, Enum):
@@ -71,12 +72,12 @@ class CoreConfig:
             conc = DEFAULT_AGENT_CONCURRENCY
 
         return cls(
-            enable=bool(data.get("enable", True)),
-            takeover_all=bool(data.get("takeover_all", False)),
+            enable=_coerce_bool(data.get("enable", True), True),
+            takeover_all=_coerce_bool(data.get("takeover_all", False), False),
             takeover_groups=_str_list(data.get("takeover_groups")),
             exclude_groups=_str_list(data.get("exclude_groups")),
-            private_chat_enabled=bool(data.get("private_chat_enabled", False)),
-            shadow_mode=bool(data.get("shadow_mode", False)),
+            private_chat_enabled=_coerce_bool(data.get("private_chat_enabled", False), False),
+            shadow_mode=_coerce_bool(data.get("shadow_mode", False), False),
             bot_names=_str_list(data.get("bot_names")),
             presence_knob=presence,
             participation_backend=p_backend,
@@ -134,6 +135,9 @@ class DebounceItem:
     msg_id: str = ""
     reply_to_id: str = ""
     mentioned_users: list[str] = field(default_factory=list)
+    image_attachments: list[dict[str, Any]] = field(default_factory=list)
+    user_id: str = ""
+    sender_name: str = ""
 
 
 @dataclass(slots=True)
@@ -155,6 +159,20 @@ class DebounceResult:
         return self.items[-1].msg_id if self.items else ""
 
     @property
+    def first_reply_to_id(self) -> str:
+        for it in self.items:
+            if it.reply_to_id:
+                return it.reply_to_id
+        return ""
+
+    @property
+    def image_attachments(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for it in self.items:
+            out.extend(it.image_attachments)
+        return out
+
+    @property
     def start_time(self) -> float:
         return float(self.metadata.get("start_time", 0.0))
 
@@ -169,6 +187,22 @@ class DebounceResult:
     @property
     def was_extended(self) -> bool:
         return bool(self.metadata.get("was_extended", False))
+
+    @property
+    def speaker_ids(self) -> list[str]:
+        seen: list[str] = []
+        for it in self.items:
+            uid = (it.user_id or "").strip()
+            if uid and uid not in seen:
+                seen.append(uid)
+        if seen:
+            return seen
+        uid = (self.user_id or "").strip()
+        return [uid] if uid and uid != "__room__" else []
+
+    @property
+    def is_multi_speaker(self) -> bool:
+        return len(self.speaker_ids) > 1
 
 
 @dataclass(slots=True)
@@ -236,7 +270,9 @@ class RoutingResult:
     addressee_confidence: float = 0.0
     bot_is_addressee: bool = False
     explicit_mention: bool = False
+    vocative_mention: bool = False
     explicit_reply_to_bot: bool = False
+    ongoing_bot_thread: bool = False
     backend_used: str = "rules"
     reason: str = "rule_default"
 
@@ -248,7 +284,9 @@ class RoutingResult:
             "addressee_confidence": round(self.addressee_confidence, 4),
             "bot_is_addressee": self.bot_is_addressee,
             "explicit_mention": self.explicit_mention,
+            "vocative_mention": self.vocative_mention,
             "explicit_reply_to_bot": self.explicit_reply_to_bot,
+            "ongoing_bot_thread": self.ongoing_bot_thread,
             "backend_used": self.backend_used,
             "reason": self.reason,
         }
@@ -270,12 +308,19 @@ class DecisionInput:
     routing: RoutingResult
     recent_history: list[dict[str, Any]] = field(default_factory=list)
     explicit_mention: bool = False
+    vocative_mention: bool = False
     explicit_reply_to_bot: bool = False
+    ongoing_bot_thread: bool = False
     is_private: bool = False
     presence_knob: str = "sensible"
     previous_state: str = "observing"
     bot_names: tuple[str, ...] = ()
+    homeostatic_join_delta: float = 0.0
+    homeostatic_conf_delta: float = 0.0
+    force_complete: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
+    context_blocks: dict[str, Any] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -293,6 +338,7 @@ class ParticipationDecision:
     backend: str = "builtin"
     goal: str = ""
     delay_scale: float = 1.0
+    wait_for_completion: bool = False
     timestamp: float = field(default_factory=time.time)
 
     def to_dict(self) -> dict[str, Any]:
@@ -308,6 +354,7 @@ class ParticipationDecision:
             "backend": self.backend,
             "goal": self.goal,
             "delay_scale": round(self.delay_scale, 3),
+            "wait_for_completion": self.wait_for_completion,
             "timestamp": self.timestamp,
         }
 
@@ -339,3 +386,41 @@ class PacedPlan:
             "total_delay_seconds": round(self.total_delay_seconds, 3),
             "backend": self.backend,
         }
+
+
+def coerce_decision(raw: Any, msg_id: str) -> ParticipationDecision:
+    if isinstance(raw, ParticipationDecision):
+        return raw
+    if isinstance(raw, dict):
+        should = bool(raw.get("should_reply", False))
+        return ParticipationDecision(
+            should_reply=should,
+            action=str(raw.get("action") or ("reply" if should else "ignore")),
+            state=str(raw.get("state") or "casual"),
+            length=str(raw.get("length") or "normal"),
+            reason=str(raw.get("reason") or "custom_decider"),
+            confidence=float(raw.get("confidence", 1.0)),
+            join_probability=float(raw.get("join_probability", 1.0 if should else 0.0)),
+            target_msg_id=str(raw.get("target_msg_id") or msg_id),
+            backend=str(raw.get("backend") or "custom"),
+            goal=str(raw.get("goal") or ""),
+        )
+    raise TypeError(f"Invalid chat.decider output type: {type(raw).__name__}")
+
+
+def coerce_plan(raw: Any, mode: GroupChatMode) -> PacedPlan:
+    if isinstance(raw, PacedPlan):
+        return raw
+    if isinstance(raw, dict) and isinstance(raw.get("segments"), list):
+        segs = [
+            PacedSegment(text=str(s.get("text", "")), delay_seconds=float(s.get("delay_seconds", 0.0)))
+            for s in raw["segments"]
+            if isinstance(s, dict) and str(s.get("text", "")).strip()
+        ]
+        if segs:
+            return PacedPlan(segments=segs, mode=mode.value, total_delay_seconds=sum(s.delay_seconds for s in segs), backend="custom")
+    if isinstance(raw, list) and all(isinstance(s, str) for s in raw):
+        segs = [PacedSegment(text=s, delay_seconds=0.0) for s in raw if s.strip()]
+        if segs:
+            return PacedPlan(segments=segs, mode=mode.value, total_delay_seconds=0.0, backend="custom")
+    raise TypeError(f"Invalid chat.pacer output type: {type(raw).__name__}")

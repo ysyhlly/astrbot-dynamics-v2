@@ -95,7 +95,8 @@
     "description": "Rerank 模型 ID",
     "type": "string",
     "default": "",
-    "hint": "选择 AstrBot Rerank Provider；留空时仅使用确定性规则归属。"
+    "hint": "选择 AstrBot Rerank Provider；留空时仅使用确定性规则归属。",
+    "_special": "select_provider"
   },
   "reply_provider": {
     "description": "回复正文模型 ID",
@@ -107,11 +108,11 @@
   "debounce_seconds": {
     "description": "碎发聚合基础等待（秒）",
     "type": "float",
-    "default": 3.5,
+    "default": 2.0,
     "slider": {
-      "min": 0.5,
-      "max": 10.0,
-      "step": 0.5
+      "min": 0.2,
+      "max": 15.0,
+      "step": 0.1
     },
     "hint": "同一成员连续碎发的基础防抖窗口，检测到未说完语句会自动延长。"
   },
@@ -121,7 +122,7 @@
     "default": 2,
     "slider": {
       "min": 1,
-      "max": 8,
+      "max": 16,
       "step": 1
     },
     "hint": "限制并发回复与路由任务数，2G RAM 机器建议保持 2。"

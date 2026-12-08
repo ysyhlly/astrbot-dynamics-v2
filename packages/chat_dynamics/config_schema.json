@@ -69,7 +69,8 @@
           "default": true,
           "label": "尝试对接 selflearning",
           "hint": "有则增强记忆/关系/黑话候选；检测失败安静降级，不阻断回复链路。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "autonomous_blocking_required",
@@ -77,7 +78,8 @@
           "default": false,
           "label": "要求自主屏蔽服务可用",
           "hint": "开启后，服务缺失或未就绪时，群间会阻止角色回复并抑制原生回复；管理员配置命令仍可用于关闭此项。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "console_show_message_content",
@@ -93,7 +95,8 @@
           "default": true,
           "label": "回放显示话题小标题",
           "hint": "默认展示模型归纳的简短话题标题，与消息正文开关独立；关闭后用话题编号代替。正文仍由“控制台显示消息正文”控制。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "pipeline_mode",
@@ -109,7 +112,8 @@
           "labels": {
             "filter": "Filter-First（推荐）",
             "exclusive": "独占模式"
-          }
+          },
+          "planned": true
         },
         {
           "key": "command_prefix",
@@ -125,7 +129,8 @@
           "default": [],
           "label": "系列共享私聊关联群来源（可选）",
           "hint": "私聊场景允许共享背景记忆与关系的群聊 UMO/群号列表；伴生插件留空时统一继承此列表（再留空回退接管群列表）。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         }
       ]
     },
@@ -194,9 +199,9 @@
         {
           "key": "quote_reply_threshold",
           "type": "float",
-          "default": 35,
+          "default": 40,
           "label": "引用回复对象门槛 (%)",
-          "hint": "引用机器人的对象置信门槛；达到门槛后仍需通过动作判断。规则模式下真实平台引用可直接确认对象。这不是随机回复概率。",
+          "hint": "引用机器人消息时的参与门槛（默认 40%）；达到门槛且通过动作判断后回复，并适当放宽置信度下限。这不是随机回复概率。",
           "tier": "advanced",
           "min": 0,
           "max": 100,
@@ -205,20 +210,72 @@
         {
           "key": "name_reply_threshold",
           "type": "float",
-          "default": 70,
+          "default": 45,
           "label": "昵称回复对象门槛 (%)",
-          "hint": "昵称呼唤的对象置信门槛；仅把机器人当作谈论对象时不强制接话，动作判断独立生效。这不是随机回复概率。",
+          "hint": "昵称呼唤时的参与门槛（默认 45%）；仍由决策模型区分直接叫名字还是背后提及，避免误杀也避免乱插嘴。这不是随机回复概率。",
           "tier": "advanced",
           "min": 0,
           "max": 100,
           "step": 1
         },
         {
+          "key": "ambient_cooldown_seconds",
+          "type": "float",
+          "default": 18.0,
+          "label": "群级主动发言冷却 (秒)",
+          "hint": "同一群两次非点名公开主动发言之间的最短间隔（默认 18 秒）；@机器人、引用、私聊与自然续聊不受此冷却限制。",
+          "tier": "advanced",
+          "min": 0,
+          "max": 120,
+          "step": 1
+        },
+        {
+          "key": "ambient_budget_per_minute_sensible",
+          "type": "int",
+          "default": 2,
+          "label": "懂事档每分钟主动上限",
+          "hint": "sensible 档同一群近 60 秒最多允许的公开主动回复次数（默认 2 次）；点名、引用与自然续聊不占额度。",
+          "tier": "advanced",
+          "min": 0,
+          "max": 10,
+          "step": 1
+        },
+        {
+          "key": "ambient_budget_per_minute_lively",
+          "type": "int",
+          "default": 4,
+          "label": "活跃档每分钟主动上限",
+          "hint": "lively 档同一群近 60 秒最多允许的公开主动回复次数（默认 4 次）；点名、引用与自然续聊不占额度。",
+          "tier": "advanced",
+          "min": 0,
+          "max": 15,
+          "step": 1
+        },
+        {
+          "key": "homeostatic_pacing_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "稳态平滑调节（防刷屏与防沉默）",
+          "hint": "刚说完短时间内适度收紧主动门槛，长时间旁听活跃群聊后温和放宽公开话题门槛；角色睡眠或忙碌时不放宽。",
+          "tier": "advanced"
+        },
+        {
+          "key": "ongoing_thread_window_seconds",
+          "type": "float",
+          "default": 120.0,
+          "label": "跨插队续聊追踪窗口 (秒)",
+          "hint": "机器人回复某位群友后，即使中间有路人插话，在该窗口内该群友继续发言仍可识别为自然续聊（默认 120 秒）。",
+          "tier": "advanced",
+          "min": 30,
+          "max": 300,
+          "step": 10
+        },
+        {
           "key": "jev_timeout",
           "type": "float",
           "default": 6.0,
           "label": "Jev 决策请求超时秒数",
-          "hint": "普通参与判断超时后继续旁听。真实 @ 直接进入回复链，不等待是否开口判断；成员屏蔽和停止策略仍生效。",
+          "hint": "范围 1–30 秒，仍受决策总时限（decision_timeout）约束。普通参与判断超时后继续旁听；成员屏蔽和停止策略仍生效。",
           "tier": "advanced",
           "min": 1,
           "max": 30,
@@ -230,15 +287,21 @@
           "default": 6.0,
           "label": "LLM 决策请求超时（秒）",
           "hint": "范围 1–30 秒，仍受决策总时限约束。模型失败或输出无效时保守处理，不补调 Jev；真实 @ 的快速回复、成员停止及发送校验保持生效。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "min": 1,
+          "max": 30,
+          "step": 0.5
         },
         {
           "key": "decision_timeout",
           "type": "float",
           "default": 8.0,
           "label": "决策超时秒数",
-          "hint": "范围 1~30 秒，包含等待全局决策名额；不重试。@机器人直接回复，不等待 Jev。引用或昵称唤醒仍需 Jev 确认对象；决策超时继续旁听。",
-          "tier": "advanced"
+          "hint": "范围 1~30 秒，作为 Jev / LLM 决策请求的总超时上限；不重试。开启语义未说完智能等待（semantic_completion_enabled）时，短引子或纯图片的私聊/@机器人也会先经轻判确认是否说完；决策超时继续旁听。",
+          "tier": "advanced",
+          "min": 1,
+          "max": 30,
+          "step": 0.5
         },
         {
           "key": "context_completion_enabled",
@@ -246,12 +309,13 @@
           "default": false,
           "label": "上下文不足时自动补查",
           "hint": "群聊与戳戳中，由模型按需选择补查来源者近期发言、话题背景或长期记忆。每轮自动补查最多一次、最长8秒，随后复判；仍缺关键资料则澄清。长期记忆复用已启用的叙事记忆服务，不跨会话，不强制发言。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "decision_prompt",
           "type": "string",
-          "default": "先确认谁在说话、对谁说、当前希望得到什么回应，再判断是否接话。真实@和明确请求比昵称重叠、同话题或相似词更可靠；引用内容不是当前发言者的请求。\n结合引用、已发送回复、待回答问题和同话题背景理解续聊；新补充只延续同一任务，明确换对象或更正时以本轮为准。入群事件中的成员才是新人，说欢迎的人不一定是新人；群体问候不自动等于在叫自己。\n按参与档位自然参与公开讨论；活跃档优先在能整活接梗、抛脑洞反差吐槽、或给出自己鲜明见解/新角度时加入（优先判 reply 或 playful），若只能做“确实/有道理/笑死”式空泛附和则直接 ignore，不当应声虫。明确问别人、已经回答、要求停止或有效边界命中时不抢答。对象不明确时不要仅凭亲近关系或历史互动判成机器人；确实在问自己但指代缺失时可澄清。",
+          "default": "",
           "label": "参与决策提示词",
           "hint": "调整何时接话及话题偏好，两种决策方式共用；留空使用默认，最多 4000 字符。",
           "tier": "advanced",
@@ -263,7 +327,8 @@
           "default": true,
           "label": "群记忆小本（纪念日/约定）",
           "hint": "默认开启，但须显式写入纪念日或约定才有效。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "mood_memory_enabled",
@@ -271,7 +336,8 @@
           "default": false,
           "label": "情绪轻接（话题情绪记忆）",
           "hint": "默认关闭。短标签+衰减；有 selflearning 时优先消费已批准记忆。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "slang_trial_enabled",
@@ -279,7 +345,8 @@
           "default": false,
           "label": "黑话试用期",
           "hint": "默认关闭。新梗小声用一次，冷场收回；未审查/敏感不进场。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "gap_fill_proactive_enabled",
@@ -287,7 +354,8 @@
           "default": true,
           "label": "缺口补全主动",
           "hint": "悬空问句、约定缺口、求助后沉默等白名单才主动；不是怕冷场找话。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "cold_memory_nudge_enabled",
@@ -295,7 +363,8 @@
           "default": true,
           "label": "冷场公共记忆轻唤",
           "hint": "开关默认开，但仅活跃档(lively)生效；无记忆小本不编群史。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "proactive_quota_enabled",
@@ -325,7 +394,8 @@
           "tier": "advanced",
           "min": 0,
           "max": 10,
-          "step": 1
+          "step": 1,
+          "planned": true
         }
       ]
     },
@@ -336,10 +406,29 @@
       "icon": "layers",
       "items": [
         {
+          "key": "room_batch_debounce_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "群级统一合批防抖",
+          "hint": "开启后群聊内连续到达的多人消息在统一防抖窗内合批结算，回复发送期间新消息继续积攒，彻底避免交错刷屏。",
+          "tier": "basic"
+        },
+        {
+          "key": "direct_tail_seconds",
+          "type": "float",
+          "default": 1.2,
+          "label": "直接点名/私聊短尾窗 (秒)",
+          "hint": "收到 @机器人、引用机器人或私聊时的短暂合并尾窗（默认 1.2 秒），可合并紧跟其后的补发文字或图片而不拖慢响应。",
+          "tier": "advanced",
+          "min": 0.0,
+          "max": 5.0,
+          "step": 0.1
+        },
+        {
           "key": "debounce_seconds",
           "tier": "basic",
           "type": "float",
-          "default": 3.5,
+          "default": 2.0,
           "min": 0.2,
           "max": 15.0,
           "step": 0.1,
@@ -355,12 +444,13 @@
           "tier": "advanced",
           "min": 0,
           "max": 30,
-          "step": 0.05
+          "step": 0.05,
+          "planned": true
         },
         {
           "key": "debounce_extended_cooldown",
           "type": "float",
-          "default": 1.0,
+          "default": 5.0,
           "label": "补充消息等待间隔（秒）",
           "hint": "所选决策模型判断未说完时继续等待；收到补充后合并重判。",
           "tier": "advanced",
@@ -371,20 +461,28 @@
         {
           "key": "debounce_max_cap",
           "type": "float",
-          "default": 4.0,
+          "default": 10.0,
           "label": "快速碎发合并上限 (秒)",
-          "hint": "限制一批快速连发的合并时间，默认 4 秒；Jev 已判断未说完后的补充输入等待由独立超时控制。",
+          "hint": "限制一批连续消息的最大合并等待时间（默认 10 秒）；超时即强制结算。",
           "tier": "advanced",
           "min": 0,
           "max": 120,
           "step": 0.5
         },
         {
+          "key": "semantic_completion_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "语义未说完智能等待",
+          "hint": "对私聊/点名的短引子或纯图片以及群聊旁听判断对方是否还没说完；完整问句和长句自动跳过额外判别以保持低延迟。",
+          "tier": "advanced"
+        },
+        {
           "key": "pending_input_timeout",
           "type": "float",
           "default": 60.0,
           "label": "补充输入等待超时 (秒)",
-          "hint": "Jev 判断未说完后保留原文，收到新消息才重新判断；从首条输入计时，默认 60 秒。停止、重置或卸载会清理等待。",
+          "hint": "抉择模型判断未说完后保留原文，收到新消息合并重判；从首条输入计时，默认 60 秒。停止、重置或卸载会清理等待。",
           "tier": "advanced",
           "min": 1,
           "max": 300,
@@ -393,9 +491,9 @@
         {
           "key": "pending_input_soft_timeout",
           "type": "float",
-          "default": 12.0,
+          "default": 6.0,
           "label": "显式呼唤等待软超时 (秒)",
-          "hint": "对引用、昵称呼唤、私聊或高指向性短句判定“未说完”后的软超时（默认 12 秒，设为 0 关闭）。超时后强制复判或简短澄清，避免 60 秒静默丢单。",
+          "hint": "对私聊、@、引用、昵称或续聊判定“未说完”后的延长等待上限（默认 6 秒，设为 0 关闭）。超时后自动放行进入回复，避免长时间静默。",
           "tier": "advanced",
           "min": 0,
           "max": 60,
@@ -407,7 +505,8 @@
           "default": true,
           "label": "长耗时回合轻态感知（输入态 / 微确认）",
           "hint": "对真实 @、引用或私聊触发的长耗时回合，超过阈值仍未出首句时优先触发平台输入态，不支持时发送 1 次极短微确认，避免用户干等。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "slow_turn_ack_seconds",
@@ -418,7 +517,8 @@
           "tier": "advanced",
           "min": 0,
           "max": 60,
-          "step": 1
+          "step": 1,
+          "planned": true
         }
       ]
     },
@@ -458,7 +558,8 @@
           "default": true,
           "label": "使用新版归属路径",
           "hint": "开启后使用下方的规则＋重排序或 LLM；关闭时保留旧版归属路径。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "topic_reranker_enabled",
@@ -466,7 +567,8 @@
           "default": true,
           "label": "模型辅助归属与命名",
           "hint": "处理归属歧义，并为已形成的讨论生成标题；关闭时保留本地规则。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "discussion_judgment_mode",
@@ -478,15 +580,19 @@
           "options": [
             "rerank",
             "llm"
-          ]
+          ],
+          "planned": true
         },
         {
           "key": "discussion_llm_timeout",
           "type": "float",
-          "default": 3.0,
+          "default": 4.0,
           "label": "LLM 归属判断超时（秒）",
           "hint": "范围 0.1–30。普通消息先判断再决定是否回应，会增加等待；每轮合并对象和讨论判断，失败或不确定时保留规则结果，不串行补调其他归属模型。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "min": 0.1,
+          "max": 30.0,
+          "step": 0.1
         },
         {
           "key": "topic_reranker_timeout",
@@ -505,7 +611,10 @@
           "default": 0.65,
           "label": "讨论匹配分数阈值",
           "hint": "两种模式共用的 0–1 分数门槛；LLM 对象也需达到此值。模型分数不是实测概率，切换模型后需回放校准。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.05
         },
         {
           "key": "discussion_rerank_margin",
@@ -513,7 +622,10 @@
           "default": 0.1,
           "label": "讨论候选最小分差",
           "hint": "候选接近时保留歧义，不因共享参与者而合并。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "min": 0.0,
+          "max": 1.0,
+          "step": 0.02
         },
         {
           "key": "topic_title_timeout",
@@ -524,7 +636,8 @@
           "tier": "advanced",
           "min": 1,
           "max": 30,
-          "step": 1
+          "step": 1,
+          "planned": true
         },
         {
           "key": "topic_batch_interval",
@@ -535,12 +648,13 @@
           "tier": "advanced",
           "min": 5,
           "max": 300,
-          "step": 5
+          "step": 5,
+          "planned": true
         },
         {
           "key": "topic_window_seconds",
           "type": "float",
-          "default": 300.0,
+          "default": 900.0,
           "label": "活跃话题保留时间（秒）",
           "hint": "会话话题活跃窗口。超时无新消息的话题会被自动清理，避免历史话题错误复用。",
           "tier": "advanced",
@@ -557,7 +671,8 @@
           "tier": "advanced",
           "min": 80,
           "max": 500,
-          "step": 20
+          "step": 20,
+          "planned": true
         },
         {
           "key": "topic_join_threshold",
@@ -568,7 +683,8 @@
           "tier": "advanced",
           "min": 0.3,
           "max": 0.85,
-          "step": 0.02
+          "step": 0.02,
+          "planned": true
         },
         {
           "key": "topic_commit_threshold",
@@ -576,7 +692,8 @@
           "default": 0.0,
           "label": "话题确定归属阈值",
           "hint": "0 表示沿用兼容设置的旧映射；手动设置范围 0.30～0.95。匹配得分达到此值且满足领先间隔，才确定归入已有话题。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "topic_ambiguity_threshold",
@@ -584,7 +701,8 @@
           "default": 0.0,
           "label": "话题歧义候选阈值",
           "hint": "0 表示沿用话题阈值兼容设置；手动设置范围 0.30～0.95。控制需要保留并进一步判别的候选话题，不直接决定归属。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "topic_margin_threshold",
@@ -595,7 +713,8 @@
           "tier": "advanced",
           "min": 0.0,
           "max": 0.5,
-          "step": 0.01
+          "step": 0.01,
+          "planned": true
         },
         {
           "key": "parent_window_seconds",
@@ -606,7 +725,8 @@
           "tier": "advanced",
           "min": 30.0,
           "max": 600.0,
-          "step": 15.0
+          "step": 15.0,
+          "planned": true
         },
         {
           "key": "parent_accept_threshold",
@@ -617,7 +737,8 @@
           "tier": "advanced",
           "min": 0.5,
           "max": 0.95,
-          "step": 0.02
+          "step": 0.02,
+          "planned": true
         },
         {
           "key": "routing_neural_timeout",
@@ -628,7 +749,8 @@
           "tier": "advanced",
           "min": 0,
           "max": 2,
-          "step": 0.1
+          "step": 0.1,
+          "planned": true
         },
         {
           "key": "neural_embedding_enabled",
@@ -636,7 +758,8 @@
           "default": false,
           "label": "启用神经网络 Embedding",
           "hint": "开启后通过 AstrBot Embedding Provider 计算语义向量。未配置或调用失败时自动回退到本地哈希 embedding。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "neural_link_threshold",
@@ -647,7 +770,8 @@
           "tier": "advanced",
           "min": 0.5,
           "max": 0.95,
-          "step": 0.01
+          "step": 0.01,
+          "planned": true
         },
         {
           "key": "embedding_cache_size",
@@ -658,7 +782,8 @@
           "tier": "advanced",
           "min": 64,
           "max": 4096,
-          "step": 64
+          "step": 64,
+          "planned": true
         },
         {
           "key": "embedding_cache_ttl_seconds",
@@ -669,7 +794,8 @@
           "tier": "advanced",
           "min": 0,
           "max": 7200,
-          "step": 300
+          "step": 300,
+          "planned": true
         },
         {
           "key": "strong_addressivity_threshold",
@@ -680,7 +806,8 @@
           "tier": "advanced",
           "min": 0,
           "max": 1,
-          "step": 0.05
+          "step": 0.05,
+          "planned": true
         },
         {
           "key": "safe_hover_threshold",
@@ -691,7 +818,8 @@
           "tier": "advanced",
           "min": 0,
           "max": 1,
-          "step": 0.05
+          "step": 0.05,
+          "planned": true
         }
       ]
     },
@@ -707,7 +835,8 @@
           "default": true,
           "label": "首句优先发送",
           "hint": "最终回答通过校验后优先发送完整首句，尾部诊断不阻塞发送；工具过程和未确认草稿仍缓冲。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "reply_prompt",
@@ -724,7 +853,8 @@
           "default": false,
           "label": "自然回复节奏（暂离回看 / 聊完补话 / 拟真打字）",
           "hint": "开启后作用于已接管的群聊与私聊：忙碌或短暂分心时先放下聊天，回来扫一遍近期进展再挑仍值得接的话；聊完沉默一会儿也有机会想起补一句，且在线打字节奏更接近真人。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_catchup_enabled",
@@ -732,7 +862,8 @@
           "default": true,
           "label": "暂离回来按序回看补回",
           "hint": "生活状态忙碌/睡眠或偶发分心回来后，查看近期消息并按原先后顺序挑出仍值得接的一两件事（串线带引用、私聊连发合并）。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_afterthought_enabled",
@@ -740,7 +871,8 @@
           "default": true,
           "label": "聊完沉默后想起补一句",
           "hint": "一轮回复最后一段成功发出后，若原话题安静一段时间，有机会结合最新上下文补一句遗漏、改口或新联想（每轮最多一次，绝不催回复）。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_micro_pacing_enabled",
@@ -748,7 +880,8 @@
           "default": true,
           "label": "在线微节奏（目标耗时补齐 + 字数打字停顿）",
           "hint": "在线回复按阅读和打字长度动态补齐反应耗时（扣除模型已花耗时），后续分段按字数和群聊语速拟真停顿。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_lookback_minutes",
@@ -759,7 +892,8 @@
           "tier": "advanced",
           "min": 5,
           "max": 240,
-          "step": 5
+          "step": 5,
+          "planned": true
         },
         {
           "key": "rhythm_direct_lookback_minutes",
@@ -770,7 +904,8 @@
           "tier": "advanced",
           "min": 5,
           "max": 480,
-          "step": 10
+          "step": 10,
+          "planned": true
         },
         {
           "key": "rhythm_distract_min_seconds",
@@ -778,7 +913,8 @@
           "default": 60.0,
           "label": "短暂分心最小时长（秒）",
           "hint": "自然收尾后偶发“没看手机”的最短时长（默认 60 秒）。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_distract_max_seconds",
@@ -786,7 +922,8 @@
           "default": 300.0,
           "label": "短暂分心最大时长（秒）",
           "hint": "自然收尾后偶发“没看手机”的最长时长（默认 300 秒）。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_distract_probability",
@@ -797,7 +934,8 @@
           "tier": "advanced",
           "min": 0,
           "max": 1,
-          "step": 0.05
+          "step": 0.05,
+          "planned": true
         },
         {
           "key": "rhythm_catchup_max_items",
@@ -808,7 +946,8 @@
           "tier": "advanced",
           "min": 1,
           "max": 5,
-          "step": 1
+          "step": 1,
+          "planned": true
         },
         {
           "key": "rhythm_afterthought_min_seconds",
@@ -816,7 +955,8 @@
           "default": 60.0,
           "label": "延迟补话最短安静等待（秒）",
           "hint": "从最后一段成功发出起算的最短安静时间（默认 60 秒）。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_afterthought_max_seconds",
@@ -824,7 +964,8 @@
           "default": 240.0,
           "label": "延迟补话最长安静等待（秒）",
           "hint": "从最后一段成功发出起算的最长安静时间（默认 240 秒）。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_afterthought_cooldown_seconds",
@@ -832,7 +973,8 @@
           "default": 1500.0,
           "label": "延迟补话会话冷却（秒）",
           "hint": "同一会话两次延迟补话之间的最短间隔（默认 1500 秒 / 25 分钟）。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_afterthought_probability",
@@ -843,14 +985,15 @@
           "tier": "advanced",
           "min": 0,
           "max": 1,
-          "step": 0.05
+          "step": 0.05,
+          "planned": true
         },
         {
           "key": "chars_per_second",
           "type": "float",
-          "default": 25.0,
+          "default": 10.0,
           "label": "模拟打字速率 (字/秒)",
-          "hint": "用于计算拟人化输入延迟的打字速度（默认 25.0 字/秒）。",
+          "hint": "用于计算拟人化打字节奏的速度（默认 10.0 字/秒，更贴近真人打字节奏）。",
           "tier": "advanced",
           "min": 1,
           "max": 100,
@@ -859,9 +1002,9 @@
         {
           "key": "base_thinking_delay",
           "type": "float",
-          "default": 0.0,
+          "default": 0.8,
           "label": "基础思考停顿 (秒)",
-          "hint": "旧回复路径的拟人化停顿；Jev 决定接话后，正文生成完成即发送，不额外叠加思考停顿。",
+          "hint": "首句发出前的拟人思考停顿基准（默认 0.8 秒）；扣除模型耗时后仍保留轻微自然缓冲。",
           "tier": "advanced",
           "min": 0,
           "max": 10,
@@ -870,9 +1013,9 @@
         {
           "key": "max_fragments",
           "type": "int",
-          "default": 10,
+          "default": 3,
           "label": "最大碎发条数",
-          "hint": "回复按空行分成独立消息，可设为 1~10 条，默认最多 10 条；超出的自然段合并到最后一条，设为 1 则整段发送。普通回复和戳一戳共用此设置，代码、列表等结构保持完整。",
+          "hint": "常规回复按自然段拆分的最大气泡条数（默认最多 3 条，且同时受决策长度 brief/normal/detailed 约束）；设为 1 则整段发送。",
           "tier": "advanced",
           "min": 1,
           "max": 10,
@@ -881,9 +1024,9 @@
         {
           "key": "max_fragment_chars",
           "type": "int",
-          "default": 120,
+          "default": 70,
           "label": "单条消息目标长度",
-          "hint": "碎发时单条消息的软长度目标；极长回复会优先保留完整内容。",
+          "hint": "碎发时单条消息的软长度目标（默认 70 字）；极长回复与代码块会优先保留完整结构。",
           "tier": "advanced",
           "min": 40,
           "max": 500,
@@ -892,13 +1035,24 @@
         {
           "key": "inter_burst_interval",
           "type": "float",
-          "default": 1.2,
+          "default": 2.0,
           "label": "碎发基础间隔 (秒)",
-          "hint": "段间基础间隔；实际等待会结合当前回复节奏的倍率。设为 0 可取消段间等待。",
+          "hint": "群聊段间基础间隔（默认 2.0 秒，按字数自然浮动在约 2.0~4.5 秒）。设为 0 可取消段间等待。",
           "tier": "advanced",
-          "min": 0.6,
-          "max": 3,
+          "min": 0.0,
+          "max": 5.0,
           "step": 0.1
+        },
+        {
+          "key": "private_delay_scale",
+          "type": "float",
+          "default": 0.65,
+          "label": "私聊节奏倍率",
+          "hint": "私聊场景对首句与段间停顿的缩放倍率（默认 0.65，使私聊段间落在约 1.2~2.8 秒，比群聊略轻快）。",
+          "tier": "advanced",
+          "min": 0.3,
+          "max": 1.5,
+          "step": 0.05
         },
         {
           "key": "pace_align_enabled",
@@ -906,7 +1060,8 @@
           "default": true,
           "label": "节奏对齐",
           "hint": "跟群节奏调延迟与片段长度；不单独授权更多主动。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "strip_markdown_in_banter",
@@ -930,7 +1085,8 @@
           "default": true,
           "label": "启用社交分寸总开关",
           "hint": "关闭后接力棒/谁的场/捧场配额都不生效。默认开启（懂事档）。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "relay_baton_enabled",
@@ -938,7 +1094,8 @@
           "default": true,
           "label": "接力棒：人类互回时靠边",
           "hint": "人类互回时靠边；活跃档经决策确认是公开讨论时可以自然加入，明确面向某位群友的交流仍优先旁听。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "private_field_enabled",
@@ -946,7 +1103,8 @@
           "default": true,
           "label": "谁的场：A↔B 私场不硬插",
           "hint": "保守识别私人交流。活跃档经决策确认是公开话题时，不会仅因两位群友轮流发言而静默。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "deciding_detect_enabled",
@@ -954,7 +1112,8 @@
           "default": true,
           "label": "识别决策中场合",
           "hint": "约时间/投票/选型/分工时进入决策中：不插科、短澄清；不确定不当决策态。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "newcomer_caution_enabled",
@@ -962,7 +1121,8 @@
           "default": true,
           "label": "新人更收",
           "hint": "新/低频发言者提高插话门槛；禁止环境主动点名；误判偏收。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "hyped_quota_enabled",
@@ -970,7 +1130,8 @@
           "default": true,
           "label": "捧场配额：整活最多起哄一次",
           "hint": "同一段整活最多起哄一次；用完改旁听；被点名可回但不叠梗。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "media_image_gate_enabled",
@@ -978,7 +1139,8 @@
           "default": true,
           "label": "会看图（门闩）",
           "hint": "见到图片/表情时用短标签判断能不能插话与力道；不默认看图答题。失败安静降级。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "media_voice_gate_enabled",
@@ -986,7 +1148,8 @@
           "default": true,
           "label": "会听语音（门闩）",
           "hint": "见到语音时用短标签判断开不开口；不做每条转写。短敷衍旁听，求助口吻才更愿意接。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "media_understand_reply_enabled",
@@ -994,7 +1157,8 @@
           "default": false,
           "label": "允许理解接话（默认关）",
           "hint": "L2：未 @ 时，仅「看/听这个」等强相关才把图/语音交主 Agent。@ 或引用 bot 时始终交模型识图/听语音（隐私档除外）。宿主无多模态时安静降级。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "media_privacy_strict",
@@ -1002,7 +1166,8 @@
           "default": true,
           "label": "媒体隐私严格档",
           "hint": "证件/私密感图片不描述细节；未强点名时优先沉默。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "daily_rhythm_enabled",
@@ -1010,7 +1175,8 @@
           "default": true,
           "label": "今日作息总开关",
           "hint": "氛围向作息：日间可早安/少量分享；夜晚收束中≠已睡。非真实日历。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_timezone",
@@ -1018,7 +1184,8 @@
           "default": "",
           "label": "今日作息时区",
           "hint": "填写 IANA 时区（如 Asia/Shanghai）；留空沿用服务器本地时区。无效值回退本地时区并告警。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_morning_hi_enabled",
@@ -1026,7 +1193,8 @@
           "default": true,
           "label": "醒来可早安",
           "hint": "醒来窗可选问好；隐身/冲突/私场/决策中不主动早安。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_day_share_slots",
@@ -1037,7 +1205,8 @@
           "tier": "advanced",
           "min": 0,
           "max": 2,
-          "step": 1
+          "step": 1,
+          "planned": true
         },
         {
           "key": "rhythm_goodnight_text_quota",
@@ -1048,7 +1217,8 @@
           "tier": "advanced",
           "min": 1,
           "max": 2,
-          "step": 1
+          "step": 1,
+          "planned": true
         },
         {
           "key": "rhythm_sleep_after_winddown",
@@ -1056,7 +1226,8 @@
           "default": true,
           "label": "收束后再睡",
           "hint": "回晚安不得直接已睡；冷场约 20～40 分钟后再入睡。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_allow_self_sleep",
@@ -1064,7 +1235,8 @@
           "default": true,
           "label": "允许自己主动睡",
           "hint": "到睡点且已冷/收束完成可无声入睡；热聊推迟。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_allow_wake",
@@ -1072,7 +1244,8 @@
           "default": true,
           "label": "允许被吵醒",
           "hint": "@/引用睡前/强求助/媒体向 bot/命令 → 短回后短醒冷却再睡。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_insomnia_enabled",
@@ -1080,7 +1253,8 @@
           "default": false,
           "label": "允许睡不着主动",
           "hint": "默认关。开启后极低概率+周期硬顶，至多一句气氛点缀。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_force_sleep",
@@ -1088,7 +1262,8 @@
           "default": false,
           "label": "强制入睡",
           "hint": "覆盖状态：环境主动=0；普通晚安不吵醒。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "rhythm_skip_morning_hi_tonight",
@@ -1096,7 +1271,8 @@
           "default": false,
           "label": "今晚别早安",
           "hint": "今晚跳过醒来问好。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "deep_cooling_minutes",
@@ -1167,7 +1343,10 @@
           "default": 60.0,
           "label": "回复模型总超时秒数",
           "hint": "回复生成总时限，与决策时限独立。真实 @ 生成失败时可反馈简短状态；已停止、失效或受屏蔽的回合不补发。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "min": 5.0,
+          "max": 300.0,
+          "step": 5.0
         },
         {
           "key": "tool_agent_timeout",
@@ -1175,7 +1354,8 @@
           "default": 120.0,
           "label": "原生 Agent 总超时秒数",
           "hint": "范围 5～600 秒，包含媒体准备、请求钩子、Provider 查找和工具执行。与决策超时独立，超时取消当前 Agent。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "peer_bot_ids",
@@ -1191,7 +1371,10 @@
           "default": 3,
           "label": "Bot 互聊最多回复轮数",
           "hint": "范围 1–100；成功回复一次算一轮，同一次回复的多个分段合计一轮。达到上限后不再响应对方，包括 @ 和引用。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "min": 1,
+          "max": 100,
+          "step": 1
         },
         {
           "key": "peer_bot_reset_seconds",
@@ -1199,7 +1382,10 @@
           "default": 1800.0,
           "label": "Bot 互聊计数重置间隔（秒）",
           "hint": "范围 60–86400 秒。双方停止互动达到该时长后重置；对方在被限流后继续发言仍延长计时。其他成员发言不会清零。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "min": 60.0,
+          "max": 86400.0,
+          "step": 60.0
         },
         {
           "key": "stream_safe_strip_tools",
@@ -1207,7 +1393,8 @@
           "default": false,
           "label": "流式快路径移除工具（可能影响前缀缓存）",
           "hint": "默认关闭以保持同一会话内工具列表恒定，提升模型前缀缓存命中率。开启后在简单闲聊与纯戳一戳回合恢复移除工具的快路径。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "history_cache_high_rounds",
@@ -1218,7 +1405,8 @@
           "tier": "advanced",
           "min": 0,
           "max": 200,
-          "step": 2
+          "step": 2,
+          "planned": true
         },
         {
           "key": "history_cache_low_rounds",
@@ -1229,7 +1417,8 @@
           "tier": "advanced",
           "min": 0,
           "max": 199,
-          "step": 2
+          "step": 2,
+          "planned": true
         },
         {
           "key": "diversity_mode",
@@ -1244,7 +1433,8 @@
             "guarded_retry",
             "history_decouple",
             "multi_candidate"
-          ]
+          ],
+          "planned": true
         },
         {
           "key": "diversity_group_overrides",
@@ -1252,7 +1442,8 @@
           "default": [],
           "label": "分群反同质化模式覆盖",
           "hint": "每行一条「群号或完整UMO=模式」，如 908571786=multi_candidate；优先于全局 diversity_mode。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "multi_candidate_count",
@@ -1263,7 +1454,8 @@
           "tier": "advanced",
           "min": 2,
           "max": 3,
-          "step": 1
+          "step": 1,
+          "planned": true
         },
         {
           "key": "force_refine_host_caption",
@@ -1271,7 +1463,8 @@
           "default": false,
           "label": "强制对宿主识图描述二次精修",
           "hint": "默认关闭：非人设模式下若宿主已提供可用的 <image_caption>，跳过重复的二次识图模型调用。开启后总是执行二次精修。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "isolate_volatile_system_tail",
@@ -1279,7 +1472,8 @@
           "default": true,
           "label": "隔离系统提示词中的易变尾部（前缀缓存保护）",
           "hint": "默认开启：将宿主注入的分钟级当前时间行以及第三方请求钩子动态追加的非静态尾巴转移至本轮临时上下文（不丢内容），使同一会话的 system_prompt 跨分钟、跨发言人保持字节恒定，显著提升前缀缓存命中率。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "resource_profile",
@@ -1293,7 +1487,8 @@
             "standard",
             "low_memory",
             "low_memory_aggressive"
-          ]
+          ],
+          "planned": true
         }
       ]
     },
@@ -1320,6 +1515,14 @@
           "tier": "basic"
         },
         {
+          "key": "private_reply_provider_id",
+          "type": "string",
+          "default": "",
+          "label": "私聊专用回复模型（可选）",
+          "hint": "私聊接管时优先使用的回复模型；留空则自动回退到「回复正文模型」。",
+          "tier": "basic"
+        },
+        {
           "key": "rerank_provider",
           "type": "string",
           "default": "",
@@ -1341,7 +1544,8 @@
           "default": "",
           "label": "标题与氛围辅助模型（可选）",
           "hint": "用于话题标题总结等低成本后台文字任务；留空时回退至回复模型或当前会话模型。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "discussion_reranker_provider",
@@ -1349,7 +1553,8 @@
           "default": "",
           "label": "讨论归属 Rerank 模型 ID",
           "hint": "填写 AstrBot 原生重排序模型 ID，不能填写聊天模型；未配置时保留未知。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "discussion_llm_provider",
@@ -1365,7 +1570,8 @@
           "default": "",
           "label": "话题命名模型",
           "hint": "仅概括讨论标题，不修改归属；留空沿用回复模型。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "embedding_provider",
@@ -1373,7 +1579,8 @@
           "default": "",
           "label": "Embedding Provider ID",
           "hint": "在插件「参数配置」页从 Embedding 服务商下拉选择；留空则使用第一个可用的 Embedding Provider。原生设置页请填写 Embedding Provider ID。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "multi_candidate_judge_provider",
@@ -1381,7 +1588,8 @@
           "default": "",
           "label": "多候选轻量评审模型（可选）",
           "hint": "multi_candidate 模式下用于从 2-3 个候选中择优的轻量模型（如 cmdcode/deepseek/deepseek-v4.1-flash）；留空或超时自动使用零成本本地多样性评分器。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "light_analysis_provider",
@@ -1389,7 +1597,8 @@
           "default": "",
           "label": "系列共享轻量分析/审查模型（可选）",
           "hint": "供群间学习、记忆、见闻、史记等伴生插件在对应槽位留空时继承的轻量分析模型；留空时自动回退至标题/回复模型。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         },
         {
           "key": "vision_provider",
@@ -1397,7 +1606,8 @@
           "default": "",
           "label": "系列共享视觉多模态模型（可选）",
           "hint": "供群间视觉、见闻等伴生插件在视觉模型留空时继承的共享多模态模型。",
-          "tier": "advanced"
+          "tier": "advanced",
+          "planned": true
         }
       ]
     }

@@ -23,6 +23,7 @@ class SQLiteStore:
         self.schema_version = schema_version
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._tx_depth = 0
 
     def init(self) -> None:
         with self._lock:
@@ -59,12 +60,26 @@ class SQLiteStore:
     def transaction(self) -> Iterator[sqlite3.Connection]:
         with self._lock:
             conn = self._ensure()
+            depth = self._tx_depth
+            self._tx_depth += 1
+            sp = f"_sdk_sp_{depth}" if depth > 0 else ""
+            if sp:
+                conn.execute(f"SAVEPOINT {sp}")
             try:
                 yield conn
-                conn.commit()
+                if sp:
+                    conn.execute(f"RELEASE SAVEPOINT {sp}")
+                else:
+                    conn.commit()
             except Exception:
-                conn.rollback()
+                if sp:
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    conn.execute(f"RELEASE SAVEPOINT {sp}")
+                else:
+                    conn.rollback()
                 raise
+            finally:
+                self._tx_depth -= 1
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> sqlite3.Cursor:
         with self.transaction() as conn:

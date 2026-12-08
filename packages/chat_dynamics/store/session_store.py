@@ -10,6 +10,16 @@ from typing import Any
 from ..defaults import DEFAULT_DECISION_LOG_MAX
 from ..sdk import SQLiteStore
 
+ALLOWED_DECISION_LABELS: tuple[str, ...] = (
+    "should_have_replied",
+    "wrong_target",
+    "should_not_reply",
+    "good_reply",
+    "good_silence",
+)
+DEFAULT_SNAPSHOT_TTL_SECONDS = 14 * 86400
+DEFAULT_SNAPSHOT_MAX_ROWS = 2000
+
 
 class CoreSessionStore(SQLiteStore):
     """Lightweight WAL SQLite store for UMO session metadata and Core runtime state."""
@@ -20,10 +30,15 @@ class CoreSessionStore(SQLiteStore):
         *,
         max_decision_rows: int = DEFAULT_DECISION_LOG_MAX,
         max_audit_rows: int = 500,
+        max_snapshot_rows: int = DEFAULT_SNAPSHOT_MAX_ROWS,
+        snapshot_ttl_seconds: float = DEFAULT_SNAPSHOT_TTL_SECONDS,
     ) -> None:
-        super().__init__(db_path, schema_version=2)
+        super().__init__(db_path, schema_version=3)
         self._max_decision_rows = max(50, int(max_decision_rows))
         self._max_audit_rows = max(50, int(max_audit_rows))
+        self._max_snapshot_rows = max(50, int(max_snapshot_rows))
+        self._snapshot_ttl_seconds = max(3600.0, float(snapshot_ttl_seconds))
+        self._kv_versions: dict[str, int] = {}
 
     def _apply_schema(self, conn: sqlite3.Connection, current_version: int) -> None:
         if current_version < 1:
@@ -82,6 +97,39 @@ class CoreSessionStore(SQLiteStore):
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_created ON admin_audit_log(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_audit_domain ON admin_audit_log(domain, created_at DESC);
+                """
+            )
+        if current_version < 3:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS decision_snapshots (
+                    decision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    umo TEXT NOT NULL,
+                    msg_id TEXT NOT NULL DEFAULT '',
+                    user_id TEXT NOT NULL DEFAULT '',
+                    sender_name TEXT NOT NULL DEFAULT '',
+                    trigger_text TEXT NOT NULL DEFAULT '',
+                    reply_to_id TEXT NOT NULL DEFAULT '',
+                    reply_to_sender_id TEXT NOT NULL DEFAULT '',
+                    reply_to_sender_name TEXT NOT NULL DEFAULT '',
+                    reply_to_text TEXT NOT NULL DEFAULT '',
+                    explicit_mention INTEGER NOT NULL DEFAULT 0,
+                    explicit_reply_to_bot INTEGER NOT NULL DEFAULT 0,
+                    mentioned_ids_json TEXT NOT NULL DEFAULT '[]',
+                    history_window_json TEXT NOT NULL DEFAULT '[]',
+                    vibe_mode TEXT NOT NULL DEFAULT 'chill_fade',
+                    mpm REAL NOT NULL DEFAULT 0.0,
+                    plugin_decision_blocks_json TEXT NOT NULL DEFAULT '{}',
+                    decision_json TEXT NOT NULL DEFAULT '{}',
+                    action TEXT NOT NULL DEFAULT 'ignore',
+                    label TEXT NOT NULL DEFAULT '',
+                    label_note TEXT NOT NULL DEFAULT '',
+                    labeled_at REAL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_snapshots_umo ON decision_snapshots(umo, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_snapshots_action ON decision_snapshots(action, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_snapshots_label ON decision_snapshots(label, created_at DESC);
                 """
             )
 
@@ -145,6 +193,7 @@ class CoreSessionStore(SQLiteStore):
         with self.transaction() as conn:
             conn.execute("DELETE FROM sessions WHERE umo = ?", (umo,))
             conn.execute("DELETE FROM decision_log WHERE umo = ?", (umo,))
+            conn.execute("DELETE FROM decision_snapshots WHERE umo = ?", (umo,))
 
     def save_slot_selection(self, slot_id: str, active: str | list[str]) -> None:
         self.execute(
@@ -172,10 +221,15 @@ class CoreSessionStore(SQLiteStore):
         return val if isinstance(val, dict) else {}
 
     def set_kv(self, key: str, value: Any) -> None:
+        k = str(key)
         self.execute(
             "INSERT OR REPLACE INTO core_kv(key, value_json, updated_at) VALUES (?, ?, ?)",
-            (str(key), self.dumps_json(value), time.time()),
+            (k, self.dumps_json(value), time.time()),
         )
+        self._kv_versions[k] = self._kv_versions.get(k, 0) + 1
+
+    def kv_version(self, key: str) -> int:
+        return self._kv_versions.get(str(key), 0)
 
     def get_kv(self, key: str, default: Any = None) -> Any:
         row = self.fetchone("SELECT value_json FROM core_kv WHERE key = ?", (str(key),))
@@ -294,3 +348,180 @@ class CoreSessionStore(SQLiteStore):
         for row in rows:
             row["detail"] = self.loads_json(row.pop("detail_json", "{}"), {})
         return rows
+
+    def _hydrate_snapshot_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        out = dict(row)
+        out["explicit_mention"] = bool(out.get("explicit_mention"))
+        out["explicit_reply_to_bot"] = bool(out.get("explicit_reply_to_bot"))
+        out["mentioned_ids"] = self.loads_json(out.pop("mentioned_ids_json", "[]"), [])
+        out["history_window"] = self.loads_json(out.pop("history_window_json", "[]"), [])
+        out["plugin_decision_blocks"] = self.loads_json(out.pop("plugin_decision_blocks_json", "{}"), {})
+        out["decision_json"] = self.loads_json(out.get("decision_json", "{}"), {})
+        return out
+
+    def record_decision_snapshot(
+        self,
+        *,
+        umo: str,
+        msg_id: str,
+        user_id: str,
+        sender_name: str,
+        trigger_text: str,
+        reply_to_id: str = "",
+        reply_to_sender_id: str = "",
+        reply_to_sender_name: str = "",
+        reply_to_text: str = "",
+        explicit_mention: bool = False,
+        explicit_reply_to_bot: bool = False,
+        mentioned_ids: list[str] | None = None,
+        history_window: list[dict[str, Any]] | None = None,
+        vibe_mode: str = "chill_fade",
+        mpm: float = 0.0,
+        plugin_decision_blocks: dict[str, Any] | None = None,
+        decision_json: dict[str, Any] | None = None,
+        action: str = "ignore",
+        created_at: float | None = None,
+    ) -> int:
+        ts = time.time() if created_at is None else float(created_at)
+        cutoff = ts - self._snapshot_ttl_seconds
+        with self.transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO decision_snapshots(
+                    umo, msg_id, user_id, sender_name, trigger_text,
+                    reply_to_id, reply_to_sender_id, reply_to_sender_name, reply_to_text,
+                    explicit_mention, explicit_reply_to_bot, mentioned_ids_json,
+                    history_window_json, vibe_mode, mpm, plugin_decision_blocks_json,
+                    decision_json, action, label, label_note, labeled_at, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', NULL, ?)
+                """,
+                (
+                    str(umo),
+                    str(msg_id or ""),
+                    str(user_id or ""),
+                    str(sender_name or ""),
+                    str(trigger_text or "")[:1200],
+                    str(reply_to_id or ""),
+                    str(reply_to_sender_id or ""),
+                    str(reply_to_sender_name or ""),
+                    str(reply_to_text or "")[:600],
+                    int(bool(explicit_mention)),
+                    int(bool(explicit_reply_to_bot)),
+                    self.dumps_json(list(mentioned_ids or ())),
+                    self.dumps_json(list(history_window or ())[-12:]),
+                    str(vibe_mode or "chill_fade"),
+                    float(mpm or 0.0),
+                    self.dumps_json(plugin_decision_blocks or {}),
+                    self.dumps_json(decision_json or {}),
+                    str(action or "ignore"),
+                    ts,
+                ),
+            )
+            row_id = int(cur.lastrowid or 0)
+            conn.execute("DELETE FROM decision_snapshots WHERE created_at < ?", (cutoff,))
+            conn.execute(
+                """
+                DELETE FROM decision_snapshots
+                WHERE decision_id NOT IN (
+                    SELECT decision_id FROM decision_snapshots ORDER BY decision_id DESC LIMIT ?
+                )
+                """,
+                (self._max_snapshot_rows,),
+            )
+        return row_id
+
+    def update_decision_snapshot_action(
+        self, decision_id: int, *, action: str, decision_json: dict[str, Any] | None = None
+    ) -> bool:
+        if decision_id <= 0:
+            return False
+        if decision_json is not None:
+            cur = self.execute(
+                "UPDATE decision_snapshots SET action = ?, decision_json = ? WHERE decision_id = ?",
+                (str(action), self.dumps_json(decision_json), int(decision_id)),
+            )
+        else:
+            cur = self.execute(
+                "UPDATE decision_snapshots SET action = ? WHERE decision_id = ?",
+                (str(action), int(decision_id)),
+            )
+        return bool(cur.rowcount)
+
+    def get_decision_snapshot(self, decision_id: int) -> dict[str, Any] | None:
+        row = self.fetchone("SELECT * FROM decision_snapshots WHERE decision_id = ?", (int(decision_id),))
+        return self._hydrate_snapshot_row(row) if row is not None else None
+
+    def list_decision_snapshots(
+        self,
+        *,
+        umo: str = "",
+        action: str = "",
+        label: str = "",
+        labeled_only: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        lim = max(1, min(int(limit), 2000))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if umo:
+            clauses.append("umo = ?")
+            params.append(str(umo).strip())
+        if action:
+            clauses.append("action = ?")
+            params.append(str(action).strip())
+        clean_label = str(label or "").strip()
+        if clean_label == "unlabeled":
+            clauses.append("label = ''")
+        elif clean_label:
+            clauses.append("label = ?")
+            params.append(clean_label)
+        elif labeled_only:
+            clauses.append("label != ''")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.fetchall(
+            f"SELECT * FROM decision_snapshots {where} ORDER BY decision_id DESC LIMIT ?",
+            (*params, lim),
+        )
+        return [self._hydrate_snapshot_row(r) for r in rows]
+
+    def count_decision_snapshot_labels(self, *, umo: str = "", action: str = "") -> dict[str, int]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if umo:
+            clauses.append("umo = ?")
+            params.append(str(umo).strip())
+        if action:
+            clauses.append("action = ?")
+            params.append(str(action).strip())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.fetchall(
+            f"SELECT label, COUNT(*) AS c FROM decision_snapshots {where} GROUP BY label",
+            tuple(params),
+        )
+        counts = {lbl: 0 for lbl in ALLOWED_DECISION_LABELS}
+        counts["unlabeled"] = 0
+        for row in rows:
+            lbl = str(row.get("label") or "")
+            cnt = int(row.get("c") or 0)
+            if lbl in counts:
+                counts[lbl] = cnt
+            elif not lbl:
+                counts["unlabeled"] = cnt
+        return counts
+
+    def label_decision_snapshot(
+        self, decision_id: int, *, label: str, label_note: str = ""
+    ) -> dict[str, Any] | None:
+        clean_label = str(label or "").strip()
+        if clean_label and clean_label not in ALLOWED_DECISION_LABELS:
+            raise ValueError(f"Unsupported label '{clean_label}'. Expected one of {ALLOWED_DECISION_LABELS} or ''.")
+        clean_note = str(label_note or "").strip()[:500]
+        labeled_at = time.time() if clean_label else None
+        cur = self.execute(
+            "UPDATE decision_snapshots SET label = ?, label_note = ?, labeled_at = ? WHERE decision_id = ?",
+            (clean_label, clean_note, labeled_at, int(decision_id)),
+        )
+        if not cur.rowcount:
+            return None
+        return self.get_decision_snapshot(int(decision_id))

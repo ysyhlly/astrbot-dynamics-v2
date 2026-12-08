@@ -267,13 +267,18 @@ def test_pacer_style_shaping_segmentation_and_latency_subtraction() -> None:
     assert len(plan.segments) >= 2
     assert plan.segments[0].delay_seconds > 0
 
-    # Slow LLM call subtracts elapsed time so opening burst doesn't double-sleep.
+    # Slow LLM call subtracts elapsed time while preserving a natural opening floor (~0.6-1.0s).
     plan_slow = pacer(
         text="收到啦，我马上看看。",
         mode=GroupChatMode.CHILL_FADE,
         elapsed_gen_seconds=10.0,
     )
-    assert plan_slow.segments[0].delay_seconds == 0.0
+    assert 0.6 <= plan_slow.segments[0].delay_seconds <= 1.0
+    assert plan_slow.segments[0].delay_seconds < plan.segments[0].delay_seconds
+
+    zero_pacer = BuiltinPacer(base_thinking_delay=0.0, min_typing_delay=0.0)
+    plan_zero = zero_pacer(text="收到啦，我马上看看。", mode=GroupChatMode.CHILL_FADE, elapsed_gen_seconds=10.0)
+    assert plan_zero.segments[0].delay_seconds == 0.0
 
     # Code blocks are preserved intact without fragmenting.
     code_plan = pacer(text="```python\ndef hi():\n    return 1\n```", mode=GroupChatMode.SERIOUS_INQUIRY)
@@ -398,6 +403,8 @@ def test_host_jev_binding_native_decision_provider_non_empty_state_and_fallback(
             ask_calls.append({"questions": questions, "state": state, "retries": request_max_retries})
             assert isinstance(questions["join"], DecisionBooleanQuestion)
             assert isinstance(questions["action"], DecisionChoiceQuestion)
+            if "completion" in questions:
+                assert isinstance(questions["completion"], DecisionChoiceQuestion)
             if "warmth" in questions:
                 assert isinstance(questions["warmth"], DecisionScoreQuestion)
             ans: dict[str, object] = {
@@ -427,6 +434,13 @@ def test_host_jev_binding_native_decision_provider_non_empty_state_and_fallback(
                     confidence=0.86,
                 ),
             }
+            if "completion" in questions:
+                ans["completion"] = DecisionChoiceAnswer(
+                    choice="complete",
+                    probability=0.92,
+                    probabilities={"complete": 0.92, "wait": 0.08},
+                    confidence=0.92,
+                )
             if "warmth" in questions:
                 ans["warmth"] = DecisionScoreAnswer(
                     score=1.5,

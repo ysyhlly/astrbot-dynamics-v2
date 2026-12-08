@@ -707,3 +707,65 @@ def test_llm_gateway_background_timeout_and_exception_logging(caplog: pytest.Log
     messages = [rec.getMessage() for rec in caplog.records]
     assert any("memory-extract:slow" in m and "TimeoutError (timeout=0.02s)" in m for m in messages), messages
     assert any("memory-extract:boom" in m and "ValueError: bad payload" in m for m in messages), messages
+
+
+def test_sdk_secret_clear_desired_slot_and_gateway_umo_redaction(tmp_path: Path) -> None:
+    """Regression for XMOD-02 (__clear), CORE-11 (desired slot replay), CORE-09 (umo + configure), CORE-16 (redaction)."""
+    # 1. ConfigSchemaManager <key>__clear: True explicitly clears secrets while blank/mask preserves them
+    schema = {
+        "version": "2.0",
+        "groups": [
+            {
+                "id": "g",
+                "title": "G",
+                "items": [
+                    {"key": "api_key", "type": "string", "default": "", "secret": True},
+                    {"key": "enabled", "type": "bool", "default": True},
+                ],
+            }
+        ],
+    }
+    mgr = ConfigSchemaManager(schema)
+    cfg = mgr.normalize({"api_key": "sk-real-999", "enabled": False})
+    assert mgr.merge_patch(cfg, {"api_key": ""})["api_key"] == "sk-real-999"
+    cleared = mgr.merge_patch(cfg, {"api_key__clear": True})
+    assert cleared["api_key"] == ""
+    assert "api_key__clear" not in cleared
+    assert mgr.diff_from_base(cleared) == {"enabled": False}
+
+    # 2. SlotRegistry.set_desired_active replays selection when provider loads AFTER Core
+    hub = DynamicsHub()
+    core = hub.register_extension("chat_dynamics", "2.0.0", official=True)
+    core.register_slot("chat.decider", BUILTIN_PROVIDER_ID, lambda x: f"builtin:{x}")
+    assert hub.slots.set_desired_active("chat.decider", "late:decider") is False
+    assert hub.slots.get_active("chat.decider") == BUILTIN_PROVIDER_ID
+    late = hub.register_extension("late_plugin", "1.0.0")
+    late.register_slot("chat.decider", "late:decider", lambda x: f"late:{x}")
+    assert hub.slots.get_active("chat.decider") == "late:decider"
+
+    # 3. LLMGateway.chat forwards umo, supports configure(concurrency_limit), and redacts secrets in recorded errors
+    seen_umos: list[str] = []
+    recs: list[TokenUsageRecord] = []
+    gw = LLMGateway(concurrency_limit=1)
+    gw.configure(concurrency_limit=4)
+    assert gw.stats()["concurrency_limit"] == 4
+    gw.set_usage_listener(recs.append)
+
+    async def fake_chat(prompt: str, *, system: str = "", provider_id: str = "", umo: str = "") -> str:
+        seen_umos.append(umo)
+        if prompt == "fail":
+            raise RuntimeError("401 Authorization: Bearer sk-secret-123456789 api_key=mysecret")
+        return "ok"
+
+    gw.bind_chat(fake_chat)
+
+    async def _run() -> None:
+        assert await gw.chat("hi", umo="qq:group:777") == "ok"
+        with pytest.raises(RuntimeError):
+            await gw.chat("fail", umo="qq:group:777")
+
+    asyncio.run(_run())
+    assert seen_umos == ["qq:group:777", "qq:group:777"]
+    assert "sk-secret-123456789" not in recs[-1].error
+    assert "mysecret" not in recs[-1].error
+    assert "[REDACTED]" in recs[-1].error

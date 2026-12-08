@@ -30,6 +30,8 @@ class SlotRegistry:
         self._health: dict[tuple[str, str], SlotHealth] = {}
         self._single: dict[str, str] = {s: BUILTIN_PROVIDER_ID for s, sp in self._specs.items() if sp.mode == "single"}
         self._multi: dict[str, list[str]] = {s: [] for s, sp in self._specs.items() if sp.mode == "multi"}
+        self._desired_single: dict[str, str] = {}
+        self._desired_multi: dict[str, list[str]] = {}
 
     def _spec(self, slot_id: str) -> SlotSpec:
         if slot_id not in self._specs:
@@ -59,9 +61,38 @@ class SlotRegistry:
         cand = SlotCandidate(slot_id, provider_id, plugin_id, handler, label or default_label, description, priority, builtin)
         self._cands[slot_id][provider_id] = cand
         self._health.setdefault((slot_id, provider_id), SlotHealth())
-        if spec.mode == "multi" and builtin and provider_id not in self._multi[slot_id]:
+        if spec.mode == "single":
+            if self._desired_single.get(slot_id) == provider_id:
+                self._single[slot_id] = provider_id
+                self._health[(slot_id, provider_id)] = SlotHealth()
+        elif slot_id in self._desired_multi:
+            desired = self._desired_multi[slot_id]
+            self._multi[slot_id] = [p for p in desired if p in self._cands[slot_id]]
+        elif builtin and provider_id not in self._multi[slot_id]:
             self._multi[slot_id].append(provider_id)
         return cand
+
+    def set_desired_active(self, slot_id: str, active: str | list[str]) -> bool:
+        """Persist a desired slot selection so providers loaded AFTER Core auto-activate on register()."""
+        spec, cands = self._spec(slot_id), self._cands[slot_id]
+        if spec.mode == "single":
+            if not isinstance(active, str):
+                raise ValueError(f"Single slot '{slot_id}' requires a provider_id string.")
+            self._desired_single[slot_id] = active
+            if active == BUILTIN_PROVIDER_ID or active in cands:
+                self._single[slot_id] = active
+                self._health[(slot_id, active)] = SlotHealth()
+                return True
+            return False
+        if not isinstance(active, list) or not all(isinstance(p, str) for p in active):
+            raise ValueError(f"Multi slot '{slot_id}' requires a list of provider_ids.")
+        deduped = list(dict.fromkeys(active))
+        self._desired_multi[slot_id] = deduped
+        matched = [p for p in deduped if p in cands]
+        self._multi[slot_id] = matched
+        for p in matched:
+            self._health[(slot_id, p)] = SlotHealth()
+        return len(matched) == len(deduped)
 
     def set_active(self, slot_id: str, active: str | list[str]) -> dict[str, Any]:
         spec, cands = self._spec(slot_id), self._cands[slot_id]
@@ -71,6 +102,7 @@ class SlotRegistry:
             if active != BUILTIN_PROVIDER_ID and active not in cands:
                 raise KeyError(f"Provider '{active}' not registered for slot '{slot_id}'.")
             self._single[slot_id] = active
+            self._desired_single[slot_id] = active
             self._health[(slot_id, active)] = SlotHealth()
         else:
             if not isinstance(active, list) or not all(isinstance(p, str) for p in active):
@@ -83,6 +115,7 @@ class SlotRegistry:
                     chosen.append(pid)
                     self._health[(slot_id, pid)] = SlotHealth()
             self._multi[slot_id] = chosen
+            self._desired_multi[slot_id] = list(chosen)
         return self.slot_snapshot(slot_id)
 
     def get_active(self, slot_id: str) -> str | list[str]:

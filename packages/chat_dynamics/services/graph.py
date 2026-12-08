@@ -43,6 +43,16 @@ def _lexical_tokens(text: str) -> set[str]:
     return set(_TOKEN_RE.findall((text or "").lower()))
 
 
+def _matches_bot_name(text: str, name: str) -> bool:
+    """Match bot nickname safely: ASCII tokens require word boundaries to avoid substring hits like 'AI' in 'email'."""
+    clean = (name or "").strip()
+    if not clean or not text:
+        return False
+    if clean.isascii() and any(ch.isalnum() for ch in clean):
+        return re.search(rf"(?<![A-Za-z0-9_]){re.escape(clean)}(?![A-Za-z0-9_])", text, re.IGNORECASE) is not None
+    return clean.lower() in text.lower()
+
+
 class ConversationDAG:
     """Deterministic, cycle-safe per-UMO conversation graph with reply & topic links."""
 
@@ -79,16 +89,9 @@ class ConversationDAG:
             return self.nodes[msg_id]
         ts = time.time() if timestamp is None else float(timestamp)
         node = ConversationNode(
-            msg_id=msg_id,
-            user_id=user_id,
-            sender_name=sender_name,
-            text=text,
-            timestamp=ts,
-            reply_to_id=reply_to_id or "",
-            mentioned_users=list(mentioned_users or ()),
-            thread_id=msg_id,
-            is_bot=is_bot,
-            metadata=dict(metadata or {}),
+            msg_id=msg_id, user_id=user_id, sender_name=sender_name, text=text, timestamp=ts,
+            reply_to_id=reply_to_id or "", mentioned_users=list(mentioned_users or ()),
+            thread_id=msg_id, is_bot=is_bot, metadata=dict(metadata or {}),
         )
         self.nodes[msg_id] = node
         if self.chronological_ids:
@@ -226,6 +229,12 @@ class ConversationDAG:
                 topic.message_ids = [m for m in topic.message_ids if m in self.nodes]
                 if not topic.message_ids:
                     self.topics.pop(tid, None)
+            for pid, children in list(self._waiting_children.items()):
+                alive = {c for c in children if c in self.nodes}
+                if alive:
+                    self._waiting_children[pid] = alive
+                else:
+                    self._waiting_children.pop(pid, None)
         return len(drop_ids)
 
 
@@ -238,6 +247,7 @@ class ConversationRouter:
         topic_window_seconds: float = DEFAULT_TOPIC_WINDOW_SECONDS,
         recipient_gap: float = DEFAULT_RECIPIENT_GAP_SECONDS,
         recipient_lifetime: float = DEFAULT_RECIPIENT_LIFETIME_SECONDS,
+        ongoing_thread_window: float = 120.0,
         rerank_threshold: float = RERANK_THRESHOLD,
         rerank_margin: float = RERANK_MARGIN,
         rerank_timeout: float = RERANK_TIMEOUT_SECONDS,
@@ -247,6 +257,7 @@ class ConversationRouter:
         self.topic_window_seconds = topic_window_seconds
         self.recipient_gap = recipient_gap
         self.recipient_lifetime = recipient_lifetime
+        self.ongoing_thread_window = max(1.0, float(ongoing_thread_window))
         self.rerank_threshold = rerank_threshold
         self.rerank_margin = rerank_margin
         self.rerank_timeout = rerank_timeout
@@ -257,6 +268,7 @@ class ConversationRouter:
         self,
         *,
         topic_window_seconds: float | None = None,
+        ongoing_thread_window: float | None = None,
         rerank_threshold: float | None = None,
         rerank_margin: float | None = None,
         rerank_timeout: float | None = None,
@@ -265,6 +277,8 @@ class ConversationRouter:
     ) -> None:
         if topic_window_seconds is not None:
             self.topic_window_seconds = max(30.0, float(topic_window_seconds))
+        if ongoing_thread_window is not None:
+            self.ongoing_thread_window = max(5.0, min(600.0, float(ongoing_thread_window)))
         if rerank_threshold is not None:
             self.rerank_threshold = max(0.0, min(1.0, float(rerank_threshold)))
         if rerank_margin is not None:
@@ -283,19 +297,25 @@ class ConversationRouter:
         *,
         bot_id: str,
         bot_names: tuple[str, ...] = (),
+        exclude_msg_ids: set[str] | None = None,
     ) -> tuple[RoutingResult, list[dict[str, Any]], list[dict[str, Any]]]:
         """Fast deterministic pass (in-lock safe). Returns (result, topic_candidates, history)."""
         explicit_mention = bool(bot_id and bot_id in node.mentioned_users)
+        vocative_mention = False
         if not explicit_mention and bot_names:
-            low = node.text.lower()
-            explicit_mention = any(name.lower() in low for name in bot_names if name)
+            vocative_mention = any(_matches_bot_name(node.text, name) for name in bot_names if name)
 
         quoted = dag.nodes.get(node.reply_to_id) if node.reply_to_id else None
-        explicit_reply_to_bot = bool(quoted is not None and (quoted.is_bot or quoted.user_id == bot_id))
+        reply_sender_id = str(node.metadata.get("reply_sender_id") or "").strip()
+        explicit_reply_to_bot = bool(
+            (quoted is not None and (quoted.is_bot or quoted.user_id == bot_id))
+            or (reply_sender_id and bot_id and reply_sender_id == bot_id)
+        )
 
         addressees: list[str] = []
         addr_conf = 0.0
         reason = "rule_ambient"
+        ongoing_bot_thread = False
 
         if node.mentioned_users:
             addressees = list(dict.fromkeys(node.mentioned_users))
@@ -305,27 +325,32 @@ class ConversationRouter:
             addressees = [quoted.user_id]
             addr_conf = 0.95
             reason = "rule_explicit_quote"
-        elif explicit_mention and bot_id:
+        elif reply_sender_id:
+            addressees = [reply_sender_id]
+            addr_conf = 0.95
+            reason = "rule_explicit_quote"
+        elif vocative_mention and bot_id:
             addressees = [bot_id]
-            addr_conf = 0.85
+            addr_conf = 0.72
             reason = "rule_bot_vocative"
         else:
-            # Recent active dyad continuation check
-            past = [n for n in dag.get_recent_nodes(16) if n.msg_id != node.msg_id]
+            # Recent active dyad continuation check + cross-interruption bot-thread tracking
+            past = [n for n in dag.get_recent_nodes(21) if n.msg_id != node.msg_id and n.timestamp <= node.timestamp][-20:]
             for prev in reversed(past):
                 gap = node.timestamp - prev.timestamp
                 if gap > self.recipient_lifetime:
                     break
-                if prev.user_id != node.user_id and gap <= self.recipient_gap:
-                    if prev.is_bot or prev.user_id == bot_id:
-                        addressees = [bot_id or prev.user_id]
-                        addr_conf = 0.65
-                        reason = "rule_recent_bot_exchange"
-                    else:
-                        addressees = [prev.user_id]
-                        addr_conf = 0.55
-                        reason = "rule_recent_peer_exchange"
+                if prev.user_id == node.user_id:
+                    if self._switched_to_other(dag, prev, node.user_id, bot_id):
+                        break
+                    continue
+                if gap <= self.recipient_gap:
+                    if not (prev.is_bot or (bool(bot_id) and prev.user_id == bot_id)):
+                        addressees, addr_conf, reason = [prev.user_id], 0.55, "rule_recent_peer_exchange"
                     break
+            if (bot_node := self._find_ongoing_bot_thread(dag, node, past, bot_id)) is not None:
+                ongoing_bot_thread = True
+                addressees, addr_conf, reason = [bot_id or bot_node.user_id], 0.68, "rule_recent_bot_exchange"
 
         topic_id = ""
         topic_conf = 0.0
@@ -352,31 +377,70 @@ class ConversationRouter:
             elif not _FILLER_RE.match(node.text.strip()):
                 topic_id, topic_conf = node.msg_id, 0.50
 
-        bot_targeted = explicit_mention or explicit_reply_to_bot or (bool(bot_id) and bot_id in addressees)
+        bot_targeted = (
+            explicit_mention
+            or vocative_mention
+            or explicit_reply_to_bot
+            or ongoing_bot_thread
+            or (bool(bot_id) and bot_id in addressees)
+        )
         result = RoutingResult(
-            topic_id=topic_id,
-            topic_confidence=topic_conf,
-            addressee_ids=tuple(addressees),
-            addressee_confidence=addr_conf,
-            bot_is_addressee=bot_targeted,
-            explicit_mention=explicit_mention,
-            explicit_reply_to_bot=explicit_reply_to_bot,
-            backend_used="rules",
-            reason=reason,
+            topic_id=topic_id, topic_confidence=topic_conf,
+            addressee_ids=tuple(addressees), addressee_confidence=addr_conf,
+            bot_is_addressee=bot_targeted, explicit_mention=explicit_mention,
+            vocative_mention=vocative_mention, explicit_reply_to_bot=explicit_reply_to_bot,
+            ongoing_bot_thread=ongoing_bot_thread, backend_used="rules", reason=reason,
         )
         candidates = self._build_candidates(dag, node)
+        skip_ids = {node.msg_id, *(exclude_msg_ids or ())}
         history = [
             {
-                "id": n.msg_id,
-                "user_id": n.user_id,
-                "text": n.text[:300],
-                "mentions": list(n.mentioned_users),
-                "quote_id": n.reply_to_id,
+                "id": n.msg_id, "user_id": n.user_id, "sender_name": n.sender_name or n.user_id,
+                "is_bot": n.is_bot, "text": n.text[:300], "mentions": list(n.mentioned_users), "quote_id": n.reply_to_id,
             }
             for n in dag.get_recent_nodes(16)
-            if n.msg_id != node.msg_id and (node.timestamp - n.timestamp) <= self.topic_window_seconds
+            if n.msg_id not in skip_ids and (node.timestamp - n.timestamp) <= self.topic_window_seconds
         ]
         return result, candidates, history
+
+    @staticmethod
+    def _switched_to_other(dag: ConversationDAG, cur: ConversationNode, user_id: str, bot_id: str) -> bool:
+        other_at = any(u and u != bot_id and u != user_id for u in cur.mentioned_users)
+        if other_at and (not bot_id or bot_id not in cur.mentioned_users):
+            return True
+        cq = dag.nodes.get(cur.reply_to_id) if cur.reply_to_id else None
+        c_rep = str(cur.metadata.get("reply_sender_id") or "").strip()
+        return (cq is not None and not cq.is_bot and cq.user_id not in {bot_id, user_id}) or (
+            bool(c_rep) and c_rep not in {bot_id, user_id}
+        )
+
+    def _find_ongoing_bot_thread(
+        self, dag: ConversationDAG, node: ConversationNode, past: list[ConversationNode], bot_id: str
+    ) -> ConversationNode | None:
+        if node.is_bot or (bool(bot_id) and node.user_id == bot_id):
+            return None
+        bystanders = 0
+        for idx in range(len(past) - 1, -1, -1):
+            cur = past[idx]
+            if node.timestamp - cur.timestamp > self.ongoing_thread_window:
+                break
+            if cur.is_bot or (bool(bot_id) and cur.user_id == bot_id):
+                replied = dag.nodes.get(cur.reply_to_id) if cur.reply_to_id else None
+                if replied is not None and replied.user_id == node.user_id:
+                    return cur
+                if replied is None and idx > 0:
+                    before = past[idx - 1]
+                    if before.user_id == node.user_id and 0.0 <= cur.timestamp - before.timestamp <= 60.0:
+                        return cur
+                bystanders += 1
+            elif cur.user_id == node.user_id:
+                if self._switched_to_other(dag, cur, node.user_id, bot_id):
+                    break
+            else:
+                bystanders += 1
+            if bystanders > 6:
+                break
+        return None
 
     def _build_candidates(self, dag: ConversationDAG, node: ConversationNode) -> list[dict[str, Any]]:
         out: list[tuple[float, dict[str, Any]]] = []
@@ -387,16 +451,10 @@ class ConversationRouter:
             if not rows:
                 continue
             recent = sorted(rows, key=lambda r: r.timestamp)[-3:]
-            out.append(
-                (
-                    topic.updated_at,
-                    {
-                        "id": topic.topic_id,
-                        "summary": topic.label[:300],
-                        "recent_messages": [r.text[:200] for r in recent],
-                    },
-                )
-            )
+            out.append((
+                topic.updated_at,
+                {"id": topic.topic_id, "summary": topic.label[:300], "recent_messages": [r.text[:200] for r in recent]},
+            ))
         out.sort(key=lambda pair: pair[0], reverse=True)
         return [item for _, item in out[:8]]
 
@@ -413,15 +471,16 @@ class ConversationRouter:
         llm: LLMGateway,
         rerank_provider: str = "",
         chat_provider: str = "",
+        umo: str = "",
     ) -> RoutingResult:
         """Switchable out-of-lock Rerank or LLM discussion & recipient attribution."""
         if not self.enabled or not text.strip() or base.topic_confidence >= RERANK_HIGH_RULE_CONFIDENCE:
             return base
         mode = (backend or "rerank").strip().lower()
         if mode == "rerank":
-            return await self._attribute_rerank(base, text, candidates, llm, rerank_provider)
+            return await self._attribute_rerank(base, text, candidates, llm, rerank_provider, umo=umo)
         if mode == "llm":
-            return await self._attribute_llm(base, text, author_id, bot_id, candidates, history, llm, chat_provider)
+            return await self._attribute_llm(base, text, author_id, bot_id, candidates, history, llm, chat_provider, umo=umo)
         return base
 
     async def _attribute_rerank(
@@ -431,13 +490,15 @@ class ConversationRouter:
         candidates: list[dict[str, Any]],
         llm: LLMGateway,
         provider_id: str,
+        *,
+        umo: str = "",
     ) -> RoutingResult:
         if len(candidates) < 2:
             return base
         docs = [json.dumps({"discussion": c["summary"], "recent": c["recent_messages"]}, ensure_ascii=False) for c in candidates]
         query = f"判断当前消息是否延续候选中的同一具体事项；相同参与者不代表同一讨论。当前消息：{text[:800]}"
         try:
-            rows = await llm.rerank(query, docs, top_n=len(docs), provider_id=provider_id, timeout=self.rerank_timeout)
+            rows = await llm.rerank(query, docs, top_n=len(docs), provider_id=provider_id, timeout=self.rerank_timeout, umo=umo)
         except Exception as exc:
             logger.debug("Rerank attribution unavailable (%s); keeping rule routing.", exc)
             return base
@@ -454,15 +515,11 @@ class ConversationRouter:
         second = scored[1][0] if len(scored) > 1 else 0.0
         if top_score >= self.rerank_threshold and (top_score - second) >= self.rerank_margin:
             return RoutingResult(
-                topic_id=top_tid,
-                topic_confidence=top_score,
-                addressee_ids=base.addressee_ids,
-                addressee_confidence=base.addressee_confidence,
-                bot_is_addressee=base.bot_is_addressee,
-                explicit_mention=base.explicit_mention,
-                explicit_reply_to_bot=base.explicit_reply_to_bot,
-                backend_used="rerank",
-                reason="rerank_matched",
+                topic_id=top_tid, topic_confidence=top_score,
+                addressee_ids=base.addressee_ids, addressee_confidence=base.addressee_confidence,
+                bot_is_addressee=base.bot_is_addressee, explicit_mention=base.explicit_mention,
+                vocative_mention=base.vocative_mention, explicit_reply_to_bot=base.explicit_reply_to_bot,
+                ongoing_bot_thread=base.ongoing_bot_thread, backend_used="rerank", reason="rerank_matched",
             )
         return base
 
@@ -476,26 +533,22 @@ class ConversationRouter:
         history: list[dict[str, Any]],
         llm: LLMGateway,
         provider_id: str,
+        *,
+        umo: str = "",
     ) -> RoutingResult:
         if not history:
             return base
         eligible = sorted({str(r["user_id"]) for r in history if str(r["user_id"]) != author_id})
         payload = json.dumps(
             {
-                "speaker_id": author_id,
-                "message": text[:1600],
-                "eligible_recipients": eligible,
-                "history": history[-12:],
-                "discussions": candidates,
+                "speaker_id": author_id, "message": text[:1600], "eligible_recipients": eligible,
+                "history": history[-12:], "discussions": candidates,
             },
             ensure_ascii=False,
         )
         try:
             raw = await llm.chat(
-                payload,
-                system=DISCUSSION_LLM_SYSTEM_PROMPT,
-                provider_id=provider_id,
-                timeout=self.llm_timeout,
+                payload, system=DISCUSSION_LLM_SYSTEM_PROMPT, provider_id=provider_id, timeout=self.llm_timeout, umo=umo
             )
             parsed = json.loads(unwrap_fenced_json(raw))
             if not isinstance(parsed, dict):
@@ -514,25 +567,27 @@ class ConversationRouter:
                 or any(not isinstance(u, str) or u not in eligible for u in recs)
             ):
                 return base
-            new_topic = topic if topic in offered and t_conf >= RERANK_THRESHOLD else base.topic_id
-            new_t_conf = t_conf if topic in offered and t_conf >= RERANK_THRESHOLD else base.topic_confidence
+            thr = self.rerank_threshold
+            new_topic = topic if topic in offered and t_conf >= thr else base.topic_id
+            new_t_conf = t_conf if topic in offered and t_conf >= thr else base.topic_confidence
             if not (base.explicit_mention or base.explicit_reply_to_bot) and r_status == "MATCH" and recs:
                 new_addrs = tuple(dict.fromkeys(recs))
                 new_r_conf = r_conf
             else:
                 new_addrs = base.addressee_ids
                 new_r_conf = base.addressee_confidence
-            bot_targeted = base.explicit_mention or base.explicit_reply_to_bot or (bool(bot_id) and bot_id in new_addrs)
+            bot_targeted = (
+                base.explicit_mention
+                or base.vocative_mention
+                or base.explicit_reply_to_bot
+                or (bool(bot_id) and bot_id in new_addrs)
+            )
             return RoutingResult(
-                topic_id=new_topic,
-                topic_confidence=new_t_conf,
-                addressee_ids=new_addrs,
-                addressee_confidence=new_r_conf,
-                bot_is_addressee=bot_targeted,
-                explicit_mention=base.explicit_mention,
-                explicit_reply_to_bot=base.explicit_reply_to_bot,
-                backend_used="llm",
-                reason="llm_attributed",
+                topic_id=new_topic, topic_confidence=new_t_conf,
+                addressee_ids=new_addrs, addressee_confidence=new_r_conf,
+                bot_is_addressee=bot_targeted, explicit_mention=base.explicit_mention,
+                vocative_mention=base.vocative_mention, explicit_reply_to_bot=base.explicit_reply_to_bot,
+                ongoing_bot_thread=base.ongoing_bot_thread, backend_used="llm", reason="llm_attributed",
             )
         except Exception as exc:
             logger.debug("LLM attribution unavailable/invalid (%s); keeping rule routing.", exc)

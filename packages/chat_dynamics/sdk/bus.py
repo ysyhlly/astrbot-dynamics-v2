@@ -11,7 +11,7 @@ from typing import Any, TypeVar
 
 logger = logging.getLogger("chat_dynamics.sdk.bus")
 EVENT_NAMES = ("on_turn_ingested", "after_reply_sent", "on_idle_tick", "on_persona_changed")
-MIDDLEWARE_NAMES = ("before_reply_context", "after_reply_draft")
+MIDDLEWARE_NAMES = ("before_decision_context", "before_reply_context", "after_reply_draft")
 T = TypeVar("T")
 
 
@@ -31,7 +31,7 @@ async def _call(handler: Callable[..., Any], arg: Any, timeout: float) -> Any:
 class EventBus:
     """Ordered, fail-open lifecycle event bus and reply pipeline middleware."""
 
-    def __init__(self, default_timeout: float = 5.0) -> None:
+    def __init__(self, default_timeout: float = 12.0) -> None:
         self._timeout = default_timeout
         self._seq = 0
         self._events: dict[str, list[_Hook]] = {k: [] for k in EVENT_NAMES}
@@ -53,12 +53,33 @@ class EventBus:
     def use(self, stage: str, plugin_id: str, handler: Callable[..., Any], *, priority: int = 100) -> Callable[[], None]:
         return self._add(self._mw, stage, plugin_id, handler, priority)
 
-    async def emit(self, event_name: str, payload: Any, *, timeout: float | None = None) -> list[tuple[str, str]]:
+    async def emit(
+        self,
+        event_name: str,
+        payload: Any,
+        *,
+        timeout: float | None = None,
+        concurrent: bool = False,
+    ) -> list[tuple[str, str]]:
         if event_name not in self._events:
             raise ValueError(f"Unknown event '{event_name}'.")
         limit = self._timeout if timeout is None else timeout
+        hooks = list(self._events[event_name])
+        if concurrent and len(hooks) > 1:
+            async def _run_one(hook: _Hook) -> tuple[str, str] | None:
+                try:
+                    await _call(hook.handler, payload, limit)
+                    return None
+                except Exception as exc:
+                    msg = f"{type(exc).__name__}: {exc}"
+                    logger.warning("Event '%s' from '%s' failed: %s", event_name, hook.plugin_id, msg)
+                    return (hook.plugin_id, msg)
+
+            results = await asyncio.gather(*(_run_one(h) for h in hooks))
+            return [r for r in results if r is not None]
+
         errors: list[tuple[str, str]] = []
-        for hook in list(self._events[event_name]):
+        for hook in hooks:
             try:
                 await _call(hook.handler, payload, limit)
             except Exception as exc:
@@ -67,12 +88,29 @@ class EventBus:
                 errors.append((hook.plugin_id, msg))
         return errors
 
-    async def run_middleware(self, stage: str, value: T, *, timeout: float | None = None) -> T:
+    async def run_middleware(
+        self, stage: str, value: T, *, timeout: float | None = None, concurrent: bool = False
+    ) -> T:
         if stage not in self._mw:
             raise ValueError(f"Unknown middleware stage '{stage}'.")
         limit = self._timeout if timeout is None else timeout
-        current: Any = value
-        for hook in list(self._mw[stage]):
+        hooks = list(self._mw[stage])
+        if concurrent and len(hooks) > 1:
+            async def _run_one(hook: _Hook) -> Any:
+                try:
+                    return await _call(hook.handler, value, limit)
+                except Exception as exc:
+                    logger.warning("Middleware '%s' from '%s' failed: %s", stage, hook.plugin_id, exc)
+                    return None
+
+            results = await asyncio.gather(*(_run_one(h) for h in hooks))
+            current: Any = value
+            for updated in results:
+                if updated is not None and updated is not value:
+                    current = updated
+            return current
+        current = value
+        for hook in hooks:
             try:
                 if (updated := await _call(hook.handler, current, limit)) is not None:
                     current = updated

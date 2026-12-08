@@ -1,239 +1,72 @@
-"""Participation decision engine (Jev / LLM switchable) backing the `chat.decider` slot."""
+"""Participation decision engine (Jev / LLM switchable) backing the ``chat.decider`` slot."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import logging
-import math
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ..defaults import (
-    ACTION_CRITERIA,
     ACTION_GOALS_ZH,
-    ACTIONS,
     DECISION_SYSTEM_PROMPT,
     DECISION_TIMEOUT_SECONDS,
     DEFAULT_DECISION_PROMPT,
     DEFAULT_JOIN_FLOOR,
     DEFAULT_MIN_CONFIDENCE,
-    LENGTH_CRITERIA,
-    LENGTHS,
-    MAX_DECISION_OUTPUT_CHARS,
-    MAX_DECISION_REQUEST_CHARS,
     PRESENCE_THRESHOLDS,
-    REASON_CRITERIA,
-    REASONS,
-    STATE_CRITERIA,
-    STATES,
 )
 from ..models import DecisionInput, ParticipationDecision
 from ..sdk import LLMGateway
-from .graph import unwrap_fenced_json
+from .debounce import IncompletenessDetector
+from .decision_codec import (
+    build_decision_questions,
+    build_decision_state,
+    map_answers_to_decision,
+    parse_decision_answers,
+    sanitize_error_detail,
+)
+from .jev_adapter import CURRENT_DECISION_UMO
 
 logger = logging.getLogger("chat_dynamics.decider")
+_INCOMPLETE_DETECTOR = IncompletenessDetector()
 
-_STOP_RE = re.compile(r"(?:闭嘴|别说话|安静|停一下|别回了|stop|shut\s+up|be\s+quiet)", re.IGNORECASE)
-_TRIVIAL_CHATTER_RE = re.compile(r"^(?:嗯+|哦+|啊+|哈+|6+|ok|好的|行|收到|草+|\+1|[~～?？!！.\s]+)$", re.IGNORECASE)
-_SECRET_PATTERNS = (
-    (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+=*"), r"\1[REDACTED]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
-    (
-        re.compile(r"(?i)(api[_-]?key|authorization|x-api-key|access[_-]?token|secret|token)(\s*[:=]\s*[\"']?)[^\s\"',;{}]+([\"']?)"),
-        r"\1\2[REDACTED]\3",
-    ),
+_STOP_RE = re.compile(
+    r"^(?:请|先|别再|你|机器人|bot|hey\s+)?(?:闭嘴|别说话了?|安静点|安静一下|停一下|别回了|别聊了|不要说了|"
+    r"\b(?:stop(?:\s+(?:talking|it|now))?|shut\s+up|be\s+quiet)\b)[。!！~～.\s]*$",
+    re.IGNORECASE,
 )
+_TRIVIAL_CHATTER_RE = re.compile(r"^(?:嗯+|哦+|啊+|哈+|6+|ok|好的|行|收到|草+|\+1|[~～?？!！.\s]+)$", re.IGNORECASE)
 
 JevEvaluator = Callable[[dict[str, Any], dict[str, Any]], Awaitable[dict[str, Any] | None]]
 
-
-def sanitize_error_detail(exc: BaseException, *, max_len: int = 240) -> str:
-    """Format a concise, single-line error summary with credentials/tokens redacted."""
-    parts = [str(exc).strip()]
-    for attr in ("body", "response_text", "detail"):
-        extra = getattr(exc, attr, None)
-        if isinstance(extra, (bytes, bytearray)):
-            extra = extra.decode("utf-8", errors="replace")
-        if isinstance(extra, str) and extra.strip() and extra.strip() not in parts[0]:
-            parts.append(extra.strip())
-    text = " | ".join(p for p in parts if p) or type(exc).__name__
-    for pattern, repl in _SECRET_PATTERNS:
-        text = pattern.sub(repl, text)
-    text = re.sub(r"\s+", " ", text).strip()
-    if len(text) > max_len:
-        return text[: max_len - 3].rstrip() + "..."
-    return text
+__all__ = [
+    "BuiltinParticipationDecider",
+    "JevEvaluator",
+    "build_decision_questions",
+    "build_decision_state",
+    "map_answers_to_decision",
+    "parse_decision_answers",
+    "sanitize_error_detail",
+]
 
 
-def build_decision_questions() -> dict[str, dict[str, Any]]:
-    """Closed-vocabulary question schema shared by both Jev and LLM backends."""
-    return {
-        "join": {
-            "type": "noul",
-            "instructions": "Probability that this participant should join and reply to the current turn.",
-        },
-        "action": {
-            "type": "choice",
-            "instructions": "Select the most appropriate conversational action for this turn.",
-            "criteria": ACTION_CRITERIA,
-        },
-        "state": {
-            "type": "choice",
-            "instructions": "Select the resulting interaction state for this turn.",
-            "criteria": STATE_CRITERIA,
-        },
-        "length": {
-            "type": "choice",
-            "instructions": "Select the target reply length.",
-            "criteria": LENGTH_CRITERIA,
-        },
-        "reason": {
-            "type": "choice",
-            "instructions": "Select the primary reason behind the participation decision.",
-            "criteria": REASON_CRITERIA,
-        },
-    }
-
-
-def build_decision_state(inp: DecisionInput, *, decision_prompt: str = DEFAULT_DECISION_PROMPT) -> dict[str, Any]:
-    """Build bounded JSON state payload for Jev / LLM participation judgment."""
-    state: dict[str, Any] = {
-        "participation_policy": f"presence={inp.presence_knob}",
-        "decision_prompt": decision_prompt[:2000],
-        "persona_id": inp.persona_id,
-        "previous_state": inp.previous_state,
-        "vibe_mode": inp.vibe_mode.value,
-        "telemetrics": inp.telemetrics.to_dict(),
-        "routing": inp.routing.to_dict(),
-        "conversation": {
-            "msg_id": inp.msg_id,
-            "author_id": inp.user_id,
-            "author_name": inp.sender_name,
-            "text": inp.text[:1600],
-            "history": inp.recent_history[-10:],
-        },
-    }
-    raw = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
-    if len(raw) > MAX_DECISION_REQUEST_CHARS:
-        state["conversation"]["history"] = inp.recent_history[-4:]
-        state["conversation"]["text"] = inp.text[:800]
-    return state
-
-
-def _unique_dict(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, v in pairs:
-        if k in out:
-            raise ValueError(f"Duplicate JSON key: {k}")
-        out[k] = v
-    return out
-
-
-def parse_decision_answers(raw_output: str, questions: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Strictly validate closed-vocabulary JSON answers; reject malformed output wholly."""
-    if not isinstance(raw_output, str) or len(raw_output) > MAX_DECISION_OUTPUT_CHARS:
-        raise ValueError("Decision output invalid or too large.")
-    envelope = json.loads(unwrap_fenced_json(raw_output), object_pairs_hook=_unique_dict)
-    if not isinstance(envelope, dict) or set(envelope) != {"answers"}:
-        raise ValueError("Decision envelope must contain only 'answers'.")
-    answers = envelope["answers"]
-    if not isinstance(answers, dict) or set(answers) != set(questions):
-        raise ValueError("Decision answer keys mismatch declared questions.")
-
-    validated: dict[str, dict[str, Any]] = {}
-    for qid, spec in questions.items():
-        ans = answers[qid]
-        kind = spec["type"]
-        if not isinstance(ans, dict) or ans.get("type") != kind:
-            raise ValueError(f"Answer '{qid}' has wrong type.")
-        if kind == "noul":
-            prob = ans.get("noul")
-            if isinstance(prob, bool) or not isinstance(prob, (int, float)) or not math.isfinite(prob) or not 0.0 <= prob <= 1.0:
-                raise ValueError(f"Invalid noul probability for '{qid}'.")
-            validated[qid] = {"type": "noul", "noul": float(prob)}
-        elif kind == "choice":
-            criteria = set(spec["criteria"])
-            choice = ans.get("choice")
-            conf = ans.get("confidence")
-            probs = ans.get("probabilities")
-            if choice not in criteria:
-                raise ValueError(f"Unknown choice '{choice}' for '{qid}'.")
-            if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not math.isfinite(conf) or not 0.0 <= conf <= 1.0:
-                raise ValueError(f"Invalid confidence for '{qid}'.")
-            if not isinstance(probs, dict) or set(probs) != criteria:
-                raise ValueError(f"Probabilities keys mismatch for '{qid}'.")
-            norm_probs: dict[str, float] = {}
-            for k, v in probs.items():
-                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or not 0.0 <= v <= 1.0:
-                    raise ValueError(f"Invalid probability value for '{qid}.{k}'.")
-                norm_probs[k] = float(v)
-            if not math.isclose(sum(norm_probs.values()), 1.0, abs_tol=0.05):
-                raise ValueError(f"Probabilities for '{qid}' do not sum to 1.")
-            if norm_probs[choice] + 1e-6 < max(norm_probs.values()):
-                raise ValueError(f"Choice '{choice}' contradicts probability distribution for '{qid}'.")
-            validated[qid] = {
-                "type": "choice",
-                "choice": choice,
-                "confidence": float(conf),
-                "probabilities": norm_probs,
-            }
-    return validated
-
-
-def map_answers_to_decision(
-    answers: dict[str, dict[str, Any]],
-    inp: DecisionInput,
-    *,
-    backend: str,
-) -> ParticipationDecision:
-    """Convert validated closed-vocabulary answers into a ParticipationDecision with policy floors."""
-    thresholds = PRESENCE_THRESHOLDS.get(inp.presence_knob, PRESENCE_THRESHOLDS["sensible"])
-    join_floor = thresholds["join_floor"] if not inp.explicit_reply_to_bot else min(DEFAULT_JOIN_FLOOR, 0.55)
-    min_conf = thresholds["min_confidence"]
-
-    join_prob = float(answers["join"]["noul"])
-    action = str(answers["action"]["choice"])
-    action_conf = float(answers["action"]["confidence"])
-    state = str(answers["state"]["choice"])
-    length = str(answers["length"]["choice"])
-    reason = str(answers["reason"]["choice"])
-
-    if action not in ACTIONS:
-        action = "ignore"
-    if state not in STATES:
-        state = "observing"
-    if length not in LENGTHS:
-        length = "normal"
-    if reason not in REASONS:
-        reason = "low_value_chatter"
-
-    should_reply = (
-        action != "ignore"
-        and join_prob >= join_floor
-        and action_conf >= min_conf
-    )
-    if not should_reply:
-        action = "ignore"
-        state = "observing"
-
-    return ParticipationDecision(
-        should_reply=should_reply,
-        action=action,
-        state=state,
-        length=length,
-        reason=reason,
-        confidence=action_conf,
-        join_probability=join_prob,
-        target_msg_id=inp.msg_id,
-        backend=backend,
-        goal=ACTION_GOALS_ZH.get(action, ""),
-    )
+def _should_check_direct_completion(text: str) -> bool:
+    """Fast smart gate: skip extra model completion check on complete sentences/questions."""
+    clean = (text or "").strip()
+    if not clean or _TRIVIAL_CHATTER_RE.match(clean):
+        return False
+    if clean == "[图片]" or _INCOMPLETE_DETECTOR.is_incomplete(clean):
+        return True
+    if clean[-1] in "。！？?!;；." or len(clean) >= 24:
+        return False
+    return True
 
 
 class BuiltinParticipationDecider:
-    """Builtin `chat.decider` slot provider supporting switchable Jev & LLM backends."""
+    """Builtin ``chat.decider`` slot provider supporting switchable Jev & LLM backends."""
 
     def __init__(
         self,
@@ -245,6 +78,9 @@ class BuiltinParticipationDecider:
         timeout: float = DECISION_TIMEOUT_SECONDS,
         reply_probability_threshold: float = 70.0,
         min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+        quote_reply_threshold: float = 40.0,
+        name_reply_threshold: float = 45.0,
+        semantic_completion_enabled: bool = True,
         decision_prompt: str = DEFAULT_DECISION_PROMPT,
         jev_evaluator: JevEvaluator | None = None,
     ) -> None:
@@ -255,6 +91,9 @@ class BuiltinParticipationDecider:
         self.timeout = max(1.0, float(timeout))
         self.reply_probability_threshold = max(0.0, min(100.0, float(reply_probability_threshold)))
         self.min_confidence = max(0.1, min(0.99, float(min_confidence)))
+        self.quote_reply_threshold = max(0.0, min(100.0, float(quote_reply_threshold)))
+        self.name_reply_threshold = max(0.0, min(100.0, float(name_reply_threshold)))
+        self.semantic_completion_enabled = bool(semantic_completion_enabled)
         self.decision_prompt = decision_prompt or DEFAULT_DECISION_PROMPT
         self._jev_evaluator = jev_evaluator
 
@@ -267,6 +106,9 @@ class BuiltinParticipationDecider:
         timeout: float | None = None,
         reply_probability_threshold: float | None = None,
         min_confidence: float | None = None,
+        quote_reply_threshold: float | None = None,
+        name_reply_threshold: float | None = None,
+        semantic_completion_enabled: bool | None = None,
         decision_prompt: str | None = None,
     ) -> None:
         if backend is not None:
@@ -281,6 +123,12 @@ class BuiltinParticipationDecider:
             self.reply_probability_threshold = max(0.0, min(100.0, float(reply_probability_threshold)))
         if min_confidence is not None:
             self.min_confidence = max(0.1, min(0.99, float(min_confidence)))
+        if quote_reply_threshold is not None:
+            self.quote_reply_threshold = max(0.0, min(100.0, float(quote_reply_threshold)))
+        if name_reply_threshold is not None:
+            self.name_reply_threshold = max(0.0, min(100.0, float(name_reply_threshold)))
+        if semantic_completion_enabled is not None:
+            self.semantic_completion_enabled = bool(semantic_completion_enabled)
         if decision_prompt is not None:
             clean = str(decision_prompt or "").strip()
             self.decision_prompt = clean[:4000] if clean else DEFAULT_DECISION_PROMPT
@@ -296,189 +144,196 @@ class BuiltinParticipationDecider:
         if not text:
             return ParticipationDecision(False, "ignore", "observing", "brief", "low_value_chatter", 1.0, 0.0, inp.msg_id, "builtin:rule")
 
-        # 1. Explicit stop / cool-down phrase calls for restraint unless directly addressed with another request.
-        if _STOP_RE.search(text) and not inp.is_private:
+        if not inp.is_private and _STOP_RE.match(text):
             return ParticipationDecision(
-                should_reply=False,
-                action="ignore",
-                state="disengaging",
-                length="brief",
-                reason="boundary_or_sensitive",
-                confidence=0.95,
-                join_probability=0.05,
-                target_msg_id=inp.msg_id,
-                backend="builtin:rule",
-                goal=ACTION_GOALS_ZH["ignore"],
+                False, "ignore", "disengaging", "brief", "boundary_or_sensitive",
+                0.95, 0.05, inp.msg_id, "builtin:rule", ACTION_GOALS_ZH["ignore"],
             )
 
-        # 2. Fast-path: private direct chat or explicit platform @bot never blocks on remote decider timeout.
         if inp.is_private or inp.explicit_mention:
+            if (
+                self.semantic_completion_enabled
+                and not getattr(inp, "force_complete", False)
+                and _should_check_direct_completion(text)
+            ):
+                if (wait_dec := await self._check_direct_completion(inp)) is not None:
+                    return wait_dec
+            is_q = "?" in text or "？" in text
             return ParticipationDecision(
-                should_reply=True,
-                action="reply",
-                state="focused" if ("?" in text or "？" in text) else "casual",
-                length="normal",
-                reason="addressed_question" if ("?" in text or "？" in text) else "addressed_request",
-                confidence=1.0,
-                join_probability=1.0,
-                target_msg_id=inp.msg_id,
-                backend="builtin:direct",
-                goal=ACTION_GOALS_ZH["reply"],
+                True, "reply", "focused" if is_q else "casual", "normal",
+                "addressed_question" if is_q else "addressed_request",
+                1.0, 1.0, inp.msg_id, "builtin:direct", ACTION_GOALS_ZH["reply"],
             )
 
-        # 3. Ghost mode strictly ignores unaddressed ambient messages.
         if inp.presence_knob == "ghost" and not inp.explicit_reply_to_bot:
             return ParticipationDecision(
-                should_reply=False,
-                action="ignore",
-                state="observing",
-                length="brief",
-                reason="low_value_chatter",
-                confidence=0.95,
-                join_probability=0.05,
-                target_msg_id=inp.msg_id,
-                backend="builtin:ghost",
-                goal=ACTION_GOALS_ZH["ignore"],
+                False, "ignore", "observing", "brief", "low_value_chatter",
+                0.95, 0.05, inp.msg_id, "builtin:ghost", ACTION_GOALS_ZH["ignore"],
             )
 
-        # 4. Pure ambient filler (not replying to bot) stays silent without wasting model budget.
         if not inp.explicit_reply_to_bot and _TRIVIAL_CHATTER_RE.match(text):
             return ParticipationDecision(
-                should_reply=False,
-                action="ignore",
-                state="observing",
-                length="brief",
-                reason="low_value_chatter",
-                confidence=0.90,
-                join_probability=0.10,
-                target_msg_id=inp.msg_id,
-                backend="builtin:rule",
-                goal=ACTION_GOALS_ZH["ignore"],
+                False, "ignore", "observing", "brief", "low_value_chatter",
+                0.90, 0.10, inp.msg_id, "builtin:rule", ACTION_GOALS_ZH["ignore"],
             )
 
-        # 5. Explicitly addressing another peer without targeting the bot -> ignore.
         if inp.routing.addressee_ids and not inp.routing.bot_is_addressee and inp.routing.addressee_confidence >= 0.85:
             return ParticipationDecision(
-                should_reply=False,
-                action="ignore",
-                state="observing",
-                length="brief",
-                reason="other_recipient",
-                confidence=inp.routing.addressee_confidence,
-                join_probability=0.10,
-                target_msg_id=inp.msg_id,
-                backend="builtin:rule",
-                goal=ACTION_GOALS_ZH["ignore"],
+                False, "ignore", "observing", "brief", "other_recipient",
+                inp.routing.addressee_confidence, 0.10, inp.msg_id, "builtin:rule", ACTION_GOALS_ZH["ignore"],
             )
 
-        # 6. Model-backed closed-vocabulary evaluation (Jev or LLM switchable).
-        questions = build_decision_questions()
+        questions = build_decision_questions(
+            include_completion=self.semantic_completion_enabled and not getattr(inp, "force_complete", False)
+        )
         state = build_decision_state(inp, decision_prompt=self.decision_prompt)
 
         decision: ParticipationDecision | None = None
+        fallback_reason = ""
         if self.backend == "jev":
             if self._jev_evaluator is not None:
                 decision = await self._run_jev(state, questions, inp)
-            elif self.decision_llm_provider:
-                decision = await self._run_llm(state, questions, inp)
+                if decision is None:
+                    fallback_reason = "jev_failed_fallback"
         elif self.backend == "llm":
-            decision = await self._run_llm(state, questions, inp)
+            decision = await self._run_llm(state, questions, inp, provider_id=self.decision_llm_provider)
+            if decision is None:
+                fallback_reason = "llm_failed_fallback"
 
         if decision is not None:
-            prob_floor = self.reply_probability_threshold / 100.0
-            if decision.should_reply and not inp.explicit_mention and (
-                decision.join_probability < prob_floor or decision.confidence < self.min_confidence
-            ):
-                decision.should_reply = False
-                decision.action = "ignore"
-                decision.state = "observing"
-                decision.goal = ACTION_GOALS_ZH["ignore"]
             return decision
+        return self._heuristic_fallback(inp, failure_reason=fallback_reason)
 
-        # 7. Conservative heuristic fallback when remote decider is unbound/unavailable.
-        return self._heuristic_fallback(inp)
+    async def _check_direct_completion(self, inp: DecisionInput) -> ParticipationDecision | None:
+        """Ask the decision backend only whether a private/@bot turn finished speaking (fail-open)."""
+        questions = build_decision_questions(completion_only=True)
+        state = build_decision_state(inp, decision_prompt=self.decision_prompt)
+        validated: dict[str, dict[str, Any]] | None = None
+        backend = "builtin:jev"
+        try:
+            if self.backend == "jev" and self._jev_evaluator is not None:
+                umo_tok = CURRENT_DECISION_UMO.set(inp.umo)
+                try:
+                    raw_ans = await asyncio.wait_for(self._jev_evaluator(state or {"status": "check"}, questions), timeout=self.timeout)
+                finally:
+                    CURRENT_DECISION_UMO.reset(umo_tok)
+                if isinstance(raw_ans, dict):
+                    validated = parse_decision_answers(json.dumps({"answers": raw_ans}, ensure_ascii=False), questions)
+            elif self.backend == "llm":
+                payload = json.dumps({"state": state, "questions": questions}, ensure_ascii=False, separators=(",", ":"))
+                raw = await self.llm.chat(payload, system=DECISION_SYSTEM_PROMPT, provider_id=self.decision_llm_provider, timeout=self.timeout, umo=inp.umo, call_type="decision")
+                validated, backend = parse_decision_answers(raw, questions), "builtin:llm"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Direct completion check skipped (%s); proceeding immediately.", sanitize_error_detail(exc))
+            return None
+        if not validated or "completion" not in validated:
+            return None
+        comp = validated["completion"]
+        if str(comp["choice"]) == "wait" and float(comp["confidence"]) >= max(0.50, self.min_confidence):
+            return ParticipationDecision(
+                should_reply=False, action="wait", state="observing", length="brief",
+                reason="waiting_for_completion", confidence=float(comp["confidence"]), join_probability=1.0,
+                target_msg_id=inp.msg_id, backend=f"{backend}:completion", goal=ACTION_GOALS_ZH["wait"],
+                wait_for_completion=True,
+            )
+        return None
+
+    def _effective_floors(self, inp: DecisionInput) -> tuple[float, float]:
+        thresholds = PRESENCE_THRESHOLDS.get(inp.presence_knob, PRESENCE_THRESHOLDS["sensible"])
+        prob_delta = (self.reply_probability_threshold / 100.0) - DEFAULT_JOIN_FLOOR
+        eff_prob = max(0.05, min(0.99, thresholds["join_floor"] + prob_delta))
+        conf_delta = self.min_confidence - DEFAULT_MIN_CONFIDENCE
+        eff_conf = max(0.10, min(0.99, thresholds["min_confidence"] + conf_delta))
+
+        ongoing = bool(getattr(inp, "ongoing_bot_thread", False) or getattr(inp.routing, "ongoing_bot_thread", False))
+        if inp.explicit_reply_to_bot:
+            eff_prob = max(0.05, min(0.99, self.quote_reply_threshold / 100.0))
+            eff_conf = max(0.30, min(eff_conf - 0.12, eff_prob * 0.85))
+        elif inp.vocative_mention:
+            eff_prob = max(0.05, min(0.99, self.name_reply_threshold / 100.0))
+            eff_conf = max(0.32, min(eff_conf - 0.10, eff_prob * 0.85))
+        elif ongoing:
+            eff_prob = max(0.05, min(eff_prob, 0.50))
+            eff_conf = max(0.32, eff_conf - 0.08)
+        else:
+            j_delta = float(getattr(inp, "homeostatic_join_delta", 0.0) or 0.0)
+            c_delta = float(getattr(inp, "homeostatic_conf_delta", 0.0) or 0.0)
+            if j_delta:
+                eff_prob = max(0.25, min(0.95, eff_prob + j_delta))
+            if c_delta:
+                eff_conf = max(0.30, min(0.95, eff_conf + c_delta))
+        return eff_prob, eff_conf
 
     async def _run_jev(
         self, state: dict[str, Any], questions: dict[str, dict[str, Any]], inp: DecisionInput
     ) -> ParticipationDecision | None:
         assert self._jev_evaluator is not None
         safe_state = state if state else {"status": "check"}
+        umo_tok = CURRENT_DECISION_UMO.set(inp.umo)
         try:
             raw_answers = await asyncio.wait_for(self._jev_evaluator(safe_state, questions), timeout=self.timeout)
             if not isinstance(raw_answers, dict):
                 return None
             validated = parse_decision_answers(json.dumps({"answers": raw_answers}, ensure_ascii=False), questions)
-            return map_answers_to_decision(validated, inp, backend="builtin:jev")
+            eff_prob, eff_conf = self._effective_floors(inp)
+            return map_answers_to_decision(
+                validated, inp, backend="builtin:jev", join_floor=eff_prob, min_confidence=eff_conf
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning(
-                "Jev decider failed (%s: %s); falling back conservatively.",
-                type(exc).__name__,
-                sanitize_error_detail(exc),
-            )
+            logger.warning("Jev decider failed (%s: %s); falling back conservatively.", type(exc).__name__, sanitize_error_detail(exc))
             return None
+        finally:
+            CURRENT_DECISION_UMO.reset(umo_tok)
 
     async def _run_llm(
-        self, state: dict[str, Any], questions: dict[str, dict[str, Any]], inp: DecisionInput
+        self, state: dict[str, Any], questions: dict[str, dict[str, Any]], inp: DecisionInput, *, provider_id: str | None = None
     ) -> ParticipationDecision | None:
         payload = json.dumps({"state": state, "questions": questions}, ensure_ascii=False, separators=(",", ":"))
+        pid = self.decision_llm_provider if provider_id is None else provider_id
         try:
             raw = await self.llm.chat(
-                payload,
-                system=DECISION_SYSTEM_PROMPT,
-                provider_id=self.decision_llm_provider,
-                timeout=self.timeout,
-                umo=inp.umo,
+                payload, system=DECISION_SYSTEM_PROMPT, provider_id=pid, timeout=self.timeout, umo=inp.umo, call_type="decision",
             )
             validated = parse_decision_answers(raw, questions)
-            return map_answers_to_decision(validated, inp, backend="builtin:llm")
+            eff_prob, eff_conf = self._effective_floors(inp)
+            return map_answers_to_decision(
+                validated, inp, backend="builtin:llm", join_floor=eff_prob, min_confidence=eff_conf
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.warning(
-                "LLM decider unavailable/invalid (%s: %s); falling back conservatively.",
-                type(exc).__name__,
-                sanitize_error_detail(exc),
-            )
+            logger.warning("LLM decider unavailable/invalid (%s: %s); falling back conservatively.", type(exc).__name__, sanitize_error_detail(exc))
             return None
 
-    def _heuristic_fallback(self, inp: DecisionInput) -> ParticipationDecision:
+    def _heuristic_fallback(self, inp: DecisionInput, *, failure_reason: str = "") -> ParticipationDecision:
         if inp.explicit_reply_to_bot:
             return ParticipationDecision(
-                should_reply=True,
-                action="reply",
-                state="casual",
-                length="normal",
-                reason="ongoing_thread",
-                confidence=0.80,
-                join_probability=0.85,
-                target_msg_id=inp.msg_id,
-                backend="builtin:fallback",
-                goal=ACTION_GOALS_ZH["reply"],
+                should_reply=True, action="reply", state="casual", length="normal",
+                reason="ongoing_thread", confidence=0.80, join_probability=0.85,
+                target_msg_id=inp.msg_id, backend="builtin:fallback", goal=ACTION_GOALS_ZH["reply"],
             )
+        ongoing = bool(getattr(inp, "ongoing_bot_thread", False) or getattr(inp.routing, "ongoing_bot_thread", False))
+        if inp.vocative_mention or ongoing:
+            r_conf = float(inp.routing.addressee_confidence or 0.0)
+            if r_conf == 0.0 or r_conf >= 0.65:
+                return ParticipationDecision(
+                    should_reply=True, action="reply", state="casual", length="normal",
+                    reason="addressed_request" if inp.vocative_mention else "ongoing_thread",
+                    confidence=max(0.65, r_conf), join_probability=0.78 if inp.vocative_mention else 0.72,
+                    target_msg_id=inp.msg_id, backend="builtin:fallback", goal=ACTION_GOALS_ZH["reply"],
+                )
         if inp.routing.bot_is_addressee and inp.routing.addressee_confidence >= DEFAULT_MIN_CONFIDENCE:
             return ParticipationDecision(
-                should_reply=True,
-                action="reply",
-                state="casual",
-                length="normal",
-                reason="ongoing_thread",
-                confidence=inp.routing.addressee_confidence,
-                join_probability=0.75,
-                target_msg_id=inp.msg_id,
-                backend="builtin:fallback",
-                goal=ACTION_GOALS_ZH["reply"],
+                should_reply=True, action="reply", state="casual", length="normal",
+                reason="ongoing_thread", confidence=inp.routing.addressee_confidence, join_probability=0.75,
+                target_msg_id=inp.msg_id, backend="builtin:fallback", goal=ACTION_GOALS_ZH["reply"],
             )
         return ParticipationDecision(
-            should_reply=False,
-            action="ignore",
-            state="observing",
-            length="brief",
-            reason="low_value_chatter",
-            confidence=0.70,
-            join_probability=0.20,
-            target_msg_id=inp.msg_id,
-            backend="builtin:fallback",
-            goal=ACTION_GOALS_ZH["ignore"],
+            should_reply=False, action="ignore", state="observing", length="brief",
+            reason=failure_reason or "low_value_chatter", confidence=0.70, join_probability=0.20,
+            target_msg_id=inp.msg_id, backend="builtin:fallback", goal=ACTION_GOALS_ZH["ignore"],
         )

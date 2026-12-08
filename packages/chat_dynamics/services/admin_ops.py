@@ -2,56 +2,45 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
+from ..defaults import DEFAULT_DEBOUNCE_SECONDS
 from ..models import CoreConfig, DecisionInput, GroupChatMode, RoomTelemetrics, RoutingResult
+from ..sdk.config_schema import _coerce_bool
 from .host_adapter import collect_host_providers
 from .scheduler import CoreDialogueScheduler
 
 _SCHEMA_PATH = Path(__file__).resolve().parent.parent / "_conf_schema.json"
+_ALLOWED_OUTREACH_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
+_MAX_OUTREACH_ATTACHMENTS = 5
 
 CORE_PRESETS: dict[str, dict[str, Any]] = {
     "quiet": {
-        "preset_id": "quiet",
-        "title": "静默旁听",
+        "preset_id": "quiet", "title": "静默旁听",
         "description": "仅在明确 @ 或直接引用回复时开口，适合刚接入新群观察节奏。",
-        "config": {
-            "presence_knob": "ghost",
-            "shadow_mode": False,
-            "debounce_seconds": 4.5,
-        },
+        "config": {"presence_knob": "ghost", "shadow_mode": False, "debounce_seconds": 4.5},
     },
     "balanced": {
-        "preset_id": "balanced",
-        "title": "懂事平衡（推荐）",
+        "preset_id": "balanced", "title": "懂事平衡（推荐）",
         "description": "按场合与对话图自然参与，兼顾存在感与群聊礼仪。",
-        "config": {
-            "presence_knob": "sensible",
-            "shadow_mode": False,
-            "debounce_seconds": 3.5,
-        },
+        "config": {"presence_knob": "sensible", "shadow_mode": False, "debounce_seconds": DEFAULT_DEBOUNCE_SECONDS},
     },
     "lively": {
-        "preset_id": "lively",
-        "title": "活跃接梗",
+        "preset_id": "lively", "title": "活跃接梗",
         "description": "更积极地参与公开话题、接梗与互动，缩短防抖等待。",
-        "config": {
-            "presence_knob": "lively",
-            "shadow_mode": False,
-            "debounce_seconds": 2.5,
-        },
+        "config": {"presence_knob": "lively", "shadow_mode": False, "debounce_seconds": 2.5},
     },
     "shadow": {
-        "preset_id": "shadow",
-        "title": "仅观察演练",
+        "preset_id": "shadow", "title": "仅观察演练",
         "description": "保持完整对话图与参与决策日志记录，但不发送任何回复。",
-        "config": {
-            "shadow_mode": True,
-        },
+        "config": {"shadow_mode": True},
     },
 }
 
@@ -91,10 +80,100 @@ def apply_preset(scheduler: CoreDialogueScheduler, preset_id: str) -> dict[str, 
     return {"preset_id": pid, "title": preset["title"], "config": updated.to_dict()}
 
 
+def _is_private_scope_id(scheduler: CoreDialogueScheduler, group_id: str) -> bool:
+    low = group_id.lower()
+    if low.startswith("private:") or ":friendmessage:" in low or ":private:" in low:
+        return True
+    sess = scheduler._sessions.get(group_id)
+    return bool(sess is not None and sess.is_private)
+
+
+def _allowed_outreach_roots(scheduler: CoreDialogueScheduler) -> list[Path]:
+    roots: list[Path] = []
+    db_path = getattr(scheduler.store, "db_path", None)
+    if db_path is not None and str(db_path) != ":memory:":
+        parent = Path(db_path).resolve().parent
+        roots.append(parent)
+        if parent.parent.name.lower() in {"data", "plugin_data"}:
+            roots.append(parent.parent)
+    cwd_data = (Path.cwd() / "data").resolve()
+    if cwd_data.exists() and cwd_data not in roots:
+        roots.append(cwd_data)
+    return roots
+
+
+def _validate_public_url(raw_url: str) -> str:
+    parsed = urlparse(raw_url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("附件 URL 仅支持公网 http/https 地址。")
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if not host or host in {"localhost", "0.0.0.0"} or host.endswith((".localhost", ".local", ".internal")):
+        raise ValueError(f"禁止访问本地或内网附件地址：{host}")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+        if host.startswith(("0x", "0o")) or host.isdigit():
+            try:
+                ip = ipaddress.ip_address(int(host, 0))
+            except ValueError:
+                pass
+    if ip is not None and not ip.is_global:
+        raise ValueError(f"禁止访问私有或保留 IP 附件地址：{host}")
+    return raw_url
+
+
+def validate_outreach_attachments(
+    scheduler: CoreDialogueScheduler, attachments: Any
+) -> list[dict[str, Any]] | None:
+    """Validate outreach image attachments: cap count, sandbox file_path, and block SSRF URLs."""
+    if attachments is None:
+        return None
+    if not isinstance(attachments, list):
+        raise ValueError("'attachments' 必须为列表。")
+    dict_items = [item for item in attachments if isinstance(item, dict)]
+    if len(dict_items) > _MAX_OUTREACH_ATTACHMENTS:
+        raise ValueError(f"单次主动外联最多附带 {_MAX_OUTREACH_ATTACHMENTS} 个附件。")
+    roots = _allowed_outreach_roots(scheduler)
+    cleaned: list[dict[str, Any]] = []
+    for raw in dict_items:
+        item = dict(raw)
+        fp = str(item.get("file_path") or "").strip()
+        url = str(item.get("url") or "").strip()
+        if not fp and not url:
+            raise ValueError("附件必须包含有效的 'file_path' 或 'url'。")
+        if fp:
+            try:
+                target = Path(fp).resolve()
+            except OSError as exc:
+                raise ValueError("附件文件路径无效。") from exc
+            if target.suffix.lower() not in _ALLOWED_OUTREACH_IMAGE_EXTS:
+                raise ValueError(f"不支持的附件图片格式：{target.suffix or '(无扩展名)'}")
+            if not any(_is_within_root(target, root) for root in roots):
+                raise ValueError("附件文件路径超出允许的数据目录范围。")
+            if not target.is_file():
+                raise ValueError("附件图片文件不存在。")
+            item["file_path"] = str(target)
+        if url:
+            item["url"] = _validate_public_url(url)
+        cleaned.append(item)
+    return cleaned
+
+
+def _is_within_root(target: Path, root: Path) -> bool:
+    try:
+        target.relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def toggle_group_scope(scheduler: CoreDialogueScheduler, group_id: str, enabled: bool) -> dict[str, Any]:
     gid = str(group_id or "").strip()
     if not gid:
         raise ValueError("'group_id' 不能为空。")
+    if _is_private_scope_id(scheduler, gid):
+        raise ValueError("私聊会话不支持按群开关，请在配置中调整 private_chat_enabled。")
     cfg = scheduler.config.to_dict()
     takeover = [g for g in cfg["takeover_groups"] if g != gid]
     exclude = [g for g in cfg["exclude_groups"] if g != gid]
@@ -118,8 +197,12 @@ def shadow_go_live(scheduler: CoreDialogueScheduler) -> dict[str, Any]:
 
 
 def load_group_profiles(scheduler: CoreDialogueScheduler) -> dict[str, dict[str, Any]]:
-    raw = scheduler.store.get_kv("group_profiles", {})
-    return dict(raw) if isinstance(raw, dict) else {}
+    return dict(scheduler.get_group_profiles())
+
+
+def _save_group_profiles(scheduler: CoreDialogueScheduler, profiles: dict[str, dict[str, Any]]) -> None:
+    scheduler.store.set_kv("group_profiles", profiles)
+    scheduler.invalidate_group_profiles()
 
 
 def save_group_profile(
@@ -130,32 +213,45 @@ def save_group_profile(
     debounce_seconds: float | None = None,
     shadow_mode: bool | None = None,
     clear: bool = False,
+    clear_keys: list[str] | None = None,
 ) -> dict[str, Any]:
     gid = str(group_id or "").strip()
     if not gid:
         raise ValueError("'group_id' 不能为空。")
+    if _is_private_scope_id(scheduler, gid):
+        raise ValueError("私聊会话不支持单群调度画像。")
     profiles = load_group_profiles(scheduler)
     if clear:
         profiles.pop(gid, None)
-        scheduler.store.set_kv("group_profiles", profiles)
+        _save_group_profiles(scheduler, profiles)
         return {"group_id": gid, "profile": None, "profiles": profiles}
 
     entry = dict(profiles.get(gid) or {})
+    if clear_keys:
+        for k in clear_keys:
+            entry.pop(k, None)
+        if not any(k != "updated_at" for k in entry):
+            profiles.pop(gid, None)
+            _save_group_profiles(scheduler, profiles)
+            return {"group_id": gid, "profile": None, "profiles": profiles}
     if presence_knob is not None:
         val = str(presence_knob).strip().lower()
         if val not in {"ghost", "sensible", "lively"}:
             raise ValueError("'presence_knob' 必须为 ghost / sensible / lively。")
         entry["presence_knob"] = val
     if debounce_seconds is not None:
-        sec = float(debounce_seconds)
-        if not 0.2 <= sec <= 15.0:
+        try:
+            sec = float(debounce_seconds)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("'debounce_seconds' 必须为数字。") from exc
+        if not math.isfinite(sec) or not 0.2 <= sec <= 15.0:
             raise ValueError("'debounce_seconds' 必须在 0.2 到 15.0 秒之间。")
         entry["debounce_seconds"] = sec
     if shadow_mode is not None:
-        entry["shadow_mode"] = bool(shadow_mode)
+        entry["shadow_mode"] = _coerce_bool(shadow_mode, False)
     entry["updated_at"] = time.time()
     profiles[gid] = entry
-    scheduler.store.set_kv("group_profiles", profiles)
+    _save_group_profiles(scheduler, profiles)
     return {"group_id": gid, "profile": entry, "profiles": profiles}
 
 
@@ -181,14 +277,14 @@ def copy_group_profile(
     for gid in dict.fromkeys(targets):
         profiles[gid] = {**source_profile, "updated_at": now}
         copied.append(gid)
-    scheduler.store.set_kv("group_profiles", profiles)
+    _save_group_profiles(scheduler, profiles)
     return {"source_group_id": src, "copied_to": copied, "profiles": profiles}
 
 
 def reset_core_config(scheduler: CoreDialogueScheduler, *, include_profiles: bool = False) -> dict[str, Any]:
     updated = scheduler.apply_config(CoreConfig(), persist=True)
     if include_profiles:
-        scheduler.store.set_kv("group_profiles", {})
+        _save_group_profiles(scheduler, {})
     return {
         "ok": True,
         "config": updated.to_dict(),
@@ -212,20 +308,17 @@ def import_core_config(scheduler: CoreDialogueScheduler, payload: dict[str, Any]
         raise ValueError("导入数据必须是 JSON 对象。")
     raw_cfg = payload.get("config")
     raw_profiles = payload.get("group_profiles")
-    if raw_cfg is None and raw_profiles is None:
-        raise ValueError("导入 JSON 中缺少 'config' 或 'group_profiles'。")
+    raw_slots = payload.get("slot_selections")
+    if raw_cfg is None and raw_profiles is None and raw_slots is None:
+        raise ValueError("导入 JSON 中缺少 'config'、'group_profiles' 或 'slot_selections'。")
+    if raw_cfg is not None and not isinstance(raw_cfg, dict):
+        raise ValueError("'config' 必须是对象。")
 
-    updated_cfg = scheduler.config
-    if raw_cfg is not None:
-        if not isinstance(raw_cfg, dict):
-            raise ValueError("'config' 必须是对象。")
-        merged = {**scheduler.config.to_dict(), **raw_cfg}
-        updated_cfg = scheduler.apply_config(CoreConfig.from_mapping(merged), persist=True)
-
+    validated_profiles: dict[str, dict[str, Any]] | None = None
     if raw_profiles is not None:
         if not isinstance(raw_profiles, dict):
             raise ValueError("'group_profiles' 必须是对象。")
-        validated: dict[str, dict[str, Any]] = {}
+        validated_profiles = {}
         now = time.time()
         for gid, prof in raw_profiles.items():
             clean_gid = str(gid or "").strip()
@@ -238,21 +331,55 @@ def import_core_config(scheduler: CoreDialogueScheduler, payload: dict[str, Any]
                     raise ValueError(f"群 '{clean_gid}' 的 presence_knob 无效：{val}")
                 entry["presence_knob"] = val
             if "debounce_seconds" in prof and prof["debounce_seconds"] is not None:
-                sec = float(prof["debounce_seconds"])
-                if not 0.2 <= sec <= 15.0:
+                try:
+                    sec = float(prof["debounce_seconds"])
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"群 '{clean_gid}' 的 debounce_seconds 必须为数字。") from exc
+                if not math.isfinite(sec) or not 0.2 <= sec <= 15.0:
                     raise ValueError(f"群 '{clean_gid}' 的 debounce_seconds 超出范围 [0.2, 15.0]。")
                 entry["debounce_seconds"] = sec
             if "shadow_mode" in prof and prof["shadow_mode"] is not None:
-                entry["shadow_mode"] = bool(prof["shadow_mode"])
+                entry["shadow_mode"] = _coerce_bool(prof["shadow_mode"], False)
             if entry:
                 entry["updated_at"] = now
-                validated[clean_gid] = entry
-        scheduler.store.set_kv("group_profiles", validated)
+                validated_profiles[clean_gid] = entry
+
+    validated_slots: dict[str, str | list[str]] | None = None
+    if raw_slots is not None:
+        if not isinstance(raw_slots, dict):
+            raise ValueError("'slot_selections' 必须是对象。")
+        validated_slots = {}
+        for sid, active in raw_slots.items():
+            clean_sid = str(sid or "").strip()
+            if not clean_sid or clean_sid not in scheduler.hub.slots._specs:
+                raise ValueError(f"未知策略插槽：{clean_sid}")
+            spec = scheduler.hub.slots._specs[clean_sid]
+            if spec.mode == "single":
+                if not isinstance(active, str) or not active.strip():
+                    raise ValueError(f"单选插槽 '{clean_sid}' 的配置值必须为字符串。")
+                validated_slots[clean_sid] = active.strip()
+            else:
+                if not isinstance(active, list) or not all(isinstance(p, str) for p in active):
+                    raise ValueError(f"多选插槽 '{clean_sid}' 的配置值必须为字符串列表。")
+                validated_slots[clean_sid] = list(dict.fromkeys(p.strip() for p in active if p.strip()))
+
+    # All inputs validated; now apply atomically.
+    updated_cfg = scheduler.config
+    if raw_cfg is not None:
+        merged = {**scheduler.config.to_dict(), **raw_cfg}
+        updated_cfg = scheduler.apply_config(CoreConfig.from_mapping(merged), persist=True)
+    if validated_profiles is not None:
+        _save_group_profiles(scheduler, validated_profiles)
+    if validated_slots is not None:
+        for sid, active in validated_slots.items():
+            scheduler.hub.slots.set_desired_active(sid, active)
+            scheduler.store.save_slot_selection(sid, active)
 
     return {
         "ok": True,
         "config": updated_cfg.to_dict(),
         "group_profiles": load_group_profiles(scheduler),
+        "slot_selections": scheduler.store.load_slot_selections(),
         "warnings": compute_config_warnings(updated_cfg),
     }
 
@@ -285,10 +412,14 @@ def build_session_graph(scheduler: CoreDialogueScheduler, umo: str) -> dict[str,
     node_ids = {n.msg_id for n in nodes}
     edges: list[dict[str, str]] = []
     node_rows: list[dict[str, Any]] = []
+    show_text = bool(scheduler.runtime_tuning.get("console_show_message_content", False))
     for n in nodes:
+        summary = n.to_summary()
+        if not show_text:
+            summary["text"] = f"[正文已隐藏 · {len(n.text)}字]"
         node_rows.append(
             {
-                **n.to_summary(),
+                **summary,
                 "parent_ids": sorted(n.parent_ids & node_ids),
                 "child_ids": sorted(n.child_ids & node_ids),
             }
@@ -297,7 +428,11 @@ def build_session_graph(scheduler: CoreDialogueScheduler, umo: str) -> dict[str,
             if pid in node_ids:
                 edges.append({"source": pid, "target": n.msg_id, "kind": kind})
     topics = [
-        {**t.to_dict(), "message_ids": [m for m in t.message_ids if m in node_ids]}
+        {
+            **t.to_dict(),
+            "label": t.label if show_text else f"话题 #{t.topic_id[:6]}",
+            "message_ids": [m for m in t.message_ids if m in node_ids],
+        }
         for t in sorted(sess.dag.topics.values(), key=lambda x: x.updated_at, reverse=True)
     ]
     return {
@@ -344,21 +479,11 @@ async def run_dry_run(scheduler: CoreDialogueScheduler, payload: dict[str, Any])
         reason="dry_run_explicit" if (explicit_mention or explicit_reply_to_bot) else "dry_run_ambient",
     )
     inp = DecisionInput(
-        umo=umo,
-        group_id=sess.group_id if sess is not None else "dry_run",
-        user_id=user_id,
-        sender_name=user_id,
-        text=text,
-        msg_id="dry_run_msg",
-        persona_id=sess.persona_id if sess is not None else "",
-        vibe_mode=mode,
-        telemetrics=tm,
-        routing=routing,
-        recent_history=history,
-        explicit_mention=explicit_mention,
-        explicit_reply_to_bot=explicit_reply_to_bot,
-        presence_knob=presence,
-        bot_names=tuple(scheduler.config.bot_names),
+        umo=umo, group_id=sess.group_id if sess is not None else "dry_run", user_id=user_id, sender_name=user_id,
+        text=text, msg_id="dry_run_msg", persona_id=sess.persona_id if sess is not None else "",
+        vibe_mode=mode, telemetrics=tm, routing=routing, recent_history=history,
+        explicit_mention=explicit_mention, explicit_reply_to_bot=explicit_reply_to_bot,
+        presence_knob=presence, bot_names=tuple(scheduler.config.bot_names),
     )
     decision = await scheduler._invoke_decider(inp, "dry_run_msg")
     paced_preview = None
@@ -405,4 +530,65 @@ def build_health_snapshot(scheduler: CoreDialogueScheduler) -> dict[str, Any]:
         "plugins": caps["plugins"],
         "open_slot_circuits": open_slot_circuits,
         "warnings": compute_config_warnings(scheduler.config),
+    }
+
+
+def build_session_summary(scheduler: CoreDialogueScheduler, sess: Any) -> dict[str, Any]:
+    now = time.time()
+    tm = scheduler.vibe.get_telemetrics(sess.umo, now=now)
+    g_prof = scheduler.get_group_profiles().get(sess.group_id) if sess.group_id else None
+    return {
+        "umo": sess.umo, "group_id": sess.group_id, "is_private": sess.is_private,
+        "persona_id": sess.persona_id, "vibe_mode": scheduler.vibe.get_mode(sess.umo, now=now).value,
+        "mpm": tm.mpm, "unique_speakers": tm.unique_speakers,
+        "cooldown_remaining": round(max(0.0, sess.cooldown_until - now), 1),
+        "takeover_enabled": scheduler.config.is_scope_enabled(sess.group_id, is_private=sess.is_private),
+        "pending_debounce": scheduler.debounce.pending_fragment_count(sess.umo),
+        "rate_series": scheduler.vibe.get_rate_series(sess.umo, buckets=12, now=now),
+        "profile_override": g_prof,
+        "turn_count": sess.turn_count, "reply_count": sess.reply_count,
+        "active_topics": len(sess.dag.topics), "node_count": len(sess.dag.nodes),
+        "last_activity": sess.last_activity,
+        "last_decision": sess.last_decision.to_dict() if sess.last_decision else None,
+    }
+
+
+def build_session_detail(scheduler: CoreDialogueScheduler, umo: str) -> dict[str, Any]:
+    if (sess := scheduler._sessions.get(umo)) is None:
+        raise KeyError(f"Unknown session '{umo}'.")
+    show_text = bool(scheduler.runtime_tuning.get("console_show_message_content", False))
+    nodes = []
+    for n in sess.dag.get_recent_nodes(30):
+        row = n.to_summary()
+        if not show_text:
+            row["text"] = f"[正文已隐藏 · {len(n.text)}字]"
+        nodes.append(row)
+    return {
+        **build_session_summary(scheduler, sess),
+        "telemetrics": scheduler.vibe.get_telemetrics(umo).to_dict(),
+        "recent_nodes": nodes,
+        "topics": [
+            {**t.to_dict(), "label": t.label if show_text else f"话题 #{t.topic_id[:6]}"}
+            for t in sess.dag.topics.values()
+        ],
+        "recent_decisions": scheduler.store.recent_decisions(umo=umo, limit=20),
+    }
+
+
+def build_overview_snapshot(scheduler: CoreDialogueScheduler) -> dict[str, Any]:
+    now = time.time()
+    cooling = sum(1 for s in scheduler._sessions.values() if s.cooldown_until > now)
+    return {
+        "enabled": scheduler.config.enable, "shadow_mode": scheduler.config.shadow_mode,
+        "presence_knob": scheduler.config.presence_knob,
+        "participation_backend": scheduler.config.participation_backend,
+        "routing_backend": scheduler.config.routing_backend,
+        "debounce_seconds": scheduler.config.debounce_seconds,
+        "uptime_seconds": round(max(0.0, now - scheduler._started_at), 1),
+        "active_sessions": len(scheduler._sessions),
+        "cooling_sessions": cooling,
+        "active_debounce_slots": scheduler.debounce.active_slot_count(),
+        "pending_fragments": scheduler.debounce.pending_fragment_count(),
+        "budget": scheduler.budget.snapshot(), "gateway": scheduler.hub.llm.stats(),
+        "recent_decisions": scheduler.store.recent_decisions(limit=15),
     }

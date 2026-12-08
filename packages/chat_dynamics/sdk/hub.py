@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import sys
 import types
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 from .bus import EventBus
 from .gateway import LLMGateway, _ScopedLLMGateway
+from .io_runner import IORunner
 from .panel import PanelRouter
 from .slots import SlotRegistry
+from .turn_context import TurnStagingRegistry
 from .types import SDK_API_VERSION, ApiRoute, CapabilityInfo, SlotCandidate, TabSpec
 
 
@@ -44,6 +46,28 @@ class ExtensionHandle:
     @property
     def llm(self) -> Any:
         return _ScopedLLMGateway(self._hub.llm, self.plugin_id)
+
+    @property
+    def io(self) -> IORunner:
+        return self._hub.io
+
+    def submit_io(
+        self,
+        coro_factory: Callable[[], Awaitable[Any]],
+        *,
+        name: str = "io",
+        timeout: float | None = None,
+        on_drop: Callable[[], None] | None = None,
+    ) -> bool:
+        self._alive()
+        return self._hub.submit_io(coro_factory, name=name, timeout=timeout, plugin_id=self.plugin_id, on_drop=on_drop)
+
+    def has_active_turn(self, umo: str = "") -> bool:
+        return self._hub.has_active_turn(umo)
+
+    def stage_turn_attachment(self, umo: str, attachment: dict[str, Any]) -> bool:
+        self._alive()
+        return self._hub.stage_turn_attachment(umo, attachment)
 
     def _alive(self) -> None:
         if self._disposed:
@@ -107,6 +131,8 @@ class ExtensionHandle:
         self._hub.bus.remove_plugin(self.plugin_id)
         self._hub.slots.remove_plugin(self.plugin_id)
         self._hub.panel.remove_plugin(self.plugin_id)
+        self._hub.llm.cancel_plugin(self.plugin_id)
+        self._hub.io.cancel_plugin(self.plugin_id)
         if self._hub._extensions.get(self.plugin_id) is self:
             self._hub._extensions.pop(self.plugin_id, None)
 
@@ -116,7 +142,29 @@ class DynamicsHub:
 
     def __init__(self) -> None:
         self.bus, self.slots, self.panel, self.llm = EventBus(), SlotRegistry(), PanelRouter(), LLMGateway()
+        self.io = IORunner()
+        self._turn_staging = TurnStagingRegistry()
         self._extensions: dict[str, ExtensionHandle] = {}
+
+    def submit_io(
+        self,
+        coro_factory: Callable[[], Awaitable[Any]],
+        *,
+        name: str = "io",
+        timeout: float | None = None,
+        plugin_id: str = "",
+        on_drop: Callable[[], None] | None = None,
+    ) -> bool:
+        return self.io.submit(coro_factory, name=name, timeout=timeout, plugin_id=plugin_id, on_drop=on_drop)
+
+    def open_turn_staging(self, umo: str, ctx_extra: dict[str, Any] | None = None) -> Any:
+        return self._turn_staging.open(umo, ctx_extra=ctx_extra)
+
+    def has_active_turn(self, umo: str = "") -> bool:
+        return self._turn_staging.has_active_turn(umo)
+
+    def stage_turn_attachment(self, umo: str, attachment: dict[str, Any]) -> bool:
+        return self._turn_staging.stage_attachment(umo, attachment)
 
     def register_extension(
         self,
@@ -151,6 +199,8 @@ class DynamicsHub:
         for h in list(self._extensions.values()):
             h.dispose()
         self.bus, self.slots, self.panel, self.llm = EventBus(), SlotRegistry(), PanelRouter(), LLMGateway()
+        self.io = IORunner()
+        self._turn_staging = TurnStagingRegistry()
         self._extensions.clear()
 
 

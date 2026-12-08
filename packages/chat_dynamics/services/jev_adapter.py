@@ -7,10 +7,55 @@ import json
 import logging
 import time
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
+from ..sdk.gateway import sanitize_error_text
+
 logger = logging.getLogger("chat_dynamics.jev")
+CURRENT_DECISION_UMO: ContextVar[str] = ContextVar("_dynamics_decision_umo", default="")
+
+
+def _record_decision_usage(
+    usage_recorder: Any,
+    *,
+    provider_id: str,
+    model: str,
+    started: float,
+    usage: Mapping[str, Any] | None = None,
+    ok: bool = True,
+    error: str = "",
+) -> None:
+    if not callable(usage_recorder):
+        return
+    try:
+        if ok and isinstance(usage, Mapping):
+            in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+            out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+            tot_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+            est = False
+        else:
+            in_tok = out_tok = tot_tok = 0
+            est = ok
+        usage_recorder(
+            {
+                "plugin_id": "chat_dynamics",
+                "call_type": "decision",
+                "provider_id": provider_id,
+                "model": model,
+                "umo": CURRENT_DECISION_UMO.get(),
+                "prompt_tokens": in_tok,
+                "completion_tokens": out_tok,
+                "total_tokens": tot_tok,
+                "latency_ms": round((time.perf_counter() - started) * 1000),
+                "estimated": est,
+                "ok": ok,
+                "error": sanitize_error_text(error, max_len=200) if error else "",
+            }
+        )
+    except Exception:
+        pass
 
 
 async def _maybe_await(val: Any) -> Any:
@@ -163,7 +208,7 @@ async def _post_http_systemone_provider(
     norm_qs: dict[str, dict[str, Any]] = {}
     for qid, spec in questions.items():
         raw_inst = spec.get("instructions")
-        inst = json.dumps(raw_inst, ensure_ascii=False) if isinstance(raw_inst, dict) else (str(raw_inst or "").strip() or str(qid))
+        inst = json.dumps(raw_inst, ensure_ascii=False, separators=(",", ":")) if isinstance(raw_inst, dict) else (" ".join(str(raw_inst or "").split()) or str(qid))
         norm_qs[qid] = {**spec, "instructions": inst}
     payload = {"model": model, "state": state, "questions": norm_qs}
 
@@ -189,27 +234,14 @@ async def _post_http_systemone_provider(
         raise ValueError("System One HTTP response missing 'answers' mapping.")
 
     usage = body.get("usage")
-    if callable(usage_recorder) and isinstance(usage, Mapping):
-        try:
-            in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
-            out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
-            tot_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
-            usage_recorder(
-                {
-                    "plugin_id": "chat_dynamics",
-                    "call_type": "decision",
-                    "provider_id": provider_id,
-                    "model": model,
-                    "prompt_tokens": in_tok,
-                    "completion_tokens": out_tok,
-                    "total_tokens": tot_tok,
-                    "latency_ms": round((time.perf_counter() - started) * 1000),
-                    "estimated": False,
-                    "ok": True,
-                }
-            )
-        except Exception:
-            pass
+    _record_decision_usage(
+        usage_recorder,
+        provider_id=provider_id,
+        model=model,
+        started=started,
+        usage=usage if isinstance(usage, Mapping) else None,
+        ok=True,
+    )
     return dict(body["answers"])
 
 
@@ -235,15 +267,15 @@ async def _ask_native_decision_provider(
     for qid, spec in questions.items():
         raw_inst = spec.get("instructions")
         instructions = (
-            json.dumps(raw_inst, ensure_ascii=False)
+            json.dumps(raw_inst, ensure_ascii=False, separators=(",", ":"))
             if isinstance(raw_inst, dict)
-            else (str(raw_inst or "").strip() or str(qid))
+            else (" ".join(str(raw_inst or "").split()) or str(qid))
         )
         kind = str(spec.get("type") or "").strip().lower()
         criteria = spec.get("criteria")
         if kind == "noul":
             if criteria:
-                instructions = f"{instructions}\nCondition rubric: {json.dumps(criteria, ensure_ascii=False)}"
+                instructions = f"{instructions} | {json.dumps(criteria, ensure_ascii=False, separators=(',', ':'))}"
             typed[qid] = DecisionBooleanQuestion(instructions=instructions)
         elif kind == "choice":
             if not isinstance(criteria, dict) or not criteria:
@@ -251,10 +283,7 @@ async def _ask_native_decision_provider(
             if len(criteria) == 1:
                 singles[qid] = next(iter(criteria))
                 typed[qid] = DecisionBooleanQuestion(
-                    instructions=(
-                        f"{instructions}\nIs the sole candidate appropriate? "
-                        f"{json.dumps(criteria, ensure_ascii=False)}"
-                    )
+                    instructions=f"{instructions} | {json.dumps(criteria, ensure_ascii=False, separators=(',', ':'))}"
                 )
             else:
                 typed[qid] = DecisionChoiceQuestion(instructions=instructions, criteria=dict(criteria))
@@ -344,18 +373,29 @@ def bind_host_jev_evaluator(
             return None
 
         safe_state = _ensure_non_empty_state(state)
+        model = _provider_model(provider)
+        started = time.perf_counter()
         sysone_eval = getattr(provider, "systemone_evaluate", None)
-        if callable(sysone_eval):
-            raw = await sysone_eval(state=safe_state, questions=questions)
-            if isinstance(raw, dict) and set(raw) == {"answers"} and isinstance(raw["answers"], dict):
-                return raw["answers"]
-            return raw if isinstance(raw, dict) else None
-        if _is_http_systemone_provider(provider):
-            return await _post_http_systemone_provider(
-                provider, safe_state, questions, provider_id=resolved_pid, usage_recorder=usage_recorder
+        try:
+            if callable(sysone_eval):
+                raw = await sysone_eval(state=safe_state, questions=questions)
+                _record_decision_usage(usage_recorder, provider_id=resolved_pid, model=model, started=started, ok=True)
+                if isinstance(raw, dict) and set(raw) == {"answers"} and isinstance(raw["answers"], dict):
+                    return raw["answers"]
+                return raw if isinstance(raw, dict) else None
+            if _is_http_systemone_provider(provider):
+                return await _post_http_systemone_provider(
+                    provider, safe_state, questions, provider_id=resolved_pid, usage_recorder=usage_recorder
+                )
+            if callable(getattr(provider, "ask", None)):
+                ans = await _ask_native_decision_provider(provider, safe_state, questions)
+                _record_decision_usage(usage_recorder, provider_id=resolved_pid, model=model, started=started, ok=True)
+                return ans
+            return None
+        except Exception as exc:
+            _record_decision_usage(
+                usage_recorder, provider_id=resolved_pid, model=model, started=started, ok=False, error=f"{type(exc).__name__}: {exc}"
             )
-        if callable(getattr(provider, "ask", None)):
-            return await _ask_native_decision_provider(provider, safe_state, questions)
-        return None
+            raise
 
     decider.bind_jev_evaluator(_evaluate_jev)

@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any, TypeVar
 
 from ..defaults import (
@@ -22,10 +23,15 @@ T = TypeVar("T")
 
 _PRIORITY_PURPOSES = frozenset({"reply", "routing"})
 _LOCAL_ERROR_NAMES = frozenset({"ValueError", "KeyError", "TypeError", "AttributeError", "LookupError"})
+_IN_FG_BUDGET: ContextVar[bool] = ContextVar("_dynamics_budget_fg", default=False)
 
 
 class BudgetBusyError(RuntimeError):
     """Raised when the concurrency admission queue is full or acquire times out."""
+
+
+class BackgroundPreemptedError(BudgetBusyError):
+    """Raised when an in-flight background task is preempted by a foreground request."""
 
 
 class AgentBudgetScheduler:
@@ -40,26 +46,56 @@ class AgentBudgetScheduler:
         circuit_threshold: int = DEFAULT_CIRCUIT_THRESHOLD,
         circuit_base_cooldown: float = DEFAULT_CIRCUIT_BASE_COOLDOWN,
         circuit_max_cooldown: float = DEFAULT_CIRCUIT_MAX_COOLDOWN,
+        bg_idle_grace_seconds: float = 0.0,
     ) -> None:
         self.capacity = max(1, int(capacity))
-        self.reply_reserve = min(max(0, int(reply_reserve)), max(0, self.capacity - 1))
+        self._configured_reply_reserve = max(0, int(reply_reserve))
+        self.reply_reserve = min(self._configured_reply_reserve, max(0, self.capacity - 1))
         self.max_queue = max(1, int(max_queue))
         self.circuit_threshold = max(1, int(circuit_threshold))
         self.circuit_base_cooldown = max(1.0, float(circuit_base_cooldown))
         self.circuit_max_cooldown = max(self.circuit_base_cooldown, float(circuit_max_cooldown))
+        self.bg_idle_grace_seconds = max(0.0, float(bg_idle_grace_seconds))
 
         self._active_total = 0
         self._active_bg = 0
+        self._last_foreground_mono = 0.0
+        self._active_bg_tasks: dict[asyncio.Task[Any], list[bool]] = {}
         self._waiters: list[tuple[int, float, asyncio.Future[bool]]] = []
         # provider_id -> (consecutive_failures, open_until_mono, last_error)
         self._circuits: dict[str, tuple[int, float, str]] = {}
         self._probes: set[str] = set()
-        self._stats = {"completed": 0, "rejected": 0, "circuit_skips": 0, "errors": 0}
+        self._stats = {"completed": 0, "rejected": 0, "circuit_skips": 0, "errors": 0, "preempted": 0}
 
-    def configure(self, *, capacity: int) -> None:
+    def configure(self, *, capacity: int, bg_idle_grace_seconds: float | None = None) -> None:
         self.capacity = max(1, int(capacity))
-        self.reply_reserve = min(self.reply_reserve, max(0, self.capacity - 1))
+        self.reply_reserve = min(self._configured_reply_reserve, max(0, self.capacity - 1))
+        if bg_idle_grace_seconds is not None:
+            self.bg_idle_grace_seconds = max(0.0, float(bg_idle_grace_seconds))
         self._wake_waiters()
+
+    def mark_foreground_activity(self) -> None:
+        self._last_foreground_mono = time.monotonic()
+
+    @staticmethod
+    def is_in_foreground() -> bool:
+        return bool(_IN_FG_BUDGET.get())
+
+    def foreground_idle_remaining(self) -> float:
+        if (self._active_total - self._active_bg) > 0 or any(p == 0 and not f.done() for p, _, f in self._waiters):
+            return max(self.bg_idle_grace_seconds, 0.5)
+        if self.bg_idle_grace_seconds <= 0.0 or self._last_foreground_mono <= 0.0:
+            return 0.0
+        return max(0.0, self.bg_idle_grace_seconds - (time.monotonic() - self._last_foreground_mono))
+
+    def _preempt_one_background(self) -> bool:
+        for task, flag in list(self._active_bg_tasks.items()):
+            if not task.done() and not flag[0]:
+                flag[0] = True
+                task.cancel()
+                self._stats["preempted"] += 1
+                return True
+        return False
 
     @property
     def background_capacity(self) -> int:
@@ -138,6 +174,8 @@ class AgentBudgetScheduler:
                 owns_probe = True
 
         prio = 0 if purpose in _PRIORITY_PURPOSES else 1
+        if prio == 0:
+            self.mark_foreground_activity()
         acquired = False
         try:
             if self._can_admit(purpose):
@@ -146,6 +184,8 @@ class AgentBudgetScheduler:
                     self._active_bg += 1
                 acquired = True
             else:
+                if prio == 0 and self._active_bg > 0:
+                    self._preempt_one_background()
                 if len(self._waiters) >= self.max_queue:
                     self._stats["rejected"] += 1
                     raise BudgetBusyError("Agent concurrency queue is full.")
@@ -157,12 +197,39 @@ class AgentBudgetScheduler:
                     await asyncio.wait_for(fut, timeout=max(0.1, float(acquire_timeout)))
                     acquired = True
                 except asyncio.TimeoutError as exc:
-                    if entry in self._waiters:
+                    if fut.done() and not fut.cancelled():
+                        acquired = True
+                    elif entry in self._waiters:
                         self._waiters.remove(entry)
                     self._stats["rejected"] += 1
                     raise BudgetBusyError("Timed out waiting for agent concurrency budget.") from exc
+                except asyncio.CancelledError:
+                    if fut.done() and not fut.cancelled():
+                        acquired = True
+                    elif entry in self._waiters:
+                        self._waiters.remove(entry)
+                    raise
 
-            result = await fn()
+            if prio != 0:
+                preempted = [False]
+                bg_task = asyncio.create_task(fn())
+                self._active_bg_tasks[bg_task] = preempted
+                try:
+                    result = await bg_task
+                except asyncio.CancelledError as exc:
+                    if not bg_task.done():
+                        bg_task.cancel()
+                    if preempted[0]:
+                        raise BackgroundPreemptedError("Background task preempted by foreground reply.") from exc
+                    raise
+                finally:
+                    self._active_bg_tasks.pop(bg_task, None)
+            else:
+                fg_tok = _IN_FG_BUDGET.set(True)
+                try:
+                    result = await fn()
+                finally:
+                    _IN_FG_BUDGET.reset(fg_tok)
             self._stats["completed"] += 1
             self._record_success(provider_id)
             return result
@@ -178,6 +245,8 @@ class AgentBudgetScheduler:
                 self._active_total = max(0, self._active_total - 1)
                 if prio != 0:
                     self._active_bg = max(0, self._active_bg - 1)
+                else:
+                    self.mark_foreground_activity()
                 self._wake_waiters()
 
     def snapshot(self) -> dict[str, Any]:

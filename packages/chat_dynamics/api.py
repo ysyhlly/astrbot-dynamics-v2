@@ -4,12 +4,23 @@ from __future__ import annotations
 
 import inspect
 import logging
+import math
 import mimetypes
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .sdk import ApiRoute, DynamicsHub, ExtensionHandle
+from .api_mount import (
+    ASTRBOT_PLUGIN_NAME,
+    astrbot_plugin_page_url,
+    astrbot_route_for,
+    mount_core_routes_on_astrbot,
+    safe_resolve_file,
+    wrap_json,
+)
+from .sdk import DynamicsHub, ExtensionHandle
+from .sdk.config_schema import _coerce_bool
+from .sdk.gateway import sanitize_error_text
 from .services import CoreDialogueScheduler
 from .services.admin_ops import (
     apply_preset,
@@ -28,6 +39,7 @@ from .services.admin_ops import (
     save_group_profile,
     shadow_go_live,
     toggle_group_scope,
+    validate_outreach_attachments,
 )
 from .services.commands import build_commands_catalog
 from .services.console_ops import (
@@ -39,55 +51,19 @@ from .services.console_ops import (
     run_turn_replay,
     save_full_core_config,
 )
+from .services.decision_replay import (
+    export_decision_snapshots,
+    get_decision_snapshot_detail,
+    label_decision_snapshot_op,
+    query_decision_snapshots,
+)
 from .store import CoreSessionStore, TokenUsageStore
 
 logger = logging.getLogger("chat_dynamics.api")
 
 WEB_DIST_DIR = Path(__file__).resolve().parent / "web_dist"
-ASTRBOT_PLUGIN_NAME = "astrbot_plugin_chat_dynamics"
 
-
-def astrbot_route_for(api_path: str) -> str:
-    """Map SDK path `/api/dynamics/...` -> exact AstrBot route `/astrbot_plugin_chat_dynamics/dynamics/...`."""
-    clean = "/" + (api_path or "").strip().lstrip("/")
-    suffix = clean.removeprefix("/api") if clean.startswith("/api/") else clean
-    return f"/{ASTRBOT_PLUGIN_NAME}{suffix}"
-
-
-def astrbot_plugin_page_url(plugin_id: str, mount_name: str) -> str:
-    """Emit a neutral AstrBot Plugin Page descriptor URI resolved at runtime by the SPA."""
-    pkg = plugin_id if plugin_id.startswith("astrbot_plugin_") else f"astrbot_plugin_{plugin_id}"
-    return f"plugin-page://{pkg}/{mount_name.strip().strip('/')}"
-
-
-def _extract_request_query(req: Any) -> dict[str, Any]:
-    """Read query parameters from AstrBot's PluginRequest (`request.query`) or fallback `request.args`."""
-    q = getattr(req, "query", None)
-    if q is None:
-        q = getattr(req, "args", None)
-    if q is None:
-        return {}
-    if isinstance(q, dict):
-        return dict(q)
-    items_fn = getattr(q, "items", None)
-    if callable(items_fn):
-        try:
-            return dict(items_fn())
-        except Exception:
-            return {}
-    return {}
-
-
-def _safe_resolve_file(root: Path, rel_path: str) -> Path | None:
-    """Resolve `rel_path` strictly inside `root`; reject traversal or non-files."""
-    try:
-        base = root.resolve()
-        cleaned = (rel_path or "").lstrip("/\\")
-        target = (base / cleaned).resolve()
-        target.relative_to(base)
-    except (OSError, ValueError):
-        return None
-    return target if target.is_file() else None
+__all__ = ["ASTRBOT_PLUGIN_NAME", "CoreWebHost", "WEB_DIST_DIR", "astrbot_plugin_page_url", "astrbot_route_for"]
 
 
 class CoreWebHost:
@@ -136,6 +112,10 @@ class CoreWebHost:
         self.handle.register_api("GET", "/api/dynamics/core/presets", self.get_presets, summary="读取推荐调度预设列表")
         self.handle.register_api("POST", "/api/dynamics/core/preset/apply", self.post_preset_apply, summary="应用推荐调度预设")
         self.handle.register_api("GET", "/api/dynamics/core/decisions", self.get_decisions, summary="查询参与决策与轮次轨迹日志")
+        self.handle.register_api("GET", "/api/dynamics/core/decision-snapshots", self.get_decision_snapshots, summary="查询可复现决策快照列表")
+        self.handle.register_api("GET", "/api/dynamics/core/decision-snapshot", self.get_decision_snapshot, summary="查询单条决策快照完整上下文")
+        self.handle.register_api("POST", "/api/dynamics/core/decision-snapshots/label", self.post_decision_snapshot_label, summary="对决策快照进行沉默/接话标注")
+        self.handle.register_api("GET", "/api/dynamics/core/decision-snapshots/export", self.get_decision_snapshots_export, summary="导出已标注或筛选后的决策快照")
         self.handle.register_api("GET", "/api/dynamics/core/graph", self.get_graph, summary="查询会话对话图与话题聚类")
         self.handle.register_api("GET", "/api/dynamics/core/matrix", self.get_matrix, summary="查询多群运行状态总控矩阵")
         self.handle.register_api("POST", "/api/dynamics/core/replay", self.post_replay, summary="决策与分段节奏 A/B 回放沙盒")
@@ -202,7 +182,7 @@ class CoreWebHost:
             seconds = float(payload.get("seconds", 0.0))
         except (TypeError, ValueError) as exc:
             raise ValueError("'seconds' must be a number.") from exc
-        if seconds < 0 or seconds > 86400:
+        if not math.isfinite(seconds) or seconds < 0 or seconds > 86400:
             raise ValueError("'seconds' must be between 0 and 86400.")
         return {"session": await self.scheduler.set_cooldown(umo, seconds)}
 
@@ -226,7 +206,8 @@ class CoreWebHost:
 
     def post_session_toggle(self, body: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
         payload = body if isinstance(body, dict) else {}
-        res = toggle_group_scope(self.scheduler, str(payload.get("group_id") or ""), bool(payload.get("enabled", True)))
+        enabled = _coerce_bool(payload.get("enabled", True), True)
+        res = toggle_group_scope(self.scheduler, str(payload.get("group_id") or ""), enabled)
         self.record_audit("admin", "core", "toggle_group", {"group_id": res["group_id"], "enabled": res["enabled"]})
         return res
 
@@ -236,15 +217,19 @@ class CoreWebHost:
 
     def post_group_profile(self, body: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
         payload = body if isinstance(body, dict) else {}
+        clear = _coerce_bool(payload.get("clear", False), False)
+        raw_ck = payload.get("clear_keys")
+        clear_keys = [str(k).strip() for k in raw_ck if str(k).strip()] if isinstance(raw_ck, list) else None
         res = save_group_profile(
             self.scheduler,
             str(payload.get("group_id") or ""),
             presence_knob=payload.get("presence_knob"),
             debounce_seconds=payload.get("debounce_seconds"),
             shadow_mode=payload.get("shadow_mode"),
-            clear=bool(payload.get("clear", False)),
+            clear=clear,
+            clear_keys=clear_keys,
         )
-        self.record_audit("admin", "core", "clear_group_profile" if payload.get("clear") else "save_group_profile", {"group_id": res["group_id"]})
+        self.record_audit("admin", "core", "clear_group_profile" if clear else "save_group_profile", {"group_id": res["group_id"]})
         return res
 
     def post_group_profile_copy(self, body: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
@@ -281,6 +266,47 @@ class CoreWebHost:
             self.scheduler,
             umo=str(q.get("umo") or "").strip(),
             action=str(q.get("action") or "").strip(),
+            limit=limit,
+        )
+
+    def get_decision_snapshots(self, query: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
+        q = query or {}
+        try:
+            limit = int(q.get("limit", 50))
+        except (TypeError, ValueError):
+            limit = 50
+        return query_decision_snapshots(
+            self.scheduler,
+            umo=str(q.get("umo") or "").strip(),
+            action=str(q.get("action") or "").strip(),
+            label=str(q.get("label") or "").strip(),
+            limit=limit,
+        )
+
+    def get_decision_snapshot(self, query: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
+        q = query or {}
+        did = q.get("decision_id") if q.get("decision_id") is not None else q.get("id")
+        return get_decision_snapshot_detail(self.scheduler, did)
+
+    def post_decision_snapshot_label(self, body: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
+        payload = body if isinstance(body, dict) else {}
+        res = label_decision_snapshot_op(self.scheduler, payload)
+        snap = res["snapshot"]
+        self.record_audit("admin", "core", "label_decision_snapshot", {"decision_id": snap["decision_id"], "label": snap["label"]})
+        return res
+
+    def get_decision_snapshots_export(self, query: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
+        q = query or {}
+        try:
+            limit = int(q.get("limit", 500))
+        except (TypeError, ValueError):
+            limit = 500
+        return export_decision_snapshots(
+            self.scheduler,
+            umo=str(q.get("umo") or "").strip(),
+            action=str(q.get("action") or "").strip(),
+            label=str(q.get("label") or "").strip(),
+            labeled_only=_coerce_bool(q.get("labeled_only", False), False),
             limit=limit,
         )
 
@@ -351,12 +377,14 @@ class CoreWebHost:
         umo = str(payload.get("umo") or "").strip()
         if not umo:
             raise ValueError("'umo' 不能为空。")
+        attachments = validate_outreach_attachments(self.scheduler, payload.get("attachments"))
         res = await self.scheduler.send_proactive_outreach(
             umo=umo,
             text=str(payload.get("text") or ""),
             group_id=str(payload.get("group_id") or ""),
             persona_id=str(payload.get("persona_id") or ""),
             reason=str(payload.get("reason") or "manual_outreach"),
+            attachments=attachments,
         )
         self.record_audit("admin", "core", "outreach_dispatch", {"umo": umo, "sent": res["sent"], "reason": res["reason"]})
         return res
@@ -385,7 +413,7 @@ class CoreWebHost:
     def post_config_reset(self, body: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
         payload = body if isinstance(body, dict) else {}
         group_id = str(payload.get("group_id") or "").strip() or None
-        include_profiles = bool(payload.get("include_profiles", False))
+        include_profiles = _coerce_bool(payload.get("include_profiles", False), False)
         res = reset_full_core_config(self.scheduler, group_id=group_id, include_profiles=include_profiles)
         self.record_audit("admin", "core", "reset_config", {"group_id": group_id or "all", "include_profiles": include_profiles})
         return res
@@ -398,9 +426,13 @@ class CoreWebHost:
     def post_config_import(self, body: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
         payload = body if isinstance(body, dict) else {}
         res = import_core_config(self.scheduler, payload)
+        mgr = get_config_schema_manager()
         if isinstance(payload.get("config"), dict):
             updated = save_full_core_config(self.scheduler, payload["config"])
-            res["config"] = updated
+            res.update(mgr.to_api_payload(updated))
+            res["warnings"] = compute_config_warnings(self.scheduler.config)
+        else:
+            res.update(mgr.to_api_payload(load_full_core_config(self.scheduler)))
         self.record_audit("admin", "core", "import_config", {"profile_count": len(res["group_profiles"])})
         return res
 
@@ -436,7 +468,7 @@ class CoreWebHost:
             return 404, {"error": str(exc).strip("'\"")}
         except Exception as exc:
             logger.exception("Unhandled error in %s %s", method.upper(), path)
-            return 500, {"error": f"{type(exc).__name__}: {exc}"}
+            return 500, {"error": f"{type(exc).__name__}: {sanitize_error_text(str(exc))}"}
 
     def resolve_static_asset(self, url_path: str) -> tuple[Path, str] | None:
         """Resolve static file from registered mounts or Core SPA (`web_dist/`) for standalone/dev hosts."""
@@ -445,7 +477,7 @@ class CoreWebHost:
         for prefix in sorted(mounts, key=len, reverse=True):
             if clean == prefix or clean.startswith(prefix + "/"):
                 rel = clean[len(prefix) :].lstrip("/") or "index.html"
-                file_path = _safe_resolve_file(Path(mounts[prefix]), rel)
+                file_path = safe_resolve_file(Path(mounts[prefix]), rel)
                 if file_path is not None:
                     mime = mimetypes.guess_type(str(file_path))[0] or "application/octet-stream"
                     return file_path, mime
@@ -456,9 +488,9 @@ class CoreWebHost:
         if not self.web_dist.exists():
             return None
         rel = clean.lstrip("/") or "index.html"
-        target = _safe_resolve_file(self.web_dist, rel)
+        target = safe_resolve_file(self.web_dist, rel)
         if target is None and "." not in Path(rel).name:
-            target = _safe_resolve_file(self.web_dist, "index.html")
+            target = safe_resolve_file(self.web_dist, "index.html")
         if target is None:
             return None
         mime = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
@@ -466,63 +498,11 @@ class CoreWebHost:
 
     @staticmethod
     def _wrap_json(status: int, data: dict[str, Any]) -> Any:
-        try:
-            from astrbot.api.web import json_response
-
-            return json_response(data, status_code=status)
-        except ImportError:
-            return status, data
+        return wrap_json(status, data)
 
     def mount_on_astrbot(self, context: Any) -> bool:
-        """Mount exact-match routes on AstrBot's `/api/plug/<plugin_name>/...` router via `add_route_listener`.
-
-        AstrBot's `srv_plug_route` matches `registered_web_apis` by exact string (`route == f"/{subpath}"`),
-        requires the plugin-name prefix `/astrbot_plugin_chat_dynamics/...`, enforces Dashboard JWT auth,
-        and invokes `view_handler()` with zero positional args. UI pages (`pages/dynamics/`, World's
-        `pages/azgaar/`, `pages/cabin3d/`) are served via AstrBot Plugin Pages and call these routes
-        through `window.AstrBotPluginPage.apiGet/apiPost`.
-        """
-        register_web_api = getattr(context, "register_web_api", None)
-        if not callable(register_web_api):
-            return False
-
-        self.unmount()
-        self.hub.panel.set_static_url_builder(astrbot_plugin_page_url)
-
-        def _mount_route(route: ApiRoute) -> None:
-            exact_route = astrbot_route_for(route.path)
-            key = (exact_route, route.method)
-            if key in self._mounted_astrbot_keys:
-                return
-            r_method, r_path = route.method, route.path
-
-            async def _view_handler(
-                *, body: dict[str, Any] | None = None, query: dict[str, Any] | None = None
-            ) -> Any:
-                req_query, req_body = query, body
-                if req_query is None and req_body is None:
-                    try:
-                        from astrbot.api.web import request
-
-                        req_query = _extract_request_query(request)
-                        if r_method in {"POST", "PUT", "PATCH"}:
-                            loader = getattr(request, "get_json", None) or getattr(request, "json", None)
-                            if callable(loader):
-                                raw = loader()
-                                req_body = await raw if inspect.isawaitable(raw) else (raw or {})
-                    except ImportError:
-                        pass
-                status, data = await self.dispatch_http(r_method, r_path, body=req_body, query=req_query)
-                return self._wrap_json(status, data)
-
-            try:
-                register_web_api(exact_route, _view_handler, [r_method], route.summary or r_path)
-                self._mounted_astrbot_keys.add(key)
-            except Exception as exc:
-                logger.warning("Failed to mount AstrBot exact route '%s' [%s]: %s", exact_route, r_method, exc)
-
-        self._unsub_route_listener = self.hub.panel.add_route_listener(_mount_route)
-        return True
+        """Mount exact-match routes on AstrBot's `/api/plug/<plugin_name>/...` router via `add_route_listener`."""
+        return mount_core_routes_on_astrbot(self, context)
 
     def unmount(self) -> None:
         if self._unsub_route_listener is not None:

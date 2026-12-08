@@ -68,15 +68,10 @@ def test_release_split_packages_and_validates_mock_plugins(tmp_path: Path) -> No
             (pdir / "sdk" / "__init__.py").write_text('SDK_API_VERSION = "2.0"\n', encoding="utf-8")
             (pdir / "web_dist").mkdir()
             (pdir / "web_dist" / "index.html").write_text("<html>SPA</html>", encoding="utf-8")
-        elif pkg_name == "dynamics_world":
-            for mount in ("azgaar", "cabin3d"):
-                mdir = pdir / "static_assets" / mount
-                mdir.mkdir(parents=True)
-                (mdir / "index.html").write_text(f"<html>{mount}</html>", encoding="utf-8")
 
     result = split.package_release(packages_dir=fake_pkgs, out_dir=out_dir, skip_web_build=True)
     assert result["errors"] == []
-    assert len(result["packages"]) == 5
+    assert len(result["packages"]) == len(split.RELEASE_PLUGINS)
 
     for release_name, info in result["packages"].items():
         assert info["valid"] is True
@@ -93,8 +88,7 @@ def test_release_split_packages_and_validates_mock_plugins(tmp_path: Path) -> No
                 assert f"{release_name}/pages/dynamics/index.html" in names
                 assert not any(n.startswith(f"{release_name}/web_dist/") for n in names)
             if release_name == "astrbot_plugin_dynamics_world":
-                assert f"{release_name}/pages/azgaar/_page.json" in names
-                assert f"{release_name}/pages/cabin3d/_page.json" in names
+                assert not any(n.startswith(f"{release_name}/pages/") for n in names)
                 assert not any(n.startswith(f"{release_name}/static_assets/") for n in names)
 
 

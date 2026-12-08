@@ -16,6 +16,7 @@ _DEFAULT_TITLES = {
     "dynamics_memory": "群间记忆",
     "dynamics_world": "群间世界",
     "visual_media": "视觉工坊",
+    "steam_monitor": "Steam 监控",
     "core": "群间核心",
 }
 
@@ -89,12 +90,21 @@ class TokenUsageStore:
                 conn.execute("DELETE FROM token_usage_log WHERE created_at < ?", (now - _RETENTION_SECONDS,))
                 self._writes_since_prune = 0
 
-    def today_summary(self, *, now: float | None = None) -> dict[str, int]:
+    def today_summary(
+        self, *, now: float | None = None, plugin_id: str = "", umo: str = ""
+    ) -> dict[str, int]:
         dt = datetime.datetime.fromtimestamp(time.time() if now is None else float(now))
         start = datetime.datetime(dt.year, dt.month, dt.day).timestamp()
+        clauses, params = ["created_at >= ?"], [start]
+        if plugin_id:
+            clauses.append("plugin_id = ?")
+            params.append(plugin_id.strip())
+        if umo:
+            clauses.append("umo = ?")
+            params.append(umo.strip())
         row = self._store.fetchone(
-            "SELECT COALESCE(SUM(total_tokens), 0) AS tok, COUNT(*) AS cnt FROM token_usage_log WHERE created_at >= ?",
-            (start,),
+            f"SELECT COALESCE(SUM(total_tokens), 0) AS tok, COUNT(*) AS cnt FROM token_usage_log WHERE {' AND '.join(clauses)}",
+            params,
         )
         return {"today_tokens": int((row or {}).get("tok", 0)), "today_calls": int((row or {}).get("cnt", 0))}
 
@@ -120,52 +130,116 @@ class TokenUsageStore:
             clauses.append("umo = ?")
             params.append(umo.strip())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        rows = self._store.fetchall(f"SELECT * FROM token_usage_log {where} ORDER BY created_at DESC LIMIT 5000", params)
-        today, titles = self.today_summary(now=cur), {**_DEFAULT_TITLES, **(plugin_titles or {})}
+        today = self.today_summary(now=cur, plugin_id=plugin_id, umo=umo)
+        titles = {**_DEFAULT_TITLES, **(plugin_titles or {})}
 
-        tot_p = sum(int(r["prompt_tokens"]) for r in rows)
-        tot_c = sum(int(r["completion_tokens"]) for r in rows)
-        tot_t = sum(int(r["total_tokens"]) for r in rows)
-        tot_calls = len(rows)
-        plug_agg: dict[str, dict[str, Any]] = {}
-        model_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
-        umo_agg: dict[str, dict[str, Any]] = {}
-        for r in rows:
-            pid = str(r["plugin_id"] or "chat_dynamics")
-            pa = plug_agg.setdefault(pid, {"plugin_id": pid, "title": titles.get(pid, pid), "calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
-            pa["calls"] += 1
-            pa["prompt_tokens"] += int(r["prompt_tokens"])
-            pa["completion_tokens"] += int(r["completion_tokens"])
-            pa["total_tokens"] += int(r["total_tokens"])
+        sum_row = self._store.fetchone(
+            f"""
+            SELECT
+                COALESCE(SUM(prompt_tokens), 0) AS p,
+                COALESCE(SUM(completion_tokens), 0) AS c,
+                COALESCE(SUM(total_tokens), 0) AS t,
+                COUNT(*) AS cnt,
+                COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS errs,
+                COALESCE(AVG(latency_ms), 0.0) AS avg_lat,
+                COALESCE(SUM(CASE WHEN estimated != 0 THEN 1 ELSE 0 END), 0) AS est
+            FROM token_usage_log {where}
+            """,
+            params,
+        ) or {}
+        tot_p = int(sum_row.get("p") or 0)
+        tot_c = int(sum_row.get("c") or 0)
+        tot_t = int(sum_row.get("t") or 0)
+        tot_calls = int(sum_row.get("cnt") or 0)
 
-            mkey = (str(r["provider_id"] or ""), str(r["model"] or ""), str(r["call_type"] or "chat"))
-            ma = model_agg.setdefault(mkey, {"provider_id": mkey[0], "model": mkey[1] or mkey[0] or "default", "call_type": mkey[2], "calls": 0, "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0})
-            ma["calls"] += 1
-            ma["prompt_tokens"] += int(r["prompt_tokens"])
-            ma["completion_tokens"] += int(r["completion_tokens"])
-            ma["total_tokens"] += int(r["total_tokens"])
+        plug_rows = self._store.fetchall(
+            f"""
+            SELECT COALESCE(NULLIF(plugin_id, ''), 'chat_dynamics') AS pid,
+                   COUNT(*) AS calls, COALESCE(SUM(prompt_tokens), 0) AS pt,
+                   COALESCE(SUM(completion_tokens), 0) AS ct, COALESCE(SUM(total_tokens), 0) AS tt
+            FROM token_usage_log {where}
+            GROUP BY pid ORDER BY tt DESC
+            """,
+            params,
+        )
+        by_plugin = [
+            {
+                "plugin_id": str(r["pid"]),
+                "title": titles.get(str(r["pid"]), str(r["pid"])),
+                "calls": int(r["calls"]),
+                "prompt_tokens": int(r["pt"]),
+                "completion_tokens": int(r["ct"]),
+                "total_tokens": int(r["tt"]),
+                "share_pct": round((int(r["tt"]) / tot_t) * 100.0, 1) if tot_t else 0.0,
+            }
+            for r in plug_rows
+        ]
 
-            if u := str(r["umo"] or "").strip():
-                ua = umo_agg.setdefault(u, {"umo": u, "calls": 0, "total_tokens": 0})
-                ua["calls"] += 1
-                ua["total_tokens"] += int(r["total_tokens"])
+        model_rows = self._store.fetchall(
+            f"""
+            SELECT provider_id, model, COALESCE(NULLIF(call_type, ''), 'chat') AS ct_type,
+                   COUNT(*) AS calls, COALESCE(SUM(prompt_tokens), 0) AS pt,
+                   COALESCE(SUM(completion_tokens), 0) AS ct, COALESCE(SUM(total_tokens), 0) AS tt
+            FROM token_usage_log {where}
+            GROUP BY provider_id, model, ct_type ORDER BY tt DESC LIMIT 50
+            """,
+            params,
+        )
+        by_model = [
+            {
+                "provider_id": str(r["provider_id"] or ""),
+                "model": str(r["model"] or r["provider_id"] or "default"),
+                "call_type": str(r["ct_type"]),
+                "calls": int(r["calls"]),
+                "prompt_tokens": int(r["pt"]),
+                "completion_tokens": int(r["ct"]),
+                "total_tokens": int(r["tt"]),
+            }
+            for r in model_rows
+        ]
 
-        by_plugin = sorted(plug_agg.values(), key=lambda x: x["total_tokens"], reverse=True)
-        for item in by_plugin:
-            item["share_pct"] = round((item["total_tokens"] / tot_t) * 100.0, 1) if tot_t else 0.0
+        umo_where = f"{where} AND TRIM(umo) != ''" if where else "WHERE TRIM(umo) != ''"
+        umo_rows = self._store.fetchall(
+            f"""
+            SELECT TRIM(umo) AS u, COUNT(*) AS calls, COALESCE(SUM(total_tokens), 0) AS tt
+            FROM token_usage_log {umo_where}
+            GROUP BY u ORDER BY tt DESC LIMIT 15
+            """,
+            params,
+        )
+        by_umo = [{"umo": str(r["u"]), "calls": int(r["calls"]), "total_tokens": int(r["tt"])} for r in umo_rows]
+
+        sql_fmt = "%Y-%m-%d %H" if rk == "24h" else "%Y-%m-%d"
+        series_rows = self._store.fetchall(
+            f"""
+            SELECT strftime('{sql_fmt}', created_at, 'unixepoch', 'localtime') AS bucket,
+                   COALESCE(SUM(prompt_tokens), 0) AS pt,
+                   COALESCE(SUM(completion_tokens), 0) AS ct,
+                   COALESCE(SUM(total_tokens), 0) AS tt,
+                   COUNT(*) AS cnt
+            FROM token_usage_log {where}
+            GROUP BY bucket
+            """,
+            params,
+        )
+        recent_rows = self._store.fetchall(
+            f"SELECT * FROM token_usage_log {where} ORDER BY created_at DESC LIMIT 30",
+            params,
+        )
+
         return {
             "range": rk,
             "summary": {
                 "total_tokens": tot_t, "prompt_tokens": tot_p, "completion_tokens": tot_c,
-                "total_calls": tot_calls, "error_calls": sum(1 for r in rows if not r["ok"]),
-                "avg_latency_ms": round(sum(int(r["latency_ms"]) for r in rows) / tot_calls, 1) if tot_calls else 0.0,
+                "total_calls": tot_calls, "error_calls": int(sum_row.get("errs") or 0),
+                "avg_latency_ms": round(float(sum_row.get("avg_lat") or 0.0), 1) if tot_calls else 0.0,
                 "today_tokens": today["today_tokens"], "today_calls": today["today_calls"],
-                "estimated_calls": sum(1 for r in rows if r["estimated"]),
+                "estimated_calls": int(sum_row.get("est") or 0),
             },
             "by_plugin": by_plugin,
-            "by_model": sorted(model_agg.values(), key=lambda x: x["total_tokens"], reverse=True),
-            "by_umo": sorted(umo_agg.values(), key=lambda x: x["total_tokens"], reverse=True)[:15],
-            "series": self._build_series(rows, rk, cur),
+            "by_model": by_model,
+            "by_umo": by_umo,
+            "series": self._build_series(series_rows, rk, cur),
             "recent": [
                 {
                     "id": int(r["id"]), "plugin_id": r["plugin_id"], "call_type": r["call_type"],
@@ -175,7 +249,7 @@ class TokenUsageStore:
                     "estimated": bool(r["estimated"]), "ok": bool(r["ok"]), "error": r["error"],
                     "created_at": float(r["created_at"]),
                 }
-                for r in rows[:30]
+                for r in recent_rows
             ],
         }
 
@@ -188,20 +262,18 @@ class TokenUsageStore:
                 dt = base - datetime.timedelta(hours=off)
                 k = dt.strftime("%Y-%m-%d %H")
                 buckets[k] = {"bucket": k, "label": dt.strftime("%H:00"), "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0}
-            fmt = "%Y-%m-%d %H"
         else:
             days, base_d = (7 if rk == "7d" else 30), datetime.date.fromtimestamp(now)
             for off in range(days - 1, -1, -1):
                 d = base_d - datetime.timedelta(days=off)
                 k = d.isoformat()
                 buckets[k] = {"bucket": k, "label": d.strftime("%m-%d"), "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0}
-            fmt = "%Y-%m-%d"
         for r in rows:
-            if (b := buckets.get(datetime.datetime.fromtimestamp(float(r["created_at"])).strftime(fmt))) is not None:
-                b["prompt_tokens"] += int(r["prompt_tokens"])
-                b["completion_tokens"] += int(r["completion_tokens"])
-                b["total_tokens"] += int(r["total_tokens"])
-                b["calls"] += 1
+            if (b := buckets.get(str(r.get("bucket") or ""))) is not None:
+                b["prompt_tokens"] += int(r.get("pt") or 0)
+                b["completion_tokens"] += int(r.get("ct") or 0)
+                b["total_tokens"] += int(r.get("tt") or 0)
+                b["calls"] += int(r.get("cnt") or 0)
         return list(buckets.values())
 
     def reset(self) -> int:
