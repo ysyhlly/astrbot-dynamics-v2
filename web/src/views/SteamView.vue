@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
-import { apiGet, apiPost } from "@/api/client";
+import { apiGet, apiPost, resolveClampedPageOffset } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
-import { logAudit } from "@/composables/useSafety";
+import { confirmDiscardDirty, copyText as copyToClipboard, logAudit } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import BaseDrawer from "@/components/BaseDrawer.vue";
 import SchemaConfigEditor from "@/components/SchemaConfigEditor.vue";
@@ -125,7 +125,15 @@ const PERIOD_OPTIONS = [
   { id: "all", label: "全部" },
 ] as const;
 
-const subtab = ref<"bindings" | "sessions" | "achievements" | "config">("bindings");
+type SteamSubtab = "bindings" | "sessions" | "achievements" | "config";
+const subtab = ref<SteamSubtab>("bindings");
+
+async function selectSubtab(next: SteamSubtab) {
+  if (next === subtab.value) return;
+  const ok = await confirmDiscardDirty("切换子标签页");
+  if (!ok) return;
+  subtab.value = next;
+}
 const loading = ref(false);
 const pollingBusy = ref(false);
 const groupFilter = ref("");
@@ -220,11 +228,11 @@ function pctBar(val?: number, max = 1): number {
 }
 
 async function copyText(text: string, label: string) {
-  try {
-    await navigator.clipboard?.writeText(text);
+  const ok = await copyToClipboard(text);
+  if (ok) {
     pushToast(`已复制${label}：${text}`, "success");
-  } catch {
-    pushToast("复制失败", "error");
+  } else {
+    pushToast("复制失败：浏览器限制剪贴板访问，请手动选中复制", "error");
   }
 }
 
@@ -249,7 +257,7 @@ async function loadBindings() {
   }
 }
 
-async function loadSessions(resetOffset = false) {
+async function loadSessions(resetOffset = false, allowClampRetry = true) {
   if (resetOffset) sessionOffset.value = 0;
   try {
     const res = await apiGet<{
@@ -265,12 +273,21 @@ async function loadSessions(resetOffset = false) {
       limit: SESSION_LIMIT,
       offset: sessionOffset.value,
     });
-    sessions.value = res?.items ?? [];
-    sessionsTotal.value = res?.total ?? sessions.value.length;
+    const items = res?.items ?? [];
+    const total = res?.total ?? items.length;
+    sessions.value = items;
+    sessionsTotal.value = total;
     periodLabel.value = res?.period_label || sessionPeriod.value;
     dateLabel.value = res?.date_label || "";
     leaderboard.value = res?.leaderboard ?? [];
     topGames.value = res?.top_games ?? [];
+    const clamped = resolveClampedPageOffset(sessionOffset.value, items.length, total, SESSION_LIMIT);
+    if (clamped.nextOffset !== sessionOffset.value) {
+      sessionOffset.value = clamped.nextOffset;
+      if (clamped.shouldReload && allowClampRetry) {
+        await loadSessions(false, false);
+      }
+    }
   } catch (err) {
     pushToast(`加载游玩记录失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
@@ -280,7 +297,10 @@ async function loadAchievements() {
   try {
     const res = await apiGet<{ items?: SteamAchievementItem[]; total?: number }>(
       `${props.apiPrefix}/achievements`,
-      { limit: 40 },
+      {
+        group_id: groupFilter.value || undefined,
+        limit: 40,
+      },
     );
     achievements.value = res?.items ?? [];
     achievementsTotal.value = res?.total ?? achievements.value.length;
@@ -305,15 +325,24 @@ async function pollNow() {
       polled?: number;
       online_count?: number;
       playing_count?: number;
+      failed_count?: number;
       achievements_unlocked?: number;
+      error?: string;
       overview?: SteamOverview;
     }>(`${props.apiPrefix}/poll`, { notify: false });
     if (res?.overview) overview.value = res.overview;
-    pushToast(
-      `已轮询 ${res?.polled ?? 0} 位玩家：在线 ${res?.online_count ?? 0} · 游玩中 ${res?.playing_count ?? 0}` +
-        (res?.achievements_unlocked ? ` · 新成就 ${res.achievements_unlocked}` : ""),
-      "success",
-    );
+    if (res?.error) {
+      pushToast(`轮询失败：${res.error}`, "error");
+    } else if ((res?.failed_count ?? 0) > 0 && (res?.polled ?? 0) === 0) {
+      pushToast(`轮询失败：共 ${res.failed_count} 位玩家查询异常`, "error");
+    } else {
+      pushToast(
+        `已轮询 ${res?.polled ?? 0} 位玩家：在线 ${res?.online_count ?? 0} · 游玩中 ${res?.playing_count ?? 0}` +
+          (res?.achievements_unlocked ? ` · 新成就 ${res.achievements_unlocked}` : "") +
+          (res?.failed_count ? ` · 失败 ${res.failed_count}` : ""),
+        "success",
+      );
+    }
     await Promise.all([loadBindings(), loadSessions(), loadAchievements()]);
   } catch (err) {
     pushToast(`手动轮询失败：${err instanceof Error ? err.message : String(err)}`, "error");
@@ -385,10 +414,15 @@ async function deleteBinding(item: SteamBindingItem) {
   }
 }
 
+const groupToggleBusy = ref("");
+
 async function toggleGroupFlag(
   grp: SteamGroupItem,
   field: "monitor_enabled" | "achievement_enabled" | "rank_push_enabled",
 ) {
+  const lockKey = `${grp.group_id}:${field}`;
+  if (groupToggleBusy.value) return;
+  groupToggleBusy.value = lockKey;
   const nextVal = !grp[field];
   try {
     await apiPost(`${props.apiPrefix}/bindings`, {
@@ -401,6 +435,8 @@ async function toggleGroupFlag(
     await loadOverview();
   } catch (err) {
     pushToast(`切换群开关失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    groupToggleBusy.value = "";
   }
 }
 
@@ -421,7 +457,7 @@ function pageSessions(delta: number) {
 }
 
 watch(groupFilter, () => {
-  void Promise.all([loadBindings(), loadSessions(true)]);
+  void Promise.all([loadBindings(), loadSessions(true), loadAchievements()]);
 });
 
 onMounted(() => {
@@ -457,7 +493,7 @@ onMounted(() => {
         <AppIcon name="alert" :size="16" style="flex: none" />
         <span>尚未配置 <strong>Steam Web API Key</strong>，后台轮询暂无法拉取线上状态。</span>
       </div>
-      <button class="btn btn-sm" @click="subtab = 'config'">前往配置</button>
+      <button class="btn btn-sm" @click="selectSubtab('config')">前往配置</button>
     </div>
     <div v-else-if="overview.last_error" class="alert alert-danger row">
       <AppIcon name="alert" :size="16" style="flex: none" />
@@ -612,22 +648,22 @@ onMounted(() => {
 
     <!-- Sub-tabs -->
     <div class="subtabs">
-      <button class="subtab" :class="{ active: subtab === 'bindings' }" @click="subtab = 'bindings'">
+      <button class="subtab" :class="{ active: subtab === 'bindings' }" @click="selectSubtab('bindings')">
         <AppIcon name="users" :size="14" />
         <span>绑定管理</span>
         <span class="subtab-count">{{ bindingsTotal }}</span>
       </button>
-      <button class="subtab" :class="{ active: subtab === 'sessions' }" @click="subtab = 'sessions'">
+      <button class="subtab" :class="{ active: subtab === 'sessions' }" @click="selectSubtab('sessions')">
         <AppIcon name="clock" :size="14" />
         <span>游玩记录与时长榜</span>
         <span v-if="sessionsTotal" class="subtab-count">{{ sessionsTotal }}</span>
       </button>
-      <button class="subtab" :class="{ active: subtab === 'achievements' }" @click="subtab = 'achievements'">
+      <button class="subtab" :class="{ active: subtab === 'achievements' }" @click="selectSubtab('achievements')">
         <AppIcon name="star" :size="14" />
         <span>成就动态</span>
         <span v-if="achievementsTotal" class="subtab-count">{{ achievementsTotal }}</span>
       </button>
-      <button class="subtab" :class="{ active: subtab === 'config' }" @click="subtab = 'config'">
+      <button class="subtab" :class="{ active: subtab === 'config' }" @click="selectSubtab('config')">
         <AppIcon name="sliders" :size="14" />
         <span>监控参数设置</span>
       </button>
@@ -666,6 +702,7 @@ onMounted(() => {
             type="button"
             class="chip"
             :class="{ active: activeGroupObj.monitor_enabled !== false }"
+            :disabled="Boolean(groupToggleBusy)"
             @click="toggleGroupFlag(activeGroupObj, 'monitor_enabled')"
           >
             游玩播报：{{ activeGroupObj.monitor_enabled !== false ? "开" : "关" }}
@@ -674,6 +711,7 @@ onMounted(() => {
             type="button"
             class="chip"
             :class="{ active: activeGroupObj.achievement_enabled !== false }"
+            :disabled="Boolean(groupToggleBusy)"
             @click="toggleGroupFlag(activeGroupObj, 'achievement_enabled')"
           >
             成就播报：{{ activeGroupObj.achievement_enabled !== false ? "开" : "关" }}
@@ -682,6 +720,7 @@ onMounted(() => {
             type="button"
             class="chip"
             :class="{ active: Boolean(activeGroupObj.rank_push_enabled) }"
+            :disabled="Boolean(groupToggleBusy)"
             @click="toggleGroupFlag(activeGroupObj, 'rank_push_enabled')"
           >
             定时榜单推送：{{ activeGroupObj.rank_push_enabled ? "开" : "关" }}
@@ -894,7 +933,7 @@ onMounted(() => {
         <div v-else class="empty-state">本周期暂无已结束的游玩会话记录。</div>
 
         <div
-          v-if="sessionsTotal > SESSION_LIMIT"
+          v-if="sessionsTotal > SESSION_LIMIT || sessionOffset > 0"
           class="row-between"
           style="padding-top: 8px; border-top: 1px solid var(--ds-border)"
         >

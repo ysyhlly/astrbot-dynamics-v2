@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from "vue";
 import { apiGet } from "@/api/client";
+import { pushToast } from "@/composables/useDynamics";
+import { confirmDiscardDirty } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import SchemaConfigEditor from "@/components/SchemaConfigEditor.vue";
 import MemoryRecordsTab from "@/views/memory/MemoryRecordsTab.vue";
@@ -59,6 +61,8 @@ const statusBreakdown = computed(() => {
   const labels: Record<string, { label: string; cls: string }> = {
     active: { label: "生效中", cls: "badge-accent" },
     dormant: { label: "已归档", cls: "badge-warn" },
+    expired: { label: "已过期", cls: "badge-warn" },
+    superseded: { label: "已被替代", cls: "badge-info" },
     forgotten: { label: "已遗忘", cls: "badge-danger" },
   };
   return Object.entries(src)
@@ -84,8 +88,8 @@ async function loadStats() {
       umo: umoFilter.value || undefined,
     });
     stats.value = res ?? {};
-  } catch {
-    // non-fatal
+  } catch (err) {
+    pushToast(`加载记忆总览失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
@@ -106,8 +110,16 @@ async function refreshActive() {
   }
 }
 
+async function selectSubtab(next: "records" | "learning" | "chronicle" | "config") {
+  if (subtab.value === next) return;
+  const ok = await confirmDiscardDirty("切换子标签页");
+  if (!ok) return;
+  subtab.value = next;
+}
+
 async function handleJumpBiography(memberId: string, memberName?: string) {
-  subtab.value = "chronicle";
+  await selectSubtab("chronicle");
+  if (subtab.value !== "chronicle") return;
   await nextTick();
   chronicleRef.value?.openBiographiesFor(memberId, memberName);
 }
@@ -242,22 +254,22 @@ onMounted(() => {
 
     <!-- Main Sub-tabs -->
     <div class="subtabs">
-      <button class="subtab" :class="{ active: subtab === 'records' }" @click="subtab = 'records'">
+      <button class="subtab" :class="{ active: subtab === 'records' }" @click="selectSubtab('records')">
         <AppIcon name="message" :size="14" />
         <span>记忆、证据与召回</span>
         <span class="subtab-count">{{ stats.memories_active ?? 0 }}</span>
       </button>
-      <button class="subtab" :class="{ active: subtab === 'learning' }" @click="subtab = 'learning'">
+      <button class="subtab" :class="{ active: subtab === 'learning' }" @click="selectSubtab('learning')">
         <AppIcon name="shield" :size="14" />
         <span>学习特质、审核与成员</span>
         <span v-if="stats.reviews_pending" class="subtab-count">{{ stats.reviews_pending }}</span>
       </button>
-      <button class="subtab" :class="{ active: subtab === 'chronicle' }" @click="subtab = 'chronicle'">
+      <button class="subtab" :class="{ active: subtab === 'chronicle' }" @click="selectSubtab('chronicle')">
         <AppIcon name="book" :size="14" />
         <span>群聊纪事与隐私盾</span>
         <span v-if="stats.volumes_total" class="subtab-count">{{ stats.volumes_total }}</span>
       </button>
-      <button class="subtab" :class="{ active: subtab === 'config' }" @click="subtab = 'config'">
+      <button class="subtab" :class="{ active: subtab === 'config' }" @click="selectSubtab('config')">
         <AppIcon name="sliders" :size="14" />
         <span>记忆参数设置</span>
       </button>

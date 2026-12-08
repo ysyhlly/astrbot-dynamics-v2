@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from "vue";
+import { nextTick, onUnmounted, ref, watch } from "vue";
 import AppIcon from "@/components/AppIcon.vue";
+import { createOverlayId, popOverlay, pushOverlay } from "@/composables/useOverlay";
 
 const props = defineProps<{
   open: boolean;
@@ -10,22 +11,41 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{ close: [] }>();
+const overlayId = createOverlayId("lightbox");
+const titleId = `${overlayId}-title`;
+const panelRef = ref<HTMLElement | null>(null);
 
-function onKeydown(e: KeyboardEvent) {
-  if (props.open && e.key === "Escape") emit("close");
-}
+watch(
+  () => props.open,
+  async (val) => {
+    if (val) {
+      pushOverlay(overlayId, () => emit("close"));
+      await nextTick();
+      panelRef.value?.focus();
+    } else {
+      popOverlay(overlayId);
+    }
+  },
+  { immediate: true },
+);
 
-onMounted(() => window.addEventListener("keydown", onKeydown));
-onUnmounted(() => window.removeEventListener("keydown", onKeydown));
+onUnmounted(() => popOverlay(overlayId));
 </script>
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="overlay-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
-      <div class="lightbox-panel">
+    <div
+      v-if="open"
+      class="overlay-backdrop"
+      role="dialog"
+      aria-modal="true"
+      :aria-labelledby="titleId"
+      @click.self="emit('close')"
+    >
+      <div ref="panelRef" class="lightbox-panel" tabindex="-1">
         <div class="row-between" style="width: 100%">
           <div>
-            <strong style="color: #ffffff; font-size: 15px">{{ title || "图片预览" }}</strong>
+            <strong :id="titleId" style="color: #ffffff; font-size: 15px">{{ title || "图片预览" }}</strong>
             <div v-if="caption" style="color: rgba(255, 255, 255, 0.78); font-size: 12px">{{ caption }}</div>
           </div>
           <button type="button" class="btn btn-sm" @click="emit('close')">

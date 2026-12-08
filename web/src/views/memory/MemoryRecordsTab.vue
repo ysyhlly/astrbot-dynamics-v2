@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref, watch } from "vue";
-import { apiGet, apiPost } from "@/api/client";
+import { apiGet, apiPost, resolveClampedPageOffset } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
 import { logAudit } from "@/composables/useSafety";
@@ -71,15 +71,19 @@ const ATOM_TYPE_LABELS: Record<string, string> = {
 const MEMORY_STATUS_LABELS: Record<string, string> = {
   active: "生效中",
   dormant: "已归档",
+  expired: "已过期",
+  superseded: "已被替代",
   forgotten: "已遗忘",
 };
 
+const PAGE_SIZE = 50;
 const innerSection = ref<"memories" | "evidence" | "recall">("memories");
 
 // Memories state
 const memoriesLoading = ref(false);
 const memories = ref<MemoryRecord[]>([]);
 const memoriesTotal = ref(0);
+const memoriesOffset = ref(0);
 const memoryFilters = reactive({ status: "active", atom_type: "", q: "" });
 
 const memoryModalOpen = ref(false);
@@ -99,6 +103,7 @@ const memoryForm = reactive({
 const evidenceLoading = ref(false);
 const evidence = ref<EvidenceTurn[]>([]);
 const evidenceTotal = ref(0);
+const evidenceOffset = ref(0);
 const evidenceFilters = reactive({ q: "", sender_id: "", include_hidden: false });
 const extracting = ref(false);
 const extractBatchSize = ref(12);
@@ -150,23 +155,41 @@ function clampPct(v?: number | null): number {
   return Math.max(0, Math.min(100, Math.round(v * 100)));
 }
 
-async function loadMemories() {
+async function loadMemories(resetOffset = false, allowClampRetry = true) {
+  if (resetOffset) memoriesOffset.value = 0;
   memoriesLoading.value = true;
   try {
     const res = await apiGet<{ items?: MemoryRecord[]; total?: number }>(`${props.apiPrefix}/memories`, {
       umo: props.umo || undefined,
-      status: memoryFilters.status || undefined,
+      status: memoryFilters.status || "all",
       atom_type: memoryFilters.atom_type || undefined,
       q: memoryFilters.q.trim() || undefined,
-      limit: 60,
+      limit: PAGE_SIZE,
+      offset: memoriesOffset.value,
     });
-    memories.value = res?.items ?? [];
-    memoriesTotal.value = res?.total ?? memories.value.length;
+    const items = res?.items ?? [];
+    const total = res?.total ?? items.length;
+    memories.value = items;
+    memoriesTotal.value = total;
+    const clamped = resolveClampedPageOffset(memoriesOffset.value, items.length, total, PAGE_SIZE);
+    if (clamped.nextOffset !== memoriesOffset.value) {
+      memoriesOffset.value = clamped.nextOffset;
+      if (clamped.shouldReload && allowClampRetry) {
+        await loadMemories(false, false);
+      }
+    }
   } catch (err) {
     pushToast(`加载记忆条目失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
     memoriesLoading.value = false;
   }
+}
+
+function pageMemories(delta: number) {
+  const next = Math.max(0, memoriesOffset.value + delta * PAGE_SIZE);
+  if (next >= memoriesTotal.value && delta > 0) return;
+  memoriesOffset.value = next;
+  void loadMemories(false);
 }
 
 function openCreateMemory() {
@@ -276,7 +299,8 @@ async function deleteMemory(m: MemoryRecord) {
   }
 }
 
-async function loadEvidence() {
+async function loadEvidence(resetOffset = false, allowClampRetry = true) {
+  if (resetOffset) evidenceOffset.value = 0;
   evidenceLoading.value = true;
   try {
     const res = await apiGet<{ items?: EvidenceTurn[]; total?: number }>(`${props.apiPrefix}/evidence`, {
@@ -284,15 +308,32 @@ async function loadEvidence() {
       q: evidenceFilters.q.trim() || undefined,
       sender_id: evidenceFilters.sender_id.trim() || undefined,
       include_hidden: evidenceFilters.include_hidden ? "true" : "false",
-      limit: 60,
+      limit: PAGE_SIZE,
+      offset: evidenceOffset.value,
     });
-    evidence.value = res?.items ?? [];
-    evidenceTotal.value = res?.total ?? evidence.value.length;
+    const items = res?.items ?? [];
+    const total = res?.total ?? items.length;
+    evidence.value = items;
+    evidenceTotal.value = total;
+    const clamped = resolveClampedPageOffset(evidenceOffset.value, items.length, total, PAGE_SIZE);
+    if (clamped.nextOffset !== evidenceOffset.value) {
+      evidenceOffset.value = clamped.nextOffset;
+      if (clamped.shouldReload && allowClampRetry) {
+        await loadEvidence(false, false);
+      }
+    }
   } catch (err) {
     pushToast(`加载对话证据失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
     evidenceLoading.value = false;
   }
+}
+
+function pageEvidence(delta: number) {
+  const next = Math.max(0, evidenceOffset.value + delta * PAGE_SIZE);
+  if (next >= evidenceTotal.value && delta > 0) return;
+  evidenceOffset.value = next;
+  void loadEvidence(false);
 }
 
 function openEditEvidence(ev: EvidenceTurn) {
@@ -364,12 +405,33 @@ async function triggerExtract() {
   }
   extracting.value = true;
   try {
-    await apiPost(`${props.apiPrefix}/extract`, {
+    const res = await apiPost<{
+      error?: string;
+      skipped?: boolean;
+      reason?: string;
+      extracted?: number;
+      memories_created?: number;
+      memories_added?: number;
+      pending_turns?: number;
+    }>(`${props.apiPrefix}/extract`, {
       umo,
       batch_size: Number(extractBatchSize.value),
       min_turns: Number(extractMinTurns.value),
     });
-    pushToast(`已触发统一认知提取（${umo}）`, "success");
+    if (res?.error) {
+      pushToast(`提取任务失败：${res.error}`, "error");
+    } else if (res?.skipped) {
+      const skipReasons: Record<string, string> = {
+        below_min_turns: `对话轮次不足，未触发提取${res.pending_turns != null ? `（当前待提取 ${res.pending_turns} 条）` : ""}`,
+        no_substantive_signal: "无显著新信息，已跳过",
+      };
+      const reasonText = (res.reason && skipReasons[res.reason]) || res.reason || "本次提取已跳过";
+      pushToast(`统一认知提取已跳过（${umo}）：${reasonText}`, "info");
+    } else {
+      const added = res?.memories_created ?? res?.memories_added ?? res?.extracted;
+      const suffix = added != null ? `，新增记忆 ${added} 条` : "";
+      pushToast(`已触发统一认知提取（${umo}${suffix}）`, "success");
+    }
     await Promise.all([loadMemories(), loadEvidence()]);
     emit("changed");
   } catch (err) {
@@ -420,8 +482,8 @@ async function refreshCurrent() {
 watch(
   () => props.umo,
   () => {
-    void loadMemories();
-    void loadEvidence();
+    void loadMemories(true);
+    void loadEvidence(true);
   }
 );
 
@@ -470,7 +532,7 @@ defineExpose({ refresh: refreshCurrent });
 
     <!-- 1. Memories CRUD -->
     <section v-if="innerSection === 'memories'" class="card stack">
-      <form class="row" style="flex-wrap: wrap" @submit.prevent="loadMemories">
+      <form class="row" style="flex-wrap: wrap" @submit.prevent="loadMemories(true)">
         <input
           v-model="memoryFilters.q"
           type="text"
@@ -478,13 +540,15 @@ defineExpose({ refresh: refreshCurrent });
           style="flex: 1; min-width: 220px"
           placeholder="检索记忆正文或实体关键词..."
         />
-        <select v-model="memoryFilters.status" class="select" style="width: 130px" @change="loadMemories">
+        <select v-model="memoryFilters.status" class="select" style="width: 130px" @change="loadMemories(true)">
           <option value="active">生效中</option>
           <option value="dormant">已归档</option>
+          <option value="expired">已过期</option>
+          <option value="superseded">已被替代</option>
           <option value="forgotten">已遗忘</option>
-          <option value="">全部状态</option>
+          <option value="all">全部状态</option>
         </select>
-        <select v-model="memoryFilters.atom_type" class="select" style="width: 135px" @change="loadMemories">
+        <select v-model="memoryFilters.atom_type" class="select" style="width: 135px" @change="loadMemories(true)">
           <option value="">全部类型</option>
           <option v-for="(label, key) in ATOM_TYPE_LABELS" :key="key" :value="key">{{ label }}</option>
         </select>
@@ -550,12 +614,21 @@ defineExpose({ refresh: refreshCurrent });
         <AppIcon name="brain" :size="24" />
         <span>当前筛选条件下暂无记忆条目，可点击右上角手动新增或从证据库触发统一提取。</span>
       </div>
+      <div v-if="memoriesTotal > PAGE_SIZE || memoriesOffset > 0" class="row-between" style="padding-top: 8px; border-top: 1px solid var(--ds-border)">
+        <span class="muted" style="font-size: 12px">
+          第 {{ Math.floor(memoriesOffset / PAGE_SIZE) + 1 }} / {{ Math.max(1, Math.ceil(memoriesTotal / PAGE_SIZE)) }} 页 · 共 {{ memoriesTotal }} 条记忆
+        </span>
+        <div class="row">
+          <button class="btn btn-sm" :disabled="memoriesOffset <= 0 || memoriesLoading" @click="pageMemories(-1)">上一页</button>
+          <button class="btn btn-sm" :disabled="memoriesOffset + PAGE_SIZE >= memoriesTotal || memoriesLoading" @click="pageMemories(1)">下一页</button>
+        </div>
+      </div>
     </section>
 
     <!-- 2. Evidence Browser -->
     <section v-else-if="innerSection === 'evidence'" class="card stack">
       <div class="row-between" style="flex-wrap: wrap; gap: 10px">
-        <form class="row" style="flex: 1; flex-wrap: wrap" @submit.prevent="loadEvidence">
+        <form class="row" style="flex: 1; flex-wrap: wrap" @submit.prevent="loadEvidence(true)">
           <input
             v-model="evidenceFilters.q"
             type="text"
@@ -571,7 +644,7 @@ defineExpose({ refresh: refreshCurrent });
             placeholder="发言者 ID（可选）"
           />
           <label class="row" style="font-size: 12.5px; cursor: pointer">
-            <input v-model="evidenceFilters.include_hidden" type="checkbox" @change="loadEvidence" />
+            <input v-model="evidenceFilters.include_hidden" type="checkbox" @change="loadEvidence(true)" />
             <span>含已隐藏</span>
           </label>
           <button type="submit" class="btn">
@@ -629,6 +702,15 @@ defineExpose({ refresh: refreshCurrent });
       <div v-else class="empty-state">
         <AppIcon name="message" :size="24" />
         <span>当前筛选条件下暂无对话证据记录。</span>
+      </div>
+      <div v-if="evidenceTotal > PAGE_SIZE || evidenceOffset > 0" class="row-between" style="padding-top: 8px; border-top: 1px solid var(--ds-border)">
+        <span class="muted" style="font-size: 12px">
+          第 {{ Math.floor(evidenceOffset / PAGE_SIZE) + 1 }} / {{ Math.max(1, Math.ceil(evidenceTotal / PAGE_SIZE)) }} 页 · 共 {{ evidenceTotal }} 条证据
+        </span>
+        <div class="row">
+          <button class="btn btn-sm" :disabled="evidenceOffset <= 0 || evidenceLoading" @click="pageEvidence(-1)">上一页</button>
+          <button class="btn btn-sm" :disabled="evidenceOffset + PAGE_SIZE >= evidenceTotal || evidenceLoading" @click="pageEvidence(1)">下一页</button>
+        </div>
       </div>
     </section>
 
@@ -807,6 +889,8 @@ defineExpose({ refresh: refreshCurrent });
             <select v-model="memoryForm.status" class="select">
               <option value="active">生效中 (active)</option>
               <option value="dormant">已归档 (dormant)</option>
+              <option value="expired">已过期 (expired)</option>
+              <option value="superseded">已被替代 (superseded)</option>
               <option value="forgotten">已遗忘 (forgotten)</option>
             </select>
           </div>

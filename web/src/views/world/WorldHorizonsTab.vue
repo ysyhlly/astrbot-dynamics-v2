@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref, watch } from "vue";
-import { apiGet, apiPost, unwrapWorld } from "@/api/client";
+import { apiGet, apiPost, resolveClampedPageOffset, unwrapWorld } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
 import { logAudit } from "@/composables/useSafety";
@@ -14,7 +14,17 @@ interface HorizonSourceItem {
   source_kind: string;
   name: string;
   enabled?: boolean;
+  last_error?: string;
   config?: Record<string, unknown>;
+}
+
+interface HorizonActionPayload {
+  status?: string;
+  reason?: string;
+  error?: string;
+  errors?: unknown[];
+  polled?: number;
+  ingested?: number;
 }
 
 interface BookItem {
@@ -23,7 +33,9 @@ interface BookItem {
   title?: string;
   filename?: string;
   author?: string;
+  status?: string;
   progress?: number;
+  chapter_index?: number;
   current_chapter?: number;
   total_chapters?: number;
 }
@@ -117,37 +129,115 @@ const SOURCE_LABELS: Record<string, string> = {
   video_media: "音视频",
 };
 
+const CAND_PAGE_SIZE = 20;
+const candidatesTotal = ref(0);
+const candidatesOffset = ref(0);
+const candidateStatus = ref("new");
+const busyAction = ref("");
+
+function bookProgressPct(bk: BookItem): number {
+  if (typeof bk.progress === "number" && Number.isFinite(bk.progress)) {
+    const raw = bk.progress <= 1 ? bk.progress * 100 : bk.progress;
+    return Math.max(0, Math.min(100, Math.round(raw)));
+  }
+  if (bk.status === "finished") return 100;
+  const total = Number(bk.total_chapters ?? 0);
+  if (total > 0) {
+    const cur = Number(bk.chapter_index ?? bk.current_chapter ?? 0);
+    return Math.max(0, Math.min(100, Math.round((cur / total) * 100)));
+  }
+  return 0;
+}
+
+function bookProgressLabel(bk: BookItem): string {
+  const pct = bookProgressPct(bk);
+  const total = Number(bk.total_chapters ?? 0);
+  const cur = Number(bk.chapter_index ?? bk.current_chapter ?? 0);
+  if (bk.status === "finished") return total > 0 ? `已读完 (${cur}/${total} 章)` : "已读完 · 100%";
+  if (total > 0) return `${cur}/${total} 章 · ${pct}%`;
+  return `${pct}%`;
+}
+
+async function loadCandidates(resetOffset = false, allowClampRetry = true) {
+  if (resetOffset) candidatesOffset.value = 0;
+  try {
+    const res = await apiGet(`${props.apiPrefix}/horizons/candidates`, {
+      persona_id: props.personaId,
+      status: candidateStatus.value || "all",
+      limit: CAND_PAGE_SIZE,
+      offset: candidatesOffset.value,
+    });
+    const unwrapped = unwrapWorld<{ items?: CandidateItem[]; total?: number }>(res);
+    const items = unwrapped.items ?? [];
+    const total = unwrapped.total ?? items.length;
+    candidates.value = items;
+    candidatesTotal.value = total;
+    const clamped = resolveClampedPageOffset(candidatesOffset.value, items.length, total, CAND_PAGE_SIZE);
+    if (clamped.nextOffset !== candidatesOffset.value) {
+      candidatesOffset.value = clamped.nextOffset;
+      if (clamped.shouldReload && allowClampRetry) {
+        await loadCandidates(false, false);
+      }
+    }
+  } catch (err) {
+    pushToast(`加载待读候选失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  }
+}
+
+function pageCandidates(delta: number) {
+  const next = Math.max(0, candidatesOffset.value + delta * CAND_PAGE_SIZE);
+  if (next >= candidatesTotal.value && delta > 0) return;
+  candidatesOffset.value = next;
+  void loadCandidates(false);
+}
+
 async function loadAll() {
   loading.value = true;
+  const failed: string[] = [];
+  const safe = <T,>(label: string, p: Promise<unknown>, fallback: T) =>
+    p.catch((err) => {
+      failed.push(`${label}(${err instanceof Error ? err.message : String(err)})`);
+      return fallback;
+    });
   try {
     const [srcRes, bookRes, candRes, noteRes, discRes, intRes, tplRes] = await Promise.all([
-      apiGet(`${props.apiPrefix}/horizons/sources`, {
-        persona_id: props.personaId,
-      }).catch(() => ({ items: [] })),
-      apiGet(`${props.apiPrefix}/horizons/bookshelf`, {
-        persona_id: props.personaId,
-      }).catch(() => ({ items: [] })),
-      apiGet(`${props.apiPrefix}/horizons/candidates`, {
-        persona_id: props.personaId,
-        limit: 20,
-      }).catch(() => ({ items: [] })),
-      apiGet(`${props.apiPrefix}/horizons/notes`, {
-        persona_id: props.personaId,
-      }).catch(() => ({ notes: [] })),
-      apiGet(`${props.apiPrefix}/horizons/discussions`, {
-        persona_id: props.personaId,
-      }).catch(() => ({ items: [] })),
-      apiGet(`${props.apiPrefix}/horizons/interests`, {
-        persona_id: props.personaId,
-      }).catch(() => ({ items: [] })),
-      apiGet(`${props.apiPrefix}/horizons/templates`).catch(() => ({ items: [] })),
+      safe("信息源", apiGet(`${props.apiPrefix}/horizons/sources`, { persona_id: props.personaId }), { items: [] }),
+      safe("书架", apiGet(`${props.apiPrefix}/horizons/bookshelf`, { persona_id: props.personaId }), { items: [] }),
+      safe(
+        "待读候选",
+        apiGet(`${props.apiPrefix}/horizons/candidates`, {
+          persona_id: props.personaId,
+          status: candidateStatus.value || "all",
+          limit: CAND_PAGE_SIZE,
+          offset: candidatesOffset.value,
+        }),
+        { items: [] },
+      ),
+      safe("深度笔记", apiGet(`${props.apiPrefix}/horizons/notes`, { persona_id: props.personaId }), { notes: [] }),
+      safe("讨论话题", apiGet(`${props.apiPrefix}/horizons/discussions`, { persona_id: props.personaId }), { items: [] }),
+      safe("兴趣主题", apiGet(`${props.apiPrefix}/horizons/interests`, { persona_id: props.personaId }), { items: [] }),
+      safe("模板", apiGet(`${props.apiPrefix}/horizons/templates`), { items: [] }),
     ]);
     sources.value = unwrapWorld<{ items?: HorizonSourceItem[] }>(srcRes).items ?? [];
     books.value = unwrapWorld<{ items?: BookItem[] }>(bookRes).items ?? [];
-    candidates.value = unwrapWorld<{ items?: CandidateItem[] }>(candRes).items ?? [];
+    const candData = unwrapWorld<{ items?: CandidateItem[]; total?: number }>(candRes);
+    const candItems = candData.items ?? [];
+    const candTotal = candData.total ?? candItems.length;
+    candidates.value = candItems;
+    candidatesTotal.value = candTotal;
+    const clampedCand = resolveClampedPageOffset(candidatesOffset.value, candItems.length, candTotal, CAND_PAGE_SIZE);
+    if (clampedCand.nextOffset !== candidatesOffset.value) {
+      candidatesOffset.value = clampedCand.nextOffset;
+      if (clampedCand.shouldReload) {
+        await loadCandidates(false, false);
+      }
+    }
     const noteData = unwrapWorld<{ notes?: ReadingNoteItem[]; items?: ReadingNoteItem[] }>(noteRes);
     notes.value = noteData.notes ?? noteData.items ?? [];
     discussions.value = unwrapWorld<{ items?: DiscussionItem[] }>(discRes).items ?? [];
+    if (failed.length) {
+      pushToast(`部分视野数据加载失败：${failed[0]}${failed.length > 1 ? ` 等 ${failed.length} 项` : ""}`, "error");
+    }
     interests.value = unwrapWorld<{ items?: InterestItem[] }>(intRes).items ?? [];
     templates.value = unwrapWorld<{ items?: SourceTemplateItem[] }>(tplRes).items ?? [];
   } finally {
@@ -155,21 +245,92 @@ async function loadAll() {
   }
 }
 
+const HORIZON_REASON_LABELS: Record<string, string> = {
+  inflight: "当前已有深度阅读任务正在进行中",
+  min_read_interval: "距离上次阅读间隔过短，暂未触发",
+  daily_limit_reached: "今日深度阅读次数已达上限",
+  candidate_persona_mismatch: "候选条目不属于当前角色",
+  no_unread_items: "暂无未读候选或连载章节",
+  chapter_missing: "未找到对应章节正文",
+  not_worth_recording: "内容评估为暂不值得记录笔记，已跳过",
+};
+
+function formatHorizonReason(data: HorizonActionPayload): string {
+  const raw = String(data.reason || data.status || "").trim();
+  if (!raw) return "未执行新的阅读";
+  if (HORIZON_REASON_LABELS[raw]) return HORIZON_REASON_LABELS[raw];
+  if (raw.startsWith("clock_state=")) return `当前角色状态不支持阅读（${raw}）`;
+  return raw;
+}
+
+function toastHorizonOutcome(rawRes: unknown, successMessage: string, kind: "poll" | "read" = "read") {
+  const data = unwrapWorld<HorizonActionPayload>(rawRes) || {};
+  if (Array.isArray(data.errors) && data.errors.length > 0) {
+    const firstErr = String(data.errors[0] ?? "未知错误");
+    const extra = data.errors.length > 1 ? ` 等 ${data.errors.length} 项错误` : "";
+    const prefix = kind === "poll" ? "源轮询失败" : "执行失败";
+    pushToast(`${prefix}：${firstErr}${extra}`, "error");
+    return;
+  }
+  if (data.error) {
+    pushToast(`${kind === "poll" ? "源轮询失败" : "执行失败"}：${String(data.error)}`, "error");
+    return;
+  }
+  const st = String(data.status || "").trim();
+  if (
+    st === "skipped" ||
+    st === "idle_empty" ||
+    st === "not_worth_recording" ||
+    (Boolean(data.reason) && st !== "ok" && st !== "completed" && st !== "read" && st !== "approved")
+  ) {
+    pushToast(`未生成新笔记：${formatHorizonReason(data)}`, "info");
+    return;
+  }
+  if (kind === "poll" && typeof data.polled === "number") {
+    if (data.polled === 0) {
+      pushToast("未轮询到活跃订阅源（可能已停用或处于冷却中）", "info");
+      return;
+    }
+    pushToast(`已完成轮询：检查 ${data.polled} 个源，新增 ${data.ingested ?? 0} 条待读`, "success");
+    return;
+  }
+  pushToast(successMessage, "success");
+}
+
 function applySourceTemplate(tpl: SourceTemplateItem) {
   activeTemplate.value = tpl;
   sourceForm.source_kind = tpl.source_kind || "rss";
   sourceForm.name = tpl.default_name || tpl.title;
   const def = tpl.default_config || {};
-  sourceForm.url = String(def.url || def.feed_url || "");
+  const firstUrl = Array.isArray(def.urls) && def.urls.length ? String(def.urls[0] || "") : "";
+  sourceForm.url = String(def.url || def.feed_url || firstUrl || "");
   sourceForm.mid = String(def.mid || def.uid || "");
   pushToast(`已套用模板「${tpl.title}」，按需补全参数即可添加`, "info");
+}
+
+function onSourceKindChange() {
+  activeTemplate.value = null;
 }
 
 async function addSource() {
   if (!sourceForm.name.trim()) return;
   const cfg: Record<string, unknown> = { ...(activeTemplate.value?.default_config || {}) };
-  if (sourceForm.url.trim()) cfg.url = sourceForm.url.trim();
-  if (sourceForm.mid.trim()) cfg.mid = sourceForm.mid.trim();
+  const trimmedUrl = sourceForm.url.trim();
+  const trimmedMid = sourceForm.mid.trim();
+  if (trimmedUrl) {
+    if (sourceForm.source_kind === "clippings") {
+      cfg.urls = [trimmedUrl];
+      cfg.url = trimmedUrl;
+    } else {
+      cfg.url = trimmedUrl;
+    }
+  }
+  if (trimmedMid) {
+    cfg.mid = trimmedMid;
+    if (sourceForm.source_kind === "bilibili") {
+      cfg.mode = cfg.mode || "up";
+    }
+  }
   try {
     await apiPost(`${props.apiPrefix}/horizons/sources`, {
       persona_id: props.personaId,
@@ -192,6 +353,7 @@ async function addSource() {
 }
 
 async function mutateSource(sourceId: string, action: "toggle" | "delete" | "poll", enabled?: boolean) {
+  if (action === "poll" && busyAction.value) return;
   if (action === "delete") {
     const ok = await confirmAction({
       title: "删除见闻订阅源",
@@ -202,23 +364,31 @@ async function mutateSource(sourceId: string, action: "toggle" | "delete" | "pol
     });
     if (!ok) return;
   }
+  if (action === "poll") busyAction.value = "poll";
   try {
-    await apiPost(`${props.apiPrefix}/horizons/sources`, {
+    const res = await apiPost(`${props.apiPrefix}/horizons/sources`, {
       persona_id: props.personaId,
       action,
       source_id: sourceId || undefined,
       enabled,
     });
     if (action === "delete") void logAudit("world", "delete_horizon_source", { source_id: sourceId });
-    pushToast(action === "poll" ? "已完成全部源轮询" : "订阅源已更新", "success");
+    if (action === "poll") {
+      toastHorizonOutcome(res, "已完成全部源轮询", "poll");
+    } else {
+      pushToast("订阅源已更新", "success");
+    }
     await loadAll();
   } catch (err) {
     pushToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    if (action === "poll") busyAction.value = "";
   }
 }
 
 async function uploadBookFile(ev: Event) {
-  const file = (ev.target as HTMLInputElement).files?.[0];
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
   if (!file) return;
   try {
     const reader = new FileReader();
@@ -241,6 +411,8 @@ async function uploadBookFile(ev: Event) {
     await loadAll();
   } catch (err) {
     pushToast(`上传失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    input.value = "";
   }
 }
 
@@ -252,9 +424,14 @@ async function openBookReader(bk: BookItem) {
   readerOpen.value = true;
   try {
     const res = await apiGet(`${props.apiPrefix}/horizons/bookshelf/chapters`, { book_id: bid });
-    const data = unwrapWorld<{ chapters_meta?: typeof readerChapters.value; current_chapter?: number }>(res);
+    const data = unwrapWorld<{
+      chapters_meta?: typeof readerChapters.value;
+      chapter_index?: number;
+      current_chapter?: number;
+    }>(res);
     readerChapters.value = data.chapters_meta ?? [];
-    await loadChapter(data.current_chapter ?? 0);
+    const initialIdx = data.chapter_index ?? data.current_chapter ?? bk.chapter_index ?? 0;
+    await loadChapter(initialIdx);
   } catch (err) {
     pushToast(`加载章节目录失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
@@ -286,22 +463,31 @@ async function bookAction(bookId: string, action: "read_next" | "delete" | "upda
     });
     if (!ok) return;
   }
+  if (action === "read_next" && busyAction.value) return;
+  if (action === "read_next") busyAction.value = `book:${bookId}`;
   try {
-    await apiPost(`${props.apiPrefix}/horizons/bookshelf`, {
+    const res = await apiPost(`${props.apiPrefix}/horizons/bookshelf`, {
       persona_id: props.personaId,
       action,
       book_id: bookId,
       chapter_index: chapterIndex,
     });
     if (action === "delete") void logAudit("world", "delete_book", { book_id: bookId });
-    pushToast(action === "read_next" ? "已推进阅读下一章" : "书架已更新", "success");
+    if (action === "read_next") {
+      toastHorizonOutcome(res, "已推进阅读下一章", "read");
+    } else {
+      pushToast("书架已更新", "success");
+    }
     await loadAll();
   } catch (err) {
     pushToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    if (action === "read_next") busyAction.value = "";
   }
 }
 
 async function actCandidate(cid: string, action: "read_now" | "dismiss" | "restore" | "delete") {
+  if (action === "read_now" && busyAction.value) return;
   if (action === "delete") {
     const ok = await confirmAction({
       title: "删除待读候选条目",
@@ -312,16 +498,23 @@ async function actCandidate(cid: string, action: "read_now" | "dismiss" | "resto
     });
     if (!ok) return;
   }
+  if (action === "read_now") busyAction.value = `cand:${cid}`;
   try {
-    await apiPost(`${props.apiPrefix}/horizons/candidates`, {
+    const res = await apiPost(`${props.apiPrefix}/horizons/candidates`, {
       persona_id: props.personaId,
       action,
       candidate_id: cid,
     });
-    pushToast("候选条目已更新", "success");
+    if (action === "read_now") {
+      toastHorizonOutcome(res, "已完成候选精读", "read");
+    } else {
+      pushToast("候选条目已更新", "success");
+    }
     await loadAll();
   } catch (err) {
     pushToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    if (action === "read_now") busyAction.value = "";
   }
 }
 
@@ -346,6 +539,7 @@ async function addClipping() {
 }
 
 async function actNote(noteId: string, action: "review" | "delete" | "read_now", state?: string) {
+  if (action === "read_now" && busyAction.value) return;
   if (action === "delete") {
     const ok = await confirmAction({
       title: "删除深度阅读笔记",
@@ -356,18 +550,25 @@ async function actNote(noteId: string, action: "review" | "delete" | "read_now",
     });
     if (!ok) return;
   }
+  if (action === "read_now") busyAction.value = "read_now";
   try {
-    await apiPost(`${props.apiPrefix}/horizons/notes`, {
+    const res = await apiPost(`${props.apiPrefix}/horizons/notes`, {
       persona_id: props.personaId,
       action,
       note_id: noteId || undefined,
       state,
       force: true,
     });
-    pushToast(action === "read_now" ? "已完成空闲深度阅读" : "笔记状态已更新", "success");
+    if (action === "read_now") {
+      toastHorizonOutcome(res, "已完成空闲深度阅读", "read");
+    } else {
+      pushToast("笔记状态已更新", "success");
+    }
     await loadAll();
   } catch (err) {
     pushToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    if (action === "read_now") busyAction.value = "";
   }
 }
 
@@ -410,16 +611,28 @@ async function mutateDiscussion(action: "create" | "update" | "delete", item?: D
     });
     if (!ok) return;
   }
+  if (action === "create") {
+    if (!discussionForm.topic.trim() || !discussionForm.question.trim()) {
+      pushToast("请填写话题名称和引子提问", "error");
+      return;
+    }
+  }
   try {
-    await apiPost(`${props.apiPrefix}/horizons/discussions`, {
+    const payload: Record<string, unknown> = {
       persona_id: props.personaId,
       action,
-      topic_id: item?.topic_id,
-      group_id: discussionForm.group_id.trim(),
-      topic: discussionForm.topic.trim(),
-      question: discussionForm.question.trim(),
-      status,
-    });
+    };
+    if (action === "create") {
+      payload.group_id = discussionForm.group_id.trim();
+      payload.topic = discussionForm.topic.trim();
+      payload.question = discussionForm.question.trim();
+    } else if (action === "update") {
+      payload.topic_id = item?.topic_id;
+      payload.status = status;
+    } else if (action === "delete") {
+      payload.topic_id = item?.topic_id;
+    }
+    await apiPost(`${props.apiPrefix}/horizons/discussions`, payload);
     if (action === "create") {
       discussionForm.topic = "";
       discussionForm.question = "";
@@ -431,7 +644,13 @@ async function mutateDiscussion(action: "create" | "update" | "delete", item?: D
   }
 }
 
-watch(() => props.personaId, loadAll);
+watch(
+  () => props.personaId,
+  () => {
+    candidatesOffset.value = 0;
+    void loadAll();
+  },
+);
 onMounted(loadAll);
 </script>
 
@@ -446,22 +665,33 @@ onMounted(loadAll);
             <h3 class="card-title">多源订阅管理（{{ sources.length }}）</h3>
           </div>
           <div class="row">
-            <button class="btn btn-sm" @click="mutateSource('', 'poll')">轮询全部</button>
-            <button class="btn btn-sm" @click="actNote('', 'read_now')">立即深读</button>
+            <button class="btn btn-sm" :disabled="Boolean(busyAction)" @click="mutateSource('', 'poll')">
+              {{ busyAction === "poll" ? "轮询中..." : "轮询全部" }}
+            </button>
+            <button class="btn btn-sm" :disabled="Boolean(busyAction)" @click="actNote('', 'read_now')">
+              {{ busyAction === "read_now" ? "深读中..." : "立即深读" }}
+            </button>
             <button class="btn btn-sm btn-primary" @click="sourceDrawerOpen = true">+ 添加订阅源</button>
           </div>
         </div>
 
         <div v-if="sources.length" class="stack" style="gap: 8px">
-          <article v-for="s in sources" :key="s.source_id" class="card-subtle row-between">
-            <div>
+          <article v-for="s in sources" :key="s.source_id" class="card-subtle row-between" style="align-items: flex-start; gap: 8px">
+            <div style="min-width: 0; flex: 1">
               <div class="row">
                 <strong>{{ s.name || s.source_id }}</strong>
                 <span class="badge badge-info">{{ SOURCE_LABELS[s.source_kind] || s.source_kind }}</span>
               </div>
               <div class="mono muted" style="font-size: 11px">{{ s.provider_id }}</div>
+              <div
+                v-if="s.last_error"
+                class="mono"
+                style="font-size: 11px; color: var(--ds-danger); margin-top: 3px; word-break: break-word"
+              >
+                最近错误：{{ s.last_error }}
+              </div>
             </div>
-            <div class="row">
+            <div class="row" style="flex-shrink: 0">
               <button class="btn btn-sm" @click="mutateSource(s.source_id, 'toggle', s.enabled === false)">
                 {{ s.enabled !== false ? "停用" : "启用" }}
               </button>
@@ -490,17 +720,26 @@ onMounted(loadAll);
         <div v-if="books.length" class="stack" style="gap: 8px">
           <article v-for="bk in books" :key="bk.book_id || bk.id" class="card-subtle stack" style="gap: 6px">
             <div class="row-between">
-              <strong>{{ bk.title || bk.filename }}</strong>
+              <div class="row" style="gap: 6px; min-width: 0">
+                <strong>{{ bk.title || bk.filename }}</strong>
+                <span class="badge mono" style="font-size: 10.5px">{{ bookProgressLabel(bk) }}</span>
+              </div>
               <div class="row">
                 <button class="btn btn-sm" @click="openBookReader(bk)">阅读章节</button>
-                <button class="btn btn-sm btn-primary" @click="bookAction(bk.book_id || bk.id || '', 'read_next')">深读下章</button>
+                <button
+                  class="btn btn-sm btn-primary"
+                  :disabled="Boolean(busyAction)"
+                  @click="bookAction(bk.book_id || bk.id || '', 'read_next')"
+                >
+                  {{ busyAction === `book:${bk.book_id || bk.id || ""}` ? "深读中..." : "深读下章" }}
+                </button>
                 <button class="btn btn-sm btn-danger" @click="bookAction(bk.book_id || bk.id || '', 'delete')">删</button>
               </div>
             </div>
             <div class="progress-track">
               <div
                 class="progress-fill is-terracotta"
-                :style="{ width: `${Math.min(100, Math.round((bk.progress ?? 0) * ((bk.progress ?? 0) <= 1 ? 100 : 1)))}%` }"
+                :style="{ width: `${bookProgressPct(bk)}%` }"
               />
             </div>
           </article>
@@ -512,7 +751,20 @@ onMounted(loadAll);
     <!-- Candidates + Notes Review -->
     <div class="grid-2" style="align-items: start">
       <section class="card stack">
-        <h3 class="card-title">待读候选队列（{{ candidates.length }}）</h3>
+        <div class="row-between" style="flex-wrap: wrap; gap: 8px">
+          <h3 class="card-title">待读候选队列（{{ candidatesTotal }}）</h3>
+          <select
+            v-model="candidateStatus"
+            class="select"
+            style="width: 115px; padding: 4px 8px; font-size: 12px"
+            @change="loadCandidates(true)"
+          >
+            <option value="new">待读 (new)</option>
+            <option value="read">已读 (read)</option>
+            <option value="skipped">已跳过</option>
+            <option value="all">全部状态</option>
+          </select>
+        </div>
         <div v-if="candidates.length" class="stack" style="gap: 8px; max-height: 360px; overflow-y: auto">
           <article v-for="c in candidates" :key="c.candidate_id" class="card-subtle stack" style="gap: 6px">
             <div class="row-between">
@@ -520,7 +772,13 @@ onMounted(loadAll);
               <span class="badge">{{ c.status }}</span>
             </div>
             <div class="row">
-              <button class="btn btn-sm btn-primary" @click="actCandidate(c.candidate_id, 'read_now')">立即精读</button>
+              <button
+                class="btn btn-sm btn-primary"
+                :disabled="Boolean(busyAction)"
+                @click="actCandidate(c.candidate_id, 'read_now')"
+              >
+                {{ busyAction === `cand:${c.candidate_id}` ? "精读中..." : "立即精读" }}
+              </button>
               <button class="btn btn-sm" @click="actCandidate(c.candidate_id, c.status === 'skipped' ? 'restore' : 'dismiss')">
                 {{ c.status === "skipped" ? "恢复" : "跳过" }}
               </button>
@@ -529,6 +787,15 @@ onMounted(loadAll);
           </article>
         </div>
         <div v-else class="empty-state">暂无待读候选条目。</div>
+        <div v-if="candidatesTotal > CAND_PAGE_SIZE || candidatesOffset > 0" class="row-between" style="padding-top: 8px; border-top: 1px solid var(--ds-border)">
+          <span class="muted" style="font-size: 12px">
+            第 {{ Math.floor(candidatesOffset / CAND_PAGE_SIZE) + 1 }} / {{ Math.max(1, Math.ceil(candidatesTotal / CAND_PAGE_SIZE)) }} 页 · 共 {{ candidatesTotal }} 条
+          </span>
+          <div class="row">
+            <button class="btn btn-sm" :disabled="candidatesOffset <= 0" @click="pageCandidates(-1)">上一页</button>
+            <button class="btn btn-sm" :disabled="candidatesOffset + CAND_PAGE_SIZE >= candidatesTotal" @click="pageCandidates(1)">下一页</button>
+          </div>
+        </div>
       </section>
 
       <section class="card stack">
@@ -608,7 +875,7 @@ onMounted(loadAll);
             <input v-model="discussionForm.topic" class="input" placeholder="新话题名称" required />
           </div>
           <div class="row">
-            <input v-model="discussionForm.question" class="input" style="flex: 1" placeholder="引子提问（可选）" />
+            <input v-model="discussionForm.question" class="input" style="flex: 1" placeholder="引子提问（必填）" required />
             <button type="submit" class="btn btn-primary btn-sm">新增话题</button>
           </div>
         </form>
@@ -659,7 +926,7 @@ onMounted(loadAll);
       <form class="stack" style="gap: 10px" @submit.prevent="addSource">
         <label class="field">
           <span class="field-label">源类型</span>
-          <select v-model="sourceForm.source_kind" class="select">
+          <select v-model="sourceForm.source_kind" class="select" @change="onSourceKindChange">
             <option value="rss">RSS 订阅</option>
             <option value="bilibili">Bilibili UP 主 / 热门</option>
             <option value="ebook">电子书源</option>

@@ -1,21 +1,29 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import { apiGet, apiPost, unwrapWorld } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
-import { logAudit } from "@/composables/useSafety";
+import { downloadTextFile, logAudit } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import BaseModal from "@/components/BaseModal.vue";
 import ImageLightbox from "@/components/ImageLightbox.vue";
+import type { WorldMapData, WorldPlaceItem, WorldSceneData } from "@/views/WorldView.vue";
 
 interface WorldEntry {
   uid: string;
   name?: string;
   keys?: string[];
+  secondary_keys?: string[];
   content?: string;
+  scenarios?: string[];
+  behavior?: string;
   enabled?: boolean;
   priority?: number;
   constant?: boolean;
+  case_sensitive?: boolean;
+  match_whole_word?: boolean;
+  selective?: boolean;
+  [key: string]: unknown;
 }
 
 interface WorldBookItem {
@@ -33,32 +41,44 @@ interface CharacterCardItem {
   description?: string;
   personality?: string;
   scenario?: string;
+  first_mes?: string;
+  mes_example?: string;
+  system_prompt?: string;
+  post_history_instructions?: string;
+  linked_book_id?: string;
   tags?: string[];
+  [key: string]: unknown;
 }
 
-interface PostcardItem {
+interface SnapshotItem {
   postcard_id?: string;
+  snapshot_id?: string;
   title?: string;
   caption?: string;
   shot?: string;
+  prompt?: string;
   renderer?: string;
   mime?: string;
+  file_path?: string;
   data_url?: string;
   data_base64?: string;
+  created_at?: number | string;
 }
 
 const props = defineProps<{
   apiPrefix: string;
   personaId: string;
-  scene?: { cabin_style?: string; keepsakes?: Array<{ title?: string; note?: string }> };
-  mapDoc?: { mode?: string; seed?: string; name?: string; latitude?: number; longitude?: number };
+  scene?: WorldSceneData;
+  mapDoc?: WorldMapData;
+  snapshotAvailable?: boolean;
 }>();
 
 const emit = defineEmits<{ changed: [] }>();
 
 const worldbooks = ref<WorldBookItem[]>([]);
 const cards = ref<CharacterCardItem[]>([]);
-const postcards = ref<PostcardItem[]>([]);
+const snapshots = ref<SnapshotItem[]>([]);
+const liveMap = ref<WorldMapData | null>(null);
 const streamEvents = ref<Array<Record<string, unknown>>>([]);
 const streamSeq = ref(0);
 const lightbox = reactive({ open: false, src: "", title: "" });
@@ -93,42 +113,132 @@ const cardForm = reactive({
   tags: "",
 });
 
-// Map / Weather / Scene forms
+// Real City Anchor & Nearby POI Pool forms
 const mapForm = reactive({
-  mode: "virtual",
-  seed: "",
-  name: "",
-  latitude: 31.23,
-  longitude: 121.47,
+  city: "",
+  latitude: "",
+  longitude: "",
   timezone: "Asia/Shanghai",
 });
+const savedCity = ref("");
+const savedLat = ref("");
+const savedLon = ref("");
+const mapBusy = ref(false);
+const poiRefreshBusy = ref(false);
+const placeForm = reactive({
+  name: "",
+  kind: "cafe",
+  latitude: "",
+  longitude: "",
+});
+const placeBusy = ref(false);
+
 const weatherForm = reactive({ mode: "simulated", climate: "temperate" });
-const cabinStyle = ref("cottage");
-const keepsakeForm = reactive({ title: "", note: "" });
+const snapshotHint = ref("");
+const snapshotBusy = ref(false);
+
+const effectiveMap = computed<WorldMapData>(() => liveMap.value || props.mapDoc || {});
+
+const geoProviderBadge = computed(() => {
+  const provider = (effectiveMap.value.poi_cache_meta?.provider || "").toLowerCase();
+  if (provider === "amap") return { label: "高德", cls: "badge-accent" };
+  if (provider === "osm") return { label: "OSM", cls: "badge-info" };
+  if (provider === "manual") return { label: "手动", cls: "" };
+  return { label: provider ? provider : "手动 / 自动", cls: "" };
+});
+
+const trafficSummary = computed(() => {
+  const hint = effectiveMap.value.traffic_hint;
+  if (!hint) return "";
+  if (typeof hint === "string") return hint.trim();
+  return (hint.summary || "").trim();
+});
+
+const mapPlaces = computed<WorldPlaceItem[]>(() =>
+  Array.isArray(effectiveMap.value.places) ? effectiveMap.value.places : [],
+);
+
+const PLACE_KIND_LABELS: Record<string, string> = {
+  home: "住处",
+  cafe: "咖啡馆",
+  bookstore: "书店",
+  park: "公园",
+  restaurant: "餐厅",
+  convenience: "便利店",
+  commercial: "商圈",
+  landmark: "常去地点",
+};
+
+function syncMapForm(doc?: WorldMapData | null) {
+  if (!doc) return;
+  const placeLabel = (doc.home_label && doc.home_label !== "家里" ? doc.home_label : "") || doc.name || doc.city || "";
+  mapForm.city = placeLabel;
+  const centerLon = Array.isArray(doc.center) && doc.center.length >= 2 ? doc.center[0] : doc.longitude;
+  const centerLat = Array.isArray(doc.center) && doc.center.length >= 2 ? doc.center[1] : doc.latitude;
+  mapForm.latitude = centerLat != null && Number.isFinite(Number(centerLat)) ? String(centerLat) : "";
+  mapForm.longitude = centerLon != null && Number.isFinite(Number(centerLon)) ? String(centerLon) : "";
+  mapForm.timezone = doc.timezone || "Asia/Shanghai";
+  savedCity.value = mapForm.city.trim();
+  savedLat.value = mapForm.latitude.trim();
+  savedLon.value = mapForm.longitude.trim();
+}
+
+function formatPoiSource(src?: string): string {
+  const s = (src || "").toLowerCase();
+  if (s === "amap") return "高德";
+  if (s === "osm") return "OSM";
+  if (s === "manual") return "手动";
+  return s || "地点";
+}
+
+function formatDistance(meters?: number): string {
+  if (meters == null || !Number.isFinite(Number(meters)) || Number(meters) <= 0) return "";
+  const m = Number(meters);
+  return m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`;
+}
 
 async function loadAll() {
-  const [wbRes, cardRes, pcRes, streamRes] = await Promise.all([
-    apiGet(`${props.apiPrefix}/worldbooks`).catch(() => ({ items: [] })),
-    apiGet(`${props.apiPrefix}/cards`).catch(() => ({ items: [] })),
-    apiGet(`${props.apiPrefix}/postcards`, {
-      persona_id: props.personaId,
-      limit: 12,
-    }).catch(() => ({ items: [] })),
-    apiGet(`${props.apiPrefix}/stream`, {
-      persona_id: props.personaId,
-      since_seq: 0,
-    }).catch(() => ({ seq: 0, events: [] })),
+  const failed: string[] = [];
+  const safe = <T,>(label: string, p: Promise<unknown>, fallback: T) =>
+    p.catch((err) => {
+      failed.push(`${label}(${err instanceof Error ? err.message : String(err)})`);
+      return fallback;
+    });
+  const [wbRes, cardRes, pcRes, mapRes, weatherRes, streamRes] = await Promise.all([
+    safe("世界书", apiGet(`${props.apiPrefix}/worldbooks`), { items: [] }),
+    safe("角色卡", apiGet(`${props.apiPrefix}/cards`), { items: [] }),
+    safe("随手拍", apiGet(`${props.apiPrefix}/postcards`, { persona_id: props.personaId, limit: 12 }), { items: [] }),
+    safe("现实地理", apiGet(`${props.apiPrefix}/map`, { persona_id: props.personaId }), null),
+    safe("天气配置", apiGet(`${props.apiPrefix}/weather`, { persona_id: props.personaId }), null),
+    safe("事件流", apiGet(`${props.apiPrefix}/stream`, { persona_id: props.personaId, since_seq: 0 }), { seq: 0, events: [] }),
   ]);
   worldbooks.value = unwrapWorld<{ items?: WorldBookItem[] }>(wbRes).items ?? [];
   cards.value = unwrapWorld<{ items?: CharacterCardItem[] }>(cardRes).items ?? [];
-  postcards.value = unwrapWorld<{ items?: PostcardItem[] }>(pcRes).items ?? [];
+  snapshots.value = unwrapWorld<{ items?: SnapshotItem[] }>(pcRes).items ?? [];
+  if (mapRes) {
+    liveMap.value = unwrapWorld<WorldMapData>(mapRes);
+    syncMapForm(liveMap.value);
+  } else {
+    syncMapForm(props.mapDoc);
+  }
+  if (weatherRes) {
+    const weatherData = unwrapWorld<{
+      mode?: string;
+      climate?: string;
+      settings?: { mode?: string; climate?: string };
+      weather?: { mode?: string; climate?: string };
+    }>(weatherRes);
+    const hydratedMode = weatherData.settings?.mode ?? weatherData.weather?.mode ?? weatherData.mode;
+    const hydratedClimate = weatherData.settings?.climate ?? weatherData.weather?.climate ?? weatherData.climate;
+    if (hydratedMode) weatherForm.mode = hydratedMode;
+    if (hydratedClimate) weatherForm.climate = hydratedClimate;
+  }
   const streamData = unwrapWorld<{ seq?: number; events?: Array<Record<string, unknown>> }>(streamRes);
   streamSeq.value = streamData.seq ?? 0;
   streamEvents.value = streamData.events ?? [];
-  cabinStyle.value = props.scene?.cabin_style || "cottage";
-  mapForm.mode = props.mapDoc?.mode || "virtual";
-  mapForm.seed = props.mapDoc?.seed || "";
-  mapForm.name = props.mapDoc?.name || "";
+  if (failed.length) {
+    pushToast(`部分世界设定数据加载失败：${failed[0]}${failed.length > 1 ? ` 等 ${failed.length} 项` : ""}`, "error");
+  }
 }
 
 async function testWorldbookTrigger() {
@@ -144,7 +254,10 @@ async function testWorldbookTrigger() {
   }
 }
 
+const editingEntryOriginal = ref<WorldEntry | null>(null);
+
 function openEntryEditor(bookId: string, ent?: WorldEntry) {
+  editingEntryOriginal.value = ent ? (JSON.parse(JSON.stringify(ent)) as WorldEntry) : null;
   entryBookId.value = bookId;
   entryForm.uid = ent?.uid || "";
   entryForm.name = ent?.name || "";
@@ -159,19 +272,22 @@ function openEntryEditor(bookId: string, ent?: WorldEntry) {
 async function saveWorldEntry() {
   if (!entryBookId.value) return;
   try {
+    const mergedEntry: Record<string, unknown> = {
+      ...(editingEntryOriginal.value ?? {}),
+      uid: entryForm.uid || undefined,
+      name: entryForm.name.trim(),
+      keys: entryForm.keys.split(/[,，]+/).map((s) => s.trim()).filter(Boolean),
+      content: entryForm.content.trim(),
+      priority: entryForm.priority,
+      constant: entryForm.constant,
+      enabled: entryForm.enabled,
+    };
     await apiPost(`${props.apiPrefix}/worldbooks/entry`, {
       book_id: entryBookId.value,
       action: "upsert",
-      entry: {
-        uid: entryForm.uid || undefined,
-        name: entryForm.name.trim(),
-        keys: entryForm.keys.split(/[,，]+/).map((s) => s.trim()).filter(Boolean),
-        content: entryForm.content.trim(),
-        priority: entryForm.priority,
-        constant: entryForm.constant,
-        enabled: entryForm.enabled,
-      },
+      entry: mergedEntry,
     });
+    editingEntryOriginal.value = null;
     entryModalOpen.value = false;
     pushToast("世界书条目已保存", "success");
     await loadAll();
@@ -260,7 +376,10 @@ async function mutateEntry(bookId: string, uid: string, action: "toggle" | "dele
   }
 }
 
+const editingCardOriginal = ref<CharacterCardItem | null>(null);
+
 function openCardModal(card?: CharacterCardItem) {
+  editingCardOriginal.value = card ? (JSON.parse(JSON.stringify(card)) as CharacterCardItem) : null;
   cardForm.id = card?.id || "";
   cardForm.name = card?.name || "";
   cardForm.persona_id = card?.persona_id || props.personaId;
@@ -278,18 +397,21 @@ async function saveCard() {
       await apiPost(`${props.apiPrefix}/cards`, parsed);
       pushToast("已导入 SillyTavern 角色卡 JSON", "success");
     } else {
+      const mergedCard: Record<string, unknown> = {
+        ...(editingCardOriginal.value ?? {}),
+        id: cardForm.id || undefined,
+        name: cardForm.name.trim(),
+        persona_id: cardForm.persona_id.trim(),
+        description: cardForm.description.trim(),
+        personality: cardForm.personality.trim(),
+        tags: cardForm.tags.split(/[,，]+/).map((s) => s.trim()).filter(Boolean),
+      };
       await apiPost(`${props.apiPrefix}/cards`, {
-        card: {
-          id: cardForm.id || undefined,
-          name: cardForm.name.trim(),
-          persona_id: cardForm.persona_id.trim(),
-          description: cardForm.description.trim(),
-          personality: cardForm.personality.trim(),
-          tags: cardForm.tags.split(/[,，]+/).map((s) => s.trim()).filter(Boolean),
-        },
+        card: mergedCard,
       });
       pushToast("已保存角色卡", "success");
     }
+    editingCardOriginal.value = null;
     cardModalOpen.value = false;
     await loadAll();
     emit("changed");
@@ -302,8 +424,9 @@ async function exportCardJson(cardId: string) {
   try {
     const res = await apiGet(`${props.apiPrefix}/cards/export`, { card_id: cardId });
     const text = JSON.stringify(unwrapWorld(res), null, 2);
-    await navigator.clipboard?.writeText(text).catch(() => undefined);
-    pushToast("已导出 SillyTavern V2 JSON（并尝试复制到剪贴板）", "success");
+    const safeId = cardId.replace(/[^a-zA-Z0-9_-]/g, "_") || "card";
+    downloadTextFile(`character-card-${safeId}.json`, text, "application/json;charset=utf-8");
+    pushToast("已下载 SillyTavern V2 角色卡 JSON 备份", "success");
   } catch (err) {
     pushToast(`导出失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
@@ -329,46 +452,128 @@ async function deleteCard(cardId: string) {
   }
 }
 
-async function saveMapConfig() {
+async function saveRealGeoAnchor() {
+  const nextCity = mapForm.city.trim();
+  const nextLat = mapForm.latitude.trim();
+  const nextLon = mapForm.longitude.trim();
+  if (!nextCity && (!nextLat || !nextLon)) {
+    pushToast("请填写城市/街区名或提供经纬度坐标", "error");
+    return;
+  }
+  mapBusy.value = true;
   try {
-    if (mapForm.mode === "real") {
-      await apiPost(`${props.apiPrefix}/map`, {
-        persona_id: props.personaId,
-        mode: "real",
-        name: mapForm.name,
-        latitude: mapForm.latitude,
-        longitude: mapForm.longitude,
-        timezone: mapForm.timezone,
-      });
-    } else {
-      await apiPost(`${props.apiPrefix}/map`, {
-        persona_id: props.personaId,
-        mode: "virtual",
-        seed: mapForm.seed,
-      });
+    const payload: Record<string, unknown> = {
+      persona_id: props.personaId,
+      action: "configure_real",
+      mode: "real",
+      city: nextCity,
+      name: nextCity,
+      timezone: mapForm.timezone.trim() || "Asia/Shanghai",
+      geocode: true,
+    };
+    const placeChangedWithUneditedCoords =
+      Boolean(nextCity) &&
+      nextCity !== savedCity.value &&
+      nextLat === savedLat.value &&
+      nextLon === savedLon.value;
+    if (!placeChangedWithUneditedCoords) {
+      if (nextLat !== "" && Number.isFinite(Number(nextLat))) {
+        payload.latitude = Number(nextLat);
+      }
+      if (nextLon !== "" && Number.isFinite(Number(nextLon))) {
+        payload.longitude = Number(nextLon);
+      }
     }
-    pushToast("地图配置已更新", "success");
+    const res = await apiPost(`${props.apiPrefix}/map`, payload);
+    liveMap.value = unwrapWorld<WorldMapData>(res);
+    syncMapForm(liveMap.value);
+    void logAudit("world", "configure_real_geo", { city: nextCity });
+    pushToast("现实城市锚点已保存并同步周边地点", "success");
     emit("changed");
   } catch (err) {
-    pushToast(`地图配置失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    pushToast(`保存现实锚点失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    mapBusy.value = false;
   }
 }
 
-async function uploadAzgaarMap(ev: Event) {
-  const file = (ev.target as HTMLInputElement).files?.[0];
-  if (!file) return;
+async function refreshNearbyPois() {
+  poiRefreshBusy.value = true;
   try {
-    const mapText = await file.text();
-    await apiPost(`${props.apiPrefix}/map`, {
+    const res = await apiPost(`${props.apiPrefix}/map`, {
       persona_id: props.personaId,
-      action: "upload_azgaar",
-      map_data: mapText,
-      name: file.name,
+      action: "refresh_pois",
+      force: true,
+      include_traffic: true,
     });
-    pushToast(`已上传 Azgaar 地图文件：${file.name}`, "success");
+    liveMap.value = unwrapWorld<WorldMapData>(res);
+    syncMapForm(liveMap.value);
+    pushToast("已刷新周边真实地点池", "success");
     emit("changed");
   } catch (err) {
-    pushToast(`上传失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    pushToast(`刷新周边地点池失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    poiRefreshBusy.value = false;
+  }
+}
+
+async function addCustomPlace() {
+  if (!placeForm.name.trim()) {
+    pushToast("请填写常去地点名称", "error");
+    return;
+  }
+  placeBusy.value = true;
+  try {
+    const fallbackLon = Array.isArray(effectiveMap.value.center) ? effectiveMap.value.center[0] : (effectiveMap.value.longitude ?? 0);
+    const fallbackLat = Array.isArray(effectiveMap.value.center) ? effectiveMap.value.center[1] : (effectiveMap.value.latitude ?? 0);
+    const x = placeForm.longitude.trim() !== "" && Number.isFinite(Number(placeForm.longitude))
+      ? Number(placeForm.longitude)
+      : Number(fallbackLon || 0);
+    const y = placeForm.latitude.trim() !== "" && Number.isFinite(Number(placeForm.latitude))
+      ? Number(placeForm.latitude)
+      : Number(fallbackLat || 0);
+    const res = await apiPost(`${props.apiPrefix}/map`, {
+      persona_id: props.personaId,
+      action: "upsert_place",
+      name: placeForm.name.trim(),
+      kind: placeForm.kind || "landmark",
+      x,
+      y,
+    });
+    liveMap.value = unwrapWorld<WorldMapData>(res);
+    placeForm.name = "";
+    placeForm.latitude = "";
+    placeForm.longitude = "";
+    pushToast("已添加自定义常去地点", "success");
+    emit("changed");
+  } catch (err) {
+    pushToast(`添加地点失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    placeBusy.value = false;
+  }
+}
+
+async function deleteCustomPlace(place: WorldPlaceItem) {
+  if (!place.id || place.id === "home") return;
+  const ok = await confirmAction({
+    title: "移除地点",
+    target: place.name || place.id,
+    message: `确定从地点池中移除「${place.name || place.id}」吗？`,
+    confirmLabel: "确认移除",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    const res = await apiPost(`${props.apiPrefix}/map`, {
+      persona_id: props.personaId,
+      action: "delete_place",
+      place_id: place.id,
+    });
+    liveMap.value = unwrapWorld<WorldMapData>(res);
+    pushToast(`已移除地点「${place.name || place.id}」`, "success");
+    emit("changed");
+  } catch (err) {
+    pushToast(`移除地点失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
@@ -386,104 +591,307 @@ async function refreshWeather() {
   }
 }
 
-async function updateCabinStyle() {
+async function captureSnapshot() {
+  if (snapshotBusy.value) return;
+  snapshotBusy.value = true;
   try {
-    await apiPost(`${props.apiPrefix}/scene`, {
+    const res = await apiPost(`${props.apiPrefix}/snapshot`, {
       persona_id: props.personaId,
-      cabin_style: cabinStyle.value,
-    });
-    pushToast("已切换小屋装潢风格", "success");
-    emit("changed");
-  } catch (err) {
-    pushToast(`切换失败：${err instanceof Error ? err.message : String(err)}`, "error");
-  }
-}
-
-async function addKeepsake() {
-  if (!keepsakeForm.title.trim()) return;
-  try {
-    await apiPost(`${props.apiPrefix}/scene`, {
-      persona_id: props.personaId,
-      keepsake: { title: keepsakeForm.title.trim(), note: keepsakeForm.note.trim() },
-    });
-    keepsakeForm.title = "";
-    keepsakeForm.note = "";
-    pushToast("已添加小屋纪念品", "success");
-    emit("changed");
-  } catch (err) {
-    pushToast(`添加失败：${err instanceof Error ? err.message : String(err)}`, "error");
-  }
-}
-
-async function deleteKeepsake(title?: string, index?: number) {
-  const ok = await confirmAction({
-    title: "移除小屋纪念品",
-    target: title || `#${index ?? 0}`,
-    message: `确定从小屋陈设中移除纪念品「${title || "未命名"}」吗？`,
-    confirmLabel: "确认移除",
-    danger: true,
-  });
-  if (!ok) return;
-  try {
-    await apiPost(`${props.apiPrefix}/scene`, {
-      persona_id: props.personaId,
-      keepsake_action: "delete",
-      title,
-      index,
-    });
-    pushToast("已移除纪念品", "success");
-    emit("changed");
-  } catch (err) {
-    pushToast(`移除失败：${err instanceof Error ? err.message : String(err)}`, "error");
-  }
-}
-
-async function generatePostcard() {
-  try {
-    await apiPost(`${props.apiPrefix}/postcard`, {
-      persona_id: props.personaId,
-      prefer_3d: false,
+      shot_hint: snapshotHint.value.trim() || undefined,
       save: true,
     });
-    pushToast("新明信片已渲染并收入画廊", "success");
+    const created = unwrapWorld<SnapshotItem>(res);
+    snapshotHint.value = "";
+    pushToast(
+      created.renderer === "text_only"
+        ? "已生成纯文字实况随手拍（未启用多模态生图或已优雅降级）"
+        : "生活随手拍已生成并收入画廊",
+      "success",
+    );
     await loadAll();
   } catch (err) {
-    pushToast(`渲染明信片失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    pushToast(`生成随手拍失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    snapshotBusy.value = false;
   }
 }
 
-async function deletePostcard(id?: string) {
+async function deleteSnapshot(id?: string) {
   if (!id) return;
   const ok = await confirmAction({
-    title: "删除明信片",
+    title: "删除随手拍",
     target: id,
-    message: "确定从画廊中永久删除这张世界明信片吗？",
+    message: "确定从画廊中永久删除这条生活随手拍记录吗？",
     confirmLabel: "确认删除",
     danger: true,
   });
   if (!ok) return;
   try {
     await apiPost(`${props.apiPrefix}/postcards`, { action: "delete", postcard_id: id });
-    void logAudit("world", "delete_postcard", { postcard_id: id });
-    pushToast("已删除明信片", "success");
+    void logAudit("world", "delete_snapshot", { postcard_id: id });
+    pushToast("已删除随手拍记录", "success");
     await loadAll();
   } catch (err) {
     pushToast(`删除失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
-function postcardSrc(pc: PostcardItem): string {
-  if (pc.data_url) return pc.data_url;
-  if (pc.data_base64) return `data:${pc.mime || "image/png"};base64,${pc.data_base64}`;
+function snapshotImageSrc(pc: SnapshotItem): string {
+  if (pc.renderer === "text_only") return "";
+  if (pc.data_url && pc.data_url.startsWith("data:image/")) return pc.data_url;
+  if (pc.data_url && /^https?:\/\/|^\//.test(pc.data_url)) return pc.data_url;
+  if (pc.data_base64 && (!pc.mime || pc.mime.startsWith("image/"))) {
+    return `data:${pc.mime || "image/png"};base64,${pc.data_base64}`;
+  }
   return "";
 }
 
+function rendererBadge(renderer?: string): { label: string; cls: string } {
+  if (renderer === "visual_media") return { label: "visual_media", cls: "badge-accent" };
+  if (renderer === "text_only") return { label: "text_only", cls: "badge-info" };
+  return { label: renderer || "text_only", cls: "" };
+}
+
+watch(() => props.mapDoc, (next) => {
+  if (!liveMap.value && next) syncMapForm(next);
+});
 watch(() => props.personaId, loadAll);
 onMounted(loadAll);
 </script>
 
 <template>
   <div class="stack">
+    <!-- Real City Anchor & POI Pool + Weather | Life Snapshot Gallery -->
+    <div class="grid-2" style="align-items: start">
+      <div class="stack">
+        <!-- Real City Anchor & Nearby POI Pool -->
+        <section class="card stack">
+          <div class="row-between" style="flex-wrap: wrap; gap: 8px">
+            <div>
+              <h3 class="card-title">现实城市锚点与周边地点池</h3>
+              <p class="card-desc">配置角色所在的真实城市或街区，自动缓存周边咖啡馆、书店、公园与路况。</p>
+            </div>
+            <div class="row" style="gap: 6px; flex-wrap: wrap">
+              <span class="badge" :class="geoProviderBadge.cls">数据源：{{ geoProviderBadge.label }}</span>
+              <span v-if="effectiveMap.city" class="badge">{{ effectiveMap.city }}</span>
+              <span v-if="effectiveMap.district" class="badge">{{ effectiveMap.district }}</span>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <label class="field">
+              <span class="field-label">城市 / 街区 / 地标名</span>
+              <input v-model="mapForm.city" class="input" placeholder="如 深圳大学粤海校区 / 上海静安寺" />
+            </label>
+            <label class="field">
+              <span class="field-label">时区</span>
+              <input v-model="mapForm.timezone" class="input mono" placeholder="Asia/Shanghai" />
+            </label>
+          </div>
+          <div class="grid-2">
+            <label class="field">
+              <span class="field-label">纬度（修改地名时自动解析，可留空）</span>
+              <input v-model="mapForm.latitude" type="text" inputmode="decimal" class="input mono" placeholder="如 31.223" />
+            </label>
+            <label class="field">
+              <span class="field-label">经度（修改地名时自动解析，可留空）</span>
+              <input v-model="mapForm.longitude" type="text" inputmode="decimal" class="input mono" placeholder="如 121.445" />
+            </label>
+          </div>
+          <div class="row" style="flex-wrap: wrap; gap: 8px">
+            <button class="btn btn-primary btn-sm" :disabled="mapBusy" @click="saveRealGeoAnchor">
+              <AppIcon name="map" :size="13" />
+              <span>{{ mapBusy ? "解析并保存中..." : "保存现实锚点" }}</span>
+            </button>
+            <button class="btn btn-sm" :disabled="poiRefreshBusy" @click="refreshNearbyPois">
+              <AppIcon name="refresh" :size="13" />
+              <span>{{ poiRefreshBusy ? "刷新中..." : "刷新周边地点池" }}</span>
+            </button>
+          </div>
+
+          <div v-if="trafficSummary" class="card-subtle row" style="gap: 8px; padding: 8px 12px">
+            <span class="badge badge-info">周边路况</span>
+            <span style="font-size: 12.5px">{{ trafficSummary }}</span>
+          </div>
+
+          <!-- Cached Places & Custom Frequent Places -->
+          <div class="stack" style="gap: 8px; padding-top: 10px; border-top: 1px solid var(--ds-border)">
+            <div class="row-between">
+              <span class="field-label">缓存地点与常去地点池（{{ mapPlaces.length }}）</span>
+              <span v-if="effectiveMap.poi_cache_meta?.status" class="muted mono" style="font-size: 11px">
+                状态：{{ effectiveMap.poi_cache_meta.status }}
+              </span>
+            </div>
+
+            <div v-if="mapPlaces.length" class="stack" style="gap: 6px; max-height: 240px; overflow-y: auto">
+              <div
+                v-for="pl in mapPlaces"
+                :key="pl.id"
+                class="row-between"
+                style="padding: 7px 10px; border-radius: 8px; background: var(--ds-surface-subtle); border: 1px solid var(--ds-border); gap: 8px"
+              >
+                <div class="stack" style="gap: 2px; min-width: 0; flex: 1">
+                  <div class="row" style="gap: 6px; flex-wrap: wrap">
+                    <strong style="font-size: 12.5px">{{ pl.name }}</strong>
+                    <span class="badge">{{ PLACE_KIND_LABELS[pl.kind || ""] || pl.kind || "地点" }}</span>
+                    <span class="badge muted">{{ formatPoiSource(pl.source) }}</span>
+                    <span v-if="formatDistance(pl.distance_m)" class="muted mono" style="font-size: 11px">
+                      {{ formatDistance(pl.distance_m) }}
+                    </span>
+                  </div>
+                  <div v-if="pl.address" class="muted" style="font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                    {{ pl.address }}
+                  </div>
+                </div>
+                <button
+                  v-if="pl.id !== 'home'"
+                  class="btn btn-sm btn-ghost"
+                  style="padding: 2px 6px; color: var(--ds-danger)"
+                  title="移除地点"
+                  @click="deleteCustomPlace(pl)"
+                >
+                  <AppIcon name="trash" :size="12" />
+                </button>
+              </div>
+            </div>
+            <div v-else class="muted" style="font-size: 12px">暂无缓存地点，可点击「刷新周边地点池」或手动添加常去地点。</div>
+
+            <!-- Add Custom Place -->
+            <div class="row" style="flex-wrap: wrap; gap: 6px">
+              <input v-model="placeForm.name" class="input" style="flex: 1; min-width: 140px" placeholder="新增常去地点名（如 愚园路书店）" />
+              <select v-model="placeForm.kind" class="select" style="width: 110px">
+                <option value="cafe">咖啡馆</option>
+                <option value="bookstore">书店</option>
+                <option value="park">公园</option>
+                <option value="restaurant">餐厅</option>
+                <option value="commercial">商圈</option>
+                <option value="landmark">常去地点</option>
+              </select>
+              <button class="btn btn-sm btn-primary" :disabled="placeBusy" @click="addCustomPlace">
+                {{ placeBusy ? "添加中..." : "+ 添加地点" }}
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Weather Mode Card -->
+        <section class="card stack">
+          <div>
+            <h3 class="card-title">天气模式与气候</h3>
+            <p class="card-desc">基于现实城市坐标拉取 Open-Meteo 实时天气，或使用本地模拟气候。</p>
+          </div>
+          <div class="row" style="flex-wrap: wrap; gap: 8px">
+            <select v-model="weatherForm.mode" class="select" style="width: 150px">
+              <option value="simulated">模拟气候</option>
+              <option value="open_meteo">Open-Meteo 实时</option>
+            </select>
+            <select v-model="weatherForm.climate" class="select" style="width: 140px">
+              <option value="temperate">温带</option>
+              <option value="warm">温暖/亚热带</option>
+              <option value="cold">寒冷/高纬</option>
+              <option value="dry">干燥/大陆</option>
+            </select>
+            <button class="btn btn-sm btn-primary" @click="refreshWeather">
+              <AppIcon name="refresh" :size="13" /> 刷新天气
+            </button>
+          </div>
+        </section>
+      </div>
+
+      <!-- Life Snapshot Gallery + Live World Stream -->
+      <section class="card stack">
+        <div class="row-between" style="flex-wrap: wrap; gap: 8px">
+          <div>
+            <div class="row" style="gap: 8px">
+              <h3 class="card-title">生活随手拍画廊（{{ snapshots.length }}）</h3>
+              <span
+                v-if="snapshotAvailable !== undefined"
+                class="badge"
+                :class="snapshotAvailable ? 'badge-accent' : 'badge-info'"
+              >
+                {{ snapshotAvailable ? "visual_media 可用" : "纯文字降级模式" }}
+              </span>
+            </div>
+            <p class="card-desc">结合当前地点、天气、穿搭与手边物件生成第一人称随手拍。</p>
+          </div>
+        </div>
+
+        <form class="row" style="flex-wrap: wrap; gap: 8px" @submit.prevent="captureSnapshot">
+          <input
+            v-model="snapshotHint"
+            class="input"
+            style="flex: 1; min-width: 180px"
+            placeholder="可选拍摄提示，如 窗边雨景 / 手里的热拿铁..."
+          />
+          <button type="submit" class="btn btn-sm btn-primary" :disabled="snapshotBusy">
+            <AppIcon name="image" :size="13" /> {{ snapshotBusy ? "拍摄中..." : "拍一张随手拍" }}
+          </button>
+        </form>
+
+        <div v-if="snapshots.length" class="polaroid-grid">
+          <article
+            v-for="(pc, idx) in snapshots"
+            :key="pc.postcard_id || pc.snapshot_id || idx"
+            class="polaroid-card stack"
+            style="gap: 8px"
+          >
+            <img
+              v-if="snapshotImageSrc(pc)"
+              :src="snapshotImageSrc(pc)"
+              alt="生活随手拍"
+              class="polaroid-photo"
+              @click="
+                lightbox.src = snapshotImageSrc(pc);
+                lightbox.title = pc.title || pc.shot || '生活随手拍';
+                lightbox.open = true;
+              "
+            />
+            <div v-else class="text-snapshot-box stack" style="gap: 6px">
+              <div class="row" style="gap: 6px">
+                <AppIcon name="sparkles" :size="14" />
+                <span style="font-size: 11.5px; font-weight: 600">文字实况随手拍</span>
+              </div>
+              <p style="margin: 0; font-size: 12.5px; line-height: 1.55">
+                {{ pc.caption || pc.prompt || "此刻的生活片段已记录。" }}
+              </p>
+            </div>
+            <div class="row-between" style="gap: 4px">
+              <div class="row" style="gap: 5px; min-width: 0; flex: 1">
+                <strong style="font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                  {{ pc.title || pc.shot || "生活随手拍" }}
+                </strong>
+                <span class="badge mono" :class="rendererBadge(pc.renderer).cls">
+                  {{ rendererBadge(pc.renderer).label }}
+                </span>
+              </div>
+              <button
+                v-if="pc.postcard_id || pc.snapshot_id"
+                class="btn btn-sm btn-ghost"
+                style="padding: 2px 5px; color: var(--ds-danger)"
+                title="删除随手拍"
+                @click="deleteSnapshot(pc.postcard_id || pc.snapshot_id)"
+              >
+                <AppIcon name="trash" :size="12" />
+              </button>
+            </div>
+            <p v-if="snapshotImageSrc(pc) && pc.caption" class="muted" style="margin: 0; font-size: 11.5px; line-height: 1.45">
+              {{ pc.caption }}
+            </p>
+          </article>
+        </div>
+        <div v-else class="empty-state">尚未拍摄生活随手拍，点击上方按钮拍下第一张。</div>
+
+        <div v-if="streamEvents.length" style="padding-top: 8px; border-top: 1px solid var(--ds-border)">
+          <div class="field-label" style="margin-bottom: 6px">实时世界事件流（seq={{ streamSeq }}）</div>
+          <div class="muted mono" style="font-size: 11px; max-height: 96px; overflow-y: auto">
+            <div v-for="(ev, idx) in streamEvents.slice(-6)" :key="idx">
+              #{{ ev.seq }} [{{ ev.topic || ev.type }}] {{ JSON.stringify(ev.data ?? ev.payload ?? {}).slice(0, 90) }}
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
     <!-- Worldbook CRUD + Trigger Matcher -->
     <section class="card stack">
       <div class="row-between">
@@ -613,137 +1021,6 @@ onMounted(loadAll);
       </div>
     </section>
 
-    <!-- Map/Weather + Scene/Keepsakes + Postcard Gallery -->
-    <div class="grid-2" style="align-items: start">
-      <section class="card stack">
-        <h3 class="card-title">地图、天气与小屋装潢</h3>
-        <div class="grid-2">
-          <label class="field">
-            <span class="field-label">地图模式</span>
-            <select v-model="mapForm.mode" class="select">
-              <option value="virtual">虚拟世界（Azgaar）</option>
-              <option value="real">现实地理（经纬度）</option>
-            </select>
-          </label>
-          <label v-if="mapForm.mode === 'virtual'" class="field">
-            <span class="field-label">Azgaar 种子 Seed</span>
-            <input v-model="mapForm.seed" class="input" />
-          </label>
-          <label v-else class="field">
-            <span class="field-label">城市名</span>
-            <input v-model="mapForm.name" class="input" placeholder="如 上海" />
-          </label>
-        </div>
-        <div v-if="mapForm.mode === 'real'" class="grid-2">
-          <input v-model.number="mapForm.latitude" type="number" step="any" class="input" placeholder="纬度" />
-          <input v-model.number="mapForm.longitude" type="number" step="any" class="input" placeholder="经度" />
-        </div>
-        <div class="row">
-          <button class="btn btn-primary btn-sm" @click="saveMapConfig">保存地图设置</button>
-          <label class="btn btn-sm">
-            上传 .map 文件
-            <input type="file" accept=".map,.json,.txt" style="display: none" @change="uploadAzgaarMap" />
-          </label>
-        </div>
-
-        <div class="row" style="padding-top: 10px; border-top: 1px solid var(--ds-border)">
-          <select v-model="weatherForm.mode" class="select" style="width: 130px">
-            <option value="simulated">模拟气候</option>
-            <option value="open_meteo">Open-Meteo 实时</option>
-          </select>
-          <select v-model="weatherForm.climate" class="select" style="width: 130px">
-            <option value="temperate">温带</option>
-            <option value="coastal">海滨</option>
-            <option value="alpine">山地</option>
-            <option value="tropical">热带</option>
-          </select>
-          <button class="btn btn-sm" @click="refreshWeather">刷新天气</button>
-        </div>
-
-        <div class="row" style="padding-top: 10px; border-top: 1px solid var(--ds-border)">
-          <select v-model="cabinStyle" class="select" style="flex: 1">
-            <option value="cottage">森系木屋（cottage）</option>
-            <option value="studio">静谧书房（studio）</option>
-            <option value="loft">暖光阁楼（loft）</option>
-            <option value="seaside">海滨窗房（seaside）</option>
-          </select>
-          <button class="btn btn-sm" @click="updateCabinStyle">应用小屋风格</button>
-        </div>
-
-        <div class="stack" style="gap: 8px; padding-top: 10px; border-top: 1px solid var(--ds-border)">
-          <span class="field-label">小屋纪念品（{{ scene?.keepsakes?.length ?? 0 }}）</span>
-          <div v-if="scene?.keepsakes?.length" class="row">
-            <span
-              v-for="(ks, kIdx) in scene.keepsakes"
-              :key="kIdx"
-              class="badge badge-terracotta"
-              style="cursor: pointer"
-              title="点击移除"
-              @click="deleteKeepsake(ks.title, kIdx)"
-            >
-              {{ ks.title }} ×
-            </span>
-          </div>
-          <div class="row">
-            <input v-model="keepsakeForm.title" class="input" style="flex: 1" placeholder="新纪念品名称" />
-            <input v-model="keepsakeForm.note" class="input" style="flex: 1" placeholder="来历备注" />
-            <button class="btn btn-sm btn-primary" @click="addKeepsake">添加</button>
-          </div>
-        </div>
-      </section>
-
-      <!-- Postcard Gallery + Live World Stream -->
-      <section class="card stack">
-        <div class="row-between">
-          <h3 class="card-title">明信片画廊（{{ postcards.length }}）</h3>
-          <button class="btn btn-sm btn-primary" @click="generatePostcard">
-            <AppIcon name="image" :size="13" /> 渲染并收藏明信片
-          </button>
-        </div>
-
-        <div v-if="postcards.length" class="polaroid-grid">
-          <article v-for="(pc, idx) in postcards" :key="pc.postcard_id || idx" class="polaroid-card stack" style="gap: 8px">
-            <img
-              v-if="postcardSrc(pc)"
-              :src="postcardSrc(pc)"
-              alt="明信片"
-              class="polaroid-photo"
-              @click="
-                lightbox.src = postcardSrc(pc);
-                lightbox.title = pc.title || '世界明信片';
-                lightbox.open = true;
-              "
-            />
-            <div class="row-between" style="gap: 4px">
-              <strong style="font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
-                {{ pc.title || pc.shot || "旅行明信片" }}
-              </strong>
-              <button
-                v-if="pc.postcard_id"
-                class="btn btn-sm btn-ghost"
-                style="padding: 2px 5px; color: var(--ds-danger)"
-                title="删除明信片"
-                @click="deletePostcard(pc.postcard_id)"
-              >
-                <AppIcon name="trash" :size="12" />
-              </button>
-            </div>
-            <p v-if="pc.caption" class="muted" style="margin: 0; font-size: 11.5px; line-height: 1.45">{{ pc.caption }}</p>
-          </article>
-        </div>
-        <div v-else class="empty-state">尚未收藏明信片，点击上方按钮生成第一张。</div>
-
-        <div v-if="streamEvents.length" style="padding-top: 8px; border-top: 1px solid var(--ds-border)">
-          <div class="field-label" style="margin-bottom: 6px">实时世界事件流（seq={{ streamSeq }}）</div>
-          <div class="muted mono" style="font-size: 11px; max-height: 96px; overflow-y: auto">
-            <div v-for="(ev, idx) in streamEvents.slice(-6)" :key="idx">
-              #{{ ev.seq }} [{{ ev.topic || ev.type }}] {{ JSON.stringify(ev.payload || {}).slice(0, 90) }}
-            </div>
-          </div>
-        </div>
-      </section>
-    </div>
-
     <!-- Entry Modal -->
     <BaseModal :open="entryModalOpen" title="编辑世界书条目" @close="entryModalOpen = false">
       <div class="grid-2">
@@ -781,7 +1058,8 @@ onMounted(loadAll);
         <label class="field"><span class="field-label">绑定 Persona ID</span><input v-model="cardForm.persona_id" class="input" /></label>
       </div>
       <label class="field"><span class="field-label">角色简介</span><textarea v-model="cardForm.description" class="textarea" /></label>
-      <label class="field"><span class="field-label">性格与标签</span><input v-model="cardForm.tags" class="input" placeholder="标签（逗号分隔）" /></label>
+      <label class="field"><span class="field-label">性格描述</span><textarea v-model="cardForm.personality" class="textarea" rows="2" placeholder="例如：外冷内热、毒舌但重情义..." /></label>
+      <label class="field"><span class="field-label">角色标签</span><input v-model="cardForm.tags" class="input" placeholder="标签（逗号分隔）" /></label>
       <label class="field">
         <span class="field-label">或直接粘贴 SillyTavern V1/V2 JSON 导入（非空时优先导入）</span>
         <textarea v-model="cardImportJson" class="textarea mono" placeholder='{"spec":"chara_card_v2","data":{...}}' />
@@ -795,3 +1073,15 @@ onMounted(loadAll);
     <ImageLightbox :open="lightbox.open" :src="lightbox.src" :title="lightbox.title" @close="lightbox.open = false" />
   </div>
 </template>
+
+<style scoped>
+.text-snapshot-box {
+  padding: 12px 13px;
+  border-radius: 10px;
+  background: var(--ds-surface-subtle);
+  border: 1px dashed var(--ds-border);
+  color: var(--ds-text);
+  min-height: 92px;
+  justify-content: center;
+}
+</style>

@@ -20,7 +20,7 @@ const props = defineProps<{
   title?: string;
   height?: string;
   /**
-   * Only set to true for trusted official plugin static mounts (e.g. dynamics_world azgaar/cabin3d).
+   * Only set to true for trusted official plugin static mounts.
    * 3rd-party `kind: "iframe"` tabs strictly omit `allow-same-origin` and never receive host tokens.
    */
   trustedSameOrigin?: boolean;
@@ -30,7 +30,6 @@ const props = defineProps<{
 const { theme, exportCssVars } = useTheme();
 const iframeRef = ref<HTMLIFrameElement | null>(null);
 const loaded = ref(false);
-const urlError = ref("");
 
 const sandboxPolicy = computed(() =>
   props.trustedSameOrigin
@@ -63,21 +62,25 @@ async function openInHost() {
   }
 }
 
-const safeUrl = computed(() => {
-  urlError.value = "";
+const urlResolution = computed<{ url: string; error: string }>(() => {
   const raw = (props.iframeUrl || props.tab?.iframe_url || "").trim();
-  if (!raw) return "";
+  if (!raw) return { url: "", error: "" };
   try {
     const resolved = resolveStaticUrl(raw);
     if (!isSameOriginUrl(resolved)) {
-      urlError.value = `已拦截跨域内嵌页地址：${raw}`;
-      return "";
+      return { url: "", error: `已拦截跨域内嵌页地址：${raw}` };
     }
-    return resolved;
+    return { url: resolved, error: "" };
   } catch (err) {
-    urlError.value = err instanceof Error ? err.message : String(err);
-    return "";
+    return { url: "", error: err instanceof Error ? err.message : String(err) };
   }
+});
+
+const safeUrl = computed(() => urlResolution.value.url);
+const urlError = computed(() => urlResolution.value.error);
+
+watch(safeUrl, () => {
+  loaded.value = false;
 });
 
 function postInitMessage() {
@@ -124,7 +127,7 @@ watch([theme, () => props.initPayload], () => {
         <span class="badge mono">{{ tab.plugin_id }}</span>
       </div>
       <a
-        v-if="safeUrl && !hostPluginPageTarget"
+        v-if="trustedSameOrigin && safeUrl && !hostPluginPageTarget"
         :href="safeUrl"
         target="_blank"
         rel="noopener noreferrer"

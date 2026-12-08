@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
-import { apiGet, apiPost } from "@/api/client";
+import { apiGet, apiPost, resolveClampedPageOffset } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { logAudit } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
@@ -73,6 +73,9 @@ const form = reactive({
   hits: 1,
   friendly_score: 5,
   hostile_score: 0,
+  directed_hits: 0,
+  reply_hits: 0,
+  at_hits: 0,
   active_days: 1,
   reasons: "",
 });
@@ -136,7 +139,7 @@ function scorePct(score: number): number {
   return Math.max(4, Math.min(100, Math.round((Math.max(0, score) / base) * 100)));
 }
 
-async function loadRelations(resetOffset = false) {
+async function loadRelations(resetOffset = false, allowClampRetry = true) {
   if (resetOffset) offset.value = 0;
   loading.value = true;
   try {
@@ -151,9 +154,18 @@ async function loadRelations(resetOffset = false) {
       limit: PAGE_SIZE,
       offset: offset.value,
     });
-    relations.value = res?.items ?? [];
-    total.value = res?.total ?? relations.value.length;
+    const items = res?.items ?? [];
+    const totalCount = res?.total ?? items.length;
+    relations.value = items;
+    total.value = totalCount;
     topMembers.value = res?.top_members ?? [];
+    const clamped = resolveClampedPageOffset(offset.value, items.length, totalCount, PAGE_SIZE);
+    if (clamped.nextOffset !== offset.value) {
+      offset.value = clamped.nextOffset;
+      if (clamped.shouldReload && allowClampRetry) {
+        await loadRelations(false, false);
+      }
+    }
   } catch (err) {
     pushToast(`加载社交关系失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
@@ -185,8 +197,11 @@ function pageRelations(delta: number) {
   void loadRelations();
 }
 
+const edgeUmoLocked = ref(false);
+
 function openCreateDrawer() {
   isEditing.value = false;
+  edgeUmoLocked.value = false;
   form.umo = defaultUmo();
   form.member_a = memberFilter.value || "";
   form.member_b = "";
@@ -194,6 +209,9 @@ function openCreateDrawer() {
   form.hits = 1;
   form.friendly_score = 5;
   form.hostile_score = 0;
+  form.directed_hits = 0;
+  form.reply_hits = 0;
+  form.at_hits = 0;
   form.active_days = 1;
   form.reasons = "";
   drawerOpen.value = true;
@@ -201,15 +219,28 @@ function openCreateDrawer() {
 
 function openEditEdgeDrawer(e: GraphEdge) {
   isEditing.value = true;
-  form.umo = defaultUmo();
+  const matchedRel = relations.value.find(
+    (r) =>
+      (r.member_a === e.source && r.member_b === e.target) ||
+      (r.member_a === e.target && r.member_b === e.source),
+  );
+  const resolvedUmo = String(e.umo || matchedRel?.umo || props.umo || "").trim();
+  form.umo = resolvedUmo;
+  edgeUmoLocked.value = Boolean(resolvedUmo);
   form.member_a = e.source;
   form.member_b = e.target;
   form.score = Number(e.score ?? 0);
   form.hits = Number(e.hits ?? 0);
   form.friendly_score = Number(e.friendly_score ?? 0);
   form.hostile_score = Number(e.hostile_score ?? 0);
+  form.directed_hits = Number(e.directed_hits ?? matchedRel?.directed_hits ?? 0);
+  form.reply_hits = Number(e.reply_hits ?? matchedRel?.reply_hits ?? 0);
+  form.at_hits = Number(e.at_hits ?? matchedRel?.at_hits ?? 0);
   form.active_days = Number(e.active_days ?? 0);
   form.reasons = formatReasons(e.reasons);
+  if (!resolvedUmo) {
+    pushToast("当前处于「全部会话」视图，请先确认该关系所属的目标群聊 UMO 后再保存", "info");
+  }
   drawerOpen.value = true;
 }
 
@@ -225,6 +256,7 @@ function handleGraphClearFocus() {
 
 function openEditDrawer(r: SocialRelation) {
   isEditing.value = true;
+  edgeUmoLocked.value = true;
   form.umo = r.umo;
   form.member_a = r.member_a;
   form.member_b = r.member_b;
@@ -232,6 +264,9 @@ function openEditDrawer(r: SocialRelation) {
   form.hits = Number(r.hits ?? 0);
   form.friendly_score = Number(r.friendly_score ?? 0);
   form.hostile_score = Number(r.hostile_score ?? 0);
+  form.directed_hits = Number(r.directed_hits ?? 0);
+  form.reply_hits = Number(r.reply_hits ?? 0);
+  form.at_hits = Number(r.at_hits ?? 0);
   form.active_days = Number(r.active_days ?? 0);
   form.reasons = formatReasons(r.reasons);
   drawerOpen.value = true;
@@ -256,6 +291,9 @@ async function saveRelation() {
       hits: Math.max(0, Math.round(Number(form.hits))),
       friendly_score: Number(form.friendly_score),
       hostile_score: Number(form.hostile_score),
+      directed_hits: Math.max(0, Math.round(Number(form.directed_hits ?? 0))),
+      reply_hits: Math.max(0, Math.round(Number(form.reply_hits ?? 0))),
+      at_hits: Math.max(0, Math.round(Number(form.at_hits ?? 0))),
       active_days: Math.max(0, Math.round(Number(form.active_days))),
       reasons: form.reasons.trim() || undefined,
     });
@@ -492,7 +530,7 @@ defineExpose({
 
       <!-- Pagination -->
       <div
-        v-if="total > PAGE_SIZE"
+        v-if="total > PAGE_SIZE || offset > 0"
         class="row-between"
         style="padding-top: 8px; border-top: 1px solid var(--ds-border)"
       >
@@ -517,7 +555,14 @@ defineExpose({
       <div class="stack" style="gap: 12px">
         <div class="field">
           <label class="field-label">所属会话 (UMO)</label>
-          <input v-model="form.umo" list="rel-umo-list" type="text" class="input mono" :disabled="isEditing" />
+          <input
+            v-model="form.umo"
+            list="rel-umo-list"
+            type="text"
+            class="input mono"
+            :disabled="isEditing && edgeUmoLocked"
+            placeholder="请选择或输入目标群聊 UMO"
+          />
           <datalist id="rel-umo-list">
             <option v-for="u in availableUmos" :key="u" :value="u" />
           </datalist>
@@ -550,6 +595,20 @@ defineExpose({
           <div class="field">
             <label class="field-label">互怼分 (hostile_score)</label>
             <input v-model.number="form.hostile_score" type="number" step="any" class="input mono" />
+          </div>
+        </div>
+        <div class="grid-3">
+          <div class="field">
+            <label class="field-label">定向互动 (directed_hits)</label>
+            <input v-model.number="form.directed_hits" type="number" min="0" step="1" class="input mono" />
+          </div>
+          <div class="field">
+            <label class="field-label">回复次数 (reply_hits)</label>
+            <input v-model.number="form.reply_hits" type="number" min="0" step="1" class="input mono" />
+          </div>
+          <div class="field">
+            <label class="field-label">@提及次数 (at_hits)</label>
+            <input v-model.number="form.at_hits" type="number" min="0" step="1" class="input mono" />
           </div>
         </div>
         <div class="field">
@@ -637,7 +696,7 @@ defineExpose({
 .rel-meter {
   height: 6px;
   border-radius: 999px;
-  background: var(--ds-surface-muted);
+  background: var(--ds-surface-subtle);
   overflow: hidden;
   border: 1px solid var(--ds-border);
 }

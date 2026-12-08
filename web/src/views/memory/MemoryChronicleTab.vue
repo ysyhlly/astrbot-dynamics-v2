@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import { apiGet, apiPost } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
@@ -34,6 +34,7 @@ export interface ChronicleVolume {
 }
 
 export interface BiographyRow {
+  id?: number;
   umo?: string;
   member_id: string;
   member_name?: string;
@@ -218,7 +219,7 @@ async function loadEvents() {
   try {
     const res = await apiGet<{ items?: ChronicleEvent[] }>(`${props.apiPrefix}/chronicle/events`, {
       umo: props.umo || "",
-      status: eventStatusFilter.value || undefined,
+      status: eventStatusFilter.value || "all",
       limit: 100,
     });
     events.value = res?.items ?? [];
@@ -242,7 +243,7 @@ async function loadCulture() {
   try {
     const res = await apiGet<{ items?: CultureEntry[] }>(`${props.apiPrefix}/chronicle/culture`, {
       umo: props.umo || "",
-      status: cultureStatusFilter.value || undefined,
+      status: cultureStatusFilter.value || "all",
       kind: cultureKindFilter.value || undefined,
       limit: 100,
     });
@@ -352,11 +353,21 @@ async function deleteVolume(v: ChronicleVolume) {
   }
 }
 
-async function exportChronicleMarkdown(kind: "volume" | "biography", umo: string, id: string | number) {
+async function exportChronicleMarkdown(
+  kind: "volume" | "biography",
+  umo: string,
+  id: string | number,
+  style?: string,
+) {
   try {
     const res = await apiGet<{ filename?: string; markdown?: string }>(
       `${props.apiPrefix}/chronicle/export`,
-      { umo: umo || defaultUmo(), kind, id: String(id) },
+      {
+        umo: umo || defaultUmo(),
+        kind,
+        id: String(id),
+        style: style || undefined,
+      },
     );
     const filename = res?.filename || `${kind}-${id}.md`;
     const markdown = res?.markdown || "";
@@ -702,7 +713,7 @@ async function setPrivacyHidden(
       target_id: targetId,
     });
     pushToast(hidden ? "已加入隐私盾隐藏名单" : "已从隐私盾恢复显示", "success");
-    await Promise.all([loadPrivacy(), loadBiographies(), loadEvents(), loadCulture()]);
+    await Promise.all([loadPrivacy(), loadVolumes(), loadBiographies(), loadEvents(), loadCulture()]);
     emit("changed");
   } catch (err) {
     pushToast(`隐私设置失败：${err instanceof Error ? err.message : String(err)}`, "error");
@@ -731,10 +742,41 @@ onMounted(() => {
   void refreshAll();
 });
 
-function openBiographiesFor(memberId?: string, memberName?: string) {
+const bioMemberFilter = ref("");
+const bioMemberFilterName = ref("");
+
+const filteredBiographies = computed(() => {
+  const q = bioMemberFilter.value.trim().toLowerCase();
+  if (!q) return biographies.value;
+  return biographies.value.filter(
+    (b) =>
+      String(b.member_id || "").toLowerCase().includes(q) ||
+      String(b.member_name || "").toLowerCase().includes(q),
+  );
+});
+
+async function openBiographiesFor(memberId?: string, memberName?: string) {
   innerSection.value = "biographies";
   if (memberId) {
-    pushToast(`已定位至人物列传（成员：${memberName || memberId}）`, "info");
+    bioMemberFilter.value = memberId;
+    bioMemberFilterName.value = memberName || memberId;
+    if (!biographies.value.length) {
+      await loadBiographies();
+    }
+    const matched = biographies.value.some(
+      (b) =>
+        String(b.member_id || "").toLowerCase() === memberId.toLowerCase() ||
+        String(b.member_name || "").toLowerCase() === String(memberName || "").toLowerCase(),
+    );
+    pushToast(
+      matched
+        ? `已筛选人物列传：${memberName || memberId}`
+        : `已切换至人物列传并按「${memberName || memberId}」筛选（当前暂无对应传记）`,
+      "info",
+    );
+  } else {
+    bioMemberFilter.value = "";
+    bioMemberFilterName.value = "";
   }
 }
 
@@ -833,7 +875,7 @@ defineExpose({ refresh: refreshAll, openBiographiesFor });
           <option value="pending">待审核</option>
           <option value="rejected">已驳回</option>
           <option value="archived">已归档</option>
-          <option value="">全部状态</option>
+          <option value="all">全部状态</option>
         </select>
       </div>
 
@@ -876,16 +918,46 @@ defineExpose({ refresh: refreshAll, openBiographiesFor });
 
     <!-- 3. Member Biographies -->
     <section v-else-if="innerSection === 'biographies'" class="card stack">
-      <div class="card-header" style="margin-bottom: 0">
+      <div class="card-header" style="margin-bottom: 0; flex-wrap: wrap; gap: 10px">
         <div>
           <h3 class="card-title">成员人物传记</h3>
           <p class="card-desc">根据群史事件活跃度与跨度自动分级为「小记 / 小传 / 列传」，支持自定义润色与一键隐私屏蔽。</p>
         </div>
-        <span class="badge badge-accent">小记 / 小传 / 列传</span>
+        <div class="row" style="gap: 8px; flex-wrap: wrap">
+          <input
+            v-model="bioMemberFilter"
+            type="text"
+            class="input"
+            style="width: 180px; padding: 5px 10px; font-size: 12.5px"
+            placeholder="按成员名或 ID 筛选..."
+            @input="bioMemberFilterName = ''"
+          />
+          <button
+            v-if="bioMemberFilter"
+            type="button"
+            class="btn btn-sm"
+            @click="
+              bioMemberFilter = '';
+              bioMemberFilterName = '';
+            "
+          >
+            清除筛选
+          </button>
+          <span class="badge badge-accent">小记 / 小传 / 列传</span>
+        </div>
       </div>
 
-      <div v-if="biographies.length" class="grid-2">
-        <article v-for="b in biographies" :key="`${b.umo}:${b.member_id}:${b.style}`" class="card-subtle stack" style="gap: 8px">
+      <div v-if="filteredBiographies.length" class="grid-2">
+        <article
+          v-for="b in filteredBiographies"
+          :key="`${b.umo}:${b.member_id}:${b.style}`"
+          class="card-subtle stack"
+          :style="
+            bioMemberFilter && String(b.member_id) === bioMemberFilter
+              ? 'gap: 8px; border-color: var(--ds-accent); background: var(--ds-accent-soft)'
+              : 'gap: 8px'
+          "
+        >
           <div class="row-between" style="align-items: flex-start">
             <div class="row">
               <span class="avatar-sm">{{ monogram(b.member_name || b.member_id) }}</span>
@@ -902,7 +974,7 @@ defineExpose({ refresh: refreshAll, openBiographiesFor });
               </div>
             </div>
             <div class="row">
-              <button class="btn btn-sm" @click="exportChronicleMarkdown('biography', b.umo || '', b.member_id)">
+              <button class="btn btn-sm" @click="exportChronicleMarkdown('biography', b.umo || '', b.id ?? b.member_id, b.style)">
                 <AppIcon name="download" :size="12" /> 导出 .md
               </button>
               <button class="btn btn-sm" @click="openBioEditor(b)">阅读 / 编辑</button>
@@ -948,7 +1020,7 @@ defineExpose({ refresh: refreshAll, openBiographiesFor });
             <option value="approved">已收录</option>
             <option value="pending">待审核</option>
             <option value="rejected">已驳回</option>
-            <option value="">全部状态</option>
+            <option value="all">全部状态</option>
           </select>
         </div>
       </div>
@@ -979,7 +1051,7 @@ defineExpose({ refresh: refreshAll, openBiographiesFor });
             </div>
           </div>
           <p class="muted" style="margin: 0; font-size: 13px; line-height: 1.55">{{ c.meaning }}</p>
-          <div v-if="c.usage" style="font-size: 12px; color: var(--ds-text-muted)">用法示例：{{ c.usage }}</div>
+          <div v-if="c.usage" style="font-size: 12px; color: var(--ds-muted)">用法示例：{{ c.usage }}</div>
           <div v-if="c.aliases?.length || c.subjects?.length" class="row" style="flex-wrap: wrap">
             <span v-for="a in c.aliases || []" :key="a" class="badge">别名：{{ a }}</span>
             <span v-for="s in c.subjects || []" :key="s" class="badge badge-info">{{ s }}</span>

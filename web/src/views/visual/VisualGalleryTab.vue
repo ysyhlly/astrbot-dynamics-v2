@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, reactive, ref } from "vue";
-import { apiGet, apiPost } from "@/api/client";
+import { apiGet, apiPost, resolveClampedPageOffset } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
 import { logAudit } from "@/composables/useSafety";
@@ -178,6 +178,20 @@ function onWindowPaste(e: ClipboardEvent) {
   }
 }
 
+const MAX_PREVIEW_CACHE = 96;
+const previewCacheOrder: string[] = [];
+
+function setPreviewCache(id: string, dataUrl: string) {
+  if (!(id in previewCache)) {
+    previewCacheOrder.push(id);
+    while (previewCacheOrder.length > MAX_PREVIEW_CACHE) {
+      const oldest = previewCacheOrder.shift();
+      if (oldest) delete previewCache[oldest];
+    }
+  }
+  previewCache[id] = dataUrl;
+}
+
 async function hydratePreviews(ids: string[]) {
   const queue = ids.filter((id) => id && !previewCache[id] && !previewLoading[id]);
   if (!queue.length) return;
@@ -192,7 +206,7 @@ async function hydratePreviews(ids: string[]) {
           { sticker_id: id },
         );
         if (res?.data_base64) {
-          previewCache[id] = `data:${res.mime_type || "image/png"};base64,${res.data_base64}`;
+          setPreviewCache(id, `data:${res.mime_type || "image/png"};base64,${res.data_base64}`);
         }
       } catch {
         // ignore missing previews
@@ -204,17 +218,25 @@ async function hydratePreviews(ids: string[]) {
   await Promise.all(workers);
 }
 
-async function loadStickers(resetPage = false) {
+async function loadStickers(resetPage = false, allowClampRetry = true) {
   if (resetPage) pageOffset.value = 0;
   loading.value = true;
   try {
     if (searchQuery.value.trim()) {
+      const hasClientFilter = Boolean(activeCategory.value || favoriteOnly.value);
       const res = await apiPost<{ items?: StickerItem[]; count?: number }>(
         `${props.apiPrefix}/stickers/search`,
-        { query: searchQuery.value.trim(), limit: PAGE_SIZE },
+        { query: searchQuery.value.trim(), limit: hasClientFilter ? Math.max(PAGE_SIZE * 3, 60) : PAGE_SIZE },
       );
-      stickers.value = res?.items ?? [];
-      totalStickers.value = res?.count ?? stickers.value.length;
+      let items = res?.items ?? [];
+      if (activeCategory.value) {
+        items = items.filter((s) => (s.category || "") === activeCategory.value);
+      }
+      if (favoriteOnly.value) {
+        items = items.filter((s) => Boolean(s.is_favorite));
+      }
+      stickers.value = items.slice(0, PAGE_SIZE);
+      totalStickers.value = hasClientFilter ? items.length : (res?.count ?? stickers.value.length);
     } else {
       const res = await apiGet<{ items?: StickerItem[]; total?: number }>(
         `${props.apiPrefix}/stickers`,
@@ -225,8 +247,18 @@ async function loadStickers(resetPage = false) {
           offset: pageOffset.value,
         },
       );
-      stickers.value = res?.items ?? [];
-      totalStickers.value = res?.total ?? stickers.value.length;
+      const items = res?.items ?? [];
+      const total = res?.total ?? items.length;
+      stickers.value = items;
+      totalStickers.value = total;
+      const clamped = resolveClampedPageOffset(pageOffset.value, items.length, total, PAGE_SIZE);
+      if (clamped.nextOffset !== pageOffset.value) {
+        pageOffset.value = clamped.nextOffset;
+        if (clamped.shouldReload && allowClampRetry) {
+          await loadStickers(false, false);
+          return;
+        }
+      }
     }
     void hydratePreviews(stickers.value.map((s) => s.sticker_id));
   } catch (err) {
@@ -333,8 +365,10 @@ async function deleteSticker(stickerId: string) {
   }
 }
 
+const batchBusy = ref(false);
+
 async function runBatch(action: "delete" | "update") {
-  if (!selectedIds.value.length) return;
+  if (!selectedIds.value.length || batchBusy.value) return;
   if (action === "delete") {
     const ok = await confirmAction({
       title: "批量删除表情包",
@@ -347,6 +381,7 @@ async function runBatch(action: "delete" | "update") {
     });
     if (!ok) return;
   }
+  batchBusy.value = true;
   try {
     const body: Record<string, unknown> = {
       sticker_ids: selectedIds.value,
@@ -372,6 +407,8 @@ async function runBatch(action: "delete" | "update") {
     emit("changed");
   } catch (err) {
     pushToast(`批量操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    batchBusy.value = false;
   }
 }
 
@@ -381,7 +418,6 @@ async function openDuplicatesModal() {
   try {
     const res = await apiGet<{ clusters?: DuplicateCluster[] }>(
       `${props.apiPrefix}/stickers/duplicates`,
-      { threshold: 20 },
     );
     dupClusters.value = res?.clusters ?? [];
     const allIds = dupClusters.value.flatMap((c) => c.members.map((m) => m.sticker_id));
@@ -586,8 +622,11 @@ onUnmounted(() => {
             上一页
           </button>
           <span class="muted mono" style="font-size: 12px">
-            {{ pageOffset + 1 }}–{{ Math.min(pageOffset + stickers.length, totalStickers || stickers.length) }} /
-            {{ totalStickers || stickers.length }}
+            <template v-if="stickers.length > 0">
+              {{ pageOffset + 1 }}–{{ Math.min(pageOffset + stickers.length, totalStickers || stickers.length) }} /
+              {{ totalStickers || stickers.length }}
+            </template>
+            <template v-else>0 / {{ totalStickers || 0 }}</template>
           </span>
           <button
             class="btn btn-sm"
@@ -616,8 +655,12 @@ onUnmounted(() => {
             style="width: 160px; padding: 5px 8px"
             placeholder="追加标签（逗号）"
           />
-          <button class="btn btn-sm btn-primary" @click="runBatch('update')">批量应用</button>
-          <button class="btn btn-sm btn-danger" @click="runBatch('delete')">批量删除</button>
+          <button class="btn btn-sm btn-primary" :disabled="batchBusy" @click="runBatch('update')">
+            {{ batchBusy ? "处理中..." : "批量应用" }}
+          </button>
+          <button class="btn btn-sm btn-danger" :disabled="batchBusy" @click="runBatch('delete')">
+            {{ batchBusy ? "处理中..." : "批量删除" }}
+          </button>
         </div>
         <button class="btn btn-sm btn-ghost" @click="selectedIds = []">取消选择</button>
       </div>
@@ -717,7 +760,10 @@ onUnmounted(() => {
           accept="image/*"
           multiple
           style="display: none"
-          @change="enqueueFiles(($event.target as HTMLInputElement).files)"
+          @change="
+            enqueueFiles(($event.target as HTMLInputElement).files);
+            ($event.target as HTMLInputElement).value = '';
+          "
         />
         <div class="stack" style="align-items: center; gap: 6px">
           <AppIcon name="upload" :size="24" style="color: var(--ds-accent)" />

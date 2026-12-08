@@ -1,5 +1,7 @@
 import { computed, ref } from "vue";
 import { apiGet, apiPost, lastConnectionError, offlineMockMode } from "@/api/client";
+import { confirmDiscardDirty } from "@/composables/useSafety";
+import { isOfficialPluginTab } from "@/composables/tabClassify";
 import type {
   CapabilitiesPayload,
   SlotSnapshot,
@@ -21,6 +23,7 @@ const backendError = ref("");
 const activeTabId = ref<string>("core");
 const requestedCoreSubtab = ref<string>("");
 const requestedWorldSubtab = ref<string>("");
+const viewRefreshKey = ref(0);
 const toasts = ref<ToastItem[]>([]);
 let toastSeq = 1;
 
@@ -35,8 +38,8 @@ export function pushToast(message: string, kind: ToastItem["kind"] = "info") {
 export function useDynamics() {
   const tabs = computed<TabSpec[]>(() => capabilities.value?.tabs ?? []);
   const plugins = computed(() => capabilities.value?.plugins ?? []);
-  const officialTabs = computed(() => tabs.value.filter((t) => t.kind === "official"));
-  const extensionTabs = computed(() => tabs.value.filter((t) => t.kind !== "official"));
+  const officialTabs = computed(() => tabs.value.filter((t) => isOfficialPluginTab(t, plugins.value)));
+  const extensionTabs = computed(() => tabs.value.filter((t) => !isOfficialPluginTab(t, plugins.value)));
 
   const trippedSlotsCount = computed(() =>
     slots.value.reduce(
@@ -49,7 +52,7 @@ export function useDynamics() {
     () => tabs.value.find((t) => t.tab_id === activeTabId.value) ?? null,
   );
 
-  async function refreshAll(allowFallback = true) {
+  async function refreshAll(allowFallback = true, bumpView = false) {
     loading.value = true;
     backendError.value = "";
     try {
@@ -70,6 +73,9 @@ export function useDynamics() {
       const validIds = new Set([...cap.tabs.map((t) => t.tab_id), "__extensions__", "__config_console__"]);
       if (!validIds.has(activeTabId.value)) {
         activeTabId.value = cap.tabs[0]?.tab_id ?? "__extensions__";
+      }
+      if (bumpView) {
+        viewRefreshKey.value += 1;
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -96,11 +102,13 @@ export function useDynamics() {
   }
 
   async function toggleMockMode() {
+    const ok = await confirmDiscardDirty(offlineMockMode.value ? "切回线上核心" : "切换离线演示模式");
+    if (!ok) return;
     offlineMockMode.value = !offlineMockMode.value;
     if (!offlineMockMode.value) {
       lastConnectionError.value = "";
     }
-    await refreshAll(false);
+    await refreshAll(false, true);
   }
 
   return {
@@ -115,6 +123,7 @@ export function useDynamics() {
     activeTabId,
     requestedCoreSubtab,
     requestedWorldSubtab,
+    viewRefreshKey,
     activeTab,
     trippedSlotsCount,
     offlineMockMode,

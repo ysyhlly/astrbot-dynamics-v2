@@ -18,6 +18,7 @@ const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ close: [] }>();
 
 const loading = ref(false);
+const loadError = ref("");
 const entries = ref<AuditEntry[]>([]);
 const domainFilter = ref("");
 
@@ -26,6 +27,7 @@ const DOMAIN_LABELS: Record<string, string> = {
   memory: "记忆群史",
   world: "世界视野",
   visual: "视觉工坊",
+  steam: "Steam 监控",
   slots: "策略槽位",
 };
 
@@ -61,6 +63,7 @@ function formatDetail(detail: unknown): string {
 
 async function loadAudit() {
   loading.value = true;
+  loadError.value = "";
   try {
     const res = await apiGet<{ items?: AuditEntry[]; logs?: AuditEntry[] } | AuditEntry[]>(
       "/api/dynamics/core/audit",
@@ -71,8 +74,8 @@ async function loadAudit() {
     } else {
       entries.value = res?.items ?? res?.logs ?? [];
     }
-  } catch {
-    entries.value = [];
+  } catch (err) {
+    loadError.value = err instanceof Error ? err.message : String(err || "加载审计日志失败");
   } finally {
     loading.value = false;
   }
@@ -112,6 +115,11 @@ watch(
       <button class="btn btn-sm" :disabled="loading" @click="loadAudit">
         <AppIcon name="refresh" :size="13" /> 刷新
       </button>
+    </div>
+
+    <div v-if="loadError" class="alert alert-danger" style="justify-content: space-between; align-items: center">
+      <span>加载审计日志失败：{{ loadError }}</span>
+      <button type="button" class="btn btn-sm" :disabled="loading" @click="loadAudit">重试</button>
     </div>
 
     <div v-if="loading && !entries.length" class="stack">

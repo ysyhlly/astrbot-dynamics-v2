@@ -22,6 +22,7 @@ PLUGIN_PACKAGES = {
     "dynamics_world",
     "visual_media",
     "steam_monitor",
+    "game_wiki",
 }
 
 FORBIDDEN_TOP_IMPORTS = {
@@ -34,6 +35,7 @@ FORBIDDEN_TOP_IMPORTS = {
     "astrbot_plugin_dynamics_world",
     "astrbot_plugin_visual_media",
     "astrbot_plugin_steam_monitor",
+    "astrbot_plugin_game_wiki",
     "astrbot_plugin_dynamics_learning",
     "astrbot_plugin_group_chronicle",
     "astrbot_plugin_dynamics_horizons",
@@ -63,7 +65,8 @@ FORBIDDEN_FILENAMES = {
 
 FORBIDDEN_GETATTR_ATTRS = re.compile(
     r"^(?:_?series_hub|_?world_bridge|_?lm_bridge|_?agent_bridge|_?platform_bridge|"
-    r"_?dynamics_bridge|_?chat_dynamics_plugin|_?memory_plugin|_?world_plugin|_?visual_plugin)$"
+    r"_?dynamics_bridge|_?chat_dynamics_plugin|_?memory_plugin|_?world_plugin|_?visual_plugin|"
+    r"_?steam_plugin|_?game_wiki_plugin)$"
 )
 
 

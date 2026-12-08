@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { apiGet } from "@/api/client";
 import { pushToast, useDynamics } from "@/composables/useDynamics";
+import { confirmDiscardDirty } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import CoreSessionsTab, { type HealthSnapshot, type SessionItem } from "@/views/core/CoreSessionsTab.vue";
 import CoreDecisionsGraphTab from "@/views/core/CoreDecisionsGraphTab.vue";
@@ -30,7 +31,15 @@ interface CoreOverview {
 const props = defineProps<{ apiPrefix: string }>();
 const { requestedCoreSubtab } = useDynamics();
 
-const subtab = ref<"sessions" | "decisions" | "xray" | "tokens" | "config">("sessions");
+type CoreSubtab = "sessions" | "decisions" | "xray" | "tokens" | "config";
+const subtab = ref<CoreSubtab>("sessions");
+
+async function selectSubtab(next: CoreSubtab) {
+  if (next === subtab.value) return;
+  const ok = await confirmDiscardDirty("切换子标签页");
+  if (!ok) return;
+  subtab.value = next;
+}
 const loading = ref(false);
 const overview = ref<CoreOverview>({});
 const sessions = ref<SessionItem[]>([]);
@@ -88,7 +97,8 @@ function fmtCompact(n?: number): string {
   return v.toLocaleString("zh-CN");
 }
 
-function handleInspectGraph(umo: string) {
+async function handleInspectGraph(umo: string) {
+  if (!(await confirmDiscardDirty("查看对话图谱"))) return;
   inspectUmo.value = umo;
   subtab.value = "decisions";
 }
@@ -157,7 +167,7 @@ onMounted(() => {
         </div>
       </div>
 
-      <div class="kpi-cell" style="cursor: pointer" title="点击查看 Token 用量统计" @click="subtab = 'tokens'">
+      <div class="kpi-cell" style="cursor: pointer" title="点击查看 Token 用量统计" @click="selectSubtab('tokens')">
         <div class="kpi-cell-label">
           <span>今日 Token 消耗</span>
           <AppIcon name="zap" :size="14" />
@@ -172,24 +182,24 @@ onMounted(() => {
     <!-- Observatory Sub-tabs -->
     <div class="row-between" style="flex-wrap: wrap; gap: 10px">
       <div class="subtabs">
-        <button class="subtab" :class="{ active: subtab === 'sessions' }" @click="subtab = 'sessions'">
+        <button class="subtab" :class="{ active: subtab === 'sessions' }" @click="selectSubtab('sessions')">
           <AppIcon name="grid" :size="14" />
           <span>多群矩阵与实时会话</span>
           <span class="subtab-count">{{ sessions.length }}</span>
         </button>
-        <button class="subtab" :class="{ active: subtab === 'decisions' }" @click="subtab = 'decisions'">
+        <button class="subtab" :class="{ active: subtab === 'decisions' }" @click="selectSubtab('decisions')">
           <AppIcon name="activity" :size="14" />
           <span>对话图谱与决策回放</span>
         </button>
-        <button class="subtab" :class="{ active: subtab === 'xray' }" @click="subtab = 'xray'">
+        <button class="subtab" :class="{ active: subtab === 'xray' }" @click="selectSubtab('xray')">
           <AppIcon name="eye" :size="14" />
           <span>上下文透视 (X-Ray)</span>
         </button>
-        <button class="subtab" :class="{ active: subtab === 'tokens' }" @click="subtab = 'tokens'">
+        <button class="subtab" :class="{ active: subtab === 'tokens' }" @click="selectSubtab('tokens')">
           <AppIcon name="zap" :size="14" />
           <span>Token 用量</span>
         </button>
-        <button class="subtab" :class="{ active: subtab === 'config' }" @click="subtab = 'config'">
+        <button class="subtab" :class="{ active: subtab === 'config' }" @click="selectSubtab('config')">
           <AppIcon name="sliders" :size="14" />
           <span>快捷配置与预设</span>
         </button>

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { apiGet } from "@/api/client";
+import { pushToast } from "@/composables/useDynamics";
+import { confirmDiscardDirty } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import VisualGalleryTab from "@/views/visual/VisualGalleryTab.vue";
 import VisualSplitterTab from "@/views/visual/VisualSplitterTab.vue";
@@ -16,15 +18,23 @@ interface VisualOverview {
 
 const props = defineProps<{ apiPrefix: string }>();
 
-const subtab = ref<"stickers" | "splitter" | "characters" | "studio" | "governance">("stickers");
+type VisualSubtab = "stickers" | "splitter" | "characters" | "studio" | "governance";
+const subtab = ref<VisualSubtab>("stickers");
+
+async function selectSubtab(next: VisualSubtab) {
+  if (next === subtab.value) return;
+  const ok = await confirmDiscardDirty("切换子标签页");
+  if (!ok) return;
+  subtab.value = next;
+}
 const overview = ref<VisualOverview>({});
 const categories = computed(() => overview.value.categories ?? ["general", "reaction", "cute"]);
 
 async function loadOverview() {
   try {
     overview.value = await apiGet<VisualOverview>(`${props.apiPrefix}/overview`);
-  } catch {
-    // non-fatal
+  } catch (err) {
+    pushToast(`加载视觉工坊概览失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
@@ -85,25 +95,25 @@ onMounted(loadOverview);
     </div>
 
     <div class="subtabs">
-      <button class="subtab" :class="{ active: subtab === 'stickers' }" @click="subtab = 'stickers'">
+      <button class="subtab" :class="{ active: subtab === 'stickers' }" @click="selectSubtab('stickers')">
         <AppIcon name="image" :size="14" />
         <span>表情画廊与去重</span>
         <span class="subtab-count">{{ overview.counts?.stickers ?? 0 }}</span>
       </button>
-      <button class="subtab" :class="{ active: subtab === 'splitter' }" @click="subtab = 'splitter'">
+      <button class="subtab" :class="{ active: subtab === 'splitter' }" @click="selectSubtab('splitter')">
         <AppIcon name="scissors" :size="14" />
         <span>交互智能切图</span>
       </button>
-      <button class="subtab" :class="{ active: subtab === 'characters' }" @click="subtab = 'characters'">
+      <button class="subtab" :class="{ active: subtab === 'characters' }" @click="selectSubtab('characters')">
         <AppIcon name="users" :size="14" />
         <span>角色参考档案</span>
         <span v-if="overview.counts?.characters" class="subtab-count">{{ overview.counts.characters }}</span>
       </button>
-      <button class="subtab" :class="{ active: subtab === 'studio' }" @click="subtab = 'studio'">
+      <button class="subtab" :class="{ active: subtab === 'studio' }" @click="selectSubtab('studio')">
         <AppIcon name="wand" :size="14" />
         <span>生图、策略与配置</span>
       </button>
-      <button class="subtab" :class="{ active: subtab === 'governance' }" @click="subtab = 'governance'">
+      <button class="subtab" :class="{ active: subtab === 'governance' }" @click="selectSubtab('governance')">
         <AppIcon name="shield" :size="14" />
         <span>提示词模板与限流</span>
         <span v-if="overview.counts?.templates" class="subtab-count">{{ overview.counts.templates }}</span>

@@ -1,9 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import { apiGet, apiPost } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
-import { computeConfigDiff, logAudit } from "@/composables/useSafety";
+import {
+  computeConfigDiff,
+  confirmDiscardDirty,
+  logAudit,
+  registerDirtyGuard,
+  unregisterDirtyGuard,
+} from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import BaseDrawer from "@/components/BaseDrawer.vue";
 import BaseModal from "@/components/BaseModal.vue";
@@ -335,6 +341,10 @@ function openRuleDrawer(r?: QuotaRule) {
 }
 
 async function saveRule() {
+  if (ruleForm.scope_type !== "global" && !ruleForm.scope_id.trim()) {
+    pushToast("非全局配额规则必须填写目标群号或用户 ID（scope_id）", "error");
+    return;
+  }
   ruleSaving.value = true;
   try {
     const res = await apiPost<LimitsPayload>(`${props.apiPrefix}/limits`, {
@@ -406,8 +416,25 @@ async function resetUsage(scopeId?: string) {
   }
 }
 
+const GOVERNANCE_GUARD_ID = "visual-governance-limits";
+
+async function selectSection(next: "templates" | "limits") {
+  if (next === section.value) return;
+  const ok = await confirmDiscardDirty("切换治理区块");
+  if (!ok) return;
+  if (section.value === "limits" && policyUnlocked.value) {
+    cancelPolicy();
+  }
+  section.value = next;
+}
+
 onMounted(async () => {
+  registerDirtyGuard(GOVERNANCE_GUARD_ID, () => policyUnlocked.value && policyDiffs.value.length > 0);
   await Promise.all([loadTemplates(), loadLimits()]);
+});
+
+onUnmounted(() => {
+  unregisterDirtyGuard(GOVERNANCE_GUARD_ID);
 });
 </script>
 
@@ -415,11 +442,11 @@ onMounted(async () => {
   <div class="stack">
     <div class="row-between" style="flex-wrap: wrap; gap: 10px">
       <div class="chip-bar">
-        <button class="chip" :class="{ active: section === 'templates' }" @click="section = 'templates'">
+        <button class="chip" :class="{ active: section === 'templates' }" @click="selectSection('templates')">
           <AppIcon name="wand" :size="13" />
           <span>提示词模板库（{{ templates.length }}）</span>
         </button>
-        <button class="chip" :class="{ active: section === 'limits' }" @click="section = 'limits'">
+        <button class="chip" :class="{ active: section === 'limits' }" @click="selectSection('limits')">
           <AppIcon name="shield" :size="13" />
           <span>配额与限流治理（{{ limitsData?.rules?.length ?? 0 }}）</span>
         </button>
@@ -516,19 +543,20 @@ onMounted(async () => {
         <div class="kpi-cell">
           <div class="kpi-cell-label"><span>群名单模式</span><AppIcon name="users" :size="14" /></div>
           <div class="kpi-cell-value" style="font-size: 18px">{{ limitsData?.group_limit_mode || "none" }}</div>
-          <div class="kpi-cell-sub">
-            <button type="button" class="btn btn-sm btn-danger" style="padding: 2px 8px" @click="resetUsage()">
-              清空全部用量计数
-            </button>
-          </div>
+          <div class="kpi-cell-sub">全局速率与黑白名单访问控制</div>
         </div>
       </div>
 
       <!-- Safety-Locked Global Rate Limit & Group Whitelist/Blacklist Policy -->
       <section class="card stack">
-        <div>
-          <div class="eyebrow">GLOBAL RATE LIMIT &amp; ACCESS POLICY</div>
-          <h3 class="card-title" style="margin-top: 2px">全局速率限制与群黑白名单策略</h3>
+        <div class="row-between" style="flex-wrap: wrap; gap: 8px">
+          <div>
+            <div class="eyebrow">GLOBAL RATE LIMIT &amp; ACCESS POLICY</div>
+            <h3 class="card-title" style="margin-top: 2px">全局速率限制与群黑白名单策略</h3>
+          </div>
+          <button type="button" class="btn btn-sm btn-danger" @click="resetUsage()">
+            <AppIcon name="undo" :size="13" /> 清空全部用量计数
+          </button>
         </div>
 
         <SafetyLockBar
@@ -694,11 +722,15 @@ onMounted(async () => {
           <label class="field">
             <span class="field-label">默认画幅</span>
             <select v-model="tplForm.aspect_ratio" class="select">
-              <option value="1:1">1:1</option>
-              <option value="16:9">16:9</option>
-              <option value="9:16">9:16</option>
-              <option value="4:3">4:3</option>
-              <option value="3:4">3:4</option>
+              <option value="1:1">1:1 方图</option>
+              <option value="16:9">16:9 横屏</option>
+              <option value="9:16">9:16 竖屏</option>
+              <option value="4:3">4:3 风景</option>
+              <option value="3:4">3:4 肖像</option>
+              <option value="3:2">3:2 相机横幅</option>
+              <option value="2:3">2:3 海报竖幅</option>
+              <option value="4:5">4:5 社媒竖图</option>
+              <option value="5:4">5:4 画幅横图</option>
             </select>
           </label>
           <label class="field">
@@ -706,6 +738,7 @@ onMounted(async () => {
             <select v-model="tplForm.resolution" class="select">
               <option value="1K">1K</option>
               <option value="2K">2K</option>
+              <option value="4K">4K</option>
             </select>
           </label>
         </div>

@@ -2,6 +2,7 @@
 import { computed, reactive, ref } from "vue";
 import { apiPost } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
+import { copyText as copyToClipboard } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 
 interface ContextBlock {
@@ -47,6 +48,7 @@ const SOURCE_STYLE: Record<string, { label: string; color: string }> = {
   world: { label: "世界书/时钟", color: "var(--ds-terracotta)" },
   horizons: { label: "见闻阅读", color: "#3d8b7d" },
   visual: { label: "视觉表情", color: "#c25b6e" },
+  steam: { label: "Steam 动态", color: "#2d7d9a" },
 };
 
 function sourceInfo(src: string): { label: string; color: string } {
@@ -85,11 +87,11 @@ async function runPeek() {
 }
 
 async function copyText(text: string) {
-  try {
-    await navigator.clipboard?.writeText(text);
+  const ok = await copyToClipboard(text);
+  if (ok) {
     pushToast("已复制上下文内容到剪贴板", "success");
-  } catch {
-    pushToast("复制失败", "error");
+  } else {
+    pushToast("复制失败：浏览器限制剪贴板访问，请手动选中复制", "error");
   }
 }
 </script>

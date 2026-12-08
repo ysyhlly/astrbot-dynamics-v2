@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
-import { apiGet, apiPost } from "@/api/client";
+import { apiGet, apiPost, resolveClampedPageOffset } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
 import { logAudit } from "@/composables/useSafety";
@@ -8,6 +8,7 @@ import AppIcon from "@/components/AppIcon.vue";
 import BaseModal from "@/components/BaseModal.vue";
 import BaseDrawer from "@/components/BaseDrawer.vue";
 import MemoryRelationsPanel from "@/views/memory/MemoryRelationsPanel.vue";
+import MemoryFeedbackPanel from "@/views/memory/MemoryFeedbackPanel.vue";
 
 export interface ReviewItem {
   id: number;
@@ -104,15 +105,51 @@ const CATEGORY_LABELS: Record<string, string> = {
   preference: "群友偏好",
   relationship: "社交关系",
   expression_style: "表达风格",
+  impression: "成员印象",
+  expression_example: "表达示例",
+  scene_pattern: "场景模式",
+  style: "风格倾向",
+  affection: "好感与亲密度",
 };
 
-const innerSection = ref<"reviews" | "traits" | "members" | "relations" | "redlines">("reviews");
+const CREATE_CATEGORY_KEYS = [
+  "slang",
+  "typing_habit",
+  "preference",
+  "relationship",
+  "expression_style",
+  "impression",
+] as const;
+
+const CREATE_VALUE_TEMPLATES: Record<string, string> = {
+  slang: '{\n  "meaning": "",\n  "usage": ""\n}',
+  typing_habit: '{\n  "description": ""\n}',
+  preference: '{\n  "description": ""\n}',
+  relationship: '{\n  "description": ""\n}',
+  expression_style: '{\n  "guidance": ""\n}',
+  impression: '{\n  "summary": "",\n  "highlights": []\n}',
+};
+
+function defaultTraitValueTemplate(category: string): string {
+  return CREATE_VALUE_TEMPLATES[category] ?? '{\n  "description": ""\n}';
+}
+
+function isDefaultTraitTemplate(raw: string): boolean {
+  const normalized = raw.trim();
+  if (!normalized) return true;
+  return Object.values(CREATE_VALUE_TEMPLATES).some((tpl) => tpl.trim() === normalized);
+}
+
+const innerSection = ref<"reviews" | "traits" | "members" | "relations" | "feedback" | "redlines">("reviews");
 const relationsRef = ref<InstanceType<typeof MemoryRelationsPanel> | null>(null);
+const feedbackRef = ref<InstanceType<typeof MemoryFeedbackPanel> | null>(null);
 const loading = ref(false);
 
 // Reviews
 const reviewFilters = reactive({ status: "pending", domain: "" });
 const reviews = ref<ReviewItem[]>([]);
+const reviewsTotal = ref(0);
+const reviewsOffset = ref(0);
 const selectedReviewIds = ref<number[]>([]);
 const batchReviewBusy = ref(false);
 const pendingReviews = computed(() => reviews.value.filter((r) => r.status === "pending"));
@@ -132,7 +169,7 @@ const traitForm = reactive({
   category: "expression_style",
   trait_key: "",
   member_id: "",
-  valueText: '{"note": ""}',
+  valueText: defaultTraitValueTemplate("expression_style"),
   reason: "admin_manual",
   auto_approve: true,
   status: "active",
@@ -144,10 +181,11 @@ const revDrawerTrait = ref<LearningTrait | null>(null);
 const revDrawerList = ref<TraitRevision[]>([]);
 const revDrawerLoading = ref(false);
 
-// Members
+// Members (lazy-loaded on tab activation)
 const members = ref<MemberProfile[]>([]);
 const membersTotal = ref(0);
 const membersOffset = ref(0);
+const membersLoaded = ref(false);
 const expandedMembers = reactive<Record<string, boolean>>({});
 
 // Redlines
@@ -194,22 +232,41 @@ function summarizeJson(obj: unknown): string {
   }
 }
 
-async function loadReviews() {
+async function loadReviews(resetOffset = false, allowClampRetry = true) {
+  if (resetOffset) reviewsOffset.value = 0;
   loading.value = true;
   try {
-    const res = await apiGet<{ items?: ReviewItem[] }>(`${props.apiPrefix}/reviews`, {
+    const res = await apiGet<{ items?: ReviewItem[]; total?: number }>(`${props.apiPrefix}/reviews`, {
       umo: props.umo || undefined,
-      status: reviewFilters.status || undefined,
+      status: reviewFilters.status || "all",
       domain: reviewFilters.domain || undefined,
-      limit: 60,
+      limit: PAGE_SIZE,
+      offset: reviewsOffset.value,
     });
-    reviews.value = res?.items ?? [];
+    const items = res?.items ?? [];
+    const total = res?.total ?? items.length;
+    reviews.value = items;
+    reviewsTotal.value = total;
     selectedReviewIds.value = [];
+    const clamped = resolveClampedPageOffset(reviewsOffset.value, items.length, total, PAGE_SIZE);
+    if (clamped.nextOffset !== reviewsOffset.value) {
+      reviewsOffset.value = clamped.nextOffset;
+      if (clamped.shouldReload && allowClampRetry) {
+        await loadReviews(false, false);
+      }
+    }
   } catch (err) {
     pushToast(`加载审核队列失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
     loading.value = false;
   }
+}
+
+function pageReviews(delta: number) {
+  const next = Math.max(0, reviewsOffset.value + delta * PAGE_SIZE);
+  if (next >= reviewsTotal.value && delta > 0) return;
+  reviewsOffset.value = next;
+  void loadReviews(false);
 }
 
 async function actOnReview(item: ReviewItem, action: "approve" | "reject" | "rollback") {
@@ -294,20 +351,29 @@ async function batchActReviews(action: "approve" | "reject") {
   }
 }
 
-async function loadTraits(resetOffset = false) {
+async function loadTraits(resetOffset = false, allowClampRetry = true) {
   if (resetOffset) traitsOffset.value = 0;
   loading.value = true;
   try {
     const res = await apiGet<{ items?: LearningTrait[]; total?: number }>(`${props.apiPrefix}/traits`, {
       umo: props.umo || undefined,
       category: traitFilters.category || undefined,
-      status: traitFilters.status || undefined,
+      status: traitFilters.status || "all",
       member_id: traitFilters.member_id || undefined,
       limit: PAGE_SIZE,
       offset: traitsOffset.value,
     });
-    traits.value = res?.items ?? [];
-    traitsTotal.value = res?.total ?? traits.value.length;
+    const items = res?.items ?? [];
+    const total = res?.total ?? items.length;
+    traits.value = items;
+    traitsTotal.value = total;
+    const clamped = resolveClampedPageOffset(traitsOffset.value, items.length, total, PAGE_SIZE);
+    if (clamped.nextOffset !== traitsOffset.value) {
+      traitsOffset.value = clamped.nextOffset;
+      if (clamped.shouldReload && allowClampRetry) {
+        await loadTraits(false, false);
+      }
+    }
   } catch (err) {
     pushToast(`加载学习特质失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
@@ -328,12 +394,21 @@ function openCreateTrait() {
   traitForm.category = "expression_style";
   traitForm.trait_key = "";
   traitForm.member_id = "";
-  traitForm.valueText = '{\n  "description": ""\n}';
+  traitForm.valueText = defaultTraitValueTemplate("expression_style");
   traitForm.reason = "admin_manual";
   traitForm.auto_approve = true;
   traitForm.status = "active";
   traitModalOpen.value = true;
 }
+
+watch(
+  () => traitForm.category,
+  (nextCategory) => {
+    if (editingTraitId.value == null && traitModalOpen.value && isDefaultTraitTemplate(traitForm.valueText)) {
+      traitForm.valueText = defaultTraitValueTemplate(nextCategory);
+    }
+  }
+);
 
 function openEditTrait(t: LearningTrait) {
   editingTraitId.value = t.id;
@@ -445,7 +520,21 @@ async function openTraitRevisions(t: LearningTrait) {
   }
 }
 
+const rollingBackKey = ref("");
+
 async function rollbackTraitTo(traitId: number, targetRevision?: number) {
+  const targetText = targetRevision != null ? `特征 #${traitId} → v${targetRevision}` : `特征 #${traitId} → 上一版本`;
+  const ok = await confirmAction({
+    title: "确认回滚已发布特征",
+    target: targetText,
+    message: "回滚会立即覆写当前生效的特征内容并生成新修订记录，是否继续？",
+    confirmLabel: "确认回滚",
+    danger: true,
+  });
+  if (!ok) return;
+  const key = `${traitId}:${targetRevision ?? "prev"}`;
+  if (rollingBackKey.value) return;
+  rollingBackKey.value = key;
   try {
     const res = await apiPost<{ trait?: LearningTrait; revisions?: TraitRevision[] }>(
       `${props.apiPrefix}/traits/rollback`,
@@ -455,6 +544,7 @@ async function rollbackTraitTo(traitId: number, targetRevision?: number) {
         actor: "admin",
       }
     );
+    void logAudit("memory", "rollback_trait", { trait_id: traitId, target_revision: targetRevision ?? "prev" });
     pushToast(
       targetRevision != null ? `已回滚到版本 v${targetRevision}` : "已回滚到上一版本",
       "success"
@@ -467,10 +557,12 @@ async function rollbackTraitTo(traitId: number, targetRevision?: number) {
     emit("changed");
   } catch (err) {
     pushToast(`回滚失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    rollingBackKey.value = "";
   }
 }
 
-async function loadMembers(resetOffset = false) {
+async function loadMembers(resetOffset = false, allowClampRetry = true) {
   if (resetOffset) membersOffset.value = 0;
   loading.value = true;
   try {
@@ -479,8 +571,18 @@ async function loadMembers(resetOffset = false) {
       limit: PAGE_SIZE,
       offset: membersOffset.value,
     });
-    members.value = res?.items ?? [];
-    membersTotal.value = res?.total ?? members.value.length;
+    const items = res?.items ?? [];
+    const total = res?.total ?? items.length;
+    members.value = items;
+    membersTotal.value = total;
+    membersLoaded.value = true;
+    const clamped = resolveClampedPageOffset(membersOffset.value, items.length, total, PAGE_SIZE);
+    if (clamped.nextOffset !== membersOffset.value) {
+      membersOffset.value = clamped.nextOffset;
+      if (clamped.shouldReload && allowClampRetry) {
+        await loadMembers(false, false);
+      }
+    }
   } catch (err) {
     pushToast(`加载成员画像失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
@@ -553,23 +655,40 @@ function clearTraitMemberFilter() {
 }
 
 async function refreshAll() {
-  await Promise.all([
-    loadReviews(),
-    loadTraits(),
-    loadMembers(),
+  const tasks: Array<Promise<unknown>> = [
+    loadReviews(false),
+    loadTraits(false),
     loadRedlines(),
-    relationsRef.value?.refresh(),
-  ]);
+  ];
+  if (innerSection.value === "members") {
+    tasks.push(loadMembers(false));
+  }
+  if (innerSection.value === "relations") {
+    tasks.push(Promise.resolve(relationsRef.value?.refresh()));
+  }
+  if (innerSection.value === "feedback") {
+    tasks.push(Promise.resolve(feedbackRef.value?.refresh()));
+  }
+  await Promise.all(tasks);
 }
 
 watch(
   () => props.umo,
   () => {
-    void loadReviews();
+    membersLoaded.value = false;
+    void loadReviews(true);
     void loadTraits(true);
-    void loadMembers(true);
+    if (innerSection.value === "members") {
+      void loadMembers(true);
+    }
   }
 );
+
+watch(innerSection, (next) => {
+  if (next === "members" && !membersLoaded.value) {
+    void loadMembers(true);
+  }
+});
 
 onMounted(() => {
   void refreshAll();
@@ -584,7 +703,7 @@ defineExpose({ refresh: refreshAll });
       <div class="chip-bar">
         <button class="chip" :class="{ active: innerSection === 'reviews' }" @click="innerSection = 'reviews'">
           <AppIcon name="shield" :size="13" />
-          <span>审核与冲突（{{ reviews.length }}）</span>
+          <span>审核与冲突（{{ reviewsTotal }}）</span>
         </button>
         <button class="chip" :class="{ active: innerSection === 'traits' }" @click="innerSection = 'traits'">
           <AppIcon name="sparkles" :size="13" />
@@ -592,11 +711,15 @@ defineExpose({ refresh: refreshAll });
         </button>
         <button class="chip" :class="{ active: innerSection === 'members' }" @click="innerSection = 'members'">
           <AppIcon name="users" :size="13" />
-          <span>成员画像（{{ membersTotal }}）</span>
+          <span>成员画像{{ membersLoaded ? `（${membersTotal}）` : "" }}</span>
         </button>
         <button class="chip" :class="{ active: innerSection === 'relations' }" @click="innerSection = 'relations'">
           <AppIcon name="message" :size="13" />
           <span>社交关系与亲密度</span>
+        </button>
+        <button class="chip" :class="{ active: innerSection === 'feedback' }" @click="innerSection = 'feedback'">
+          <AppIcon name="activity" :size="13" />
+          <span>发言效果与RL素材</span>
         </button>
         <button class="chip" :class="{ active: innerSection === 'redlines' }" @click="innerSection = 'redlines'">
           <AppIcon name="alert" :size="13" />
@@ -617,18 +740,18 @@ defineExpose({ refresh: refreshAll });
           <p class="card-desc">记忆冲突取代、学习特质提议与风险群史条目统一在此审阅并支持版本回滚。</p>
         </div>
         <div class="row">
-          <select v-model="reviewFilters.domain" class="select" style="width: 120px" @change="loadReviews">
+          <select v-model="reviewFilters.domain" class="select" style="width: 120px" @change="loadReviews(true)">
             <option value="">全部领域</option>
             <option value="memory">记忆</option>
             <option value="learning">学习</option>
             <option value="chronicle">群史</option>
           </select>
-          <select v-model="reviewFilters.status" class="select" style="width: 125px" @change="loadReviews">
+          <select v-model="reviewFilters.status" class="select" style="width: 125px" @change="loadReviews(true)">
             <option value="pending">待审核</option>
             <option value="approved">已通过</option>
             <option value="rejected">已驳回</option>
             <option value="rolled_back">已回滚</option>
-            <option value="">全部状态</option>
+            <option value="all">全部状态</option>
           </select>
         </div>
       </div>
@@ -706,15 +829,15 @@ defineExpose({ refresh: refreshAll });
           <div v-if="r.reason" class="muted" style="font-size: 12.5px">说明：{{ r.reason }}</div>
 
           <!-- Conflict / Proposal Diff Box -->
-          <div v-if="r.old_memory_content || (r.before && Object.keys(r.before).length) || r.payload" class="grid-2">
-            <div v-if="r.old_memory_content || (r.before && Object.keys(r.before).length)" class="diff-box is-before">
-              <div class="diff-label">原值 / 旧记忆</div>
+          <div v-if="r.old_memory_content || (r.before && Object.keys(r.before).length) || r.payload" class="diff-box">
+            <div v-if="r.old_memory_content || (r.before && Object.keys(r.before).length)" class="diff-pane is-before">
+              <div class="field-label" style="margin-bottom: 4px">原值 / 旧记忆</div>
               <pre class="mono" style="margin: 0; white-space: pre-wrap; font-size: 12px">{{
                 r.old_memory_content || summarizeJson(r.before)
               }}</pre>
             </div>
-            <div v-if="r.payload && Object.keys(r.payload).length" class="diff-box is-after">
-              <div class="diff-label">提议新值 / 变更载荷</div>
+            <div v-if="r.payload && Object.keys(r.payload).length" class="diff-pane is-after">
+              <div class="field-label" style="margin-bottom: 4px">提议新值 / 变更载荷</div>
               <pre class="mono" style="margin: 0; white-space: pre-wrap; font-size: 12px">{{
                 summarizeJson(r.payload)
               }}</pre>
@@ -729,6 +852,15 @@ defineExpose({ refresh: refreshAll });
       <div v-else class="empty-state">
         <AppIcon name="check-circle" :size="24" />
         <span>当前筛选条件下暂无审核条目。</span>
+      </div>
+      <div v-if="reviewsTotal > PAGE_SIZE || reviewsOffset > 0" class="row-between" style="padding-top: 8px; border-top: 1px solid var(--ds-border)">
+        <span class="muted" style="font-size: 12px">
+          第 {{ Math.floor(reviewsOffset / PAGE_SIZE) + 1 }} / {{ Math.max(1, Math.ceil(reviewsTotal / PAGE_SIZE)) }} 页 · 共 {{ reviewsTotal }} 条审核
+        </span>
+        <div class="row">
+          <button class="btn btn-sm" :disabled="reviewsOffset <= 0 || loading" @click="pageReviews(-1)">上一页</button>
+          <button class="btn btn-sm" :disabled="reviewsOffset + PAGE_SIZE >= reviewsTotal || loading" @click="pageReviews(1)">下一页</button>
+        </div>
       </div>
     </section>
 
@@ -758,7 +890,7 @@ defineExpose({ refresh: refreshAll });
           <select v-model="traitFilters.status" class="select" style="width: 120px" @change="loadTraits(true)">
             <option value="active">生效中</option>
             <option value="rolled_back">已回滚</option>
-            <option value="">全部状态</option>
+            <option value="all">全部状态</option>
           </select>
         </div>
       </div>
@@ -800,7 +932,7 @@ defineExpose({ refresh: refreshAll });
         <AppIcon name="sparkles" :size="24" />
         <span>当前条件下暂无学习特质，可手动新增或等待对话自动学习。</span>
       </div>
-      <div v-if="traitsTotal > PAGE_SIZE" class="row-between" style="padding-top: 8px; border-top: 1px solid var(--ds-border)">
+      <div v-if="traitsTotal > PAGE_SIZE || traitsOffset > 0" class="row-between" style="padding-top: 8px; border-top: 1px solid var(--ds-border)">
         <span class="muted" style="font-size: 12px">
           第 {{ Math.floor(traitsOffset / PAGE_SIZE) + 1 }} / {{ Math.max(1, Math.ceil(traitsTotal / PAGE_SIZE)) }} 页 · 共 {{ traitsTotal }} 项
         </span>
@@ -894,7 +1026,7 @@ defineExpose({ refresh: refreshAll });
         <AppIcon name="users" :size="24" />
         <span>当前会话暂无成员画像记录。</span>
       </div>
-      <div v-if="membersTotal > PAGE_SIZE" class="row-between" style="padding-top: 8px; border-top: 1px solid var(--ds-border)">
+      <div v-if="membersTotal > PAGE_SIZE || membersOffset > 0" class="row-between" style="padding-top: 8px; border-top: 1px solid var(--ds-border)">
         <span class="muted" style="font-size: 12px">
           第 {{ Math.floor(membersOffset / PAGE_SIZE) + 1 }} / {{ Math.max(1, Math.ceil(membersTotal / PAGE_SIZE)) }} 页 · 共 {{ membersTotal }} 位成员
         </span>
@@ -915,6 +1047,16 @@ defineExpose({ refresh: refreshAll });
       @changed="emit('changed')"
       @jump-traits="jumpToMemberTraits"
       @jump-biography="(id, name) => emit('jump-biography', id, name)"
+    />
+
+    <!-- 3.8 Utterance Feedback & RL Dataset -->
+    <MemoryFeedbackPanel
+      v-else-if="innerSection === 'feedback'"
+      ref="feedbackRef"
+      :api-prefix="apiPrefix"
+      :umo="umo"
+      :available-umos="availableUmos"
+      @changed="emit('changed')"
     />
 
     <!-- 4. Persona Redlines Guard -->
@@ -990,7 +1132,9 @@ defineExpose({ refresh: refreshAll });
           <div class="field">
             <label class="field-label">特质分类</label>
             <select v-model="traitForm.category" class="select">
-              <option v-for="(label, key) in CATEGORY_LABELS" :key="key" :value="key">{{ label }} ({{ key }})</option>
+              <option v-for="key in CREATE_CATEGORY_KEYS" :key="key" :value="key">
+                {{ CATEGORY_LABELS[key] || key }} ({{ key }})
+              </option>
             </select>
           </div>
         </div>
@@ -1056,16 +1200,18 @@ defineExpose({ refresh: refreshAll });
             <button
               v-if="revDrawerTrait && rev.revision !== revDrawerTrait.revision"
               class="btn btn-sm"
+              :disabled="Boolean(rollingBackKey)"
               @click="rollbackTraitTo(rev.trait_id, rev.revision)"
             >
-              <AppIcon name="undo" :size="12" /> 回滚到此版本
+              <AppIcon name="undo" :size="12" />
+              <span>{{ rollingBackKey === `${rev.trait_id}:${rev.revision}` ? "回滚中..." : "回滚到此版本" }}</span>
             </button>
           </div>
           <div v-if="rev.reason" class="muted" style="font-size: 12px">变更说明：{{ rev.reason }}</div>
 
           <div v-if="rev.diff && Object.keys(rev.diff).length" class="stack" style="gap: 6px">
-            <div v-for="(change, field) in rev.diff" :key="field" class="diff-box">
-              <div class="diff-label mono">字段：{{ field }}</div>
+            <div v-for="(change, field) in rev.diff" :key="field" class="diff-pane">
+              <div class="field-label mono" style="margin-bottom: 4px">字段：{{ field }}</div>
               <div class="mono" style="font-size: 12px; color: var(--ds-danger)">- {{ summarizeJson(change.before) }}</div>
               <div class="mono" style="font-size: 12px; color: var(--ds-accent)">+ {{ summarizeJson(change.after) }}</div>
             </div>

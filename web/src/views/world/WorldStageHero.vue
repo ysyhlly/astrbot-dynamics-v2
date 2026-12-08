@@ -19,6 +19,28 @@ interface WeatherData {
   temperature_c?: number;
   temperature?: number;
   summary?: string;
+  current?: {
+    label?: string;
+    effect?: string;
+    temperature?: number;
+    weather_code?: number;
+  };
+}
+
+interface SceneSummary {
+  location_mode?: "home" | "outing" | string;
+  current_room?: string;
+  active_place_id?: string;
+  active_place_name?: string;
+  rooms?: Record<string, { name?: string; label?: string; items?: string[] }> | Array<{ id?: string; name?: string }>;
+  carrying?: string[];
+}
+
+interface MapSummary {
+  city?: string;
+  district?: string;
+  home_label?: string;
+  name?: string;
 }
 
 const props = defineProps<{
@@ -29,7 +51,8 @@ const props = defineProps<{
   subjectiveState?: string;
   clock?: ClockData;
   weather?: WeatherData;
-  cabinStyle?: string;
+  scene?: SceneSummary;
+  mapDoc?: MapSummary;
   keepsakeCount?: number;
   loading?: boolean;
 }>();
@@ -38,7 +61,6 @@ const emit = defineEmits<{
   "update:personaId": [val: string];
   tick: [];
   refresh: [];
-  openSpace: [kind: "cabin3d" | "azgaar"];
 }>();
 
 const CLOCK_STATE_LABELS: Record<string, string> = {
@@ -47,6 +69,17 @@ const CLOCK_STATE_LABELS: Record<string, string> = {
   idle: "空闲可阅读",
   idle_awake: "空闲可阅读",
   sleep: "夜间休眠",
+};
+
+const ROOM_LABELS: Record<string, string> = {
+  study: "书房",
+  bedroom: "卧室",
+  living_room: "客厅",
+  kitchen: "厨房",
+  dining_room: "餐厅",
+  balcony: "阳台",
+  courtyard: "庭院",
+  home: "家中",
 };
 
 const skyPhase = computed<"dawn" | "noon" | "dusk" | "night">(() => {
@@ -66,7 +99,10 @@ const skyLabel = computed(() => {
 });
 
 const weatherKind = computed<"rain" | "snow" | "sun" | "breeze">(() => {
-  const txt = `${props.weather?.condition || ""} ${props.weather?.label || ""} ${props.weather?.summary || ""}`.toLowerCase();
+  const w = props.weather;
+  const effect = w?.current?.effect ?? w?.condition ?? "";
+  const label = w?.current?.label ?? w?.label ?? "";
+  const txt = `${effect} ${label} ${w?.summary || ""}`.toLowerCase();
   if (txt.includes("rain") || txt.includes("雨") || txt.includes("storm")) return "rain";
   if (txt.includes("snow") || txt.includes("雪")) return "snow";
   if (txt.includes("sun") || txt.includes("clear") || txt.includes("晴")) return "sun";
@@ -77,9 +113,44 @@ const weatherText = computed(() => {
   const w = props.weather;
   if (!w) return "晴朗微风";
   if (w.summary) return w.summary;
-  const temp = w.temperature_c ?? w.temperature;
-  return [w.label || w.condition || "", temp != null ? `${temp}°C` : ""].filter(Boolean).join(" · ") || "晴朗微风";
+  const label = (w.current?.label ?? w.label) || (w.current?.effect ?? w.condition) || "";
+  const temp = w.current?.temperature ?? w.temperature_c ?? w.temperature;
+  return [label, temp != null ? `${temp}°C` : ""].filter(Boolean).join(" · ") || "晴朗微风";
 });
+
+const cityLabel = computed(() => {
+  const city = (props.mapDoc?.city || props.mapDoc?.name || "").trim();
+  const district = (props.mapDoc?.district || "").trim();
+  if (city && district && !city.includes(district)) return `${city}·${district}`;
+  return city || district;
+});
+
+const roomLabel = computed(() => {
+  const roomId = (props.scene?.current_room || "").trim();
+  if (!roomId) return "";
+  const rooms = props.scene?.rooms;
+  if (rooms && !Array.isArray(rooms)) {
+    const found = rooms[roomId];
+    if (found?.name || found?.label) return found.name || found.label || "";
+  } else if (Array.isArray(rooms)) {
+    const found = rooms.find((r) => r.id === roomId);
+    if (found?.name) return found.name;
+  }
+  return ROOM_LABELS[roomId] || roomId;
+});
+
+const unifiedLocationText = computed(() => {
+  const city = (props.mapDoc?.city || props.mapDoc?.name || "").trim();
+  if (props.scene?.location_mode === "outing") {
+    const place = (props.scene.active_place_name || props.clock?.location || "外出中").trim();
+    const withCity = city && !place.includes(city) ? `${city} ${place}` : place;
+    return `外出 · ${withCity}`;
+  }
+  const homeSpot = roomLabel.value || props.clock?.location || "家中";
+  return `居家 · ${homeSpot}`;
+});
+
+const carryingCount = computed(() => (Array.isArray(props.scene?.carrying) ? props.scene.carrying.length : 0));
 
 const stageGradient = computed(() => {
   if (skyPhase.value === "dawn") return "linear-gradient(135deg, #274c47 0%, #5b8272 48%, #d69c6d 100%)";
@@ -93,7 +164,7 @@ const monogram = computed(() => (props.characterName || props.personaId || "世"
 
 <template>
   <section class="cabin-stage" :style="{ background: stageGradient }">
-    <!-- Botanical Vector Living Cabin Window & Atmosphere SVG -->
+    <!-- Botanical Vector Window & Sky Atmosphere SVG -->
     <svg class="cabin-stage-art" viewBox="0 0 960 230" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
       <!-- Distant hills -->
       <path d="M0 190 Q 180 128 380 168 T 760 152 T 960 175 L 960 230 L 0 230 Z" fill="rgba(12, 24, 19, 0.28)" />
@@ -133,7 +204,7 @@ const monogram = computed(() => (props.characterName || props.personaId || "世"
         <polygon points="820,58 770,230 885,230" fill="#fff4cf" />
       </g>
 
-      <!-- Cozy Cabin Interior Window Frame + Warm Desk Lamp Silhouette -->
+      <!-- Cozy Window Frame + Warm Desk Lamp Silhouette -->
       <g opacity="0.26" stroke="#fcfdfb" stroke-width="1.5" fill="none">
         <rect x="615" y="18" width="290" height="145" rx="12" />
         <line x1="760" y1="18" x2="760" y2="163" />
@@ -142,7 +213,7 @@ const monogram = computed(() => (props.characterName || props.personaId || "世"
       <!-- Warm desk lamp glow on sill -->
       <circle cx="648" cy="160" r="28" fill="#ffdf9e" :opacity="skyPhase === 'night' ? 0.38 : 0.16" />
       <rect x="636" y="160" width="24" height="8" rx="3" fill="rgba(252,253,251,0.55)" />
-      <!-- Potted plant & keepsake silhouettes on sill -->
+      <!-- Potted plant silhouette on sill -->
       <path d="M858 164 C850 144, 868 134, 870 158 C876 136, 892 146, 882 164 Z" fill="rgba(235, 248, 238, 0.55)" />
       <rect x="862" y="162" width="16" height="12" rx="3" fill="rgba(252,253,251,0.45)" />
     </svg>
@@ -154,58 +225,50 @@ const monogram = computed(() => (props.characterName || props.personaId || "世"
           <div class="stage-avatar">{{ monogram }}</div>
           <div style="min-width: 0; flex: 1">
             <div class="row" style="gap: 8px; flex-wrap: wrap">
-              <span class="stage-pill">{{ skyLabel }} · {{ cabinStyle || "cottage" }}</span>
+              <span class="stage-pill">{{ skyLabel }}</span>
               <span class="stage-pill is-live">
                 <span class="pulse-dot" style="width: 6px; height: 6px; background: #8fd1a6" />
                 {{ CLOCK_STATE_LABELS[clock?.state || "awake"] || clock?.state || "清醒活跃" }}
               </span>
+              <span v-if="cityLabel" class="stage-pill">{{ cityLabel }}</span>
               <span class="stage-pill mono">{{ personaId }}</span>
             </div>
             <h2 class="stage-title">{{ characterName }}</h2>
             <div class="stage-speech">
-              「{{ subjectiveState || clock?.summary || characterDescription || "窗外微风拂过，正在小屋里整理今天的见闻与手记。" }}」
+              「{{ subjectiveState || clock?.summary || characterDescription || "窗外微风拂过，正在整理今天的日常与手记。" }}」
             </div>
           </div>
         </div>
 
-        <!-- Persona Switcher + Corner Launch Pills -->
-        <div class="stack" style="gap: 8px; align-items: flex-end">
-          <div class="row" style="flex-wrap: wrap">
-            <select
-              v-if="availablePersonas.length"
-              :value="personaId"
-              class="stage-select"
-              @change="emit('update:personaId', ($event.target as HTMLSelectElement).value)"
-            >
-              <option v-for="pid in availablePersonas" :key="pid" :value="pid">{{ pid }}</option>
-            </select>
-            <button type="button" class="stage-btn is-primary" @click="emit('tick')">
-              <AppIcon name="clock" :size="13" /> 推进时钟
-            </button>
-            <button type="button" class="stage-btn" :disabled="loading" @click="emit('refresh')">
-              <AppIcon name="refresh" :size="13" />
-            </button>
-          </div>
-          <div class="row" style="flex-wrap: wrap">
-            <button type="button" class="stage-btn" @click="emit('openSpace', 'cabin3d')">
-              <AppIcon name="box" :size="13" /> 启动 3D 实况小屋
-            </button>
-            <button type="button" class="stage-btn" @click="emit('openSpace', 'azgaar')">
-              <AppIcon name="map" :size="13" /> 打开 Azgaar 地图
-            </button>
-          </div>
+        <!-- Persona Switcher + Clock Actions -->
+        <div class="row" style="flex-wrap: wrap; align-items: center">
+          <select
+            v-if="availablePersonas.length"
+            :value="personaId"
+            class="stage-select"
+            @change="emit('update:personaId', ($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="pid in availablePersonas" :key="pid" :value="pid">{{ pid }}</option>
+          </select>
+          <button type="button" class="stage-btn is-primary" @click="emit('tick')">
+            <AppIcon name="clock" :size="13" /> 推进时钟
+          </button>
+          <button type="button" class="stage-btn" :disabled="loading" @click="emit('refresh')">
+            <AppIcon name="refresh" :size="13" />
+          </button>
         </div>
       </div>
 
       <!-- Atmosphere Status Pills -->
       <div class="row" style="gap: 7px; flex-wrap: wrap">
+        <span class="stage-pill is-location">{{ unifiedLocationText }}</span>
+        <span v-if="carryingCount" class="stage-pill">随身 {{ carryingCount }} 件</span>
         <span class="stage-pill">活动：{{ clock?.activity_label || clock?.activity_code || "休息" }}</span>
         <span class="stage-pill">心情：{{ clock?.mood || "平静" }}</span>
-        <span class="stage-pill">位置：{{ clock?.location || "小屋" }}</span>
         <span class="stage-pill">穿搭：{{ clock?.outfit || "日常便服" }}</span>
         <span class="stage-pill">天气：{{ weatherText }}</span>
         <span class="stage-pill mono">静默 {{ clock?.quiet_hours || "00:00-08:00" }}</span>
-        <span v-if="keepsakeCount" class="stage-pill">陈设纪念品 {{ keepsakeCount }} 件</span>
+        <span v-if="keepsakeCount" class="stage-pill">身边物件 {{ keepsakeCount }} 件</span>
       </div>
     </div>
   </section>
@@ -288,6 +351,12 @@ const monogram = computed(() => (props.characterName || props.personaId || "世"
 .stage-pill.is-live {
   background: rgba(36, 98, 70, 0.6);
   border-color: rgba(143, 209, 166, 0.45);
+}
+
+.stage-pill.is-location {
+  background: rgba(252, 253, 251, 0.22);
+  border-color: rgba(252, 253, 251, 0.38);
+  color: #ffffff;
 }
 
 .stage-btn,

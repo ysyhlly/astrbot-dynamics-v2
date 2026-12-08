@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { useDynamics } from "@/composables/useDynamics";
+import { authError, setAuthToken } from "@/api/client";
+import { pushToast, useDynamics } from "@/composables/useDynamics";
+import { confirmDiscardDirty } from "@/composables/useSafety";
 import { useTheme } from "@/composables/useTheme";
 import AppIcon from "@/components/AppIcon.vue";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
@@ -24,6 +26,7 @@ const {
   activeTabId,
   requestedCoreSubtab,
   requestedWorldSubtab,
+  viewRefreshKey,
   activeTab,
   trippedSlotsCount,
   loading,
@@ -40,10 +43,35 @@ const railExpanded = ref(false);
 const mobileMenuOpen = ref(false);
 const paletteOpen = ref(false);
 const auditOpen = ref(false);
+const reauthTokenInput = ref("");
 
-function selectTab(tabId: string) {
+const showSidebarLabels = computed(() => railExpanded.value || mobileMenuOpen.value);
+
+async function selectTab(tabId: string): Promise<boolean> {
+  if (tabId === activeTabId.value) {
+    mobileMenuOpen.value = false;
+    return true;
+  }
+  const ok = await confirmDiscardDirty("切换模块");
+  if (!ok) return false;
   activeTabId.value = tabId;
   mobileMenuOpen.value = false;
+  return true;
+}
+
+async function handleManualRefresh() {
+  const ok = await confirmDiscardDirty("刷新全部模块状态");
+  if (!ok) return;
+  await refreshAll(false, true);
+}
+
+async function submitReauthToken() {
+  const token = reauthTokenInput.value.trim();
+  if (!token) return;
+  setAuthToken(token);
+  reauthTokenInput.value = "";
+  pushToast("已更新访问令牌，正在重新连接...", "info");
+  await refreshAll(false, true);
 }
 
 const currentEyebrow = computed(() => {
@@ -54,6 +82,7 @@ const currentEyebrow = computed(() => {
   if (activeTab.value?.tab_id === "world") return "LIVING CABIN STAGE & HORIZONS";
   if (activeTab.value?.tab_id === "visual") return "CURATED VISUAL WORKSHOP";
   if (activeTab.value?.tab_id === "steam") return "STEAM ACTIVITY & PLAYTIME MONITOR";
+  if (activeTab.value?.tab_id === "game_wiki") return "GAME WIKI & KNOWLEDGE BASE";
   return "ASTRBOT DYNAMICS V2";
 });
 
@@ -64,58 +93,71 @@ const currentTitle = computed(() => {
 });
 
 const paletteCommands = computed<PaletteCommand[]>(() => {
+  const hasCoreTab = officialTabs.value.some((t) => t.tab_id === "core");
+  const hasWorldTab = officialTabs.value.some((t) => t.tab_id === "world");
   const cmds: PaletteCommand[] = [
     {
       id: "nav:config-console",
       label: "打开全局参数控制台（3 栏实时预览）",
       category: "专业配置",
-      hint: "统一搜索与预览全部 4 大模块参数，带防误触编辑锁",
+      hint: "统一搜索与预览全部 6 大模块参数，带防误触编辑锁",
       icon: "settings",
       keywords: "config console settings 配置 控制台 预览",
-      run: () => selectTab("__config_console__"),
+      run: () => void selectTab("__config_console__"),
     },
-    {
+  ];
+  if (hasCoreTab) {
+    cmds.push({
       id: "nav:token-usage",
       label: "查看 Token 用量统计",
       category: "可观测性",
       hint: "查看 24h/7d/30d Token 趋势图、插件与模型分布及调用明细",
       icon: "zap",
       keywords: "token usage cost 消耗 用量 统计 账单",
-      run: () => {
-        requestedCoreSubtab.value = "tokens";
-        selectTab("core");
+      run: async () => {
+        if (await selectTab("core")) {
+          requestedCoreSubtab.value = "tokens";
+        }
       },
-    },
-    {
-      id: "nav:world-schedule",
-      label: "查看角色日程与作息",
-      category: "群间世界",
-      hint: "查看今日时间轴日程、精力/饱腹/水分状态与历史日程轨迹",
-      icon: "clock",
-      keywords: "schedule agenda body 日程 作息 精力 时间轴",
-      run: () => {
-        requestedWorldSubtab.value = "schedule";
-        selectTab("world");
+    });
+  }
+  if (hasWorldTab) {
+    cmds.push(
+      {
+        id: "nav:world-schedule",
+        label: "查看角色日程与作息",
+        category: "群间世界",
+        hint: "查看今日时间轴日程、精力/饱腹/水分状态与历史日程轨迹",
+        icon: "clock",
+        keywords: "schedule agenda body 日程 作息 精力 时间轴",
+        run: async () => {
+          if (await selectTab("world")) {
+            requestedWorldSubtab.value = "schedule";
+          }
+        },
       },
-    },
-    {
-      id: "nav:world-works",
-      label: "查看生活作品与随身素描本",
-      category: "群间世界",
-      hint: "沉浸阅读角色原创故事、构思修订手稿与随身素描本",
-      icon: "book",
-      keywords: "works stories sketchbook 作品 手稿 素描本 故事",
-      run: () => {
-        requestedWorldSubtab.value = "works";
-        selectTab("world");
+      {
+        id: "nav:world-works",
+        label: "查看生活作品与随身素描本",
+        category: "群间世界",
+        hint: "沉浸阅读角色原创故事、构思修订手稿与随身素描本",
+        icon: "book",
+        keywords: "works stories sketchbook 作品 手稿 素描本 故事",
+        run: async () => {
+          if (await selectTab("world")) {
+            requestedWorldSubtab.value = "works";
+          }
+        },
       },
-    },
-  ];
+    );
+  }
   for (const tab of officialTabs.value) {
     const extraKeywords =
       tab.tab_id === "steam"
         ? " 游戏 游玩 时长 成就 绑定 监控 gamepad playtime"
-        : "";
+        : tab.tab_id === "game_wiki"
+          ? " 百科 攻略 wiki 游戏 尖塔 方舟 终末地 泰拉瑞亚 我的世界 三角洲 无畏契约 cs2 吉星派对"
+          : "";
     cmds.push({
       id: `tab:${tab.tab_id}`,
       label: `打开模块：${tab.title}`,
@@ -173,7 +215,7 @@ const paletteCommands = computed<PaletteCommand[]>(() => {
       icon: "refresh",
       keywords: "refresh reload 刷新 同步",
       run: () => {
-        void refreshAll(false);
+        void handleManualRefresh();
       },
     },
   );
@@ -205,7 +247,7 @@ onUnmounted(() => {
     <aside class="app-sidebar" :class="{ open: mobileMenuOpen }">
       <div class="rail-brand">
         <div class="brand-mark" title="群间 Dynamics v2">群</div>
-        <div v-if="railExpanded" style="min-width: 0">
+        <div v-if="showSidebarLabels" style="min-width: 0">
           <div class="brand-title">群间 Dynamics</div>
           <div class="brand-meta">
             <span class="pulse-dot" :class="{ 'is-warn': offlineMockMode, 'is-danger': Boolean(backendError) }" />
@@ -218,7 +260,7 @@ onUnmounted(() => {
 
       <div class="rail-divider" />
 
-      <div v-if="railExpanded" class="nav-section-label">
+      <div v-if="showSidebarLabels" class="nav-section-label">
         <span>模块观星台</span>
         <span class="badge" style="font-size: 10px">{{ officialTabs.length }}</span>
       </div>
@@ -229,16 +271,17 @@ onUnmounted(() => {
           class="nav-item"
           :class="{ active: activeTabId === tab.tab_id }"
           :title="tab.title"
+          :aria-label="tab.title"
           @click="selectTab(tab.tab_id)"
         >
           <AppIcon :name="tab.icon || 'layers'" :size="17" style="flex: none" />
-          <span v-if="railExpanded" class="nav-item-label">{{ tab.title }}</span>
+          <span v-if="showSidebarLabels" class="nav-item-label">{{ tab.title }}</span>
         </button>
       </nav>
 
       <template v-if="extensionTabs.length">
         <div class="rail-divider" />
-        <div v-if="railExpanded" class="nav-section-label">
+        <div v-if="showSidebarLabels" class="nav-section-label">
           <span>第三方扩展</span>
           <span class="badge badge-info" style="font-size: 10px">{{ extensionTabs.length }}</span>
         </div>
@@ -249,17 +292,18 @@ onUnmounted(() => {
             class="nav-item"
             :class="{ active: activeTabId === tab.tab_id }"
             :title="tab.title"
+            :aria-label="tab.title"
             @click="selectTab(tab.tab_id)"
           >
             <AppIcon :name="tab.icon || (tab.kind === 'iframe' ? 'window' : 'puzzle')" :size="17" style="flex: none" />
-            <span v-if="railExpanded" class="nav-item-label">{{ tab.title }}</span>
+            <span v-if="showSidebarLabels" class="nav-item-label">{{ tab.title }}</span>
           </button>
         </nav>
       </template>
 
       <div class="rail-divider" />
 
-      <div v-if="railExpanded" class="nav-section-label">
+      <div v-if="showSidebarLabels" class="nav-section-label">
         <span>专业治理</span>
       </div>
       <nav class="nav-list" aria-label="系统治理">
@@ -267,21 +311,23 @@ onUnmounted(() => {
           class="nav-item"
           :class="{ active: activeTabId === '__config_console__' }"
           title="控制台配置（全部参数 + 实时预览）"
+          aria-label="控制台配置"
           @click="selectTab('__config_console__')"
         >
           <AppIcon name="settings" :size="17" style="flex: none" />
-          <span v-if="railExpanded" class="nav-item-label">控制台配置</span>
+          <span v-if="showSidebarLabels" class="nav-item-label">控制台配置</span>
         </button>
         <button
           class="nav-item"
           :class="{ active: activeTabId === '__extensions__' }"
           title="扩展与策略槽位"
+          aria-label="扩展与策略槽位"
           @click="selectTab('__extensions__')"
         >
           <AppIcon name="sliders" :size="17" style="flex: none" />
-          <span v-if="railExpanded" class="nav-item-label">扩展与策略槽位</span>
-          <span v-if="!railExpanded && trippedSlotsCount > 0" class="rail-badge-dot" />
-          <span v-else-if="railExpanded && trippedSlotsCount > 0" class="badge badge-danger">
+          <span v-if="showSidebarLabels" class="nav-item-label">扩展与策略槽位</span>
+          <span v-if="!showSidebarLabels && trippedSlotsCount > 0" class="rail-badge-dot" />
+          <span v-else-if="showSidebarLabels && trippedSlotsCount > 0" class="badge badge-danger">
             {{ trippedSlotsCount }}
           </span>
         </button>
@@ -291,18 +337,20 @@ onUnmounted(() => {
         <button
           class="nav-item"
           :title="railExpanded ? '折叠为窄图标栏' : '展开导航标签'"
+          :aria-label="railExpanded ? '折叠为窄图标栏' : '展开导航标签'"
           @click="railExpanded = !railExpanded"
         >
           <AppIcon name="panel-left" :size="16" style="flex: none" />
-          <span v-if="railExpanded" class="nav-item-label">折叠导航栏</span>
+          <span v-if="showSidebarLabels" class="nav-item-label">折叠导航栏</span>
         </button>
         <button
           class="nav-item"
           :title="offlineMockMode ? '退出离线模拟' : '离线演示模式'"
+          :aria-label="offlineMockMode ? '退出离线模拟' : '离线演示模式'"
           @click="toggleMockMode"
         >
           <AppIcon :name="offlineMockMode ? 'zap' : 'eye'" :size="16" style="flex: none" />
-          <span v-if="railExpanded" class="nav-item-label">
+          <span v-if="showSidebarLabels" class="nav-item-label">
             {{ offlineMockMode ? "退出离线模拟" : "离线演示模式" }}
           </span>
         </button>
@@ -334,38 +382,73 @@ onUnmounted(() => {
             type="button"
             class="btn btn-sm"
             title="快捷命令面板 (Ctrl+K)"
+            aria-label="快捷命令面板"
             @click="paletteOpen = true"
           >
             <AppIcon name="search" :size="14" />
-            <span>快捷跳转</span>
-            <kbd class="kbd-hint">Ctrl K</kbd>
+            <span class="topbar-btn-label">快捷跳转</span>
+            <kbd class="kbd-hint topbar-kbd">Ctrl K</kbd>
           </button>
           <button
             type="button"
             class="btn btn-sm"
             title="查看管理审计日志"
+            aria-label="查看管理审计日志"
             @click="auditOpen = true"
           >
             <AppIcon name="history" :size="14" />
-            <span>审计日志</span>
+            <span class="topbar-btn-label">审计日志</span>
           </button>
           <button
             type="button"
             class="btn btn-sm"
             :title="theme === 'day' ? '切换深林夜色' : '切换植系纸感'"
+            :aria-label="theme === 'day' ? '切换深色主题' : '切换浅色主题'"
             @click="setTheme(theme === 'day' ? 'night' : 'day')"
           >
             <AppIcon :name="theme === 'day' ? 'moon' : 'sun'" :size="14" />
-            <span>{{ theme === "day" ? "深色" : "浅色" }}</span>
+            <span class="topbar-btn-label">{{ theme === "day" ? "深色" : "浅色" }}</span>
           </button>
-          <button class="btn btn-sm" :disabled="loading" @click="refreshAll(false)">
+          <button
+            class="btn btn-sm"
+            :disabled="loading"
+            title="刷新"
+            aria-label="刷新"
+            @click="handleManualRefresh"
+          >
             <AppIcon name="refresh" :size="14" />
-            <span>{{ loading ? "同步中..." : "刷新" }}</span>
+            <span class="topbar-btn-label">{{ loading ? "同步中..." : "刷新" }}</span>
           </button>
         </div>
       </header>
 
       <main class="page-content">
+        <div
+          v-if="authError && !offlineMockMode"
+          class="alert alert-danger row-between"
+          style="flex-wrap: wrap; gap: 10px"
+        >
+          <div class="row" style="gap: 8px; flex: 1; min-width: 240px">
+            <AppIcon name="lock" :size="18" style="flex: none" />
+            <div>
+              <strong>鉴权失效：</strong>{{ authError }}
+            </div>
+          </div>
+          <form class="row" style="gap: 6px; flex-wrap: wrap" @submit.prevent="submitReauthToken">
+            <input
+              v-model="reauthTokenInput"
+              type="password"
+              autocomplete="off"
+              class="input mono"
+              style="width: 210px; padding: 5px 9px; font-size: 12px"
+              placeholder="输入新管理 Token..."
+            />
+            <button type="submit" class="btn btn-sm btn-primary" :disabled="!reauthTokenInput.trim()">
+              重新认证
+            </button>
+          </form>
+        </div>
+
         <div
           v-if="offlineMockMode"
           class="alert alert-danger row-between"
@@ -394,32 +477,46 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <ConfigConsoleView v-if="activeTabId === '__config_console__'" />
-        <ExtensionsSlotsView v-else-if="activeTabId === '__extensions__'" />
+        <ConfigConsoleView v-if="activeTabId === '__config_console__'" :key="`console:${viewRefreshKey}`" />
+        <ExtensionsSlotsView v-else-if="activeTabId === '__extensions__'" :key="`ext:${viewRefreshKey}`" />
 
         <template v-else-if="activeTab">
           <CoreOverviewView
             v-if="activeTab.kind === 'official' && activeTab.tab_id === 'core'"
+            :key="`core:${viewRefreshKey}`"
             :api-prefix="activeTab.api_prefix || '/api/dynamics/core'"
           />
           <MemoryView
             v-else-if="activeTab.kind === 'official' && activeTab.tab_id === 'memory'"
+            :key="`memory:${viewRefreshKey}`"
             :api-prefix="activeTab.api_prefix || '/api/dynamics/memory'"
           />
           <WorldView
             v-else-if="activeTab.kind === 'official' && activeTab.tab_id === 'world'"
+            :key="`world:${viewRefreshKey}`"
             :tab="activeTab"
           />
           <VisualView
             v-else-if="activeTab.kind === 'official' && activeTab.tab_id === 'visual'"
+            :key="`visual:${viewRefreshKey}`"
             :api-prefix="activeTab.api_prefix || '/api/dynamics/visual'"
           />
           <SteamView
             v-else-if="activeTab.kind === 'official' && activeTab.tab_id === 'steam'"
+            :key="`steam:${viewRefreshKey}`"
             :api-prefix="activeTab.api_prefix || '/api/dynamics/steam'"
           />
-          <SchemaTabRenderer v-else-if="activeTab.kind === 'schema'" :tab="activeTab" />
-          <IframeTabMounter v-else-if="activeTab.kind === 'iframe'" :tab="activeTab" />
+          <SchemaTabRenderer
+            v-else-if="activeTab.kind === 'schema'"
+            :key="`schema:${activeTab.tab_id}:${viewRefreshKey}`"
+            :tab="activeTab"
+            :is-official="officialTabs.some((t) => t.tab_id === activeTab?.tab_id)"
+          />
+          <IframeTabMounter
+            v-else-if="activeTab.kind === 'iframe'"
+            :key="`iframe:${activeTab.tab_id}:${viewRefreshKey}`"
+            :tab="activeTab"
+          />
           <div v-else class="empty-state">
             <AppIcon name="puzzle" :size="24" />
             <span>暂不支持的标签页类型：<span class="mono">{{ activeTab.kind }}</span>（{{ activeTab.tab_id }}）。</span>

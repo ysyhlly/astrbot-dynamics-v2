@@ -2,10 +2,24 @@
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { apiGet, apiPost } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
+import { downloadTextFile } from "@/composables/useSafety";
+import {
+  buildSnapshotReplayPayload,
+  countActiveOverrides,
+  createDefaultCounterfactual,
+  DECISION_LABEL_MAP,
+  DECISION_LABEL_SPECS,
+  formatDecisionAction,
+  formatPluginBlocksSummary,
+  type CounterfactualDraft,
+  type DecisionLabelValue,
+  type DecisionSnapshot,
+} from "@/composables/decisionSnapshots";
 import AppIcon from "@/components/AppIcon.vue";
 
 interface DecisionRow {
   id?: number;
+  decision_id?: number;
   umo?: string;
   should_reply?: boolean;
   action?: string;
@@ -13,6 +27,7 @@ interface DecisionRow {
   backend?: string;
   confidence?: number;
   join_probability?: number;
+  created_at?: number;
   timestamp?: number;
   text_preview?: string;
 }
@@ -27,6 +42,13 @@ interface DecisionsResponse {
     reply_rate?: number;
     by_reason?: Record<string, number>;
   };
+}
+
+interface SnapshotsListResponse {
+  items?: DecisionSnapshot[];
+  total?: number;
+  label_counts?: Record<string, number>;
+  allowed_labels?: string[];
 }
 
 interface GraphNode {
@@ -63,6 +85,9 @@ interface ReplaySide {
 }
 
 interface ReplayResponse {
+  input?: Record<string, unknown>;
+  snapshot?: DecisionSnapshot;
+  counterfactual_overrides?: Record<string, unknown>;
   current?: ReplaySide;
   draft?: ReplaySide;
   changed?: boolean;
@@ -76,13 +101,26 @@ const props = defineProps<{
 
 const selectedUmo = ref(props.initialUmo || props.umos[0] || "");
 const actionFilter = ref("");
+const labelFilter = ref("");
+const listMode = ref<"snapshots" | "trace">("snapshots");
 const loading = ref(false);
+const exporting = ref(false);
 const decisions = ref<DecisionsResponse>({});
+const snapshots = ref<DecisionSnapshot[]>([]);
+const snapshotsTotal = ref(0);
 const graph = ref<GraphResponse | null>(null);
 const selectedNodeId = ref<string>("");
 
-// Turn Replay A/B Workbench
+// Selected snapshot hydration & labeling
+const activeSnapshot = ref<DecisionSnapshot | null>(null);
+const snapshotDetailBusy = ref(false);
+const showHistoryWindow = ref(true);
+const labelBusy = ref(false);
+const labelNoteDraft = ref("");
+
+// Turn Replay A/B + Counterfactual Workbench
 const replayBusy = ref(false);
+const applyDraftConfig = ref(false);
 const replayForm = reactive({
   text: "大家觉得周末去哪家咖啡馆比较好？",
   presence_knob: "lively",
@@ -93,9 +131,21 @@ const replayForm = reactive({
   explicit_reply_to_bot: false,
   sample_reply: "我可以推荐几家口碑很好的浅烘手冲店。\n顺便把路线整理好发群里！",
 });
+const counterfactual = reactive<CounterfactualDraft>(createDefaultCounterfactual(null));
 const replayResult = ref<ReplayResponse | null>(null);
 
 const CLUSTER_COLORS = ["#246246", "#2d6a87", "#9a5d1f", "#6b5ca5", "#b5423f", "#3d8b7d"];
+const VIBE_LABELS: Record<string, string> = {
+  fast_banter: "快速碎梗 (fast_banter)",
+  serious_inquiry: "严肃探讨 (serious_inquiry)",
+  chill_fade: "轻松/冷场 (chill_fade)",
+};
+
+const activeOverrideCount = computed(() => countActiveOverrides(counterfactual));
+const activePluginBlocks = computed(() =>
+  formatPluginBlocksSummary(activeSnapshot.value?.plugin_decision_blocks),
+);
+const labeledSnapshotCount = computed(() => snapshots.value.filter((s) => Boolean(s.label)).length);
 
 const topicColorMap = computed(() => {
   const map: Record<string, string> = {};
@@ -145,7 +195,6 @@ const svgLayout = computed(() => {
       edges.push({ key: `${a.msg_id}-${b.msg_id}`, path: `M ${a.x} ${a.y} Q ${mx} ${cy} ${b.x} ${b.y}`, color: b.color });
     }
   }
-  // Also render reply_to_id links if edges array is sparse
   if (!edges.length) {
     for (const p of positioned) {
       if (p.reply_to_id && byId.has(p.reply_to_id)) {
@@ -164,7 +213,7 @@ const selectedNode = computed(() =>
   svgLayout.value.nodes.find((n) => n.msg_id === selectedNodeId.value) ?? svgLayout.value.nodes[svgLayout.value.nodes.length - 1] ?? null,
 );
 
-function formatTs(ts?: number): string {
+function formatTs(ts?: number | null): string {
   if (!ts) return "";
   try {
     return new Date(ts * (ts > 1e12 ? 1 : 1000)).toLocaleTimeString("zh-CN", {
@@ -177,14 +226,181 @@ function formatTs(ts?: number): string {
   }
 }
 
+function labelBadgeClass(label?: string): string {
+  if (!label) return "";
+  const spec = DECISION_LABEL_MAP[label];
+  if (!spec) return "badge-info";
+  if (spec.tone === "danger") return "badge-danger";
+  if (spec.tone === "warn") return "badge-warn";
+  if (spec.tone === "accent") return "badge-accent";
+  return "badge-info";
+}
+
+function normalizeSnapshot(raw: Record<string, unknown>): DecisionSnapshot {
+  const did = Number(raw.decision_id ?? raw.id ?? 0);
+  return {
+    ...(raw as unknown as DecisionSnapshot),
+    decision_id: did,
+    umo: String(raw.umo ?? ""),
+    action: String(raw.action ?? "ignore"),
+    mentioned_ids: Array.isArray(raw.mentioned_ids) ? raw.mentioned_ids.map(String) : [],
+    history_window: Array.isArray(raw.history_window) ? (raw.history_window as DecisionSnapshot["history_window"]) : [],
+  };
+}
+
+function syncCounterfactualFromSnapshot(snap: DecisionSnapshot | null) {
+  Object.assign(counterfactual, createDefaultCounterfactual(snap));
+  labelNoteDraft.value = snap?.label_note || "";
+}
+
+async function selectSnapshot(snap: DecisionSnapshot) {
+  activeSnapshot.value = snap;
+  syncCounterfactualFromSnapshot(snap);
+  replayResult.value = null;
+
+  snapshotDetailBusy.value = true;
+  try {
+    const res = await apiGet<Record<string, unknown>>(`${props.apiPrefix}/decision-snapshot`, {
+      decision_id: snap.decision_id,
+    });
+    const detailRaw =
+      res && typeof res === "object" && "snapshot" in res && res.snapshot && typeof res.snapshot === "object"
+        ? (res.snapshot as Record<string, unknown>)
+        : res && typeof res === "object" && ("decision_id" in res || "trigger_text" in res)
+          ? res
+          : null;
+    if (detailRaw) {
+      const hydrated = normalizeSnapshot(detailRaw);
+      activeSnapshot.value = hydrated;
+      syncCounterfactualFromSnapshot(hydrated);
+    }
+  } catch {
+    // Keep list-level snapshot hydrated if detail route is unavailable
+  } finally {
+    snapshotDetailBusy.value = false;
+  }
+}
+
+function clearActiveSnapshot() {
+  activeSnapshot.value = null;
+  syncCounterfactualFromSnapshot(null);
+  replayResult.value = null;
+}
+
+function resetCounterfactual() {
+  syncCounterfactualFromSnapshot(activeSnapshot.value);
+}
+
+function applyQuickReplyTarget(mode: "bot" | "other" | "none") {
+  counterfactual.enableReplyToSender = true;
+  counterfactual.enableExplicitReplyToBot = true;
+  if (mode === "bot") {
+    counterfactual.replyToSenderId = "bot";
+    counterfactual.replyToSenderName = "Bot";
+    counterfactual.explicitReplyToBot = true;
+  } else if (mode === "other") {
+    counterfactual.replyToSenderId = "other_member_999";
+    counterfactual.replyToSenderName = "小林";
+    counterfactual.explicitReplyToBot = false;
+  } else {
+    counterfactual.replyToSenderId = "";
+    counterfactual.replyToSenderName = "";
+    counterfactual.explicitReplyToBot = false;
+  }
+}
+
+async function saveSnapshotLabel(nextLabel: DecisionLabelValue) {
+  const snap = activeSnapshot.value;
+  if (!snap) return;
+  labelBusy.value = true;
+  try {
+    const res = await apiPost<Record<string, unknown>>(`${props.apiPrefix}/decision-snapshots/label`, {
+      decision_id: snap.decision_id,
+      label: nextLabel,
+      label_note: labelNoteDraft.value.trim(),
+    });
+    const returnedSnap =
+      res && typeof res === "object" && res.snapshot && typeof res.snapshot === "object"
+        ? normalizeSnapshot(res.snapshot as Record<string, unknown>)
+        : null;
+    const labeledAt = Number(returnedSnap?.labeled_at ?? res?.labeled_at ?? Math.floor(Date.now() / 1000));
+    const updated: DecisionSnapshot = returnedSnap ?? {
+      ...snap,
+      label: nextLabel,
+      label_note: labelNoteDraft.value.trim(),
+      labeled_at: nextLabel ? labeledAt : null,
+    };
+    activeSnapshot.value = updated;
+    const idx = snapshots.value.findIndex((s) => s.decision_id === snap.decision_id);
+    if (idx >= 0) {
+      snapshots.value[idx] = { ...snapshots.value[idx], ...updated };
+    }
+    const labelText = nextLabel ? (DECISION_LABEL_MAP[nextLabel]?.label ?? nextLabel) : "已清除标注";
+    pushToast(`决策快照 #${snap.decision_id} 标注已保存：${labelText}`, "success");
+  } catch (err) {
+    pushToast(`保存标注失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    labelBusy.value = false;
+  }
+}
+
+async function exportSnapshots() {
+  exporting.value = true;
+  try {
+    const res = await apiGet<unknown>(`${props.apiPrefix}/decision-snapshots/export`, {
+      umo: selectedUmo.value || undefined,
+      action: actionFilter.value || undefined,
+      label: labelFilter.value || undefined,
+      limit: 500,
+    });
+    downloadTextFile(
+      `decision-snapshots-${new Date().toISOString().slice(0, 10)}.json`,
+      JSON.stringify(res, null, 2),
+      "application/json;charset=utf-8",
+    );
+    pushToast("已导出决策快照与人工标注数据集 JSON", "success");
+  } catch (err) {
+    pushToast(`导出快照失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    exporting.value = false;
+  }
+}
+
+async function loadSnapshots() {
+  try {
+    const res = await apiGet<SnapshotsListResponse>(`${props.apiPrefix}/decision-snapshots`, {
+      umo: selectedUmo.value || undefined,
+      action: actionFilter.value || undefined,
+      label: labelFilter.value || undefined,
+      limit: 60,
+    });
+    const list = (res?.items ?? []).map((item) => normalizeSnapshot(item as unknown as Record<string, unknown>));
+    snapshots.value = list;
+    snapshotsTotal.value = res?.total ?? list.length;
+    if (activeSnapshot.value) {
+      const stillPresent = list.find((s) => s.decision_id === activeSnapshot.value?.decision_id);
+      if (stillPresent) {
+        activeSnapshot.value = { ...activeSnapshot.value, label: stillPresent.label, label_note: stillPresent.label_note };
+      }
+    }
+  } catch {
+    snapshots.value = [];
+    snapshotsTotal.value = 0;
+  }
+}
+
 async function loadDecisions() {
   loading.value = true;
   try {
-    decisions.value = await apiGet<DecisionsResponse>(`${props.apiPrefix}/decisions`, {
-      umo: selectedUmo.value || undefined,
-      action: actionFilter.value || undefined,
-      limit: 50,
-    });
+    const [decRes] = await Promise.all([
+      apiGet<DecisionsResponse>(`${props.apiPrefix}/decisions`, {
+        umo: selectedUmo.value || undefined,
+        action: actionFilter.value || undefined,
+        limit: 50,
+      }),
+      loadSnapshots(),
+    ]);
+    decisions.value = decRes ?? {};
   } catch (err) {
     pushToast(`加载决策日志失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
@@ -207,23 +423,45 @@ async function loadGraph() {
 }
 
 async function runReplayAB() {
-  if (!replayForm.text.trim()) return;
   replayBusy.value = true;
   try {
-    replayResult.value = await apiPost<ReplayResponse>(`${props.apiPrefix}/replay`, {
-      text: replayForm.text.trim(),
-      umo: selectedUmo.value || undefined,
-      vibe_mode: replayForm.vibe_mode,
-      explicit_mention: replayForm.explicit_mention,
-      explicit_reply_to_bot: replayForm.explicit_reply_to_bot,
-      sample_reply: replayForm.sample_reply.trim() || undefined,
-      draft_config: {
-        presence_knob: replayForm.presence_knob,
-        debounce_seconds: Number(replayForm.debounce_seconds),
-        shadow_mode: replayForm.shadow_mode,
-      },
-    });
-    pushToast("A/B 决策回放完成（未修改线上状态）", "success");
+    if (activeSnapshot.value) {
+      const payload = buildSnapshotReplayPayload({
+        snapshot: activeSnapshot.value,
+        counterfactual,
+        sampleReply: replayForm.sample_reply,
+        draftConfig: applyDraftConfig.value
+          ? {
+              presence_knob: replayForm.presence_knob,
+              debounce_seconds: Number(replayForm.debounce_seconds),
+              shadow_mode: replayForm.shadow_mode,
+            }
+          : undefined,
+      });
+      replayResult.value = await apiPost<ReplayResponse>(`${props.apiPrefix}/replay`, payload);
+      pushToast(
+        activeOverrideCount.value > 0
+          ? `快照 #${activeSnapshot.value.decision_id} 反事实对比回放完成（已覆写 ${activeOverrideCount.value} 项变量）`
+          : `快照 #${activeSnapshot.value.decision_id} 历史复现回放完成`,
+        "success",
+      );
+    } else {
+      if (!replayForm.text.trim()) return;
+      replayResult.value = await apiPost<ReplayResponse>(`${props.apiPrefix}/replay`, {
+        text: replayForm.text.trim(),
+        umo: selectedUmo.value || undefined,
+        vibe_mode: replayForm.vibe_mode,
+        explicit_mention: replayForm.explicit_mention,
+        explicit_reply_to_bot: replayForm.explicit_reply_to_bot,
+        sample_reply: replayForm.sample_reply.trim() || undefined,
+        draft_config: {
+          presence_knob: replayForm.presence_knob,
+          debounce_seconds: Number(replayForm.debounce_seconds),
+          shadow_mode: replayForm.shadow_mode,
+        },
+      });
+      pushToast("A/B 决策回放完成（未修改线上状态）", "success");
+    }
   } catch (err) {
     pushToast(`回放失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
@@ -252,23 +490,38 @@ onMounted(reloadAll);
   <div class="stack">
     <!-- Filter Bar -->
     <div class="card row-between" style="padding: 12px 16px; flex-wrap: wrap; gap: 8px">
-      <div class="row" style="flex-wrap: wrap">
-        <select v-model="selectedUmo" class="select" style="width: 240px" @change="reloadAll">
+      <div class="row" style="flex-wrap: wrap; gap: 8px">
+        <select v-model="selectedUmo" class="select" style="width: 220px" @change="reloadAll">
           <option value="">全部会话</option>
           <option v-for="u in umos" :key="u" :value="u">{{ u }}</option>
         </select>
-        <select v-model="actionFilter" class="select" style="width: 140px" @change="loadDecisions">
+        <select v-model="actionFilter" class="select" style="width: 155px" @change="loadDecisions">
           <option value="">全部动作</option>
-          <option value="reply">仅参与回复</option>
-          <option value="ignore">仅保持旁听</option>
+          <option value="reply">仅参与回复 (reply)</option>
+          <option value="wait">仅等待补全 (wait)</option>
+          <option value="ignore">仅保持旁听 (ignore)</option>
+          <option value="ambient_self_skip">仅自弃 [SKIP]</option>
+        </select>
+        <select v-model="labelFilter" class="select" style="width: 155px" @change="loadSnapshots">
+          <option value="">全部标注状态</option>
+          <option value="unlabeled">仅未标注</option>
+          <option v-for="spec in DECISION_LABEL_SPECS" :key="spec.value" :value="spec.value">
+            {{ spec.label }}
+          </option>
         </select>
       </div>
-      <div class="row">
+      <div class="row" style="flex-wrap: wrap; gap: 8px">
         <span v-if="decisions.summary" class="badge badge-accent">
           回复率 {{ Math.round((decisions.summary.reply_rate ?? 0) * 100) }}%（{{ decisions.summary.replied ?? 0 }}/{{
             decisions.summary.total ?? 0
           }}）
         </span>
+        <span v-if="snapshots.length" class="badge badge-info">
+          快照 {{ snapshotsTotal }} · 已标注 {{ labeledSnapshotCount }}
+        </span>
+        <button class="btn btn-sm" :disabled="exporting" title="导出已采集的决策快照与标注数据集" @click="exportSnapshots">
+          <AppIcon name="download" :size="13" /> {{ exporting ? "导出中..." : "导出快照" }}
+        </button>
         <button class="btn btn-sm" :disabled="loading" @click="reloadAll">
           <AppIcon name="refresh" :size="13" /> 刷新
         </button>
@@ -301,7 +554,6 @@ onMounted(reloadAll);
             :viewBox="`0 0 ${svgLayout.width} ${svgLayout.height}`"
             :style="{ width: '100%', minWidth: `${Math.min(svgLayout.width, 620)}px`, height: `${svgLayout.height}px`, display: 'block' }"
           >
-            <!-- Reply Edges -->
             <path
               v-for="edge in svgLayout.edges"
               :key="edge.key"
@@ -312,7 +564,6 @@ onMounted(reloadAll);
               stroke-dasharray="4 3"
               opacity="0.65"
             />
-            <!-- Message Nodes -->
             <g
               v-for="node in svgLayout.nodes"
               :key="node.msg_id"
@@ -370,16 +621,408 @@ onMounted(reloadAll);
       </div>
     </section>
 
+    <!-- Decision Snapshots Stream + Counterfactual Replay Workbench -->
     <div class="grid-2" style="align-items: start">
-      <!-- Turn Replay A/B Workbench -->
+      <!-- LEFT: Decision Snapshots Browser & Legacy Trace Log -->
       <section class="card stack">
-        <div>
-          <div class="eyebrow">TURN REPLAY A/B WORKBENCH</div>
-          <h3 class="card-title" style="margin-top: 2px">决策与节奏 A/B 回放工作台</h3>
-          <p class="card-desc">横向对比「当前线上配置」与「草稿实验参数」在同一条消息上的参与决策与分段气泡时间轴。</p>
+        <div class="row-between" style="flex-wrap: wrap; gap: 8px">
+          <div>
+            <div class="eyebrow">REPRODUCIBLE DECISION SNAPSHOTS</div>
+            <h3 class="card-title" style="margin-top: 2px">决策快照与人工标注队列</h3>
+            <p class="card-desc">点击任意快照即刻回填完整历史上下文、引用对象与插件信号，支持一键标注与反事实复现。</p>
+          </div>
+          <div class="chip-bar" style="gap: 4px">
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: listMode === 'snapshots' }"
+              @click="listMode = 'snapshots'"
+            >
+              决策快照 ({{ snapshots.length }})
+            </button>
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: listMode === 'trace' }"
+              @click="listMode = 'trace'"
+            >
+              追踪日志 ({{ decisions.items?.length ?? 0 }})
+            </button>
+          </div>
         </div>
 
-        <form class="stack" style="gap: 10px" @submit.prevent="runReplayAB">
+        <!-- Mode A: Reproducible Decision Snapshots -->
+        <template v-if="listMode === 'snapshots'">
+          <div v-if="snapshots.length" class="snapshot-list">
+            <button
+              v-for="snap in snapshots"
+              :key="snap.decision_id"
+              type="button"
+              class="snapshot-item"
+              :class="{ active: activeSnapshot?.decision_id === snap.decision_id }"
+              @click="selectSnapshot(snap)"
+            >
+              <div class="row-between" style="gap: 6px; flex-wrap: wrap">
+                <div class="row" style="gap: 5px; flex-wrap: wrap">
+                  <span class="badge mono" style="font-size: 10.5px">#{{ snap.decision_id }}</span>
+                  <span class="badge" :class="formatDecisionAction(snap.action).badgeClass">
+                    {{ formatDecisionAction(snap.action).text }}
+                  </span>
+                  <span v-if="snap.label" class="badge" :class="labelBadgeClass(snap.label)">
+                    {{ DECISION_LABEL_MAP[snap.label]?.label ?? snap.label }}
+                  </span>
+                  <span v-if="snap.explicit_reply_to_bot" class="badge badge-info" style="font-size: 10.5px">引用Bot</span>
+                  <span v-if="snap.explicit_mention" class="badge badge-info" style="font-size: 10.5px">@Bot</span>
+                </div>
+                <span class="mono muted" style="font-size: 11px">{{ formatTs(snap.created_at) }}</span>
+              </div>
+
+              <div style="font-size: 13px; font-weight: 550; line-height: 1.45">
+                <span class="muted" style="font-weight: 600">{{ snap.sender_name || snap.user_id || "群友" }}：</span>
+                <span>{{ (snap.trigger_text || "（无文本）").slice(0, 120) }}</span>
+              </div>
+
+              <div v-if="snap.reply_to_text || snap.reply_to_sender_name || snap.reply_to_sender_id" class="snapshot-quote-box">
+                <strong>引用 ↳ {{ snap.reply_to_sender_name || snap.reply_to_sender_id || "未知对象" }}：</strong>
+                <span>{{ (snap.reply_to_text || `消息 #${snap.reply_to_id || ""}`).slice(0, 96) }}</span>
+              </div>
+
+              <div class="row-between" style="gap: 6px; flex-wrap: wrap; font-size: 11px">
+                <div class="row" style="gap: 5px; flex-wrap: wrap">
+                  <span v-if="snap.vibe_mode" class="badge mono" style="font-size: 10px">{{ snap.vibe_mode }}</span>
+                  <span v-if="snap.mpm != null" class="badge mono" style="font-size: 10px">{{ Number(snap.mpm).toFixed(1) }} MPM</span>
+                  <span v-if="snap.history_window?.length" class="muted">窗口 {{ snap.history_window.length }} 条</span>
+                </div>
+                <span class="mono muted">{{ snap.umo }}</span>
+              </div>
+            </button>
+          </div>
+          <div v-else class="empty-state">
+            <AppIcon name="history" :size="22" />
+            <span>暂无匹配的决策快照（系统会自动记录 reply / wait / [SKIP] 及边界 ignore 回合）。</span>
+          </div>
+        </template>
+
+        <!-- Mode B: Classic Decision Trace Timeline -->
+        <template v-else>
+          <div v-if="decisions.items?.length" class="timeline" style="max-height: 540px; overflow-y: auto">
+            <div v-for="(d, idx) in decisions.items" :key="d.id ?? idx" class="timeline-item">
+              <span class="timeline-dot" :class="{ 'is-info': !d.should_reply }" />
+              <div class="row-between">
+                <div class="row">
+                  <span class="badge" :class="formatDecisionAction(d.action, d.should_reply).badgeClass">
+                    {{ formatDecisionAction(d.action, d.should_reply).text }}
+                  </span>
+                  <span v-if="d.backend" class="badge mono">{{ d.backend }}</span>
+                  <span v-if="(d.join_probability ?? d.confidence) != null" class="badge mono">
+                    p={{ Number(d.join_probability ?? d.confidence).toFixed(2) }}
+                  </span>
+                </div>
+                <span class="mono muted" style="font-size: 11px">{{ formatTs(d.created_at ?? d.timestamp) }}</span>
+              </div>
+              <div style="font-size: 12.5px; margin-top: 4px; font-weight: 550">{{ d.reason || d.action }}</div>
+              <div v-if="d.umo" class="mono muted" style="font-size: 11px; margin-top: 2px">{{ d.umo }}</div>
+            </div>
+          </div>
+          <div v-else class="empty-state">暂无决策追踪日志。</div>
+        </template>
+      </section>
+
+      <!-- RIGHT: Reproducible Snapshot Inspector, Labeling & Counterfactual Replay Workbench -->
+      <section class="card stack">
+        <div class="row-between" style="flex-wrap: wrap; gap: 8px">
+          <div>
+            <div class="eyebrow">
+              {{ activeSnapshot ? `SNAPSHOT #${activeSnapshot.decision_id} · COUNTERFACTUAL REPLAY` : "TURN REPLAY A/B WORKBENCH" }}
+            </div>
+            <h3 class="card-title" style="margin-top: 2px">
+              {{ activeSnapshot ? "快照历史复现与反事实对照台" : "决策与节奏 A/B 回放工作台" }}
+            </h3>
+            <p class="card-desc">
+              {{
+                activeSnapshot
+                  ? "已完整加载当时对话窗口、引用目标与插件信号；可单变量覆写并排验证，或一键标注样本。"
+                  : "从左侧点击任意快照即可进入历史复现，或直接在下方输入消息进行自由沙箱推演。"
+              }}
+            </p>
+          </div>
+          <button v-if="activeSnapshot" type="button" class="btn btn-sm" @click="clearActiveSnapshot">
+            切回自由模拟
+          </button>
+        </div>
+
+        <!-- Hydrated Historical Snapshot Context -->
+        <template v-if="activeSnapshot">
+          <div class="card-subtle stack" style="gap: 10px">
+            <div class="row-between" style="flex-wrap: wrap; gap: 6px">
+              <div class="row" style="gap: 6px; flex-wrap: wrap">
+                <span class="badge" :class="formatDecisionAction(activeSnapshot.action).badgeClass">
+                  原始结论：{{ formatDecisionAction(activeSnapshot.action).text }}
+                </span>
+                <span v-if="activeSnapshot.vibe_mode" class="badge mono">
+                  {{ VIBE_LABELS[activeSnapshot.vibe_mode] || activeSnapshot.vibe_mode }}
+                </span>
+                <span v-if="activeSnapshot.mpm != null" class="badge mono">
+                  {{ Number(activeSnapshot.mpm).toFixed(1) }} MPM
+                </span>
+                <span v-if="snapshotDetailBusy" class="badge badge-info">加载完整上下文...</span>
+              </div>
+              <span class="mono muted" style="font-size: 11px">{{ activeSnapshot.umo }}</span>
+            </div>
+
+            <!-- Original Trigger Utterance -->
+            <div style="font-size: 13px; line-height: 1.5">
+              <strong>{{ activeSnapshot.sender_name || activeSnapshot.user_id || "发言人" }}：</strong>
+              <span>{{ activeSnapshot.trigger_text || "（无文本）" }}</span>
+            </div>
+
+            <!-- Captured Quoted Target -->
+            <div v-if="activeSnapshot.reply_to_id || activeSnapshot.reply_to_sender_id || activeSnapshot.reply_to_text" class="snapshot-quote-box">
+              <div class="row-between" style="gap: 6px; margin-bottom: 3px">
+                <strong>
+                  捕获引用目标：{{ activeSnapshot.reply_to_sender_name || activeSnapshot.reply_to_sender_id || "未知发送者" }}
+                </strong>
+                <span v-if="activeSnapshot.reply_to_sender_id" class="mono muted" style="font-size: 10.5px">
+                  uid={{ activeSnapshot.reply_to_sender_id }}
+                </span>
+              </div>
+              <div>{{ activeSnapshot.reply_to_text || "（仅记录引用 ID，无原文）" }}</div>
+            </div>
+            <div v-else class="muted" style="font-size: 12px">
+              捕获引用目标：无引用消息（explicit_reply_to_bot={{ activeSnapshot.explicit_reply_to_bot ? "true" : "false" }} · explicit_mention={{ activeSnapshot.explicit_mention ? "true" : "false" }}）
+            </div>
+
+            <div v-if="activeSnapshot.mentioned_ids?.length" class="row" style="gap: 5px; flex-wrap: wrap">
+              <span class="muted" style="font-size: 11.5px">@提及成员：</span>
+              <span v-for="mid in activeSnapshot.mentioned_ids" :key="mid" class="badge mono" style="font-size: 10.5px">
+                @{{ mid }}
+              </span>
+            </div>
+
+            <!-- Plugin Decision Blocks Summary -->
+            <div v-if="activePluginBlocks.length" class="stack" style="gap: 4px">
+              <span class="field-label" style="font-size: 11.5px">插件决策前注入摘要 (before_decision_context)</span>
+              <div v-for="blk in activePluginBlocks" :key="blk.key" class="row" style="gap: 6px; align-items: baseline; font-size: 12px">
+                <span class="badge badge-info mono" style="font-size: 10px; flex: none">{{ blk.key }}</span>
+                <span class="muted" style="word-break: break-word">{{ blk.summary }}</span>
+              </div>
+            </div>
+
+            <!-- Collapsible Historical Window -->
+            <div v-if="activeSnapshot.history_window?.length" class="stack" style="gap: 6px">
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost"
+                style="align-self: flex-start; padding: 2px 6px"
+                @click="showHistoryWindow = !showHistoryWindow"
+              >
+                <AppIcon :name="showHistoryWindow ? 'eye-off' : 'eye'" :size="12" />
+                <span>{{ showHistoryWindow ? "收起" : "展开" }}历史对话窗口（{{ activeSnapshot.history_window.length }} 条）</span>
+              </button>
+              <div v-if="showHistoryWindow" class="history-window-list">
+                <div
+                  v-for="(msg, idx) in activeSnapshot.history_window"
+                  :key="msg.msg_id || msg.id || idx"
+                  class="history-window-row"
+                >
+                  <span class="badge" :class="msg.is_bot ? 'badge-accent' : ''" style="font-size: 10px; flex: none">
+                    {{ msg.sender_name || msg.user_id || (msg.is_bot ? "Bot" : "群友") }}
+                  </span>
+                  <span style="min-width: 0; word-break: break-word">{{ msg.text || "（空）" }}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- One-Click Silence / Reply Labeling Bar -->
+          <div class="card-subtle stack" style="gap: 8px">
+            <div class="row-between" style="gap: 6px; flex-wrap: wrap">
+              <span class="field-label">一键标注本回合决策质量</span>
+              <div class="row" style="gap: 6px">
+                <span v-if="activeSnapshot.label" class="badge" :class="labelBadgeClass(activeSnapshot.label)">
+                  当前：{{ DECISION_LABEL_MAP[activeSnapshot.label]?.label ?? activeSnapshot.label }}
+                </span>
+                <button
+                  v-if="activeSnapshot.label"
+                  type="button"
+                  class="btn btn-sm btn-ghost"
+                  style="padding: 2px 6px; font-size: 11px"
+                  :disabled="labelBusy"
+                  @click="saveSnapshotLabel('')"
+                >
+                  清除标注
+                </button>
+              </div>
+            </div>
+            <div class="label-pill-bar">
+              <button
+                v-for="spec in DECISION_LABEL_SPECS"
+                :key="spec.value"
+                type="button"
+                class="label-pill"
+                :class="[`is-${spec.tone}`, { active: activeSnapshot.label === spec.value }]"
+                :title="spec.description"
+                :disabled="labelBusy"
+                @click="saveSnapshotLabel(spec.value)"
+              >
+                <AppIcon v-if="activeSnapshot.label === spec.value" name="check" :size="12" />
+                <span>{{ spec.label }}</span>
+              </button>
+            </div>
+            <input
+              v-model="labelNoteDraft"
+              type="text"
+              class="input"
+              style="padding: 6px 10px; font-size: 12px"
+              placeholder="可选：补充简短标注备注（点击上方任一标签按钮一并保存）..."
+            />
+          </div>
+
+          <!-- Single-Variable Counterfactual Overrides -->
+          <form class="stack" style="gap: 10px" @submit.prevent="runReplayAB">
+            <div class="counterfactual-box">
+              <div class="row-between" style="flex-wrap: wrap; gap: 6px">
+                <div>
+                  <span class="field-label">单变量反事实覆写（保持原句与历史窗口不变）</span>
+                  <div class="muted" style="font-size: 11.5px">勾选某一项即可单独替换该变量，与原始历史快照并排对比结果。</div>
+                </div>
+                <div class="row" style="gap: 6px">
+                  <span class="badge" :class="activeOverrideCount > 0 ? 'badge-warn' : ''">
+                    已覆写 {{ activeOverrideCount }} 项
+                  </span>
+                  <button type="button" class="btn btn-sm btn-ghost" @click="resetCounterfactual">重置</button>
+                </div>
+              </div>
+
+              <!-- Quick quote-target presets -->
+              <div class="row" style="gap: 6px; flex-wrap: wrap">
+                <span class="muted" style="font-size: 11.5px">快捷切换引用目标：</span>
+                <button type="button" class="btn btn-sm" style="padding: 3px 8px; font-size: 11px" @click="applyQuickReplyTarget('bot')">
+                  假设引用机器人
+                </button>
+                <button type="button" class="btn btn-sm" style="padding: 3px 8px; font-size: 11px" @click="applyQuickReplyTarget('other')">
+                  假设引用其他群友
+                </button>
+                <button type="button" class="btn btn-sm" style="padding: 3px 8px; font-size: 11px" @click="applyQuickReplyTarget('none')">
+                  假设无引用
+                </button>
+              </div>
+
+              <div class="grid-2" style="gap: 8px">
+                <div class="stack" style="gap: 4px">
+                  <label class="checkbox-row">
+                    <input v-model="counterfactual.enableReplyToSender" type="checkbox" />
+                    <span style="font-size: 12px">覆写引用发送者 ID</span>
+                  </label>
+                  <input
+                    v-model="counterfactual.replyToSenderId"
+                    type="text"
+                    class="input mono"
+                    style="padding: 5px 8px; font-size: 12px"
+                    :disabled="!counterfactual.enableReplyToSender"
+                    placeholder="如 bot 或 10002（留空清空引用）"
+                  />
+                </div>
+
+                <div class="stack" style="gap: 4px">
+                  <label class="checkbox-row">
+                    <input v-model="counterfactual.enableVibeMode" type="checkbox" />
+                    <span style="font-size: 12px">覆写历史氛围 (vibe_mode)</span>
+                  </label>
+                  <select
+                    v-model="counterfactual.vibeMode"
+                    class="select"
+                    style="padding: 5px 8px; font-size: 12px"
+                    :disabled="!counterfactual.enableVibeMode"
+                  >
+                    <option value="fast_banter">快速碎梗 (fast_banter)</option>
+                    <option value="serious_inquiry">严肃探讨 (serious_inquiry)</option>
+                    <option value="chill_fade">轻松/冷场 (chill_fade)</option>
+                  </select>
+                </div>
+
+                <div class="stack" style="gap: 4px; grid-column: 1 / -1">
+                  <label class="checkbox-row">
+                    <input v-model="counterfactual.enableReplyToText" type="checkbox" />
+                    <span style="font-size: 12px">覆写被引用原文 (reply_to_text)</span>
+                  </label>
+                  <input
+                    v-model="counterfactual.replyToText"
+                    type="text"
+                    class="input"
+                    style="padding: 5px 8px; font-size: 12px"
+                    :disabled="!counterfactual.enableReplyToText"
+                    placeholder="输入用于反事实对照的被引用消息正文..."
+                  />
+                </div>
+
+                <div class="row" style="gap: 8px">
+                  <label class="checkbox-row">
+                    <input v-model="counterfactual.enableExplicitReplyToBot" type="checkbox" />
+                    <span style="font-size: 12px">覆写引用Bot标志：</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input
+                      v-model="counterfactual.explicitReplyToBot"
+                      type="checkbox"
+                      :disabled="!counterfactual.enableExplicitReplyToBot"
+                    />
+                    <span class="mono" style="font-size: 11.5px">{{ counterfactual.explicitReplyToBot ? "true" : "false" }}</span>
+                  </label>
+                </div>
+
+                <div class="row" style="gap: 8px">
+                  <label class="checkbox-row">
+                    <input v-model="counterfactual.enableExplicitMention" type="checkbox" />
+                    <span style="font-size: 12px">覆写@Bot标志：</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input
+                      v-model="counterfactual.explicitMention"
+                      type="checkbox"
+                      :disabled="!counterfactual.enableExplicitMention"
+                    />
+                    <span class="mono" style="font-size: 11.5px">{{ counterfactual.explicitMention ? "true" : "false" }}</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <!-- Optional Draft Config Knobs -->
+            <div class="row-between" style="flex-wrap: wrap; gap: 8px">
+              <label class="checkbox-row">
+                <input v-model="applyDraftConfig" type="checkbox" />
+                <span style="font-size: 12px">同时叠加草稿参数实验（存在感 / 防抖 / 影子模式）</span>
+              </label>
+              <button type="submit" class="btn btn-primary btn-sm" :disabled="replayBusy">
+                <AppIcon name="zap" :size="13" />
+                <span>{{ replayBusy ? "对比推演中..." : "运行快照反事实对比回放" }}</span>
+              </button>
+            </div>
+
+            <div v-if="applyDraftConfig" class="grid-3">
+              <label class="field">
+                <span class="field-label">草稿存在感</span>
+                <select v-model="replayForm.presence_knob" class="select">
+                  <option value="ghost">安静 (ghost)</option>
+                  <option value="sensible">懂事 (sensible)</option>
+                  <option value="lively">健谈 (lively)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">草稿防抖 (s)</span>
+                <input v-model.number="replayForm.debounce_seconds" type="number" step="any" min="0.1" max="15" class="input" />
+              </label>
+              <label class="checkbox-row" style="align-self: end; padding-bottom: 8px">
+                <input v-model="replayForm.shadow_mode" type="checkbox" />
+                <span>草稿开启影子模式</span>
+              </label>
+            </div>
+          </form>
+        </template>
+
+        <!-- Free Sandbox Mode (no snapshot selected) -->
+        <form v-else class="stack" style="gap: 10px" @submit.prevent="runReplayAB">
           <label class="field">
             <span class="field-label">模拟群聊消息</span>
             <input v-model="replayForm.text" class="input" required />
@@ -421,27 +1064,37 @@ onMounted(reloadAll);
           </div>
         </form>
 
+        <!-- Side-by-Side Replay Result -->
         <div v-if="replayResult" class="stack" style="gap: 10px">
-          <div class="row-between">
-            <span class="field-label">A/B 对比结果</span>
-            <span class="badge" :class="replayResult.changed ? 'badge-warn' : 'badge-accent'">
-              {{ replayResult.changed ? "策略结论发生变化" : "决策结论一致" }}
-            </span>
+          <div class="row-between" style="flex-wrap: wrap; gap: 6px">
+            <span class="field-label">{{ activeSnapshot ? "历史基准 vs 反事实/草稿推演" : "A/B 对比结果" }}</span>
+            <div class="row" style="gap: 6px; flex-wrap: wrap">
+              <span
+                v-if="replayResult.counterfactual_overrides && Object.keys(replayResult.counterfactual_overrides).length"
+                class="badge badge-info mono"
+                style="font-size: 10.5px"
+              >
+                覆写：{{ Object.keys(replayResult.counterfactual_overrides).join(", ") }}
+              </span>
+              <span class="badge" :class="replayResult.changed ? 'badge-warn' : 'badge-accent'">
+                {{ replayResult.changed ? "策略结论发生变化" : "决策结论一致" }}
+              </span>
+            </div>
           </div>
           <div class="grid-2" style="gap: 10px">
             <div class="diff-pane is-before stack" style="gap: 6px">
-              <strong>当前线上</strong>
+              <strong>{{ activeSnapshot ? "原始历史基准" : "当前线上" }}</strong>
               <div>
-                结论：{{ replayResult.current?.decision?.should_reply ? "参与回复" : "保持旁听" }}
+                结论：{{ formatDecisionAction(replayResult.current?.decision?.action, replayResult.current?.decision?.should_reply).text }}
                 （p={{ Number(replayResult.current?.decision?.join_probability ?? 0).toFixed(2) }}）
               </div>
               <div class="muted">防抖 {{ replayResult.current?.debounce_ms ?? 0 }}ms · 总耗时 {{ replayResult.current?.total_ms ?? 0 }}ms</div>
               <div class="muted">{{ replayResult.current?.decision?.reason || "—" }}</div>
             </div>
             <div class="diff-pane is-after stack" style="gap: 6px">
-              <strong>草稿配置</strong>
+              <strong>{{ activeSnapshot ? (activeOverrideCount > 0 ? "反事实推演" : "复现草稿") : "草稿配置" }}</strong>
               <div>
-                结论：{{ replayResult.draft?.decision?.should_reply ? "参与回复" : "保持旁听" }}
+                结论：{{ formatDecisionAction(replayResult.draft?.decision?.action, replayResult.draft?.decision?.should_reply).text }}
                 （p={{ Number(replayResult.draft?.decision?.join_probability ?? 0).toFixed(2) }}）
               </div>
               <div class="muted">防抖 {{ replayResult.draft?.debounce_ms ?? 0 }}ms · 总耗时 {{ replayResult.draft?.total_ms ?? 0 }}ms</div>
@@ -449,45 +1102,13 @@ onMounted(reloadAll);
             </div>
           </div>
           <div v-if="replayResult.draft?.timeline?.length" class="stack" style="gap: 5px">
-            <span class="field-label">草稿拟人分段气泡时间轴</span>
+            <span class="field-label">拟人分段气泡时间轴</span>
             <div v-for="(seg, idx) in replayResult.draft.timeline" :key="idx" class="card-subtle row-between" style="padding: 7px 10px">
               <span style="font-size: 12.5px">第 {{ idx + 1 }} 段：{{ seg.text }}</span>
               <span class="badge mono">等待 {{ seg.delay_ms }}ms · 输入 {{ seg.typing_ms }}ms</span>
             </div>
           </div>
         </div>
-      </section>
-
-      <!-- Decision Trace Timeline -->
-      <section class="card stack">
-        <div class="card-header" style="margin-bottom: 0">
-          <div>
-            <h3 class="card-title">参与决策追踪日志</h3>
-            <p class="card-desc">完整记录每次回合决策结果、后端来源、概率与理由。</p>
-          </div>
-          <span class="badge">{{ decisions.items?.length ?? 0 }} 条</span>
-        </div>
-
-        <div v-if="decisions.items?.length" class="timeline" style="max-height: 480px; overflow-y: auto">
-          <div v-for="(d, idx) in decisions.items" :key="d.id ?? idx" class="timeline-item">
-            <span class="timeline-dot" :class="{ 'is-info': !d.should_reply }" />
-            <div class="row-between">
-              <div class="row">
-                <span class="badge" :class="d.should_reply ? 'badge-accent' : ''">
-                  {{ d.should_reply ? "回复" : "旁听" }}
-                </span>
-                <span v-if="d.backend" class="badge mono">{{ d.backend }}</span>
-                <span v-if="d.join_probability != null" class="badge mono">
-                  p={{ Number(d.join_probability).toFixed(2) }}
-                </span>
-              </div>
-              <span class="mono muted" style="font-size: 11px">{{ formatTs(d.timestamp) }}</span>
-            </div>
-            <div style="font-size: 12.5px; margin-top: 4px; font-weight: 550">{{ d.reason || d.action }}</div>
-            <div v-if="d.umo" class="mono muted" style="font-size: 11px; margin-top: 2px">{{ d.umo }}</div>
-          </div>
-        </div>
-        <div v-else class="empty-state">暂无决策追踪日志。</div>
       </section>
     </div>
   </div>

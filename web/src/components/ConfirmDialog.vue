@@ -1,8 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { confirmState, resolveConfirm } from "@/composables/useConfirm";
+import { createOverlayId, popOverlay, pushOverlay } from "@/composables/useOverlay";
 import AppIcon from "@/components/AppIcon.vue";
 
+const overlayId = createOverlayId("confirm");
+const titleId = `${overlayId}-title`;
+const panelRef = ref<HTMLElement | null>(null);
 const checked = ref(false);
 const remaining = ref(0);
 let timerId: number | null = null;
@@ -16,21 +20,30 @@ function clearTimer() {
 
 watch(
   () => confirmState.open,
-  (isOpen) => {
+  async (isOpen) => {
     clearTimer();
     checked.value = false;
-    if (isOpen && confirmState.highDanger) {
-      remaining.value = Math.max(0, confirmState.countdownSeconds);
-      if (remaining.value > 0) {
-        timerId = window.setInterval(() => {
-          remaining.value = Math.max(0, remaining.value - 1);
-          if (remaining.value <= 0) clearTimer();
-        }, 1000);
+    if (isOpen) {
+      pushOverlay(overlayId, () => resolveConfirm(false));
+      if (confirmState.highDanger) {
+        remaining.value = Math.max(0, confirmState.countdownSeconds);
+        if (remaining.value > 0) {
+          timerId = window.setInterval(() => {
+            remaining.value = Math.max(0, remaining.value - 1);
+            if (remaining.value <= 0) clearTimer();
+          }, 1000);
+        }
+      } else {
+        remaining.value = 0;
       }
+      await nextTick();
+      panelRef.value?.focus();
     } else {
       remaining.value = 0;
+      popOverlay(overlayId);
     }
   },
+  { immediate: true },
 );
 
 const canConfirm = computed(() => {
@@ -38,16 +51,9 @@ const canConfirm = computed(() => {
   return remaining.value <= 0 && checked.value;
 });
 
-function onKeydown(e: KeyboardEvent) {
-  if (confirmState.open && e.key === "Escape") {
-    resolveConfirm(false);
-  }
-}
-
-onMounted(() => window.addEventListener("keydown", onKeydown));
 onUnmounted(() => {
   clearTimer();
-  window.removeEventListener("keydown", onKeydown);
+  popOverlay(overlayId);
 });
 </script>
 
@@ -58,16 +64,17 @@ onUnmounted(() => {
       class="overlay-backdrop confirm-backdrop"
       role="alertdialog"
       aria-modal="true"
+      :aria-labelledby="titleId"
       @click.self="resolveConfirm(false)"
     >
-      <div class="modal-panel confirm-panel">
+      <div ref="panelRef" class="modal-panel confirm-panel" tabindex="-1">
         <header class="modal-header">
           <div class="row" style="gap: 10px; min-width: 0">
             <span class="kpi-icon" :class="confirmState.danger ? 'kpi-icon-danger' : 'kpi-icon-warn'">
               <AppIcon :name="confirmState.danger ? 'alert' : 'shield'" :size="18" />
             </span>
             <div style="min-width: 0">
-              <h3 class="card-title" style="font-size: 16px">{{ confirmState.title }}</h3>
+              <h3 :id="titleId" class="card-title" style="font-size: 16px">{{ confirmState.title }}</h3>
               <p v-if="confirmState.target" class="card-desc mono" style="margin-top: 2px">
                 影响对象：{{ confirmState.target }}
               </p>

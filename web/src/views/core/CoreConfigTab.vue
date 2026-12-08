@@ -1,9 +1,18 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import { apiGet, apiPost } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
-import { computeConfigDiff, downloadTextFile, logAudit } from "@/composables/useSafety";
+import {
+  computeConfigDiff,
+  confirmDiscardDirty,
+  downloadTextFile,
+  formatAuditDiffSummary,
+  logAudit,
+  registerDirtyGuard,
+  stripConfigMetaKeys,
+  unregisterDirtyGuard,
+} from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import BaseModal from "@/components/BaseModal.vue";
 import SafetyLockBar from "@/components/SafetyLockBar.vue";
@@ -99,8 +108,11 @@ function removeChip(field: "takeover_groups" | "exclude_groups" | "bot_names", v
   config[field] = asStrArray(config[field]).filter((item) => item !== value);
 }
 
+const CORE_CONFIG_GUARD_ID = "core-config-tab";
+
 function applyBaselineToDraft(incoming: Record<string, unknown>) {
-  const merged = { ...defaultState(), ...incoming };
+  const { config: stripped } = stripConfigMetaKeys(incoming);
+  const merged = { ...defaultState(), ...stripped };
   merged.takeover_groups = asStrArray(merged.takeover_groups);
   merged.exclude_groups = asStrArray(merged.exclude_groups);
   merged.bot_names = asStrArray(merged.bot_names);
@@ -110,7 +122,11 @@ function applyBaselineToDraft(incoming: Record<string, unknown>) {
   }
 }
 
-async function load() {
+async function load(skipConfirm = true) {
+  if (!skipConfirm && unlocked.value && diffs.value.length > 0) {
+    const ok = await confirmDiscardDirty("刷新核心配置");
+    if (!ok) return;
+  }
   loading.value = true;
   try {
     const [cfgRes, presetRes] = await Promise.all([
@@ -165,13 +181,19 @@ async function saveConfig() {
 
   saving.value = true;
   try {
-    const payload = JSON.parse(JSON.stringify(config));
+    const changedCount = diffs.value.length;
+    const summary = formatAuditDiffSummary(diffs.value);
+    const patch: Record<string, unknown> = {};
+    for (const d of diffs.value) {
+      patch[d.key] = JSON.parse(JSON.stringify(config[d.key]));
+    }
     const res = await apiPost<{ warnings?: typeof warnings.value }>(`${props.apiPrefix}/config`, {
-      config: payload,
+      config: patch,
     });
+    void logAudit("core", "update_config", { changed: summary });
     warnings.value = res?.warnings ?? [];
-    pushToast(`已保存 ${diffs.value.length} 项核心配置并重新锁定`, "success");
-    await load();
+    pushToast(`已保存 ${changedCount} 项核心配置并重新锁定`, "success");
+    await load(true);
     emit("saved");
   } catch (err) {
     pushToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, "error");
@@ -192,8 +214,9 @@ async function applyPreset(preset: PresetItem) {
   saving.value = true;
   try {
     await apiPost(`${props.apiPrefix}/preset/apply`, { preset_id: preset.preset_id });
+    void logAudit("core", "apply_preset", { preset_id: preset.preset_id });
     pushToast(`已应用预设方案：${preset.title}`, "success");
-    await load();
+    await load(true);
     emit("saved");
   } catch (err) {
     pushToast(`应用预设失败：${err instanceof Error ? err.message : String(err)}`, "error");
@@ -218,11 +241,25 @@ async function exportConfigJson() {
 }
 
 async function submitImportJson() {
-  let parsed: Record<string, unknown>;
+  let rawParsed: unknown;
   try {
-    parsed = JSON.parse(importJsonText.value);
+    rawParsed = JSON.parse(importJsonText.value);
   } catch {
     pushToast("JSON 格式无效，请检查内容", "error");
+    return;
+  }
+  if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+    pushToast("导入内容必须为 JSON 对象（例如 {\"config\": {...}}）", "error");
+    return;
+  }
+  const parsed = rawParsed as Record<string, unknown>;
+  if (typeof parsed.plugin === "string" && parsed.plugin.trim() && parsed.plugin.trim() !== "core") {
+    pushToast(`该备份属于「${parsed.plugin}」模块，不能导入到群间核心配置`, "error");
+    return;
+  }
+  const cfgCandidate = parsed.config !== undefined ? parsed.config : parsed;
+  if (!cfgCandidate || typeof cfgCandidate !== "object" || Array.isArray(cfgCandidate)) {
+    pushToast("导入备份中的 config 字段必须为 JSON 对象", "error");
     return;
   }
   const ok = await confirmAction({
@@ -238,10 +275,10 @@ async function submitImportJson() {
   importing.value = true;
   try {
     await apiPost(`${props.apiPrefix}/config/import`, {
-      config: parsed.config ?? parsed,
+      config: cfgCandidate,
       group_profiles: parsed.group_profiles,
     });
-    void logAudit("core", "import_config", { keys: Object.keys((parsed.config as object) ?? parsed).length });
+    void logAudit("core", "import_config", { keys: Object.keys(cfgCandidate as Record<string, unknown>).length });
     importModalOpen.value = false;
     importJsonText.value = "";
     pushToast("已成功导入核心配置备份", "success");
@@ -256,9 +293,9 @@ async function submitImportJson() {
 
 async function resetDefaults() {
   const ok = await confirmAction({
-    title: "恢复核心默认配置",
-    target: "全部 15 项核心调度参数",
-    message: "确定将核心调度配置恢复为出厂默认值吗？所有自定义白/黑名单、防抖窗口与模型绑定将被重置。",
+    title: "恢复全部核心默认配置",
+    target: "全部核心配置（142 项）",
+    message: "确定将对话调度核心的全部 142 项配置恢复为出厂默认值吗？所有自定义白/黑名单、防抖窗口、提示词与模型绑定将被重置（单群覆盖策略保留）。",
     warning: "此操作不可撤销，请确保已导出备份。",
     confirmLabel: "确认恢复默认",
     danger: true,
@@ -268,8 +305,9 @@ async function resetDefaults() {
   saving.value = true;
   try {
     await apiPost(`${props.apiPrefix}/config/reset`, { include_profiles: false });
+    void logAudit("core", "reset_config", { include_profiles: false });
     pushToast("已恢复核心默认配置并重新锁定", "success");
-    await load();
+    await load(true);
     emit("saved");
   } catch (err) {
     pushToast(`重置失败：${err instanceof Error ? err.message : String(err)}`, "error");
@@ -278,7 +316,14 @@ async function resetDefaults() {
   }
 }
 
-onMounted(load);
+onMounted(() => {
+  registerDirtyGuard(CORE_CONFIG_GUARD_ID, () => unlocked.value && diffs.value.length > 0);
+  void load(true);
+});
+
+onUnmounted(() => {
+  unregisterDirtyGuard(CORE_CONFIG_GUARD_ID);
+});
 </script>
 
 <template>
@@ -317,8 +362,10 @@ onMounted(load);
     <section class="card stack">
       <div class="card-header" style="margin-bottom: 0; flex-wrap: wrap; gap: 8px">
         <div>
-          <h3 class="card-title">核心调度完整配置（全部 15 项参数）</h3>
-          <p class="card-desc">已启用防误触编辑锁；支持可视化群标签管理、JSON 备份导出/导入与默认重置。</p>
+          <h3 class="card-title">核心调度常用配置（15 项核心参数）</h3>
+          <p class="card-desc">
+            已启用防误触编辑锁；如需调整全部 142+ 项进阶参数请前往左侧「控制台配置」。注意：「恢复默认」将重置全部核心参数。
+          </p>
         </div>
         <div class="row" style="flex-wrap: wrap">
           <button type="button" class="btn btn-sm" @click="exportConfigJson">
@@ -330,7 +377,7 @@ onMounted(load);
           <button type="button" class="btn btn-sm btn-danger" :disabled="!unlocked || saving" @click="resetDefaults">
             <AppIcon name="undo" :size="13" /> 恢复默认
           </button>
-          <button type="button" class="btn btn-sm" :disabled="loading" @click="load">
+          <button type="button" class="btn btn-sm" :disabled="loading" @click="load(false)">
             <AppIcon name="refresh" :size="13" /> 重新读取
           </button>
         </div>

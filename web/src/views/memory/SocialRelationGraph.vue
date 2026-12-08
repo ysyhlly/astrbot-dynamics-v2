@@ -27,6 +27,7 @@ export interface GraphNode {
 }
 
 export interface GraphEdge {
+  umo?: string;
   source: string;
   target: string;
   source_name?: string;
@@ -268,7 +269,16 @@ const selectedEdge = computed<GraphEdge | null>(() => {
 const sliderMaxScore = computed(() => Math.max(10, Math.ceil(maxAvailableScore.value)));
 
 // ==================== QQ Avatar Batch Loader ====================
+function resetAvatarCache() {
+  avatarRequested.clear();
+  avatarImgCache.clear();
+  for (const key of Object.keys(avatarDataUrls)) {
+    delete avatarDataUrls[key];
+  }
+}
+
 async function fetchAvatarsForNodes(nodes: GraphNode[]) {
+  const requestUmo = props.umo;
   const idsToFetch: string[] = [];
   for (const n of nodes) {
     const id = String(n.id || "").trim();
@@ -280,8 +290,10 @@ async function fetchAvatarsForNodes(nodes: GraphNode[]) {
 
   try {
     const res = await apiPost<{ avatars?: Record<string, string> }>(`${props.apiPrefix}/relations/avatars`, {
+      umo: requestUmo || undefined,
       member_ids: idsToFetch.slice(0, 100),
     });
+    if (requestUmo !== props.umo) return;
     const map = res?.avatars ?? {};
     for (const [id, dataUrl] of Object.entries(map)) {
       if (!dataUrl || typeof dataUrl !== "string") continue;
@@ -290,6 +302,7 @@ async function fetchAvatarsForNodes(nodes: GraphNode[]) {
         const img = new Image();
         img.decoding = "async";
         img.onload = () => {
+          if (requestUmo !== props.umo) return;
           avatarImgCache.set(id, img);
           drawFrame();
         };
@@ -297,7 +310,11 @@ async function fetchAvatarsForNodes(nodes: GraphNode[]) {
       }
     }
   } catch {
-    // Non-fatal: fallback to clean monogram circles
+    if (requestUmo !== props.umo) return;
+    // Allow retries on subsequent refresh when avatar endpoint temporarily fails
+    for (const id of idsToFetch) {
+      if (!avatarDataUrls[id]) avatarRequested.delete(id);
+    }
   }
 }
 
@@ -370,41 +387,68 @@ function computePrunedEdges(edges: GraphEdge[], maxPerNode = 4): Set<string> {
   return keep;
 }
 
+function estimateLabelHalfWidth(node: SimNode): number {
+  const label = (node.name || node.id || "").slice(0, 12);
+  let px = 16;
+  for (const ch of label) {
+    px += ch.charCodeAt(0) > 255 ? 11 : 6.5;
+  }
+  return Math.max(node.r + 8, px * 0.5);
+}
+
 function resolveCollisions(passes = 2) {
   const n = simNodes.length;
   const pad = spacingPx.value;
+  const halfWidths = simNodes.map(estimateLabelHalfWidth);
   for (let p = 0; p < passes; p++) {
     for (let i = 0; i < n; i++) {
       const a = simNodes[i];
+      const hwA = halfWidths[i];
       for (let j = i + 1; j < n; j++) {
         const b = simNodes[j];
         let dx = b.x - a.x;
         let dy = b.y - a.y;
-        let dist = Math.hypot(dx, dy);
-        // Slightly taller vertical clearance for the name pill below each avatar
-        const horizOverlap = Math.abs(dx) < a.r + b.r + 34;
-        const minDist = a.r + b.r + pad + (horizOverlap ? 14 : 0);
-        if (dist >= minDist) continue;
+        const minX = hwA + halfWidths[j] + pad * 0.45;
+        const minY = a.r + b.r + 24 + pad * 0.45;
+        const penX = minX - Math.abs(dx);
+        const penY = minY - Math.abs(dy);
+        const dist = Math.hypot(dx, dy);
+        const minRad = a.r + b.r + pad;
+
+        if (penX <= 0 || penY <= 0) {
+          if (dist >= minRad) continue;
+        }
+
+        let pushX = 0;
+        let pushY = 0;
         if (dist < 0.01) {
           const angle = ((i * 37 + j * 17) % 360) * (Math.PI / 180);
-          dx = Math.cos(angle);
-          dy = Math.sin(angle);
-          dist = 1;
+          pushX = Math.cos(angle) * minRad * 0.5;
+          pushY = Math.sin(angle) * minRad * 0.5;
+        } else if (penX > 0 && penY > 0) {
+          // Separate along the shallower rectangular axis to prevent horizontal CJK pill overlap
+          if (penX < penY) {
+            pushX = (dx >= 0 ? 1 : -1) * penX * 0.52;
+          } else {
+            pushY = (dy >= 0 ? 1 : -1) * penY * 0.52;
+          }
+        } else {
+          const overlap = (minRad - dist) * 0.54;
+          pushX = (dx / dist) * overlap;
+          pushY = (dy / dist) * overlap;
         }
-        const overlap = (minDist - dist) * 0.54;
-        const ux = dx / dist;
-        const uy = dy / dist;
+
         if (a.pinned && !b.pinned) {
-          b.x += ux * overlap * 2;
-          b.y += uy * overlap * 2;
+          b.x += pushX * 2;
+          b.y += pushY * 2;
         } else if (b.pinned && !a.pinned) {
-          a.x -= ux * overlap * 2;
-          a.y -= uy * overlap * 2;
+          a.x -= pushX * 2;
+          a.y -= pushY * 2;
         } else if (!a.pinned && !b.pinned) {
-          a.x -= ux * overlap;
-          a.y -= uy * overlap;
-          b.x += ux * overlap;
-          b.y += uy * overlap;
+          a.x -= pushX;
+          a.y -= pushY;
+          b.x += pushX;
+          b.y += pushY;
         }
       }
     }
@@ -650,13 +694,19 @@ function stepPhysics() {
   simAlpha = Math.max(0, simAlpha * 0.968);
 }
 
+let spacingFitTimer: number | null = null;
+
 function onSpacingChange() {
   if (!simNodes.length) return;
-  simAlpha = 0.55;
-  for (let i = 0; i < 24; i++) stepPhysics();
-  resolveCollisions(8);
-  fitView();
+  // Let requestAnimationFrame smoothly converge instead of blocking the slider with 24 sync O(N^2) ticks
+  simAlpha = Math.max(simAlpha, 0.55);
+  resolveCollisions(1);
   startLoop();
+  if (spacingFitTimer !== null) window.clearTimeout(spacingFitTimer);
+  spacingFitTimer = window.setTimeout(() => {
+    spacingFitTimer = null;
+    if (simNodes.length) fitView();
+  }, 180);
 }
 
 function reheatLayout() {
@@ -996,15 +1046,40 @@ function findEdgeAt(wx: number, wy: number): GraphEdge | null {
   return best;
 }
 
-function getLocalCoords(ev: MouseEvent | WheelEvent) {
+const activePointers = new Map<number, { x: number; y: number }>();
+let lastPinchDist = 0;
+let canvasZoomActive = false;
+
+function getLocalCoords(ev: MouseEvent | PointerEvent | WheelEvent) {
   const rect = canvasEl.value?.getBoundingClientRect();
   if (!rect) return { sx: 0, sy: 0 };
   return { sx: ev.clientX - rect.left, sy: ev.clientY - rect.top };
 }
 
-function onPointerDown(ev: MouseEvent) {
-  if (ev.button !== 0) return;
+function onPointerDown(ev: PointerEvent) {
+  if (ev.pointerType === "mouse" && ev.button !== 0) return;
+  canvasZoomActive = true;
   const { sx, sy } = getLocalCoords(ev);
+  activePointers.set(ev.pointerId, { x: sx, y: sy });
+  try {
+    canvasEl.value?.setPointerCapture(ev.pointerId);
+  } catch {
+    // ignore
+  }
+
+  if (activePointers.size === 2) {
+    // Two-finger pinch zoom: cancel single-pointer drag/pan
+    if (draggingNode) {
+      if (!(mode.value === "ego" && draggingNode.is_center)) draggingNode.pinned = false;
+      draggingNode = null;
+    }
+    isPanning = false;
+    pointerMoved = true;
+    const pts = Array.from(activePointers.values());
+    lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    return;
+  }
+
   pointerDownScreen = { x: sx, y: sy };
   lastPointerScreen = { x: sx, y: sy };
   pointerMoved = false;
@@ -1013,16 +1088,34 @@ function onPointerDown(ev: MouseEvent) {
   const hitNode = findNodeAt(wx, wy);
   if (hitNode) {
     draggingNode = hitNode;
-    hitNode.pinned = true;
-    simAlpha = Math.max(simAlpha, 0.25);
-    startLoop();
   } else {
     isPanning = true;
   }
 }
 
-function onPointerMove(ev: MouseEvent) {
+function onPointerMove(ev: PointerEvent) {
   const { sx, sy } = getLocalCoords(ev);
+  if (activePointers.has(ev.pointerId)) {
+    activePointers.set(ev.pointerId, { x: sx, y: sy });
+  }
+
+  if (activePointers.size === 2) {
+    const pts = Array.from(activePointers.values());
+    const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+    if (lastPinchDist > 4 && dist > 4) {
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+      const before = screenToWorld(midX, midY);
+      const factor = dist / lastPinchDist;
+      camera.zoom = Math.min(3.2, Math.max(0.24, camera.zoom * factor));
+      camera.x = (midX - canvasSize.width / 2) / camera.zoom - before.x;
+      camera.y = (midY - canvasSize.height / 2) / camera.zoom - before.y;
+      drawFrame();
+    }
+    lastPinchDist = dist;
+    return;
+  }
+
   const dxScreen = sx - lastPointerScreen.x;
   const dyScreen = sy - lastPointerScreen.y;
   if (Math.hypot(sx - pointerDownScreen.x, sy - pointerDownScreen.y) > 4) {
@@ -1030,7 +1123,8 @@ function onPointerMove(ev: MouseEvent) {
   }
   lastPointerScreen = { x: sx, y: sy };
 
-  if (draggingNode) {
+  if (draggingNode && pointerMoved) {
+    draggingNode.pinned = true;
     const { x: wx, y: wy } = screenToWorld(sx, sy);
     draggingNode.x = wx;
     draggingNode.y = wy;
@@ -1041,12 +1135,14 @@ function onPointerMove(ev: MouseEvent) {
     return;
   }
 
-  if (isPanning) {
+  if (isPanning && pointerMoved) {
     camera.x += dxScreen / camera.zoom;
     camera.y += dyScreen / camera.zoom;
     drawFrame();
     return;
   }
+
+  if (ev.pointerType !== "mouse") return;
 
   const { x: wx, y: wy } = screenToWorld(sx, sy);
   const hitNode = findNodeAt(wx, wy);
@@ -1067,7 +1163,14 @@ function onPointerMove(ev: MouseEvent) {
   }
 }
 
-function onPointerUp(ev: MouseEvent) {
+function onPointerUp(ev: PointerEvent) {
+  activePointers.delete(ev.pointerId);
+  if (activePointers.size < 2) lastPinchDist = 0;
+  try {
+    canvasEl.value?.releasePointerCapture(ev.pointerId);
+  } catch {
+    // ignore
+  }
   const wasDraggingNode = draggingNode;
   if (draggingNode) {
     if (!(mode.value === "ego" && draggingNode.is_center)) {
@@ -1104,6 +1207,8 @@ function onPointerUp(ev: MouseEvent) {
 }
 
 function onPointerLeave() {
+  canvasZoomActive = false;
+  if (activePointers.size > 0) return;
   if (draggingNode) {
     if (!(mode.value === "ego" && draggingNode.is_center)) {
       draggingNode.pinned = false;
@@ -1128,6 +1233,8 @@ function onDoubleClick(ev: MouseEvent) {
 }
 
 function onWheel(ev: WheelEvent) {
+  // Do not hijack normal vertical page scrolling unless Ctrl/Cmd is held or the user clicked into the canvas
+  if (!ev.ctrlKey && !ev.metaKey && !canvasZoomActive) return;
   ev.preventDefault();
   const { sx, sy } = getLocalCoords(ev);
   const before = screenToWorld(sx, sy);
@@ -1334,6 +1441,7 @@ function updateCanvasSize() {
 watch(
   () => props.umo,
   () => {
+    resetAvatarCache();
     minScore.value = 0;
     if (!props.focusMemberId) {
       mode.value = "group";
@@ -1387,6 +1495,7 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   if (rafId != null) window.cancelAnimationFrame(rafId);
   if (reloadTimer != null) window.clearTimeout(reloadTimer);
+  if (spacingFitTimer != null) window.clearTimeout(spacingFitTimer);
   resizeObserver?.disconnect();
 });
 
@@ -1546,10 +1655,12 @@ defineExpose({
         <canvas
           ref="canvasEl"
           class="srg-canvas"
-          @mousedown="onPointerDown"
-          @mousemove="onPointerMove"
-          @mouseup="onPointerUp"
-          @mouseleave="onPointerLeave"
+          style="touch-action: none"
+          @pointerdown="onPointerDown"
+          @pointermove="onPointerMove"
+          @pointerup="onPointerUp"
+          @pointercancel="onPointerUp"
+          @pointerleave="onPointerLeave"
           @dblclick="onDoubleClick"
           @wheel="onWheel"
         />
@@ -1568,7 +1679,7 @@ defineExpose({
         <!-- Floating Hint Pill (Bottom Left) -->
         <div class="srg-stage-overlay is-bottom-left">
           <span class="muted" style="font-size: 11px">
-            滚轮缩放 · 拖拽画布/节点 · 单击查详情 · 双击进入个人星图
+            Ctrl+滚轮 / 点击画布后滚轮缩放 · 触屏双指缩放 · 拖拽画布/节点 · 双击进入个人星图
           </span>
         </div>
 

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from "vue";
-import { apiGet, apiPost, unwrapWorld } from "@/api/client";
+import { apiGet, apiPost, resolveClampedPageOffset, unwrapWorld } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
 import { computeConfigDiff, logAudit } from "@/composables/useSafety";
@@ -102,7 +102,7 @@ const SCENE_PRESETS = [
     icon: "sun",
     patch: {
       state: "busy",
-      activity_code: "napping",
+      activity_code: "resting",
       mood: "慵懒放松",
       location: "小屋沙发",
       summary: "午后日光正暖，靠在抱枕上小憩片刻。",
@@ -160,26 +160,86 @@ function formatTime(ts?: number): string {
   }
 }
 
-async function loadAll() {
+const EVENT_PAGE_SIZE = 40;
+const eventsTotal = ref(0);
+const eventsOffset = ref(0);
+
+async function loadEvents(resetOffset = false, allowClampRetry = true) {
+  if (resetOffset) eventsOffset.value = 0;
+  try {
+    const evRes = await apiGet(`${props.apiPrefix}/events`, {
+      persona_id: props.personaId,
+      kind: eventKind.value || undefined,
+      q: eventQuery.value || undefined,
+      limit: EVENT_PAGE_SIZE,
+      offset: eventsOffset.value,
+    });
+    const unwrapped = unwrapWorld<{ items?: LifeEventItem[]; total?: number }>(evRes);
+    const items = unwrapped.items ?? [];
+    const total = unwrapped.total ?? items.length;
+    events.value = items;
+    eventsTotal.value = total;
+    const clamped = resolveClampedPageOffset(eventsOffset.value, items.length, total, EVENT_PAGE_SIZE);
+    if (clamped.nextOffset !== eventsOffset.value) {
+      eventsOffset.value = clamped.nextOffset;
+      if (clamped.shouldReload && allowClampRetry) {
+        await loadEvents(false, false);
+      }
+    }
+  } catch (err) {
+    pushToast(`加载生活事件失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  }
+}
+
+function pageEvents(delta: number) {
+  const next = Math.max(0, eventsOffset.value + delta * EVENT_PAGE_SIZE);
+  if (next >= eventsTotal.value && delta > 0) return;
+  eventsOffset.value = next;
+  void loadEvents(false);
+}
+
+async function loadAll(resetOffset = false) {
+  if (resetOffset) eventsOffset.value = 0;
   loading.value = true;
+  const failed: string[] = [];
+  const safe = <T,>(label: string, p: Promise<unknown>, fallback: T) =>
+    p.catch((err) => {
+      failed.push(`${label}(${err instanceof Error ? err.message : String(err)})`);
+      return fallback;
+    });
   try {
     const [evRes, outRes, projRes] = await Promise.all([
-      apiGet(`${props.apiPrefix}/events`, {
-        persona_id: props.personaId,
-        kind: eventKind.value || undefined,
-        q: eventQuery.value || undefined,
-        limit: 40,
-      }).catch(() => ({ items: [] })),
-      apiGet(`${props.apiPrefix}/outreach`, {
-        persona_id: props.personaId,
-      }).catch(() => ({ items: [] })),
-      apiGet(`${props.apiPrefix}/projects`, {
-        persona_id: props.personaId,
-      }).catch(() => ({ items: [] })),
+      safe(
+        "生活事件",
+        apiGet(`${props.apiPrefix}/events`, {
+          persona_id: props.personaId,
+          kind: eventKind.value || undefined,
+          q: eventQuery.value || undefined,
+          limit: EVENT_PAGE_SIZE,
+          offset: eventsOffset.value,
+        }),
+        { items: [] },
+      ),
+      safe("主动外联", apiGet(`${props.apiPrefix}/outreach`, { persona_id: props.personaId }), { items: [] }),
+      safe("创作企划", apiGet(`${props.apiPrefix}/projects`, { persona_id: props.personaId }), { items: [] }),
     ]);
-    events.value = unwrapWorld<{ items?: LifeEventItem[] }>(evRes).items ?? [];
+    const evData = unwrapWorld<{ items?: LifeEventItem[]; total?: number }>(evRes);
+    const evItems = evData.items ?? [];
+    const evTotal = evData.total ?? evItems.length;
+    events.value = evItems;
+    eventsTotal.value = evTotal;
+    const clampedEv = resolveClampedPageOffset(eventsOffset.value, evItems.length, evTotal, EVENT_PAGE_SIZE);
+    if (clampedEv.nextOffset !== eventsOffset.value) {
+      eventsOffset.value = clampedEv.nextOffset;
+      if (clampedEv.shouldReload) {
+        await loadEvents(false, false);
+      }
+    }
     outreach.value = unwrapWorld<{ items?: OutreachItem[] }>(outRes).items ?? [];
     projects.value = unwrapWorld<{ items?: CreativeProject[] }>(projRes).items ?? [];
+    if (failed.length) {
+      pushToast(`部分生活实况加载失败：${failed[0]}${failed.length > 1 ? ` 等 ${failed.length} 项` : ""}`, "error");
+    }
   } finally {
     loading.value = false;
   }
@@ -408,8 +468,15 @@ async function actProject(action: string) {
   }
 }
 
-watch(() => props.personaId, loadAll);
-onMounted(loadAll);
+watch(
+  () => props.personaId,
+  () => {
+    void loadAll(true);
+  },
+);
+onMounted(() => {
+  void loadAll(true);
+});
 </script>
 
 <template>
@@ -432,7 +499,7 @@ onMounted(loadAll);
           <span>{{ preset.label }}</span>
         </button>
       </div>
-      <button class="btn btn-sm" :disabled="loading" @click="loadAll">
+      <button class="btn btn-sm" :disabled="loading" @click="loadAll(false)">
         <AppIcon name="refresh" :size="13" /> 刷新时间线
       </button>
     </div>
@@ -441,9 +508,9 @@ onMounted(loadAll);
       <!-- Life / Diary Filterable Timeline -->
       <section class="card stack">
         <div class="row-between">
-          <h3 class="card-title">叙事与日记时间线（{{ events.length }}）</h3>
+          <h3 class="card-title">叙事与日记时间线（{{ eventsTotal }}）</h3>
           <div class="row">
-            <select v-model="eventKind" class="select" style="width: 110px; padding: 5px 8px" @change="loadAll">
+            <select v-model="eventKind" class="select" style="width: 110px; padding: 5px 8px" @change="loadEvents(true)">
               <option value="">全部类型</option>
               <option value="diary">日记</option>
               <option value="observation">观察</option>
@@ -454,7 +521,7 @@ onMounted(loadAll);
               class="input"
               style="width: 150px; padding: 5px 8px"
               placeholder="搜关键词..."
-              @change="loadAll"
+              @change="loadEvents(true)"
             />
           </div>
         </div>
@@ -493,6 +560,15 @@ onMounted(loadAll);
           </div>
         </div>
         <div v-else class="empty-state">暂无匹配的叙事或日记事件。</div>
+        <div v-if="eventsTotal > EVENT_PAGE_SIZE || eventsOffset > 0" class="row-between" style="padding-top: 8px; border-top: 1px solid var(--ds-border)">
+          <span class="muted" style="font-size: 12px">
+            第 {{ Math.floor(eventsOffset / EVENT_PAGE_SIZE) + 1 }} / {{ Math.max(1, Math.ceil(eventsTotal / EVENT_PAGE_SIZE)) }} 页 · 共 {{ eventsTotal }} 条事件
+          </span>
+          <div class="row">
+            <button class="btn btn-sm" :disabled="eventsOffset <= 0 || loading" @click="pageEvents(-1)">上一页</button>
+            <button class="btn btn-sm" :disabled="eventsOffset + EVENT_PAGE_SIZE >= eventsTotal || loading" @click="pageEvents(1)">下一页</button>
+          </div>
+        </div>
       </section>
 
       <!-- Projects + Outreach -->

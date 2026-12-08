@@ -53,6 +53,12 @@ export interface SessionItem {
   } | null;
 }
 
+export interface OpenSlotCircuitItem {
+  slot_id?: string;
+  provider_id?: string;
+  last_error?: string;
+}
+
 export interface HealthSnapshot {
   healthy?: boolean;
   budget?: Record<string, unknown>;
@@ -64,7 +70,7 @@ export interface HealthSnapshot {
     pending_fragments?: number;
     vibe_breakdown?: Record<string, number>;
   };
-  open_slot_circuits?: string[];
+  open_slot_circuits?: Array<string | OpenSlotCircuitItem>;
   warnings?: Array<{ code?: string; level?: string; message?: string }>;
 }
 
@@ -107,8 +113,8 @@ async function loadMatrix() {
   try {
     const res = await apiGet<{ items?: MatrixRow[] }>(`${props.apiPrefix}/matrix`);
     matrixRows.value = res?.items ?? [];
-  } catch {
-    matrixRows.value = [];
+  } catch (err) {
+    pushToast(`加载多群状态矩阵失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
     matrixLoading.value = false;
   }
@@ -136,6 +142,17 @@ const allGroupIds = computed(() =>
 
 function vibeLabel(val?: string): string {
   return (val && VIBE_LABELS[val]) || val || "冷场衰退";
+}
+
+function openCircuitKey(item: string | OpenSlotCircuitItem, idx: number): string {
+  if (typeof item === "string") return `${idx}:${item}`;
+  return `${idx}:${item.slot_id || ""}:${item.provider_id || ""}`;
+}
+
+function formatOpenCircuit(item: string | OpenSlotCircuitItem): string {
+  if (typeof item === "string") return item;
+  const parts = [item.slot_id, item.provider_id].filter(Boolean);
+  return parts.length ? parts.join(" · ") : "unknown";
 }
 
 function sparklineGeom(series?: number[]): { line: string; area: string; lastX: number; lastY: number; peak: number } {
@@ -286,15 +303,34 @@ async function saveGroupProfile(clear = false) {
       pushToast(`已清除群聊 ${editingGroupId.value} 的独立覆盖`, "success");
     } else {
       const payload: Record<string, unknown> = { group_id: editingGroupId.value };
-      if (profileForm.presence_knob) payload.presence_knob = profileForm.presence_knob;
+      const clearKeys: string[] = [];
+      if (profileForm.presence_knob) {
+        payload.presence_knob = profileForm.presence_knob;
+      } else {
+        clearKeys.push("presence_knob");
+      }
       if (profileForm.debounce_seconds !== "" && Number.isFinite(Number(profileForm.debounce_seconds))) {
         payload.debounce_seconds = Number(profileForm.debounce_seconds);
+      } else {
+        clearKeys.push("debounce_seconds");
       }
       if (profileForm.shadow_mode !== "inherit") {
         payload.shadow_mode = profileForm.shadow_mode === "true";
+      } else {
+        clearKeys.push("shadow_mode");
+      }
+      if (clearKeys.length === 3) {
+        payload.clear = true;
+      } else if (clearKeys.length > 0) {
+        payload.clear_keys = clearKeys;
       }
       await apiPost(`${props.apiPrefix}/group_profile`, payload);
-      pushToast(`已保存群聊 ${editingGroupId.value} 独立策略`, "success");
+      pushToast(
+        clearKeys.length === 3
+          ? `已清除群聊 ${editingGroupId.value} 的独立覆盖`
+          : `已保存群聊 ${editingGroupId.value} 独立策略`,
+        "success",
+      );
     }
     profileDrawerOpen.value = false;
     emit("refresh");
@@ -370,7 +406,7 @@ async function submitCopyProfile() {
 
     <div class="grid-2" style="align-items: start">
       <!-- Live Group Sessions -->
-      <section class="card stack" style="grid-column: span 2">
+      <section class="card stack grid-span-2">
         <div class="card-header" style="margin-bottom: 0">
           <div>
             <div class="eyebrow">MULTI-GROUP STATUS MATRIX</div>
@@ -426,7 +462,13 @@ async function submitCopyProfile() {
                 </td>
                 <td>
                   <div class="row" style="gap: 5px; flex-wrap: wrap">
-                    <span class="badge badge-accent">{{ m.presence_knob || "sensible" }}</span>
+                    <span class="badge badge-accent">{{
+                      m.presence_knob === "ghost"
+                        ? "安静"
+                        : m.presence_knob === "lively"
+                          ? "健谈"
+                          : "懂事"
+                    }}</span>
                     <span class="badge badge-info">{{ vibeLabel(m.vibe_mode) }}</span>
                   </div>
                 </td>
@@ -637,7 +679,14 @@ async function submitCopyProfile() {
         <div class="card-subtle">
           <div class="stat-label">槽位熔断状态</div>
           <div class="row" style="margin-top: 6px">
-            <span v-for="s in health.open_slot_circuits || []" :key="s" class="badge badge-danger mono">{{ s }}</span>
+            <span
+              v-for="(s, idx) in health.open_slot_circuits || []"
+              :key="openCircuitKey(s, idx)"
+              class="badge badge-danger mono"
+              :title="typeof s === 'object' && s?.last_error ? s.last_error : undefined"
+            >
+              {{ formatOpenCircuit(s) }}
+            </span>
             <span v-if="!(health.open_slot_circuits || []).length" class="badge badge-accent">全部槽位正常</span>
           </div>
         </div>

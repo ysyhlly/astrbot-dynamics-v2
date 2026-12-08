@@ -102,6 +102,7 @@ const PLUGIN_META: Record<string, { label: string; color: string }> = {
   dynamics_memory: { label: "记忆学习群史", color: "var(--ds-info)" },
   dynamics_world: { label: "世界书与视野", color: "var(--ds-terracotta)" },
   visual_media: { label: "视觉工坊", color: "#6b5ca5" },
+  steam_monitor: { label: "Steam 监控", color: "#2d7d9a" },
 };
 
 const CALL_TYPE_LABELS: Record<string, string> = {
@@ -137,6 +138,7 @@ const pluginOptions = computed(() => {
     ["dynamics_memory", "记忆学习群史 (dynamics_memory)"],
     ["dynamics_world", "世界书与视野 (dynamics_world)"],
     ["visual_media", "视觉工坊 (visual_media)"],
+    ["steam_monitor", "Steam 监控 (steam_monitor)"],
   ]);
   for (const p of byPlugin.value) {
     if (!known.has(p.plugin_id)) {

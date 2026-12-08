@@ -157,8 +157,9 @@ def test_full_suite_with_third_party_extension_e2e(tmp_path: Path) -> None:
         assert tabs_by_id["games_schema"]["kind"] == "schema"
         assert tabs_by_id["games_iframe"]["kind"] == "iframe"
         assert "/static/dynamics/dynamics_games_ext/widget" in caps["static_mounts"]
-        assert any("azgaar" in k for k in caps["static_mounts"])
-        assert any("cabin3d" in k for k in caps["static_mounts"])
+        assert not any("azgaar" in k for k in caps["static_mounts"])
+        assert not any("cabin3d" in k for k in caps["static_mounts"])
+        assert world.snapshot.is_visual_available() is True
 
         # 2. Event bus & pipeline middleware work seamlessly across Core + Memory + World + Visual + 3rd-party
         turn = TurnEvent(
@@ -178,7 +179,7 @@ def test_full_suite_with_third_party_extension_e2e(tmp_path: Path) -> None:
         ctx = asyncio.run(hub.bus.run_middleware("before_reply_context", ctx))
         joined = "\n".join(ctx.system_blocks)
         assert "[dynamics_games]" in joined
-        assert "[world_clock]" in joined
+        assert "[world_now]" in joined
 
         draft = ReplyDraft(umo="qq:group:42", group_id="42", persona_id="mika", text="Count me in!")
         draft = asyncio.run(hub.bus.run_middleware("after_reply_draft", draft))
@@ -213,6 +214,8 @@ def test_full_suite_with_third_party_extension_e2e(tmp_path: Path) -> None:
             routing=RoutingResult(explicit_mention=True, bot_is_addressee=True),
             explicit_mention=True,
         )
+        dec_input = asyncio.run(hub.bus.run_middleware("before_decision_context", dec_input, timeout=0.5))
+        assert "world_state" in dec_input.context_blocks
         hub.update_slot("chat.decider", "games:turn_decider")
         assert hub.slots.get_active("chat.decider") == "games:turn_decider"
         dec_ok = asyncio.run(hub.slots.invoke("chat.decider", dec_input))
@@ -254,3 +257,42 @@ def test_full_suite_with_third_party_extension_e2e(tmp_path: Path) -> None:
         memory.dispose()
         asyncio.run(core.terminate())
         reset_hub()
+
+
+def test_sdk_stub_middleware_and_secret_clear_bool_coercion() -> None:
+    """TOOLS-6 (P2): tools/sdk_stub.py supports before_decision_context and proper __clear bool parsing."""
+    import importlib.util
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location("dynamics_tool_sdk_stub_test", root / "tools" / "sdk_stub.py")
+    assert spec and spec.loader
+    stub = importlib.util.module_from_spec(spec)
+    sys.modules["dynamics_tool_sdk_stub_test"] = stub
+    spec.loader.exec_module(stub)
+
+    assert "before_decision_context" in stub.MIDDLEWARE_NAMES
+    hub = stub.reset_hub()
+    handle = hub.register_extension("ext_dec", "1.0.0")
+    handle.use("before_decision_context", lambda ctx: {**ctx, "injected": True})
+    out = asyncio.run(hub.run_middleware("before_decision_context", {"ok": True}))
+    assert out == {"ok": True, "injected": True}
+    handle.dispose()
+
+    mgr = stub.ConfigSchemaManager({
+        "version": "2.0",
+        "groups": [
+            {
+                "id": "secrets",
+                "items": [{"key": "api_key", "type": "string", "default": "", "secret": True}],
+            }
+        ],
+    })
+    # String "false" / "0" must NOT clear an existing secret
+    keep = mgr.normalize({"api_key__clear": "false"}, existing={"api_key": "sk-secret"})
+    assert keep["api_key"] == "sk-secret"
+    keep0 = mgr.normalize({"api_key__clear": "0"}, existing={"api_key": "sk-secret"})
+    assert keep0["api_key"] == "sk-secret"
+    # True / "true" clears the secret
+    cleared = mgr.normalize({"api_key__clear": "true"}, existing={"api_key": "sk-secret"})
+    assert cleared["api_key"] == ""

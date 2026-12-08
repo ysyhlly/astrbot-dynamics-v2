@@ -1,8 +1,30 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { apiGet, unwrapWorld } from "@/api/client";
-import { pushToast } from "@/composables/useDynamics";
+import { pushToast, useDynamics } from "@/composables/useDynamics";
+import { copyText } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
+
+const PLUGIN_DOMAIN_LABELS: Record<string, string> = {
+  chat_dynamics: "对话调度 (chat_dynamics)",
+  dynamics_memory: "群间记忆 (dynamics_memory)",
+  dynamics_world: "群间世界 (dynamics_world)",
+  visual_media: "视觉工坊 (visual_media)",
+  steam_monitor: "Steam 监控 (steam_monitor)",
+  game_wiki: "游戏百科 (game_wiki)",
+};
+
+function pluginLabel(pid: string): string {
+  return PLUGIN_DOMAIN_LABELS[pid] || pid;
+}
+
+function normalizeToolPluginId(name: string, pluginId?: string): string {
+  const low = name.trim().toLowerCase();
+  if (low.startsWith("steam_") || low.startsWith("query_steam_")) return "steam_monitor";
+  if (low.startsWith("wiki_")) return "game_wiki";
+  if (low === "inspect_recent_images") return "chat_dynamics";
+  return String(pluginId || "chat_dynamics");
+}
 
 interface CommandSpec {
   command: string;
@@ -25,7 +47,16 @@ interface CommandsPayload {
   total_llm_tools?: number;
 }
 
+const { officialTabs, plugins: installedPlugins } = useDynamics();
 const loading = ref(false);
+
+function isModuleLoaded(tabId: string, pluginId: string): boolean {
+  if (!officialTabs.value.length && !installedPlugins.value.length) return true;
+  return (
+    officialTabs.value.some((t) => t.tab_id === tabId) ||
+    installedPlugins.value.some((p) => p.plugin_id === pluginId || p.plugin_id === tabId)
+  );
+}
 const query = ref("");
 const pluginFilter = ref("");
 const data = ref<CommandsPayload>({});
@@ -81,10 +112,18 @@ async function load() {
     }
     const [coreRes, memRes, worldRes, visualRes, steamRes] = await Promise.all([
       apiGet<CommandsPayload>("/api/dynamics/core/commands").catch(() => ({} as CommandsPayload)),
-      apiGet<MemCommandsResp>("/api/dynamics/memory/commands").catch(() => ({} as MemCommandsResp)),
-      apiGet("/api/dynamics/world/commands").catch(() => ({})),
-      apiGet<VisualCommandsResp>("/api/dynamics/visual/commands").catch(() => ({} as VisualCommandsResp)),
-      apiGet<VisualCommandsResp>("/api/dynamics/steam/commands").catch(() => ({} as VisualCommandsResp)),
+      isModuleLoaded("memory", "dynamics_memory")
+        ? apiGet<MemCommandsResp>("/api/dynamics/memory/commands").catch(() => ({} as MemCommandsResp))
+        : Promise.resolve({} as MemCommandsResp),
+      isModuleLoaded("world", "dynamics_world")
+        ? apiGet("/api/dynamics/world/commands").catch(() => ({}))
+        : Promise.resolve({}),
+      isModuleLoaded("visual", "visual_media")
+        ? apiGet<VisualCommandsResp>("/api/dynamics/visual/commands").catch(() => ({} as VisualCommandsResp))
+        : Promise.resolve({} as VisualCommandsResp),
+      isModuleLoaded("steam", "steam_monitor")
+        ? apiGet<VisualCommandsResp>("/api/dynamics/steam/commands").catch(() => ({} as VisualCommandsResp))
+        : Promise.resolve({} as VisualCommandsResp),
     ]);
 
     const cmdMap = new Map<string, CommandSpec>();
@@ -100,7 +139,7 @@ async function load() {
     const addTool = (t: LlmToolSpec) => {
       const name = String(t.name ?? "").trim();
       if (!name) return;
-      const pid = String(t.plugin_id || "chat_dynamics");
+      const pid = normalizeToolPluginId(name, t.plugin_id);
       const key = `${pid}:${name}`.toLowerCase();
       if (!toolMap.has(key)) toolMap.set(key, { ...t, name, plugin_id: pid });
     };
@@ -196,8 +235,74 @@ async function load() {
         if (!t?.name) continue;
         addTool({ name: t.name, plugin_id: "steam_monitor", description: t.description });
       }
+      if (isModuleLoaded("steam", "steam_monitor")) {
+        const steamFallbackTools: LlmToolSpec[] = [
+          {
+            name: "steam_search_games",
+            plugin_id: "steam_monitor",
+            description: "在 Steam 商店搜索游戏，返回 AppID、中文名、价格折扣与商店链接",
+          },
+          {
+            name: "steam_get_game_details",
+            plugin_id: "steam_monitor",
+            description: "查询 Steam 游戏详情：价格折扣、实时在线人数、好评率与联机特性",
+          },
+          {
+            name: "steam_get_game_news",
+            plugin_id: "steam_monitor",
+            description: "获取指定 Steam 游戏的最新官方更新公告与补丁日志（Patch Notes）",
+          },
+          {
+            name: "steam_get_player_library",
+            plugin_id: "steam_monitor",
+            description: "查询指定群友的 Steam 在线状态、近期常玩与已购游戏库时长排行",
+          },
+          {
+            name: "steam_find_common_games",
+            plugin_id: "steam_monitor",
+            description: "对比群友 Steam 游戏库，找出共同拥有的游戏用于开黑选游",
+          },
+        ];
+        for (const t of steamFallbackTools) addTool(t);
+      }
     } catch {
       // keep other plugins intact
+    }
+
+    if (isModuleLoaded("core", "chat_dynamics")) {
+      addTool({
+        name: "inspect_recent_images",
+        plugin_id: "chat_dynamics",
+        description: "按需回看并分析群聊近期消息中的图片内容（多模态按需看图）",
+      });
+    }
+
+    if (isModuleLoaded("game_wiki", "game_wiki")) {
+      addCmd({
+        command: "/wiki",
+        plugin_id: "game_wiki",
+        permission: "member",
+        usage: "/wiki <游戏|列表> [关键词]",
+        description: "手动检索 10 款内置游戏 Wiki（BWIKI / PRTS / wiki.gg / Liquipedia / Spire Codex）",
+      });
+      const wikiTools: LlmToolSpec[] = [
+        {
+          name: "wiki_list_sources",
+          plugin_id: "game_wiki",
+          description: "列出游戏百科支持的所有游戏、识别别名、数据源链路与缓存统计",
+        },
+        {
+          name: "wiki_search",
+          plugin_id: "game_wiki",
+          description: "搜索指定游戏的官方/社区 Wiki 条目，自动中文优先并回退英文或 Liquipedia 电竞源",
+        },
+        {
+          name: "wiki_get_page",
+          plugin_id: "game_wiki",
+          description: "读取清洗后的游戏 Wiki 正文（含 Infobox 属性表、数值表格与目录，支持按章节精读）",
+        },
+      ];
+      for (const t of wikiTools) addTool(t);
     }
 
     const mergedCommands = Array.from(cmdMap.values());
@@ -216,11 +321,11 @@ async function load() {
 }
 
 async function copyUsage(text: string) {
-  try {
-    await navigator.clipboard?.writeText(text);
+  const ok = await copyText(text);
+  if (ok) {
     pushToast(`已复制指令：${text}`, "success");
-  } catch {
-    pushToast("复制失败", "error");
+  } else {
+    pushToast("复制失败：浏览器限制剪贴板访问，请手动选中复制", "error");
   }
 }
 
@@ -245,9 +350,9 @@ onMounted(load);
           style="width: 200px; padding: 5px 10px"
           placeholder="搜索指令或工具..."
         />
-        <select v-model="pluginFilter" class="select" style="width: 170px; padding: 5px 10px">
+        <select v-model="pluginFilter" class="select" style="width: 195px; padding: 5px 10px">
           <option value="">全部模块</option>
-          <option v-for="pid in pluginIds" :key="pid" :value="pid">{{ pid }}</option>
+          <option v-for="pid in pluginIds" :key="pid" :value="pid">{{ pluginLabel(pid) }}</option>
         </select>
         <button type="button" class="btn btn-sm" :disabled="loading" @click="load">
           <AppIcon name="refresh" :size="13" />
@@ -269,7 +374,7 @@ onMounted(load);
                 <span class="badge" :class="c.permission === 'admin' ? 'badge-warn' : 'badge-accent'" style="font-size: 10.5px">
                   {{ c.permission === "admin" ? "管理员" : "全体成员" }}
                 </span>
-                <span class="badge mono muted" style="font-size: 10.5px">{{ c.plugin_id }}</span>
+                <span class="badge mono muted" style="font-size: 10.5px">{{ pluginLabel(c.plugin_id) }}</span>
               </div>
               <button
                 type="button"
@@ -297,7 +402,7 @@ onMounted(load);
           <article v-for="(t, idx) in filteredTools" :key="`${t.plugin_id}:${t.name}:${idx}`" class="card-subtle stack" style="gap: 4px; padding: 9px 11px">
             <div class="row-between" style="gap: 6px; flex-wrap: wrap">
               <strong class="mono" style="font-size: 12.5px">{{ t.name }}</strong>
-              <span class="badge badge-info mono" style="font-size: 10.5px">{{ t.plugin_id }}</span>
+              <span class="badge badge-info mono" style="font-size: 10.5px">{{ pluginLabel(t.plugin_id) }}</span>
             </div>
             <div v-if="t.description" class="muted" style="font-size: 12px; line-height: 1.5">{{ t.description }}</div>
           </article>

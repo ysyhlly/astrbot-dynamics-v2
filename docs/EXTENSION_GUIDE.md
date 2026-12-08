@@ -118,8 +118,15 @@ class MyExtensionPlugin(Star):
         ctx.add_block("my_ext", f"Observed turns this session: {self._count}")
         return ctx
 
-    async def _decide(self, event: TurnEvent, **_kwargs: Any) -> dict[str, Any]:
-        return {"should_reply": event.mentions_bot, "score": 1.0 if event.mentions_bot else 0.0, "reason": "strict"}
+    async def _decide(self, dec_input: Any, **_kwargs: Any) -> dict[str, Any]:
+        should = bool(getattr(dec_input, "explicit_mention", False))
+        return {
+            "should_reply": should,
+            "action": "reply" if should else "ignore",
+            "confidence": 1.0,
+            "join_probability": 1.0 if should else 0.0,
+            "reason": "strict",
+        }
 
     def _api_status(self) -> dict[str, Any]:
         return {"seen_turns": self._count}

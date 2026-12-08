@@ -25,11 +25,24 @@ RELEASE_PLUGINS: dict[str, str] = {
     "dynamics_world": "astrbot_plugin_dynamics_world",
     "visual_media": "astrbot_plugin_visual_media",
     "steam_monitor": "astrbot_plugin_steam_monitor",
+    "game_wiki": "astrbot_plugin_game_wiki",
 }
 
 REQUIRED_FILES = ("metadata.yaml", "_conf_schema.json", "requirements.txt", "main.py")
 IGNORE_DIRS = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "node_modules", ".git"}
-IGNORE_SUFFIXES = {".pyc", ".pyo", ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3"}
+IGNORE_SUFFIXES = {
+    ".pyc",
+    ".pyo",
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".sqlite",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".sqlite3",
+    ".sqlite3-wal",
+    ".sqlite3-shm",
+}
 
 
 def build_web_spa(web_dir: Path = WEB_DIR) -> Path:
@@ -97,21 +110,6 @@ def _emit_astrbot_plugin_pages(src_dir: Path, dst_dir: Path, pkg_name: str) -> i
             }
             (page_dir / "_page.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             emitted += 1
-    elif pkg_name == "dynamics_world":
-        static_root = src_dir / "static_assets"
-        page_meta_map = {
-            "azgaar": {"title": "世界地图（Azgaar）", "description": "离线奇幻世界地图生成器"},
-            "cabin3d": {"title": "3D 小屋", "description": "角色 3D 交互式小屋视图"},
-        }
-        if static_root.exists():
-            for sub in sorted(static_root.iterdir()):
-                if not sub.is_dir():
-                    continue
-                page_dir = dst_dir / "pages" / sub.name
-                emitted += _copy_plugin_tree(sub, page_dir)
-                meta = page_meta_map.get(sub.name, {"title": sub.name, "description": f"静态页面：{sub.name}"})
-                (page_dir / "_page.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                emitted += 1
     return emitted
 
 
@@ -169,10 +167,9 @@ def validate_packaged_plugin(plugin_dir: Path, pkg_name: str, release_name: str,
                 errors.append(f"{release_name}: missing AstrBot plugin page pages/dynamics/_page.json.")
     elif pkg_name == "dynamics_world":
         if (plugin_dir / "static_assets").exists():
-            errors.append(f"{release_name}: duplicate static_assets/ directory must not ship alongside pages/.")
-        for mount in ("azgaar", "cabin3d"):
-            if (plugin_dir / "pages" / mount).exists() and not (plugin_dir / "pages" / mount / "_page.json").exists():
-                errors.append(f"{release_name}: missing AstrBot plugin page pages/{mount}/_page.json.")
+            errors.append(f"{release_name}: legacy static_assets/ directory must not ship in dynamics_world.")
+        if (plugin_dir / "pages").exists():
+            errors.append(f"{release_name}: unexpected legacy pages/ directory in dynamics_world.")
 
     other_pkgs = set(RELEASE_PLUGINS) - {pkg_name}
     for py_file in sorted(plugin_dir.rglob("*.py")):
@@ -210,6 +207,7 @@ def package_release(
     packages_dir: Path = PACKAGES_DIR,
     out_dir: Path = DEFAULT_OUT,
     skip_web_build: bool = False,
+    require_web_dist: bool | None = None,
     plugins: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build web SPA (unless skipped), package plugin directories + zips, and validate."""
@@ -219,6 +217,7 @@ def package_release(
     selected = {k: v for k, v in RELEASE_PLUGINS.items() if plugins is None or k in plugins}
     out_dir.mkdir(parents=True, exist_ok=True)
     summary: dict[str, Any] = {"out_dir": str(out_dir), "packages": {}, "errors": []}
+    enforce_web = (not skip_web_build) if require_web_dist is None else bool(require_web_dist)
 
     for pkg_name, release_name in selected.items():
         src_dir = packages_dir / pkg_name
@@ -229,13 +228,16 @@ def package_release(
         exclude_dirs = ("web_dist",) if pkg_name == "chat_dynamics" else (("static_assets",) if pkg_name == "dynamics_world" else ())
         file_count = _copy_plugin_tree(src_dir, dst_dir, exclude_top_dirs=exclude_dirs)
         file_count += _emit_astrbot_plugin_pages(src_dir, dst_dir, pkg_name)
-        errs = validate_packaged_plugin(dst_dir, pkg_name, release_name, require_web_dist=not skip_web_build)
+        errs = validate_packaged_plugin(dst_dir, pkg_name, release_name, require_web_dist=enforce_web)
         summary["errors"].extend(errs)
         zip_path = out_dir / f"{release_name}.zip"
-        _zip_directory(dst_dir, zip_path)
+        if not errs:
+            _zip_directory(dst_dir, zip_path)
+        elif zip_path.exists():
+            zip_path.unlink()
         summary["packages"][release_name] = {
             "dir": str(dst_dir),
-            "zip": str(zip_path),
+            "zip": str(zip_path) if not errs else None,
             "files": file_count,
             "valid": len(errs) == 0,
         }
@@ -247,13 +249,23 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build Dynamics v2 Web SPA and package standalone AstrBot plugins.")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Output directory (default: release_dist/)")
     parser.add_argument("--skip-web-build", action="store_true", help="Skip npm run build in web/")
+    parser.add_argument("--verify", action="store_true", help="Package and verify all release bundles (reuses existing web_dist if built)")
     parser.add_argument("--plugin", action="append", choices=list(RELEASE_PLUGINS), help="Package specific plugin(s) only")
     args = parser.parse_args(argv)
 
-    result = package_release(out_dir=args.out, skip_web_build=args.skip_web_build, plugins=args.plugin)
+    has_web_dist = (PACKAGES_DIR / "chat_dynamics" / "web_dist" / "index.html").exists()
+    skip_build = bool(args.skip_web_build or (args.verify and has_web_dist))
+    require_web = True if (args.verify and has_web_dist) else (not skip_build)
+    result = package_release(
+        out_dir=args.out,
+        skip_web_build=skip_build,
+        require_web_dist=require_web,
+        plugins=args.plugin,
+    )
     for name, info in result["packages"].items():
         status = "OK" if info["valid"] else "INVALID"
-        print(f"[{status}] {name}: {info['files']} files -> {info['zip']}")
+        target_desc = info["zip"] or "(skipped due to validation errors)"
+        print(f"[{status}] {name}: {info['files']} files -> {target_desc}")
 
     if result["errors"]:
         print(f"\nFAIL: {len(result['errors'])} validation error(s):")

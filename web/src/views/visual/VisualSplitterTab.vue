@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { reactive, ref } from "vue";
-import { apiPost } from "@/api/client";
+import { onMounted, reactive, ref } from "vue";
+import { apiGet, apiPost } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import AppIcon from "@/components/AppIcon.vue";
 
@@ -12,6 +12,7 @@ interface SplitPiece {
   sticker_id?: string;
   preview_base64?: string;
   selected?: boolean;
+  committed?: boolean;
   description?: string;
 }
 
@@ -34,7 +35,7 @@ const form = reactive({
   mode: "auto",
   rows: 3,
   cols: 3,
-  transparent: false,
+  transparent: true,
   tolerance: 24,
   padding: 4,
   category: "general",
@@ -62,6 +63,20 @@ async function applyFile(file?: File) {
   form.preview_url = dataUrl;
   form.image_base64 = base64;
   pieces.value = [];
+}
+
+function onFileInputChange(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  void applyFile(file);
+  // Reset input value so re-selecting the same filename triggers change
+  input.value = "";
+}
+
+function selectAllPieces(checked: boolean) {
+  for (const p of pieces.value) {
+    if (!p.committed) p.selected = checked;
+  }
 }
 
 async function runSplit() {
@@ -99,9 +114,10 @@ async function runSplit() {
 }
 
 async function commitSelected() {
-  const chosen = pieces.value.filter((p) => p.selected && p.preview_base64);
+  if (committing.value) return;
+  const chosen = pieces.value.filter((p) => p.selected && !p.committed && p.preview_base64);
   if (!chosen.length) {
-    pushToast("请至少勾选 1 张切片入库", "error");
+    pushToast("请至少勾选 1 张尚未入库的切片", "error");
     return;
   }
   committing.value = true;
@@ -122,6 +138,10 @@ async function commitSelected() {
         })),
       },
     );
+    for (const p of chosen) {
+      p.committed = true;
+      p.selected = false;
+    }
     pushToast(`已将选中的 ${res?.saved_count ?? chosen.length} 张表情保存入库`, "success");
     emit("saved");
   } catch (err) {
@@ -130,6 +150,20 @@ async function commitSelected() {
     committing.value = false;
   }
 }
+
+onMounted(async () => {
+  try {
+    const res = await apiGet<{ config?: Record<string, unknown>; split_transparent_default?: boolean }>(
+      `${props.apiPrefix}/config`,
+    );
+    const cfg = res?.config && typeof res.config === "object" ? res.config : res;
+    if (cfg && typeof cfg.split_transparent_default === "boolean") {
+      form.transparent = cfg.split_transparent_default;
+    }
+  } catch {
+    // non-fatal: keep backend-aligned default (true)
+  }
+});
 </script>
 
 <template>
@@ -153,7 +187,7 @@ async function commitSelected() {
             applyFile($event.dataTransfer?.files?.[0]);
           "
         >
-          <input type="file" accept="image/*" style="display: none" @change="applyFile(($event.target as HTMLInputElement).files?.[0])" />
+          <input type="file" accept="image/*" style="display: none" @change="onFileInputChange" />
           <img
             v-if="form.preview_url"
             :src="form.preview_url"
@@ -222,26 +256,37 @@ async function commitSelected() {
 
     <!-- Selective Save Piece Grid -->
     <template v-if="pieces.length">
-      <div class="card-subtle row-between">
-        <div class="row">
-          <strong>预览结果（已勾选 {{ pieces.filter((p) => p.selected).length }} / {{ pieces.length }}）</strong>
+      <div class="card-subtle row-between" style="flex-wrap: wrap; gap: 8px">
+        <div class="row" style="flex-wrap: wrap; gap: 6px">
+          <strong>预览结果（已勾选 {{ pieces.filter((p) => p.selected && !p.committed).length }} / {{ pieces.length }}）</strong>
+          <button type="button" class="btn btn-sm" @click="selectAllPieces(true)">全选</button>
+          <button type="button" class="btn btn-sm" @click="selectAllPieces(false)">全不选</button>
           <select v-model="form.category" class="select" style="width: 120px; padding: 5px 8px">
             <option v-for="cat in categories" :key="cat" :value="cat">{{ cat }}</option>
           </select>
           <input v-model="form.tags" class="input" style="width: 160px; padding: 5px 8px" placeholder="统一标签（逗号）" />
           <input v-model="form.character" class="input" style="width: 120px; padding: 5px 8px" placeholder="关联角色" />
         </div>
-        <button class="btn btn-primary btn-sm" :disabled="committing" @click="commitSelected">
+        <button
+          class="btn btn-primary btn-sm"
+          :disabled="committing || !pieces.some((p) => p.selected && !p.committed)"
+          @click="commitSelected"
+        >
           <AppIcon name="check" :size="13" />
           <span>{{ committing ? "保存中..." : "将选中切片入库" }}</span>
         </button>
       </div>
 
       <div class="sticker-grid">
-        <article v-for="p in pieces" :key="p.index" class="sticker-card" style="padding: 10px; gap: 8px">
+        <article
+          v-for="p in pieces"
+          :key="p.index"
+          class="sticker-card"
+          :style="p.committed ? 'padding: 10px; gap: 8px; opacity: 0.65' : 'padding: 10px; gap: 8px'"
+        >
           <div class="sticker-thumb-box" style="height: 118px">
             <div class="select-checkbox-overlay">
-              <input v-model="p.selected" type="checkbox" />
+              <input v-model="p.selected" type="checkbox" :disabled="Boolean(p.committed)" />
             </div>
             <img
               v-if="p.preview_base64"
@@ -250,9 +295,10 @@ async function commitSelected() {
               class="sticker-thumb-img"
             />
           </div>
-          <input v-model="p.description" class="input" style="padding: 5px 8px; font-size: 12px" />
+          <input v-model="p.description" class="input" style="padding: 5px 8px; font-size: 12px" :disabled="Boolean(p.committed)" />
           <div class="mono muted" style="font-size: 10.5px; text-align: center">
             #{{ p.index + 1 }} · {{ p.width }}×{{ p.height }}
+            <span v-if="p.committed" class="badge badge-accent" style="margin-left: 4px; font-size: 10px">已入库</span>
           </div>
         </article>
       </div>

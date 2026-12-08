@@ -1,23 +1,34 @@
 import { ref } from "vue";
 import { handleMockRequest } from "./mock";
 import {
+  assertApiPayloadOk,
   isSameOriginUrl,
   parsePluginPageDescriptor,
-  resolveStaticUrl,
+  resolveClampedPageOffset,
+  resolveStaticUrl as resolveStaticUrlRaw,
   toBridgeEndpoint,
   toPlainCloneable,
   unwrapWorld,
+  type PluginPageDescriptor,
 } from "./urls";
 
 export {
+  assertApiPayloadOk,
   isSameOriginUrl,
   parsePluginPageDescriptor,
-  resolveStaticUrl,
+  resolveClampedPageOffset,
   toBridgeEndpoint,
   toPlainCloneable,
   unwrapWorld,
 };
 export type { ParsedPluginPage, PluginPageDescriptor } from "./urls";
+
+export function resolveStaticUrl(
+  input: string | PluginPageDescriptor | null | undefined,
+  currentPathname?: string,
+): string {
+  return resolveStaticUrlRaw(input, currentPathname, getDynamicsBase());
+}
 
 export interface AstrBotPluginPageBridge {
   ready?: () => Promise<void> | void;
@@ -39,6 +50,7 @@ function detectInitialMockFlag(): boolean {
 
 export const offlineMockMode = ref(detectInitialMockFlag());
 export const lastConnectionError = ref("");
+export const authError = ref("");
 
 const TOKEN_STORAGE_KEY = "astrbot_dynamics_v2_token";
 const BRIDGE_READY_TIMEOUT_MS = 5000;
@@ -86,12 +98,39 @@ export async function navigateToPluginPage(plugin: string, page: string): Promis
   return true;
 }
 
+export function setAuthToken(token: string): void {
+  try {
+    const clean = token.trim();
+    if (clean) {
+      localStorage.setItem(TOKEN_STORAGE_KEY, clean);
+      authError.value = "";
+    } else {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function clearAuthToken(): void {
+  setAuthToken("");
+}
+
 export function getAuthToken(): string {
   try {
     const params = new URLSearchParams(window.location.search);
     const fromQuery = params.get("token");
     if (fromQuery) {
       localStorage.setItem(TOKEN_STORAGE_KEY, fromQuery);
+      // Scrub ?token= from the address bar to avoid leaking credentials in history/screenshots/Referer
+      params.delete("token");
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
+      try {
+        window.history.replaceState(null, "", nextUrl);
+      } catch {
+        // ignore restricted history API
+      }
       return fromQuery;
     }
     return localStorage.getItem(TOKEN_STORAGE_KEY) || "";
@@ -187,23 +226,24 @@ export async function apiRequest<T = unknown>(
     const endpoint = toBridgeEndpoint(normalizedPath);
     const params = toPlainCloneable(parseQueryParams(normalizedPath, options.query));
     const plainBody = toPlainCloneable(options.body ?? {});
+    const qsForMutate = new URLSearchParams(params).toString();
+    const endpointWithQuery = qsForMutate ? `${endpoint}?${qsForMutate}` : endpoint;
     let payload: unknown;
     if (method === "GET" && typeof bridge.apiGet === "function") {
       payload = await bridge.apiGet(endpoint, params);
     } else if (method === "POST" && typeof bridge.apiPost === "function") {
-      payload = await bridge.apiPost(endpoint, plainBody);
+      payload = await bridge.apiPost(endpointWithQuery, plainBody);
     } else if (typeof bridge.apiRequest === "function") {
-      payload = await bridge.apiRequest(method, endpoint, method === "GET" ? params : plainBody);
+      payload = await bridge.apiRequest(
+        method,
+        method === "GET" ? endpoint : endpointWithQuery,
+        method === "GET" ? params : plainBody,
+      );
     } else {
       throw new Error(`AstrBotPluginPage bridge does not support HTTP method ${method}`);
     }
 
-    if (payload && typeof payload === "object") {
-      const rec = payload as Record<string, unknown>;
-      if (rec.status === "error" || rec.ok === false) {
-        throw new Error(String(rec.error || rec.message || "插件接口请求失败"));
-      }
-    }
+    assertApiPayloadOk(payload);
     lastConnectionError.value = "";
     return payload as T;
   }
@@ -256,14 +296,24 @@ export async function apiRequest<T = unknown>(
           : typeof errBody === "string" && errBody
             ? errBody.slice(0, 160)
             : `HTTP ${res.status}`);
+      if (res.status === 401 || res.status === 403) {
+        if (res.status === 401) clearAuthToken();
+        authError.value =
+          res.status === 401
+            ? "管理员鉴权令牌无效或已过期（HTTP 401），请重新输入访问 Token 或从 AstrBot 管理后台重新打开。"
+            : `当前账号无权执行该操作（HTTP 403）：${detail}`;
+      }
       throw new Error(`HTTP ${res.status}: ${detail}`);
     }
 
     lastConnectionError.value = "";
+    authError.value = "";
     if (!isJson) {
       return (await res.text()) as unknown as T;
     }
-    return (await res.json()) as T;
+    const jsonPayload = await res.json();
+    assertApiPayloadOk(jsonPayload);
+    return jsonPayload as T;
   } catch (err) {
     // ONLY fall back to offline mock on genuine network failure (TypeError: Failed to fetch),
     // NEVER on HTTP 404/500/502/503 responses from a running server.

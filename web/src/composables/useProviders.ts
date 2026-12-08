@@ -31,6 +31,7 @@ const catalog = reactive<ProviderCatalog>({
 
 const providersLoaded = ref(false);
 const providersLoading = ref(false);
+const providersError = ref("");
 let inflightPromise: Promise<void> | null = null;
 
 function normalizeList(list: unknown): ProviderOption[] {
@@ -75,8 +76,10 @@ export async function loadProviders(force = false): Promise<void> {
             ...catalog.stt,
           ]);
       providersLoaded.value = true;
-    } catch {
-      // Keep previous list if offline/error; user can still use manual mode
+      providersError.value = "";
+    } catch (err) {
+      // Keep previous list if offline/error; surface error hint so user can retry or switch to manual mode
+      providersError.value = err instanceof Error ? err.message : String(err || "加载提供商列表失败");
     } finally {
       providersLoading.value = false;
       inflightPromise = null;
@@ -91,6 +94,7 @@ export function useProviders() {
     catalog,
     providersLoaded,
     providersLoading,
+    providersError,
     loadProviders,
     detectProviderPool,
     buildProviderGroups,

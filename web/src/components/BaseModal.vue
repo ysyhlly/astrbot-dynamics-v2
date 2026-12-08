@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted } from "vue";
+import { nextTick, onUnmounted, ref, watch } from "vue";
 import AppIcon from "@/components/AppIcon.vue";
+import { createOverlayId, popOverlay, pushOverlay } from "@/composables/useOverlay";
 
 const props = defineProps<{
   open: boolean;
@@ -10,22 +11,41 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{ close: [] }>();
+const overlayId = createOverlayId("modal");
+const titleId = `${overlayId}-title`;
+const panelRef = ref<HTMLElement | null>(null);
 
-function onKeydown(e: KeyboardEvent) {
-  if (props.open && e.key === "Escape") emit("close");
-}
+watch(
+  () => props.open,
+  async (val) => {
+    if (val) {
+      pushOverlay(overlayId, () => emit("close"));
+      await nextTick();
+      panelRef.value?.focus();
+    } else {
+      popOverlay(overlayId);
+    }
+  },
+  { immediate: true },
+);
 
-onMounted(() => window.addEventListener("keydown", onKeydown));
-onUnmounted(() => window.removeEventListener("keydown", onKeydown));
+onUnmounted(() => popOverlay(overlayId));
 </script>
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="overlay-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
-      <div class="modal-panel" :style="{ maxWidth: width || '680px' }">
+    <div
+      v-if="open"
+      class="overlay-backdrop"
+      role="dialog"
+      aria-modal="true"
+      :aria-labelledby="titleId"
+      @click.self="emit('close')"
+    >
+      <div ref="panelRef" class="modal-panel" tabindex="-1" :style="{ maxWidth: width || '680px' }">
         <header class="modal-header">
           <div style="min-width: 0">
-            <h3 class="card-title" style="font-size: 16.5px">{{ title }}</h3>
+            <h3 :id="titleId" class="card-title" style="font-size: 16.5px">{{ title }}</h3>
             <p v-if="subtitle" class="card-desc">{{ subtitle }}</p>
           </div>
           <button type="button" class="btn btn-sm btn-ghost" aria-label="关闭" @click="emit('close')">

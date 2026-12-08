@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref, watch } from "vue";
-import { apiGet, apiRequest } from "@/api/client";
+import { apiGet, apiRequest, unwrapWorld } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
 import AppIcon from "@/components/AppIcon.vue";
@@ -12,7 +12,7 @@ import type {
   TabSpec,
 } from "@/types/sdk";
 
-const props = defineProps<{ tab: TabSpec }>();
+const props = defineProps<{ tab: TabSpec; isOfficial?: boolean }>();
 
 const loading = ref(false);
 const sectionData = reactive<Record<string, unknown>>({});
@@ -100,10 +100,17 @@ async function loadAllSections() {
       try {
         const endpoint = validateSchemaEndpoint(sec.endpoint);
         const res = await apiGet<unknown>(endpoint);
-        sectionData[sec.id] = res;
+        const unwrapped = unwrapWorld<Record<string, unknown>>(res);
+        sectionData[sec.id] = unwrapped;
         if (sec.type === "form") {
           const rec =
-            res && typeof res === "object" ? (res as Record<string, unknown>) : undefined;
+            unwrapped && typeof unwrapped === "object"
+              ? ((unwrapped.config && typeof unwrapped.config === "object"
+                  ? unwrapped.config
+                  : unwrapped.values && typeof unwrapped.values === "object"
+                    ? unwrapped.values
+                    : unwrapped) as Record<string, unknown>)
+              : undefined;
           initFormDefaults(sec, rec);
         }
       } catch (err) {
@@ -166,9 +173,36 @@ async function runAction(secId: string, btn: SchemaActionButton) {
   }
 }
 
+function formatCellValue(val: unknown): string {
+  if (val === undefined || val === null || val === "") return "—";
+  if (typeof val === "boolean") return val ? "是" : "否";
+  if (Array.isArray(val)) {
+    if (!val.length) return "[]";
+    return val
+      .map((item) => (item !== null && typeof item === "object" ? JSON.stringify(item) : String(item)))
+      .join(", ");
+  }
+  if (typeof val === "object") {
+    try {
+      return JSON.stringify(val);
+    } catch {
+      return String(val);
+    }
+  }
+  return String(val);
+}
+
+function resetTabState() {
+  for (const k of Object.keys(sectionData)) delete sectionData[k];
+  for (const k of Object.keys(sectionErrors)) delete sectionErrors[k];
+  for (const k of Object.keys(formModels)) delete formModels[k];
+  for (const k of Object.keys(busyIds)) delete busyIds[k];
+}
+
 watch(
   () => props.tab.tab_id,
   () => {
+    resetTabState();
     void loadAllSections();
   },
 );
@@ -182,7 +216,10 @@ onMounted(loadAllSections);
       <div>
         <div class="row">
           <h2 class="section-heading">{{ getSchema().title || tab.title }}</h2>
-          <span class="badge badge-info"><AppIcon name="puzzle" :size="12" /> 声明式扩展页</span>
+          <span class="badge" :class="isOfficial ? 'badge-accent' : 'badge-info'">
+            <AppIcon :name="isOfficial ? (tab.icon || 'book') : 'puzzle'" :size="12" />
+            {{ isOfficial ? "官方模块 · 声明式面板" : "声明式扩展页" }}
+          </span>
           <span class="badge mono">{{ tab.plugin_id }}</span>
         </div>
         <p v-if="getSchema().description" class="card-desc">{{ getSchema().description }}</p>
@@ -236,7 +273,7 @@ onMounted(loadAllSections);
             <tbody>
               <tr v-for="(row, idx) in readTableRows(sec.id, sec.items_key)" :key="idx">
                 <td v-for="col in sec.columns" :key="col.key">
-                  {{ row[col.key] ?? "—" }}
+                  {{ formatCellValue(row[col.key]) }}
                 </td>
               </tr>
             </tbody>

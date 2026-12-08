@@ -394,7 +394,7 @@ def test_migration_live_astrbot_layout_active_json_and_nested_visual_dbs(tmp_pat
     core_cfg_out = v2_root / "config" / "astrbot_plugin_chat_dynamics_config.json"
     assert core_cfg_out.exists()
     parsed_core = json.loads(core_cfg_out.read_text(encoding="utf-8"))
-    assert parsed_core["presence_knob"] == "quiet"
+    assert parsed_core["presence_knob"] == "ghost"
     assert parsed_core["takeover_groups"] == ["999"]
 
 
@@ -627,10 +627,12 @@ def test_supplement_all_configs_world_v4_memory_relations_and_visual_governance(
     assert r1["domains"]["visual_governance"]["templates_seeded"] >= 4
     assert r1["domains"]["visual_governance"]["quota_rules_migrated"] == 1
 
-    # Verify secret NOT clobbered by v1-old-key
-    saved_vis = json.loads(vis_cfg_file.read_text(encoding="utf-8"))
-    assert saved_vis["image_api_key"] == "v2-live-secret-keep"
-    assert saved_vis["auto_collect_stickers"] is True
+    # Verify secret NOT clobbered by v1-old-key and runtime override stays diff-only (R2-XMOD-02)
+    native_vis = json.loads((v2_root / "config" / "astrbot_plugin_visual_media_config.json").read_text(encoding="utf-8"))
+    assert native_vis["image_api_key"] == "v2-live-secret-keep"
+    assert native_vis["auto_collect_stickers"] is True
+    saved_vis_override = json.loads(vis_cfg_file.read_text(encoding="utf-8"))
+    assert saved_vis_override == {"_diff_version": 2}
 
     # Verify World v4 tables & Memory v3 social_relations canonical order
     wstore = WorldSQLiteStore(v2_root / "plugin_data" / "astrbot_plugin_dynamics_world" / "dynamics_world.db")
@@ -773,8 +775,9 @@ def test_steam_supplement_migration_from_tarball_and_release_split(tmp_path: Pat
     cfg_out = json.loads((v2_root / "config" / "astrbot_plugin_steam_monitor_config.json").read_text(encoding="utf-8"))
     runtime_cfg = json.loads((v2_root / "plugin_data" / "astrbot_plugin_steam_monitor" / "steam_config.json").read_text(encoding="utf-8"))
     assert cfg_out["steam_api_key"] == "STEAM_TEST_KEY_32CHARS_ABCDEF012"
-    assert runtime_cfg["poll_interval_seconds"] == 45
-    assert runtime_cfg["enable_game_start_notify"] is True
+    assert cfg_out["poll_interval_seconds"] == 45
+    assert cfg_out["enable_game_start_notify"] is True
+    assert runtime_cfg == {"_diff_version": 2}
 
     store = SteamStore(v2_root / "plugin_data" / "astrbot_plugin_steam_monitor" / "steam_monitor.db")
     store.init()
@@ -796,7 +799,7 @@ def test_steam_supplement_migration_from_tarball_and_release_split(tmp_path: Pat
     cfg_after = json.loads((v2_root / "config" / "astrbot_plugin_steam_monitor_config.json").read_text(encoding="utf-8"))
     assert cfg_after["steam_api_key"] == "NEWER_V2_LIVE_KEY"
 
-    # 5. release_split packages all 5 standalone AstrBot plugins cleanly
+    # 5. release_split packages all 6 standalone AstrBot plugins cleanly
     summary = release_split.package_release(out_dir=tmp_path / "dist", skip_web_build=True)
     assert summary["errors"] == [], summary["errors"]
     assert set(summary["packages"]) == {
@@ -805,6 +808,7 @@ def test_steam_supplement_migration_from_tarball_and_release_split(tmp_path: Pat
         "astrbot_plugin_dynamics_world",
         "astrbot_plugin_visual_media",
         "astrbot_plugin_steam_monitor",
+        "astrbot_plugin_game_wiki",
     }
     assert (tmp_path / "dist" / "astrbot_plugin_steam_monitor" / "config_schema.json").exists()
     assert (tmp_path / "dist" / "astrbot_plugin_steam_monitor.zip").exists()
@@ -832,3 +836,520 @@ def test_visual_image_provider_migration_normalizes_xai_and_dashscope_aliases(tm
         assert rep["domains"]["configs"]["visual"]["filled_non_default"] >= 1
         saved = json.loads((v2 / "config" / "astrbot_plugin_visual_media_config.json").read_text(encoding="utf-8"))
         assert saved["image_provider"] == expected
+
+
+def test_migration_presence_ghost_non_clobber_wal_backup_and_dirty_config(tmp_path: Path) -> None:
+    """Regression for CORE-15 & CORE-20: ghost mapping, non-clobbering config, WAL backup, null safety."""
+    migrator = _load_migrator()
+    v1_root = tmp_path / "v1"
+    v2_root = tmp_path / "v2"
+    (v1_root / "config").mkdir(parents=True)
+    (v1_root / "config" / "astrbot_plugin_chat_dynamics_config.json").write_text(
+        json.dumps({"enable": True, "presence_knob": "lively", "reply_probability_threshold": None}),
+        encoding="utf-8",
+    )
+    (v1_root / "config" / "astrbot_plugin_dynamics_world_config.json").write_text(
+        json.dumps({"enabled": True, "max_entries": None, "max_inject_chars": "bad"}),
+        encoding="utf-8",
+    )
+
+    v2_cfg_dir = v2_root / "config"
+    v2_cfg_dir.mkdir(parents=True)
+    (v2_cfg_dir / "astrbot_plugin_chat_dynamics_config.json").write_text(
+        json.dumps({"enable": False, "reply_provider": "custom_v2_model"}),
+        encoding="utf-8",
+    )
+    from chat_dynamics.store.session_store import CoreSessionStore
+
+    v2_db_dir = v2_root / "plugin_data" / "astrbot_plugin_chat_dynamics"
+    v2_db_dir.mkdir(parents=True)
+    seed_store = CoreSessionStore(v2_db_dir / "chat_dynamics.db")
+    seed_store.init()
+    seed_store.close()
+    (v2_db_dir / "chat_dynamics.db-wal").write_bytes(b"wal-bytes")
+
+    report = migrator.migrate_all(v1_root, v2_root, astrbot_layout=True, domains=("core", "world"))
+    assert report["domains"]["core"]["config_migrated"] is True
+    out_core = json.loads((v2_cfg_dir / "astrbot_plugin_chat_dynamics_config.json").read_text("utf-8"))
+    assert out_core["reply_provider"] == "custom_v2_model"
+    assert out_core["enable"] is False
+    assert out_core["presence_knob"] == "lively"
+
+    backup_dir = Path(report["backup_dir"])
+    assert (backup_dir / "plugin_data" / "astrbot_plugin_chat_dynamics" / "chat_dynamics.db-wal").exists()
+
+    rc = migrator.main(["--v1-root", str(tmp_path / "does_not_exist"), "--v2-root", str(v2_root), "--json"])
+    assert rc == 1
+
+
+def _snapshot_tree(root: Path) -> dict[str, tuple[int, int, bytes]]:
+    if not root.exists():
+        return {}
+    return {
+        p.relative_to(root).as_posix(): (p.stat().st_size, p.stat().st_mtime_ns, p.read_bytes())
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+def test_supplement_all_dry_run_strictly_read_only_on_existing_v2_dbs(tmp_path: Path) -> None:
+    """TOOLS-1 (P0): --supplement-all --dry-run must NEVER touch or mutate existing v2 SQLite DBs."""
+    migrator = _load_migrator()
+    v1_root = tmp_path / "v1"
+    v2_root = tmp_path / "v2"
+    (v1_root / "config").mkdir(parents=True)
+    (v1_root / "config" / "astrbot_plugin_chat_dynamics_config.json").write_text(
+        json.dumps({"enable": True, "debounce_seconds": 4.5}), encoding="utf-8"
+    )
+    (v1_root / "config" / "astrbot_plugin_dynamics_memory_config.json").write_text(
+        json.dumps({"recall_engine": {"max_k": 12}}), encoding="utf-8"
+    )
+    (v1_root / "config" / "astrbot_plugin_dynamics_world_config.json").write_text(
+        json.dumps({"enabled": True, "max_entries": 20}), encoding="utf-8"
+    )
+
+    # 1. Seed minimal non-WAL SQLite DBs for core & memory (journal_mode=delete, no _sdk_schema_meta)
+    core_db = v2_root / "plugin_data" / "astrbot_plugin_chat_dynamics" / "chat_dynamics.db"
+    core_db.parent.mkdir(parents=True)
+    with sqlite3.connect(core_db) as conn:
+        conn.execute("CREATE TABLE core_kv (key TEXT PRIMARY KEY, value_json TEXT, updated_at REAL)")
+        conn.execute("INSERT INTO core_kv VALUES ('config_override', '{\"debounce_seconds\": 9.0}', 1700000000)")
+        conn.commit()
+
+    mem_db = v2_root / "plugin_data" / "astrbot_plugin_dynamics_memory" / "dynamics_memory.db"
+    mem_db.parent.mkdir(parents=True)
+    with sqlite3.connect(mem_db) as conn:
+        conn.execute("CREATE TABLE memory_settings (key TEXT PRIMARY KEY, value_json TEXT, updated_at REAL)")
+        conn.execute("INSERT INTO memory_settings VALUES ('plugin_config', '{\"max_k\": 99}', 1700000000)")
+        conn.commit()
+
+    # 2. Seed a real WAL-mode WorldSQLiteStore with an existing override
+    world_db = v2_root / "plugin_data" / "astrbot_plugin_dynamics_world" / "dynamics_world.db"
+    wstore = WorldSQLiteStore(world_db)
+    try:
+        wstore.save_config_overrides({"worldbook_max_entries": 33})
+    finally:
+        wstore.close()
+
+    before = _snapshot_tree(v2_root)
+    dry = migrator.migrate_all(v1_root, v2_root, astrbot_layout=True, supplement_all=True, dry_run=True)
+    after = _snapshot_tree(v2_root)
+
+    # Disk must be 100% byte-for-byte, mtime-for-mtime, and sidecar-for-sidecar untouched!
+    assert before == after
+    assert not core_db.with_name("chat_dynamics.db-wal").exists()
+    assert not mem_db.with_name("dynamics_memory.db-wal").exists()
+    assert not world_db.with_name("dynamics_world.db-wal").exists()
+    # And the read-only pre-merge read actually honored existing overrides (so worldbook_max_entries was NOT filled)
+    assert dry["domains"]["configs"]["world"]["filled_non_default"] == 0
+
+
+def test_world_supplement_v2_wins_never_clobbers_live_projects_notes_or_clock(tmp_path: Path) -> None:
+    """TOOLS-2 (P0): --world-supplement-only and --supplement-all must never overwrite live v2 World state."""
+    migrator = _load_migrator()
+    v1_root = tmp_path / "v1"
+    v2_root = tmp_path / "v2"
+
+    w_base = v1_root / "plugin_data" / "astrbot_plugin_dynamics_world"
+    gen_dir = w_base / "gen1"
+    gen_dir.mkdir(parents=True)
+    (w_base / "active.json").write_text(json.dumps({"generation": "gen1"}), encoding="utf-8")
+    tid1 = '["anan","anan"]'
+    tid2 = '["partial_p","partial_p"]'
+
+    scene_state = {
+        "items": {
+            "pad": {
+                "id": "pad",
+                "name": "旧素描本",
+                "notes": [
+                    {"id": "n_old_only", "title": "旧大纲", "text": "v1 旧大纲", "created_at": 1700000000.0},
+                    {"id": "n_shared", "title": "共享便签", "text": "v1 陈旧内容", "created_at": 1700000100.0},
+                ],
+            }
+        },
+        "projects": {
+            "proj_live": {
+                "id": "proj_live",
+                "title": "v1 陈旧标题",
+                "status": "active",
+                "stage": "draft",
+                "outline": {"item_id": "pad", "record_id": "n_old_only"},
+                "updated_at": 1799999999.0,
+            },
+            "proj_v1_new": {
+                "id": "proj_v1_new",
+                "title": "仅 v1 存在的作品",
+                "status": "completed",
+                "stage": "completed",
+                "updated_at": 1700000500.0,
+            },
+        },
+    }
+    life_state_v1 = {
+        "plan_date": "2026-11-01",
+        "subjective_state": "v1 旧心情",
+        "plan": [{"id": "p_old", "activity": "v1 旧日程"}],
+    }
+    life_doc_v1 = {
+        "body": {"energy": 0.11, "satiety": 0.11},
+        "growth": {"writing": {"sessions": 1}},
+        "agenda": [{"id": "a_old", "activity": "v1 旧待办"}],
+    }
+    with sqlite3.connect(gen_dir / "narrative.sqlite3") as conn:
+        conn.execute("CREATE TABLE lives (identity TEXT PRIMARY KEY, revision INTEGER, state TEXT, updated REAL)")
+        conn.execute("INSERT INTO lives VALUES (?, 1, ?, 1700000000.0)", (tid1, json.dumps(life_state_v1, ensure_ascii=False)))
+        conn.execute("INSERT INTO lives VALUES (?, 1, ?, 1700000000.0)", (tid2, json.dumps(life_state_v1, ensure_ascii=False)))
+        conn.execute("CREATE TABLE world_scene_state (identity TEXT PRIMARY KEY, revision INTEGER, state TEXT)")
+        conn.execute("INSERT INTO world_scene_state VALUES (?, 1, ?)", (tid1 + "|virtual", json.dumps(scene_state, ensure_ascii=False)))
+        conn.execute("CREATE TABLE world_life_documents (identity TEXT PRIMARY KEY, revision INTEGER, state TEXT)")
+        conn.execute("INSERT INTO world_life_documents VALUES (?, 1, ?)", (tid1, json.dumps(life_doc_v1, ensure_ascii=False)))
+        conn.execute("INSERT INTO world_life_documents VALUES (?, 1, ?)", (tid2, json.dumps(life_doc_v1, ensure_ascii=False)))
+        conn.execute("CREATE TABLE world_timeline_keyframes (id TEXT PRIMARY KEY, identity TEXT, occurred REAL, kind TEXT, payload TEXT)")
+        conn.execute("INSERT INTO world_timeline_keyframes VALUES ('kf_v1', ?, 1700000000.0, 'ambient', '{\"clock_label\":\"09:00\"}')", (tid1,))
+        conn.execute("INSERT INTO world_timeline_keyframes VALUES ('kf_p2', ?, 1700000000.0, 'ambient', '{\"clock_label\":\"10:00\"}')", (tid2,))
+
+    # Pre-seed LIVE v2 state
+    db_path = v2_root / "plugin_data" / "astrbot_plugin_dynamics_world" / "dynamics_world.db"
+    wstore = WorldSQLiteStore(db_path)
+    try:
+        live_proj = {"project_id": "proj_live", "persona_id": "anan", "title": "v2 线上新标题", "status": "completed", "stage": "published"}
+        wstore.execute(
+            "INSERT INTO creative_projects(project_id, persona_id, title, status, stage, project_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("proj_live", "anan", "v2 线上新标题", "completed", "published", json.dumps(live_proj, ensure_ascii=False), 1750000000.0),
+        )
+        live_scene = {
+            "persona_id": "anan",
+            "revision": 3,
+            "carrier_notes": [
+                {"id": "n_v2_only", "title": "v2 手账", "text": "v2 独有便签"},
+                {"id": "n_shared", "title": "共享便签", "text": "v2 编辑后的最新内容"},
+            ],
+        }
+        wstore.execute(
+            "INSERT INTO room_scenes(persona_id, revision, scene_json, updated_at) VALUES ('anan', 3, ?, 1750000000.0)",
+            (json.dumps(live_scene, ensure_ascii=False),),
+        )
+        live_clock_anan = {
+            "persona_id": "anan",
+            "state": "awake",
+            "plan_date": "2026-12-08",
+            "daily_plan": [{"id": "p_v2", "activity": "v2 今日日程"}],
+            "agenda": [{"id": "a_v2", "activity": "v2 今日待办"}],
+            "subjective_state": "v2 实时心情",
+            "body": {"energy": 0.88, "satiety": 0.77},
+            "growth": {"writing": {"sessions": 42}},
+            "timeline_keyframes": [{"id": "kf_v2", "clock_label": "18:00"}],
+        }
+        live_clock_partial = {
+            "persona_id": "partial_p",
+            "state": "idle",
+            "plan_date": "2026-12-08",
+            "daily_plan": [],
+            "agenda": [],
+            "subjective_state": "",
+            "body": {"energy": 0.66},
+            "growth": {},
+            "timeline_keyframes": [],
+        }
+        wstore.execute(
+            "INSERT INTO persona_clock(persona_id, state_json, updated_at) VALUES ('anan', ?, 1750000000.0)",
+            (json.dumps(live_clock_anan, ensure_ascii=False),),
+        )
+        wstore.execute(
+            "INSERT INTO persona_clock(persona_id, state_json, updated_at) VALUES ('partial_p', ?, 1750000000.0)",
+            (json.dumps(live_clock_partial, ensure_ascii=False),),
+        )
+    finally:
+        wstore.close()
+
+    # Run BOTH --world-supplement-only and --supplement-all
+    r1 = migrator.migrate_all(v1_root, v2_root, astrbot_layout=True, world_supplement_only=True)
+    assert r1["domains"]["world_supplement"]["written_stories"] == 1  # only proj_v1_new inserted!
+    assert r1["domains"]["world_supplement"]["skipped_duplicates"] >= 2
+
+    migrator.migrate_all(v1_root, v2_root, astrbot_layout=True, supplement_all=True)
+
+    wstore2 = WorldSQLiteStore(db_path)
+    try:
+        projs = {r["project_id"]: r for r in wstore2.fetchall("SELECT * FROM creative_projects")}
+        assert projs["proj_live"]["title"] == "v2 线上新标题"
+        assert projs["proj_live"]["stage"] == "published"
+        assert "proj_v1_new" in projs
+
+        scene = json.loads(wstore2.fetchone("SELECT scene_json FROM room_scenes WHERE persona_id = 'anan'")["scene_json"])
+        notes_by_id = {n["id"]: n for n in scene["carrier_notes"]}
+        assert set(notes_by_id) == {"n_v2_only", "n_shared", "n_old_only"}
+        assert notes_by_id["n_shared"]["text"] == "v2 编辑后的最新内容"
+
+        clock1 = json.loads(wstore2.fetchone("SELECT state_json FROM persona_clock WHERE persona_id = 'anan'")["state_json"])
+        assert clock1["plan_date"] == "2026-12-08"
+        assert clock1["daily_plan"] == [{"id": "p_v2", "activity": "v2 今日日程"}]
+        assert clock1["agenda"] == [{"id": "a_v2", "activity": "v2 今日待办"}]
+        assert clock1["subjective_state"] == "v2 实时心情"
+        assert clock1["body"] == {"energy": 0.88, "satiety": 0.77}
+        assert clock1["growth"] == {"writing": {"sessions": 42}}
+        assert clock1["timeline_keyframes"] == [{"id": "kf_v2", "clock_label": "18:00"}]
+
+        clock2 = json.loads(wstore2.fetchone("SELECT state_json FROM persona_clock WHERE persona_id = 'partial_p'")["state_json"])
+        assert clock2["plan_date"] == "2026-12-08"  # live v2 preserved
+        assert clock2["body"] == {"energy": 0.66}  # live v2 preserved
+        assert clock2["daily_plan"] == [{"id": "p_old", "activity": "v1 旧日程"}]  # empty v2 backfilled
+        assert clock2["timeline_keyframes"][0]["clock_label"] == "10:00"  # empty v2 backfilled
+    finally:
+        wstore2.close()
+
+
+def test_open_ro_uri_special_chars_closes_handles_and_backup_path_filtering(tmp_path: Path) -> None:
+    """TOOLS-3 (P1): _open_ro handles #/% URI chars & closes handles; _backup_existing handles ancestor 'backups' & internal --backup-dir."""
+    migrator = _load_migrator()
+
+    # 1. Special URI chars (# and %) + guaranteed close
+    weird_dir = tmp_path / "dir#hash%20name"
+    weird_dir.mkdir(parents=True)
+    db_file = weird_dir / "sample#1.db"
+    conn = sqlite3.connect(db_file)
+    try:
+        conn.execute("CREATE TABLE items (v TEXT)")
+        conn.execute("INSERT INTO items VALUES ('ok')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    leaked_conn: sqlite3.Connection | None = None
+    with migrator._open_ro(db_file) as ro:
+        leaked_conn = ro
+        assert ro.execute("SELECT v FROM items").fetchall()[0]["v"] == "ok"
+    assert leaked_conn is not None
+    try:
+        leaked_conn.execute("SELECT 1")
+        raise AssertionError("Connection should have been closed by _open_ro contextmanager")
+    except sqlite3.ProgrammingError:
+        pass
+    # No stray truncated file created next to db_file
+    assert [p.name for p in weird_dir.iterdir()] == ["sample#1.db"]
+    # On Windows, unlinking immediately confirms no leaked OS file handle
+    db_file.unlink()
+    assert not db_file.exists()
+
+    # 2. _backup_existing works even when v2_root sits under an ancestor named 'backups'
+    v2_under_backups = tmp_path / "backups" / "live_v2"
+    (v2_under_backups / "config").mkdir(parents=True)
+    (v2_under_backups / "config" / "chat_dynamics_config.json").write_text('{"enable": true}', encoding="utf-8")
+    bak1 = migrator._backup_existing(v2_under_backups, None)
+    assert bak1 is not None and (bak1 / "config" / "chat_dynamics_config.json").exists()
+
+    # 3. Custom --backup-dir inside v2_root does not self-recurse on re-run
+    custom_bak = v2_under_backups / "my_custom_bak"
+    bak2 = migrator._backup_existing(v2_under_backups, custom_bak)
+    assert bak2 == custom_bak
+    bak3 = migrator._backup_existing(v2_under_backups, custom_bak)
+    assert bak3 == custom_bak
+    assert not (custom_bak / "my_custom_bak").exists()
+
+
+def test_visual_real_v1_provider_overrides_generation_history_jobs_and_status_normalization(tmp_path: Path) -> None:
+    """TOOLS-4 (P1): Parse real v1 provider_overrides, generation_history.json {'jobs': [...]} + images, normalize job statuses."""
+    migrator = _load_migrator()
+    v1_root = tmp_path / "v1_vis"
+    v2_root = tmp_path / "v2_vis"
+    (v1_root / "config").mkdir(parents=True)
+    v_dir = v1_root / "plugin_data" / "astrbot_plugin_visual_media"
+    (v_dir / "v2").mkdir(parents=True)
+
+    (v1_root / "config" / "astrbot_plugin_visual_media_config.json").write_text(
+        json.dumps({
+            "memes": {"steal_meme": True},
+            "generation": {
+                "provider_settings": {
+                    "provider_overrides": [
+                        {"provider": "google", "enabled": False, "api_keys": ["sk-disabled"]},
+                        {
+                            "provider": "openai_images",
+                            "enabled": True,
+                            "api_base": "https://proxy.example/v1",
+                            "api_keys": ["sk-real-primary", "sk-real-secondary"],
+                            "model": "gpt-image-1",
+                        },
+                    ]
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    with sqlite3.connect(v_dir / "v2" / "jobs.sqlite3") as conn:
+        conn.execute("CREATE TABLE jobs (job_id TEXT PRIMARY KEY, state TEXT, request_json TEXT, result_json TEXT, error_message TEXT, created_at REAL, updated_at REAL)")
+        conn.execute("INSERT INTO jobs VALUES ('j_ok', 'succeeded', '{\"prompt\":\"cat\"}', '{\"images\":[\"a.png\"]}', '', 1700000000, 1700000010)")
+        conn.execute("INSERT INTO jobs VALUES ('j_pend', 'pending', '{\"prompt\":\"dog\"}', '{}', '', 1700000020, 1700000020)")
+        conn.execute("INSERT INTO jobs VALUES ('j_acc', 'accepted', '{\"prompt\":\"fox\"}', '{}', '', 1700000030, 1700000030)")
+    (v_dir / "generation_history.json").write_text(
+        json.dumps({
+            "version": 2,
+            "jobs": [
+                {
+                    "job_id": "h_real_1",
+                    "state": "succeeded",
+                    "prompt": "starry sky",
+                    "images": ["out1.png", {"path": "out2.png"}],
+                    "created_at": 1700000100,
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    rep = migrator.migrate_all(v1_root, v2_root, astrbot_layout=True, domains=("visual",))
+    assert rep["domains"]["visual"]["jobs"] == 4
+    vis_cfg = json.loads((v2_root / "config" / "astrbot_plugin_visual_media_config.json").read_text(encoding="utf-8"))
+    assert vis_cfg["image_provider"] == "openai"
+    assert vis_cfg["image_api_key"] == "sk-real-primary"
+    assert vis_cfg["image_api_base"] == "https://proxy.example/v1"
+    assert vis_cfg["image_model"] == "gpt-image-1"
+
+    vstore = VisualStore(v2_root / "plugin_data" / "astrbot_plugin_visual_media" / "visual_media.sqlite3")
+    vstore.init()
+    try:
+        completed = vstore.list_jobs(status="completed")["items"]
+        queued = vstore.list_jobs(status="queued")["items"]
+        assert {j["job_id"] for j in completed} == {"j_ok", "h_real_1"}
+        assert {j["job_id"] for j in queued} == {"j_pend", "j_acc"}
+        h1 = next(j for j in completed if j["job_id"] == "h_real_1")
+        assert h1["output_paths"] == ["out1.png", "out2.png"]
+    finally:
+        vstore.close()
+
+    # Also verify --supplement-all extracts provider_overrides cleanly into a fresh v2_root
+    v2_sup = tmp_path / "v2_vis_sup"
+    migrator.migrate_all(v1_root, v2_sup, astrbot_layout=True, supplement_all=True)
+    sup_cfg = json.loads((v2_sup / "config" / "astrbot_plugin_visual_media_config.json").read_text(encoding="utf-8"))
+    assert sup_cfg["image_provider"] == "openai"
+    assert sup_cfg["image_api_key"] == "sk-real-primary"
+    assert sup_cfg["image_model"] == "gpt-image-1"
+
+
+def test_horizons_config_mapping_preserves_world_enabled_and_maps_keys(tmp_path: Path) -> None:
+    """TOOLS-5 (P1): horizons.enabled=False must NOT clobber world.enabled=True; map sessions/model_timeout/inject_style."""
+    migrator = _load_migrator()
+    v1_root = tmp_path / "v1_hz"
+    v2_root = tmp_path / "v2_hz"
+    (v1_root / "config").mkdir(parents=True)
+    (v1_root / "config" / "astrbot_plugin_dynamics_world_config.json").write_text(
+        json.dumps({"enabled": True, "max_entries": 18, "inject_style": {"header": "【自定世界书】"}}),
+        encoding="utf-8",
+    )
+    (v1_root / "config" / "astrbot_plugin_dynamics_horizons_config.json").write_text(
+        json.dumps({
+            "enabled": False,
+            "sessions": ["qq:group:10001"],
+            "model_timeout": 95,
+            "review_mode": "human",
+            "daily_digest_quota": 7,
+            "inject_style": {"preamble": "自定义导语"},
+        }),
+        encoding="utf-8",
+    )
+
+    migrator.migrate_all(v1_root, v2_root, astrbot_layout=True, supplement_all=True)
+    cfg = json.loads((v2_root / "config" / "astrbot_plugin_dynamics_world_config.json").read_text(encoding="utf-8"))
+    assert cfg["enabled"] is True
+    assert cfg["enable_idle_reading"] is False
+    assert cfg["horizons_sessions"] == ["qq:group:10001"]
+    assert cfg["horizons_model_timeout"] == 95
+    assert cfg["horizons_review_mode"] == "human"
+    assert cfg["horizons_daily_read_limit"] == 7
+    assert cfg["worldbook_max_entries"] == 18
+    assert cfg["inject_header"] == "【自定世界书】"
+    assert cfg["inject_preamble"] == "自定义导语"
+
+
+def test_loads_type_guard_and_release_split_wal_filter_and_invalid_zip_skip(tmp_path: Path) -> None:
+    """TOOLS-6 (P2): _loads enforces container type; release_split ignores .sqlite3-wal/.sqlite3-shm and skips zipping invalid plugins."""
+    migrator = _load_migrator()
+    assert migrator._loads("null", {}) == {}
+    assert migrator._loads("[]", {}) == {}
+    assert migrator._loads("{}", []) == []
+    assert migrator._loads("false", None) is False
+
+    # Null visual config JSON must not crash migration
+    v1_null = tmp_path / "v1_null"
+    v2_null = tmp_path / "v2_null"
+    (v1_null / "config").mkdir(parents=True)
+    (v1_null / "config" / "astrbot_plugin_visual_media_config.json").write_text("null", encoding="utf-8")
+    migrator.migrate_all(v1_null, v2_null, astrbot_layout=True, domains=("visual",))
+
+    rs_spec = importlib.util.spec_from_file_location("dynamics_tool_release_split_t6", ROOT / "tools" / "release_split.py")
+    assert rs_spec and rs_spec.loader
+    release_split = importlib.util.module_from_spec(rs_spec)
+    sys.modules["dynamics_tool_release_split_t6"] = release_split
+    rs_spec.loader.exec_module(release_split)
+
+    assert release_split._should_ignore(Path("data/test.sqlite3-wal")) is True
+    assert release_split._should_ignore(Path("data/test.sqlite3-shm")) is True
+    assert release_split._should_ignore(Path("data/test.sqlite-wal")) is True
+    assert release_split._should_ignore(Path("data/test.sqlite-shm")) is True
+
+    # Invalid plugin package must NOT produce a zip (and must remove stale zip if present)
+    fake_pkgs = tmp_path / "fake_pkgs"
+    bad_pkg = fake_pkgs / "steam_monitor"
+    bad_pkg.mkdir(parents=True)
+    (bad_pkg / "main.py").write_text("import chat_dynamics.services.scheduler\n", encoding="utf-8")
+    (bad_pkg / "leak.sqlite3-wal").write_bytes(b"wal")
+    out_dir = tmp_path / "fake_dist"
+    out_dir.mkdir(parents=True)
+    stale_zip = out_dir / "astrbot_plugin_steam_monitor.zip"
+    stale_zip.write_bytes(b"stale")
+
+    summary = release_split.package_release(
+        packages_dir=fake_pkgs, out_dir=out_dir, skip_web_build=True, plugins=["steam_monitor"]
+    )
+    assert summary["errors"]
+    assert summary["packages"]["astrbot_plugin_steam_monitor"]["valid"] is False
+    assert summary["packages"]["astrbot_plugin_steam_monitor"]["zip"] is None
+    assert not stale_zip.exists()
+    assert not (out_dir / "astrbot_plugin_steam_monitor" / "leak.sqlite3-wal").exists()
+
+
+def test_migrator_cli_validation_and_dry_run_rerun_dedup(tmp_path: Path) -> None:
+    """TOOLS-7 (P2): CLI rejects conflicting flags / empty --plugins / overlapping roots; dry-run re-run reports accurate dedup counts."""
+    import pytest
+
+    migrator = _load_migrator()
+    v1_root = tmp_path / "v1"
+    v2_root = tmp_path / "v2"
+    _seed_v1_fixture(v1_root)
+
+    # 1. Conflicting supplement flags -> parser error (SystemExit != 0)
+    with pytest.raises(SystemExit) as exc1:
+        migrator.main(["--v1-root", str(v1_root), "--v2-root", str(v2_root), "--supplement-all", "--world-supplement-only"])
+    assert exc1.value.code != 0
+
+    # 2. --plugins combined with supplement mode -> parser error
+    with pytest.raises(SystemExit) as exc2:
+        migrator.main(["--v1-root", str(v1_root), "--v2-root", str(v2_root), "--supplement-all", "--plugins", "core"])
+    assert exc2.value.code != 0
+
+    # 3. Empty --plugins -> parser error
+    with pytest.raises(SystemExit) as exc3:
+        migrator.main(["--v1-root", str(v1_root), "--v2-root", str(v2_root), "--plugins", ""])
+    assert exc3.value.code != 0
+
+    # 4. Overlapping v1_root == v2_root or nested -> rejected cleanly
+    assert migrator.main(["--v1-root", str(v1_root), "--v2-root", str(v1_root), "--dry-run"]) == 1
+    assert migrator.main(["--v1-root", str(v1_root), "--v2-root", str(v1_root / "nested"), "--dry-run"]) == 1
+
+    # 5. After real migration, --dry-run re-run reports 0 pending inserts across all domains & skips duplicates read-only
+    migrator.migrate_all(v1_root, v2_root, dry_run=False)
+    before = _snapshot_tree(v2_root)
+    dry_rerun = migrator.migrate_all(v1_root, v2_root, dry_run=True)
+    after = _snapshot_tree(v2_root)
+    assert before == after
+    assert dry_rerun["domains"]["memory"]["memories"] == 0
+    assert dry_rerun["domains"]["memory"]["evidence"] == 0
+    assert dry_rerun["domains"]["memory"]["chronicle_events"] == 0
+    assert dry_rerun["domains"]["memory"]["skipped_duplicates"] >= 6
+    assert dry_rerun["domains"]["world"]["horizon_books"] == 0
+    assert dry_rerun["domains"]["world"]["life_events"] == 0
+    assert dry_rerun["domains"]["world"]["skipped_duplicates"] >= 6
+    assert dry_rerun["domains"]["visual"]["stickers"] == 0
+    assert dry_rerun["domains"]["visual"]["jobs"] == 0
+    assert dry_rerun["domains"]["visual"]["skipped_duplicates"] >= 4

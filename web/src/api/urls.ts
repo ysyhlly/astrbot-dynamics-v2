@@ -90,6 +90,134 @@ export interface ConfigDiffEntry {
   label: string;
   before: string;
   after: string;
+  isSecret?: boolean;
+}
+
+export const SECRET_MASK = "••••••••";
+
+const CONFIG_META_KEYS = new Set([
+  "schema",
+  "ok",
+  "status",
+  "warnings",
+  "defaults",
+  "options",
+  "groups",
+  "version",
+  "modified_keys",
+  "total_keys",
+  "secret_keys",
+  "_diff_version",
+]);
+
+export function assertApiPayloadOk(payload: unknown): void {
+  if (payload && typeof payload === "object") {
+    const rec = payload as Record<string, unknown>;
+    if (rec.status === "error" || rec.ok === false) {
+      throw new Error(String(rec.error || rec.message || "插件接口请求失败"));
+    }
+  }
+}
+
+/**
+ * Resolves out-of-range pagination offsets after deleting/archiving/mutating items on the last page.
+ * Returns the clamped offset and whether the caller should reload once to display the previous valid page.
+ */
+export function resolveClampedPageOffset(
+  offset: number,
+  itemsLength: number,
+  total: number,
+  pageSize: number,
+): { nextOffset: number; shouldReload: boolean } {
+  const safeSize = Math.max(1, Math.floor(pageSize));
+  const curOffset = Math.max(0, Math.floor(offset));
+  const safeTotal = Math.max(0, Math.floor(total));
+  if (curOffset <= 0) {
+    return { nextOffset: 0, shouldReload: false };
+  }
+  if (safeTotal <= 0) {
+    return { nextOffset: 0, shouldReload: false };
+  }
+  if (curOffset >= safeTotal || itemsLength === 0) {
+    const lastValidOffset = Math.floor((safeTotal - 1) / safeSize) * safeSize;
+    if (lastValidOffset < curOffset) {
+      return { nextOffset: Math.max(0, lastValidOffset), shouldReload: true };
+    }
+  }
+  return { nextOffset: curOffset, shouldReload: false };
+}
+
+export function isSecretKey(key: string, secretKeys?: ReadonlySet<string>): boolean {
+  const baseKey = key.endsWith("__clear") ? key.slice(0, -7) : key;
+  if (secretKeys?.has(baseKey)) return true;
+  const low = baseKey.toLowerCase();
+  return (
+    low.endsWith("_api_key") ||
+    low.endsWith("_token") ||
+    low.endsWith("_secret") ||
+    low.endsWith("_cookie")
+  );
+}
+
+export function isMaskedPlaceholder(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  if (trimmed === SECRET_MASK) return true;
+  return /^[•*]+$/.test(trimmed);
+}
+
+export function parseListText(text: string): string[] {
+  return String(text ?? "")
+    .split(/[,，\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function formatListText(value: unknown): string {
+  return Array.isArray(value) ? value.map((x) => String(x)).join(", ") : String(value ?? "");
+}
+
+export interface StrippedConfigResult {
+  config: Record<string, unknown>;
+  secretSetFlags: Record<string, boolean>;
+  secretMaskedMap: Record<string, string>;
+}
+
+/**
+ * Strips synthetic API metadata (`*_set`, `*_masked`, envelope keys) and resets
+ * secret fields (which arrive as `"••••••••"` masks from ConfigSchemaManager) to `""`
+ * so password inputs never pre-fill literal mask characters or export dirty keys.
+ */
+export function stripConfigMetaKeys(
+  rawCfg: Record<string, unknown>,
+  secretKeys?: ReadonlySet<string>,
+): StrippedConfigResult {
+  const config: Record<string, unknown> = {};
+  const secretSetFlags: Record<string, boolean> = {};
+  const secretMaskedMap: Record<string, string> = {};
+
+  for (const [k, v] of Object.entries(rawCfg || {})) {
+    if (CONFIG_META_KEYS.has(k)) continue;
+    if (k.endsWith("_set") && typeof v === "boolean") {
+      secretSetFlags[k.slice(0, -4)] = v;
+      continue;
+    }
+    if (k.endsWith("_masked") && typeof v === "string") {
+      secretMaskedMap[k.slice(0, -7)] = v;
+      continue;
+    }
+    if (isSecretKey(k, secretKeys)) {
+      if (v && !secretSetFlags[k]) {
+        secretSetFlags[k] = true;
+      }
+      config[k] = "";
+      continue;
+    }
+    config[k] = v;
+  }
+
+  return { config, secretSetFlags, secretMaskedMap };
 }
 
 function formatDiffVal(v: unknown): string {
@@ -123,20 +251,61 @@ export function computeConfigDiff(
   baseline: Record<string, unknown>,
   draft: Record<string, unknown>,
   labels: Record<string, string> = {},
+  secretKeys?: ReadonlySet<string>,
 ): ConfigDiffEntry[] {
   const keys = Array.from(new Set([...Object.keys(baseline), ...Object.keys(draft)]));
   const diffs: ConfigDiffEntry[] = [];
   for (const key of keys) {
+    if (key.endsWith("__clear")) {
+      if (draft[key] === true) {
+        const baseKey = key.slice(0, -7);
+        diffs.push({
+          key,
+          label: labels[baseKey] || baseKey,
+          before: "已配置密钥",
+          after: "（将清空密钥）",
+          isSecret: true,
+        });
+      }
+      continue;
+    }
     if (!stableEquals(baseline[key], draft[key])) {
-      diffs.push({
-        key,
-        label: labels[key] || key,
-        before: formatDiffVal(baseline[key]),
-        after: formatDiffVal(draft[key]),
-      });
+      const secret = isSecretKey(key, secretKeys);
+      if (secret) {
+        const afterStr = String(draft[key] ?? "").trim();
+        if (!afterStr || isMaskedPlaceholder(afterStr)) continue;
+        diffs.push({
+          key,
+          label: labels[key] || key,
+          before: baseline[key] ? "已配置密钥" : "保持原密钥 / 未配置",
+          after: "（已更新密钥 · 已脱敏）",
+          isSecret: true,
+        });
+      } else {
+        diffs.push({
+          key,
+          label: labels[key] || key,
+          before: formatDiffVal(baseline[key]),
+          after: formatDiffVal(draft[key]),
+        });
+      }
     }
   }
   return diffs;
+}
+
+export function formatAuditDiffSummary(
+  diffs: ConfigDiffEntry[],
+  secretKeys?: ReadonlySet<string>,
+): string[] {
+  return diffs.map((d) => {
+    if (d.isSecret || isSecretKey(d.key, secretKeys)) {
+      return d.key.endsWith("__clear")
+        ? `${d.key.slice(0, -7)}: [密钥已清空]`
+        : `${d.key}: [密钥已更新 · 已脱敏]`;
+    }
+    return `${d.key}: ${d.before} -> ${d.after}`;
+  });
 }
 
 export function isSameOriginUrl(url: string, baseHref?: string): boolean {
@@ -198,6 +367,16 @@ function resolvePluginPageDescriptor(
   return `/static/dynamics/${shortPlugin}/${page}/${cleanSub}`;
 }
 
+function extractStaticMountPrefix(apiBase?: string): string {
+  const raw = (apiBase || "").trim().replace(/\/+$/, "");
+  if (!raw || !raw.startsWith("/") || raw.startsWith("//")) return "";
+  if (raw === "/api/dynamics") return "";
+  if (raw.endsWith("/api/dynamics")) {
+    return raw.slice(0, -"/api/dynamics".length);
+  }
+  return raw;
+}
+
 /**
  * Resolves a static mount or iframe URL returned by `/api/dynamics/capabilities`:
  * - Neutral `plugin-page://<plugin_pkg>/<page>[/<subpath>]` URIs
@@ -208,18 +387,24 @@ function resolvePluginPageDescriptor(
 export function resolveStaticUrl(
   input: string | PluginPageDescriptor | null | undefined,
   currentPathname?: string,
+  apiBase?: string,
 ): string {
   if (!input) return "";
   const pathname =
     currentPathname ?? (typeof window !== "undefined" ? window.location.pathname : "/");
+  const staticPrefix = extractStaticMountPrefix(apiBase);
 
   if (typeof input === "object") {
-    return resolvePluginPageDescriptor(
+    const resolved = resolvePluginPageDescriptor(
       (input.plugin || "").trim(),
       (input.page || "").trim(),
       (input.file || "index.html").trim(),
       pathname,
     );
+    if (staticPrefix && resolved.startsWith("/static/dynamics/") && !resolved.startsWith(`${staticPrefix}/`)) {
+      return `${staticPrefix}${resolved}`;
+    }
+    return resolved;
   }
 
   const trimmed = input.trim();
@@ -228,7 +413,11 @@ export function resolveStaticUrl(
   if (trimmed.startsWith("plugin-page://")) {
     const rest = trimmed.slice("plugin-page://".length);
     const [plugin = "", page = "", ...tail] = rest.split("/");
-    return resolvePluginPageDescriptor(plugin, page, tail.join("/") || "index.html", pathname);
+    const resolved = resolvePluginPageDescriptor(plugin, page, tail.join("/") || "index.html", pathname);
+    if (staticPrefix && resolved.startsWith("/static/dynamics/") && !resolved.startsWith(`${staticPrefix}/`)) {
+      return `${staticPrefix}${resolved}`;
+    }
+    return resolved;
   }
 
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) || trimmed.startsWith("//")) {
@@ -237,5 +426,9 @@ export function resolveStaticUrl(
   if (trimmed.startsWith("./") || trimmed.startsWith("../")) {
     return trimmed;
   }
-  return trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  const normalized = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  if (staticPrefix && normalized.startsWith("/static/dynamics/") && !normalized.startsWith(`${staticPrefix}/`)) {
+    return `${staticPrefix}${normalized}`;
+  }
+  return normalized;
 }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import AppIcon from "@/components/AppIcon.vue";
+import { createOverlayId, popOverlay, pushOverlay } from "@/composables/useOverlay";
 
 export interface PaletteCommand {
   id: string;
@@ -18,6 +19,8 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{ close: [] }>();
+const overlayId = createOverlayId("palette");
+const listboxId = `${overlayId}-list`;
 
 const query = ref("");
 const activeIdx = ref(0);
@@ -36,16 +39,26 @@ watch(
   () => props.open,
   async (val) => {
     if (val) {
+      pushOverlay(overlayId, () => emit("close"));
       query.value = "";
       activeIdx.value = 0;
       await nextTick();
       inputRef.value?.focus();
+    } else {
+      popOverlay(overlayId);
     }
   },
+  { immediate: true },
 );
 
 watch(filtered, () => {
   activeIdx.value = 0;
+});
+
+watch(activeIdx, async (idx) => {
+  if (!props.open) return;
+  await nextTick();
+  document.getElementById(`${overlayId}-opt-${idx}`)?.scrollIntoView({ block: "nearest" });
 });
 
 function execute(cmd: PaletteCommand | undefined) {
@@ -56,10 +69,8 @@ function execute(cmd: PaletteCommand | undefined) {
 
 function onKeydown(e: KeyboardEvent) {
   if (!props.open) return;
-  if (e.key === "Escape") {
-    e.preventDefault();
-    emit("close");
-  } else if (e.key === "ArrowDown") {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === "ArrowDown") {
     e.preventDefault();
     if (filtered.value.length) activeIdx.value = (activeIdx.value + 1) % filtered.value.length;
   } else if (e.key === "ArrowUp") {
@@ -74,12 +85,22 @@ function onKeydown(e: KeyboardEvent) {
 }
 
 onMounted(() => window.addEventListener("keydown", onKeydown));
-onUnmounted(() => window.removeEventListener("keydown", onKeydown));
+onUnmounted(() => {
+  window.removeEventListener("keydown", onKeydown);
+  popOverlay(overlayId);
+});
 </script>
 
 <template>
   <Teleport to="body">
-    <div v-if="open" class="overlay-backdrop palette-backdrop" role="dialog" aria-modal="true" @click.self="emit('close')">
+    <div
+      v-if="open"
+      class="overlay-backdrop palette-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="快捷命令面板"
+      @click.self="emit('close')"
+    >
       <div class="palette-panel">
         <div class="palette-search">
           <AppIcon name="search" :size="16" style="color: var(--ds-muted); flex: none" />
@@ -88,16 +109,23 @@ onUnmounted(() => window.removeEventListener("keydown", onKeydown));
             v-model="query"
             type="text"
             class="palette-input"
+            role="combobox"
+            aria-expanded="true"
+            :aria-controls="listboxId"
+            :aria-activedescendant="filtered[activeIdx] ? `${overlayId}-opt-${activeIdx}` : undefined"
             placeholder="搜索模块、快捷操作、主题切换或审计日志..."
           />
           <kbd class="kbd-hint">ESC</kbd>
         </div>
 
-        <div class="palette-list">
+        <div :id="listboxId" class="palette-list" role="listbox" aria-label="快捷命令列表">
           <button
             v-for="(cmd, idx) in filtered"
+            :id="`${overlayId}-opt-${idx}`"
             :key="cmd.id"
             type="button"
+            role="option"
+            :aria-selected="idx === activeIdx"
             class="palette-item"
             :class="{ active: idx === activeIdx }"
             @mouseenter="activeIdx = idx"

@@ -7,6 +7,7 @@ import { logAudit } from "@/composables/useSafety";
 import {
   getImageProviderPreset,
   IMAGE_PROVIDER_PRESETS,
+  resolveImageModelForProvider,
 } from "@/composables/visualProtocols";
 import AppIcon from "@/components/AppIcon.vue";
 import ImageLightbox from "@/components/ImageLightbox.vue";
@@ -192,8 +193,19 @@ async function mutateCharRef(key: string, action: "attach" | "detach", stickerId
   }
 }
 
+const checkingConsistency = ref(false);
+const generating = ref(false);
+const retryingJobId = ref("");
+const savingJobId = ref("");
+const savingPref = ref(false);
+
+function onGenProviderChange() {
+  genForm.model = resolveImageModelForProvider(genForm.provider, genForm.model);
+}
+
 async function runConsistencyCheck() {
-  if (!checkForm.key) return;
+  if (!checkForm.key || checkingConsistency.value) return;
+  checkingConsistency.value = true;
   try {
     const res = await apiPost<{ check_result?: Record<string, unknown> }>(
       `${props.apiPrefix}/characters/check`,
@@ -208,20 +220,31 @@ async function runConsistencyCheck() {
     pushToast("角色一致性检测完成", "success");
   } catch (err) {
     pushToast(`检测失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    checkingConsistency.value = false;
   }
 }
 
 async function loadStudioData() {
   loading.value = true;
+  const failed: string[] = [];
+  const safe = <T,>(label: string, p: Promise<T>, fallback: T) =>
+    p.catch((err) => {
+      failed.push(`${label}(${err instanceof Error ? err.message : String(err)})`);
+      return fallback;
+    });
   try {
     const [charRes, jobRes, prefRes] = await Promise.all([
-      apiGet<{ items?: CharacterProfile[] }>(`${props.apiPrefix}/characters`).catch(() => ({ items: [] })),
-      apiGet<{ items?: ImageJob[] }>(`${props.apiPrefix}/jobs`, { limit: 20 }).catch(() => ({ items: [] })),
-      apiGet<{ items?: MediaPref[] }>(`${props.apiPrefix}/preferences`).catch(() => ({ items: [] })),
+      safe("角色档案", apiGet<{ items?: CharacterProfile[] }>(`${props.apiPrefix}/characters`), { items: [] }),
+      safe("生图任务", apiGet<{ items?: ImageJob[] }>(`${props.apiPrefix}/jobs`, { limit: 20 }), { items: [] }),
+      safe("媒体偏好", apiGet<{ items?: MediaPref[] }>(`${props.apiPrefix}/preferences`), { items: [] }),
     ]);
     characters.value = charRes?.items ?? [];
     jobs.value = jobRes?.items ?? [];
     prefs.value = prefRes?.items ?? [];
+    if (failed.length) {
+      pushToast(`部分工坊数据加载失败：${failed[0]}${failed.length > 1 ? ` 等 ${failed.length} 项` : ""}`, "error");
+    }
     for (const j of jobs.value.slice(0, 8)) {
       if (j.status === "completed" && !jobPreviews[j.job_id]) {
         void loadJobPreview(j.job_id);
@@ -247,8 +270,11 @@ async function loadJobPreview(jobId: string) {
 }
 
 async function submitGenJob() {
-  if (!genForm.prompt.trim()) return;
+  if (!genForm.prompt.trim() || generating.value) return;
+  generating.value = true;
   try {
+    const effectiveModel =
+      genForm.model.trim() || (genForm.provider ? getImageProviderPreset(genForm.provider)?.defaultModel : "") || undefined;
     const res = await apiPost<{ job?: ImageJob }>(`${props.apiPrefix}/generate`, {
       mode: genForm.mode,
       prompt: genForm.prompt.trim(),
@@ -257,25 +283,44 @@ async function submitGenJob() {
       aspect_ratio: genForm.aspect_ratio,
       resolution: genForm.resolution,
       provider: genForm.provider.trim() || undefined,
-      model: genForm.model.trim() || undefined,
+      model: effectiveModel,
       run_character_check: genForm.run_character_check,
     });
-    if (res.job) jobs.value.unshift(res.job);
+    if (res.job) {
+      jobs.value.unshift(res.job);
+      if (res.job.status === "completed") {
+        void loadJobPreview(res.job.job_id);
+      }
+    }
     genForm.prompt = "";
-    pushToast("已提交多模态生图任务", "success");
+    pushToast(
+      res.job?.status === "completed"
+        ? "多模态生图完成，已加载预览"
+        : res.job?.status === "failed"
+          ? `生图任务失败：${res.job.error || "请检查接口配置"}`
+          : "已提交多模态生图任务",
+      res.job?.status === "failed" ? "error" : "success",
+    );
     emit("changed");
   } catch (err) {
     pushToast(`生图失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    generating.value = false;
   }
 }
 
 async function retryJob(jobId: string) {
+  if (retryingJobId.value) return;
+  retryingJobId.value = jobId;
   try {
     await apiPost(`${props.apiPrefix}/jobs/retry`, { job_id: jobId, background: false });
+    delete jobPreviews[jobId];
     pushToast("已重新执行生图任务", "success");
     await loadStudioData();
   } catch (err) {
     pushToast(`重试失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    retryingJobId.value = "";
   }
 }
 
@@ -299,6 +344,8 @@ async function deleteJob(jobId: string) {
 }
 
 async function saveJobToStickers(job: ImageJob) {
+  if (savingJobId.value) return;
+  savingJobId.value = job.job_id;
   try {
     await apiPost(`${props.apiPrefix}/jobs/save`, {
       job_id: job.job_id,
@@ -310,11 +357,14 @@ async function saveJobToStickers(job: ImageJob) {
     emit("changed");
   } catch (err) {
     pushToast(`收藏失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    savingJobId.value = "";
   }
 }
 
 async function savePreference() {
-  if (!prefForm.scope_key.trim()) return;
+  if (!prefForm.scope_key.trim() || savingPref.value) return;
+  savingPref.value = true;
   try {
     await apiPost(`${props.apiPrefix}/preferences`, {
       ...prefForm,
@@ -325,6 +375,8 @@ async function savePreference() {
     await loadStudioData();
   } catch (err) {
     pushToast(`保存策略失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    savingPref.value = false;
   }
 }
 
@@ -445,7 +497,9 @@ onMounted(() => {
             <input v-model="checkForm.job_id" class="input" placeholder="待检测 job_id（或填下方 sticker_id）" />
           </div>
           <input v-model="checkForm.sticker_id" class="input" placeholder="或填写 sticker_id" />
-          <button type="submit" class="btn">执行 VLM 一致性检测</button>
+          <button type="submit" class="btn" :disabled="checkingConsistency || !checkForm.key">
+            {{ checkingConsistency ? "VLM 检测中..." : "执行 VLM 一致性检测" }}
+          </button>
         </form>
         <pre v-if="checkResult" class="diff-pane is-after" style="margin: 0">{{ JSON.stringify(checkResult, null, 2) }}</pre>
       </section>
@@ -482,6 +536,11 @@ onMounted(() => {
                 <option value="16:9">16:9</option>
                 <option value="9:16">9:16</option>
                 <option value="4:3">4:3</option>
+                <option value="3:4">3:4</option>
+                <option value="3:2">3:2</option>
+                <option value="2:3">2:3</option>
+                <option value="4:5">4:5</option>
+                <option value="5:4">5:4</option>
               </select>
             </label>
             <label class="field">
@@ -489,6 +548,7 @@ onMounted(() => {
               <select v-model="genForm.resolution" class="select">
                 <option value="1K">1K</option>
                 <option value="2K">2K</option>
+                <option value="4K">4K</option>
               </select>
             </label>
             <label class="field">
@@ -499,7 +559,7 @@ onMounted(() => {
           <div class="grid-2">
             <label class="field">
               <span class="field-label">生图协议（单次覆盖）</span>
-              <select v-model="genForm.provider" class="select">
+              <select v-model="genForm.provider" class="select" @change="onGenProviderChange">
                 <option value="">跟随全局配置（默认）</option>
                 <option v-for="p in IMAGE_PROVIDER_PRESETS" :key="p.id" :value="p.id">
                   {{ p.label }}
@@ -522,6 +582,7 @@ onMounted(() => {
           <div v-if="selectedGenPreset" class="muted" style="font-size: 11.5px; margin-top: -4px">
             {{ selectedGenPreset.hint }}
             <template v-if="selectedGenPreset.defaultBase"> · 默认端点 <span class="mono">{{ selectedGenPreset.defaultBase }}</span></template>
+            · 注意：单次协议覆盖仍复用全局配置的 API Key 与 Base URL，切换不同厂商请先确认下方凭据匹配。
           </div>
           <label class="field">
             <span class="field-label">提示词 / 编辑说明</span>
@@ -534,8 +595,9 @@ onMounted(() => {
               <span class="switch-track"><span class="switch-thumb" /></span>
             </span>
           </label>
-          <button type="submit" class="btn btn-primary">
-            <AppIcon name="wand" :size="14" /> 提交生成任务
+          <button type="submit" class="btn btn-primary" :disabled="generating">
+            <AppIcon name="wand" :size="14" />
+            <span>{{ generating ? "正在同步生成图片（请勿重复点击）..." : "提交生成任务" }}</span>
           </button>
         </form>
       </section>
@@ -559,8 +621,21 @@ onMounted(() => {
                 </span>
               </div>
               <div class="row">
-                <button v-if="j.status === 'completed'" class="btn btn-sm" @click="saveJobToStickers(j)">存为表情</button>
-                <button class="btn btn-sm" @click="retryJob(j.job_id)">重试</button>
+                <button
+                  v-if="j.status === 'completed'"
+                  class="btn btn-sm"
+                  :disabled="savingJobId === j.job_id"
+                  @click="saveJobToStickers(j)"
+                >
+                  {{ savingJobId === j.job_id ? "收藏中..." : "存为表情" }}
+                </button>
+                <button
+                  class="btn btn-sm"
+                  :disabled="Boolean(retryingJobId)"
+                  @click="retryJob(j.job_id)"
+                >
+                  {{ retryingJobId === j.job_id ? "重试中..." : "重试" }}
+                </button>
                 <button class="btn btn-sm btn-danger" @click="deleteJob(j.job_id)">删除</button>
               </div>
             </div>
@@ -613,7 +688,9 @@ onMounted(() => {
             <label class="checkbox-row"><input v-model="prefForm.allow_generation" type="checkbox" /> <span>允许生图</span></label>
             <label class="checkbox-row"><input v-model="prefForm.auto_collect" type="checkbox" /> <span>自动偷图</span></label>
           </div>
-          <button type="submit" class="btn btn-primary btn-sm">保存媒体策略</button>
+          <button type="submit" class="btn btn-primary btn-sm" :disabled="savingPref">
+            {{ savingPref ? "保存中..." : "保存媒体策略" }}
+          </button>
         </form>
       </section>
 
@@ -621,7 +698,8 @@ onMounted(() => {
         :api-prefix="apiPrefix"
         domain="visual"
         title="视觉工坊全局参数"
-        subtitle="支持全部 9 项视觉与生图配置实时热重载（默认防误触锁定）。"
+        subtitle="支持视觉与生图配置实时热重载与一键恢复默认（默认防误触锁定）。"
+        :reset-body="{ reset: true }"
         @saved="loadStudioData"
       />
     </div>

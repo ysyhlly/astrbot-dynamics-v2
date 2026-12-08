@@ -1,12 +1,12 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import { apiPost, unwrapWorld } from "@/api/client";
+import { computed, onMounted, ref, watch } from "vue";
+import { apiGet, apiPost, unwrapWorld } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { getImageProviderPreset } from "@/composables/visualProtocols";
 import AppIcon from "@/components/AppIcon.vue";
 
 const props = defineProps<{
-  activePlugin: "core" | "memory" | "world" | "visual" | "steam";
+  activePlugin: "core" | "memory" | "world" | "visual" | "steam" | "game_wiki";
   apiPrefix: string;
   draftConfig: Record<string, unknown>;
   baselineConfig: Record<string, unknown>;
@@ -49,7 +49,9 @@ const coreBaseProb = computed(() => {
   if (knob === "lively") return 76;
   return 52;
 });
-const coreSegDelay = computed(() => num(["segment_delay_seconds", "reply_segment_delay", "typing_delay_seconds"], 1.1));
+const coreSegDelay = computed(() =>
+  num(["inter_burst_interval", "segment_delay_seconds", "reply_segment_delay", "typing_delay_seconds"], 1.2),
+);
 const coreMaxAgents = computed(() => num(["max_concurrent_agents"], 2));
 
 interface ReplaySide {
@@ -96,9 +98,43 @@ const memEstTokens = computed(() => memTopK.value * 48);
 
 const memQuery = ref("群友偏好");
 const memUmo = ref("");
+const memAvailableUmos = ref<string[]>([]);
 const memPreviewBusy = ref(false);
+const memPreviewRan = ref(false);
 const memPreviewHits = ref<Array<{ content: string; score: number }>>([]);
 const memPreviewTokens = ref<number | null>(null);
+
+async function loadMemoryUmos() {
+  if (props.activePlugin !== "memory") return;
+  try {
+    const res = await apiGet<{ umos?: string[]; sessions?: Array<{ umo?: string }> }>(
+      `${props.apiPrefix}/stats`,
+    );
+    const list: string[] = [];
+    for (const u of res?.umos ?? []) {
+      if (u && !list.includes(u)) list.push(u);
+    }
+    for (const s of res?.sessions ?? []) {
+      if (s?.umo && !list.includes(s.umo)) list.push(s.umo);
+    }
+    memAvailableUmos.value = list;
+    if (!memUmo.value.trim() && list.length > 0) {
+      memUmo.value = list[0];
+    }
+  } catch {
+    // non-fatal: backend also supports auto-UMO fallback when left blank
+  }
+}
+
+watch(
+  () => props.activePlugin,
+  (next) => {
+    if (next === "memory") void loadMemoryUmos();
+  },
+);
+onMounted(() => {
+  if (props.activePlugin === "memory") void loadMemoryUmos();
+});
 
 async function runMemoryPreview() {
   if (!memQuery.value.trim()) return;
@@ -118,7 +154,9 @@ async function runMemoryPreview() {
     );
     memPreviewHits.value = (res?.hits ?? []).slice(0, 4);
     memPreviewTokens.value = res?.est_tokens ?? null;
+    memPreviewRan.value = true;
   } catch (err) {
+    memPreviewRan.value = false;
     pushToast(`召回预览失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
     memPreviewBusy.value = false;
@@ -133,22 +171,41 @@ const worldQuietRange = computed(() => {
   return { start: Number(m[1]) % 24, end: Number(m[2]) % 24, label: raw };
 });
 
+const worldIdleReadingEnabled = computed(() => bool(["enable_idle_reading"], true));
+const worldDailyReadLimit = computed(() =>
+  Math.max(0, Math.round(num(["horizons_daily_read_limit"], 4))),
+);
+
 const worldHours = computed(() => {
   const { start, end } = worldQuietRange.value;
-  const idleInterval = Math.max(1, Math.round(num(["horizons_poll_hours", "reading_interval_hours"], 4)));
+  const awakeHours: number[] = [];
+  for (let h = 0; h < 24; h += 1) {
+    const isSleep = start <= end ? h >= start && h < end : h >= start || h < end;
+    if (!isSleep) awakeHours.push(h);
+  }
+  const readingSet = new Set<number>();
+  if (worldIdleReadingEnabled.value && worldDailyReadLimit.value > 0 && awakeHours.length > 0) {
+    const count = Math.min(worldDailyReadLimit.value, awakeHours.length);
+    const step = awakeHours.length / count;
+    for (let i = 0; i < count; i += 1) {
+      const idx = Math.min(awakeHours.length - 1, Math.floor((i + 0.5) * step));
+      readingSet.add(awakeHours[idx]);
+    }
+  }
   return Array.from({ length: 24 }, (_, h) => {
     const isSleep = start <= end ? h >= start && h < end : h >= start || h < end;
-    const isReading = !isSleep && h % idleInterval === 2;
+    const isReading = !isSleep && readingSet.has(h);
     return { hour: h, mode: isSleep ? "sleep" : isReading ? "reading" : "awake" };
   });
 });
 
 const worldBudgetChars = computed(() =>
-  Math.max(200, Math.round(num(["worldbook_max_chars", "worldbook_budget_chars", "max_worldbook_chars"], 1800))),
+  Math.max(200, Math.round(num(["worldbook_max_chars", "worldbook_budget_chars", "max_worldbook_chars"], 6000))),
 );
-const worldBudgetPct = computed(() => Math.min(100, Math.round((worldBudgetChars.value / 4000) * 100)));
+const worldBudgetPct = computed(() => Math.min(100, Math.round((worldBudgetChars.value / 8000) * 100)));
 const worldTriggerText = ref("今天去小屋看书");
 const worldTriggerBusy = ref(false);
+const worldTriggerError = ref("");
 const worldTriggerSummary = ref<{
   matched: number;
   usedChars?: number;
@@ -159,6 +216,7 @@ const worldTriggerSummary = ref<{
 async function runWorldTriggerPreview() {
   if (!worldTriggerText.value.trim()) return;
   worldTriggerBusy.value = true;
+  worldTriggerError.value = "";
   try {
     const raw = await apiPost(`${props.apiPrefix}/worldbooks`, {
       action: "preview",
@@ -177,8 +235,10 @@ async function runWorldTriggerPreview() {
       maxChars: data.max_chars,
       budgetPct: data.budget_pct,
     };
-  } catch {
-    worldTriggerSummary.value = { matched: 0 };
+  } catch (err) {
+    worldTriggerSummary.value = null;
+    worldTriggerError.value = err instanceof Error ? err.message : String(err || "世界书预览失败");
+    pushToast(`世界书触发预览失败：${worldTriggerError.value}`, "error");
   } finally {
     worldTriggerBusy.value = false;
   }
@@ -196,6 +256,10 @@ const visualAspectBox = computed(() => {
     "9:16": { w: 50, h: 88 },
     "4:3": { w: 88, h: 66 },
     "3:4": { w: 62, h: 82 },
+    "3:2": { w: 96, h: 64 },
+    "2:3": { w: 58, h: 86 },
+    "4:5": { w: 64, h: 80 },
+    "5:4": { w: 84, h: 68 },
   };
   return map[visualAspect.value] || { w: 72, h: 72 };
 });
@@ -212,12 +276,41 @@ const steamPollInterval = computed(() =>
   Math.max(15, Math.round(num(["poll_interval_seconds", "poll_interval", "check_interval"], 60))),
 );
 const steamDebounce = computed(() =>
-  Math.max(0, Math.round(num(["debounce_seconds", "end_debounce_seconds", "notify_debounce_seconds"], 120))),
+  Math.max(0, Math.round(num(["exit_debounce_seconds", "debounce_seconds", "end_debounce_seconds"], 180))),
 );
-const steamNotifyStart = computed(() => bool(["notify_game_start", "notify_on_start", "enable_start_notify"], true));
-const steamNotifyEnd = computed(() => bool(["notify_game_end", "notify_on_end", "enable_end_notify"], true));
-const steamNotifyAch = computed(() => bool(["notify_achievements", "enable_achievement_notify"], true));
-const steamInjectCtx = computed(() => bool(["inject_reply_context", "enable_context_injection"], true));
+const steamNotifyStart = computed(() =>
+  bool(["enable_game_start_notify", "notify_game_start", "notify_on_start"], true),
+);
+const steamNotifyEnd = computed(() =>
+  bool(["enable_game_end_notify", "notify_game_end", "notify_on_end"], true),
+);
+const steamNotifyAch = computed(() =>
+  bool(["enable_achievement_poll", "notify_achievements", "enable_achievement_notify"], false),
+);
+const steamInjectCtx = computed(() => bool(["enable_context_injection", "inject_reply_context"], true));
+
+// ---------- 6. GAME WIKI LIVE PREVIEW ----------
+const wikiMaxChars = computed(() =>
+  Math.max(1500, Math.min(20000, Math.round(num(["default_max_chars"], 6000)))),
+);
+const wikiPageTtl = computed(() => Math.max(1, Math.round(num(["page_cache_ttl_hours"], 24))));
+const wikiSearchTtl = computed(() => Math.max(1, Math.round(num(["search_cache_ttl_hours"], 6))));
+const wikiCodexTtl = computed(() => Math.max(1, Math.round(num(["codex_cache_ttl_hours"], 12))));
+const wikiEnFallback = computed(() => bool(["enable_english_fallback"], true));
+const wikiLiquipedia = computed(() => bool(["enable_esports_liquipedia"], true));
+const wikiProxy = computed(() => str(["proxy_url"], ""));
+const wikiCustomSummary = computed(() => {
+  const raw = str(["custom_wikis_json"], "[]");
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return { valid: true, count: parsed.length };
+    }
+    return { valid: false, count: 0 };
+  } catch {
+    return { valid: false, count: 0 };
+  }
+});
 </script>
 
 <template>
@@ -341,16 +434,31 @@ const steamInjectCtx = computed(() => bool(["inject_reply_context", "enable_cont
       <div class="card-subtle stack" style="gap: 8px">
         <span class="field-label">草稿召回实时预览</span>
         <input v-model="memQuery" class="input" placeholder="输入测试召回关键词..." />
-        <input v-model="memUmo" class="input mono" placeholder="指定 UMO（留空自动）" />
+        <input
+          v-model="memUmo"
+          list="live-preview-mem-umos"
+          class="input mono"
+          placeholder="选择或输入 UMO（留空自动回退最近会话）"
+        />
+        <datalist id="live-preview-mem-umos">
+          <option v-for="u in memAvailableUmos" :key="u" :value="u" />
+        </datalist>
         <button type="button" class="btn btn-sm btn-primary" :disabled="memPreviewBusy" @click="runMemoryPreview">
           <AppIcon name="search" :size="13" />
           <span>{{ memPreviewBusy ? "召回中..." : "预览草稿召回" }}</span>
         </button>
         <div v-if="memPreviewHits.length" class="stack" style="gap: 6px">
+          <div v-if="memPreviewTokens != null" class="row-between muted" style="font-size: 11px">
+            <span>命中 {{ memPreviewHits.length }} 条预览</span>
+            <span class="badge mono">实测 ~{{ memPreviewTokens }} tok</span>
+          </div>
           <div v-for="(h, i) in memPreviewHits" :key="i" class="diff-pane is-after">
             <span class="badge badge-accent mono">{{ h.score.toFixed(2) }}</span>
             {{ h.content.slice(0, 72) }}
           </div>
+        </div>
+        <div v-else-if="memPreviewRan && !memPreviewBusy" class="muted" style="font-size: 11.5px">
+          当前关键词在该会话下暂无命中记忆（可换关键词或切换其他 UMO 重试）。
         </div>
       </div>
     </template>
@@ -407,7 +515,10 @@ const steamInjectCtx = computed(() => bool(["inject_reply_context", "enable_cont
             测试
           </button>
         </div>
-        <div v-if="worldTriggerSummary !== null" class="muted" style="font-size: 12px">
+        <div v-if="worldTriggerError" style="font-size: 12px; color: var(--ds-danger)">
+          预览失败：{{ worldTriggerError }}
+        </div>
+        <div v-else-if="worldTriggerSummary !== null" class="muted" style="font-size: 12px">
           命中 <strong class="mono">{{ worldTriggerSummary.matched }}</strong> 条
           <template v-if="worldTriggerSummary.usedChars != null">
             · 占用 <strong class="mono">{{ worldTriggerSummary.usedChars }}/{{ worldTriggerSummary.maxChars }}</strong> 字
@@ -465,6 +576,51 @@ const steamInjectCtx = computed(() => bool(["inject_reply_context", "enable_cont
           </span>
           <span class="badge" :class="steamInjectCtx ? 'badge-accent' : 'muted'">
             对话上下文注入：{{ steamInjectCtx ? "开启" : "关闭" }}
+          </span>
+        </div>
+      </div>
+    </template>
+
+    <!-- GAME WIKI PREVIEW -->
+    <template v-else-if="activePlugin === 'game_wiki'">
+      <div class="card-subtle stack" style="gap: 10px">
+        <div class="row-between">
+          <span class="field-label">单页正文预算上限</span>
+          <span class="badge badge-accent mono">{{ wikiMaxChars }} 字</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" :style="{ width: `${Math.min(100, Math.round((wikiMaxChars / 20000) * 100))}%` }" />
+        </div>
+        <div class="row-between muted" style="font-size: 10.5px">
+          <span>1500 紧凑</span>
+          <span>6000 推荐</span>
+          <span>20000 长页</span>
+        </div>
+      </div>
+
+      <div class="card-subtle stack" style="gap: 8px">
+        <span class="field-label">SQLite 本地缓存 TTL 阶梯</span>
+        <div class="row" style="flex-wrap: wrap; gap: 6px">
+          <span class="badge badge-accent mono">正文 {{ wikiPageTtl }}h</span>
+          <span class="badge badge-info mono">搜索 {{ wikiSearchTtl }}h</span>
+          <span class="badge badge-terracotta mono">Spire Codex {{ wikiCodexTtl }}h</span>
+        </div>
+      </div>
+
+      <div class="card-subtle stack" style="gap: 8px">
+        <span class="field-label">检索链路与扩展源状态</span>
+        <div class="row" style="flex-wrap: wrap; gap: 6px">
+          <span class="badge" :class="wikiEnFallback ? 'badge-accent' : 'muted'">
+            英文回退：{{ wikiEnFallback ? "开启" : "关闭" }}
+          </span>
+          <span class="badge" :class="wikiLiquipedia ? 'badge-info' : 'muted'">
+            Liquipedia 电竞：{{ wikiLiquipedia ? "开启" : "关闭" }}
+          </span>
+          <span class="badge" :class="wikiProxy ? 'badge-warn' : 'muted'">
+            代理：{{ wikiProxy ? "已配置" : "直连" }}
+          </span>
+          <span class="badge" :class="wikiCustomSummary.valid ? 'badge-accent' : 'badge-danger'">
+            {{ wikiCustomSummary.valid ? `自定义 Wiki ${wikiCustomSummary.count} 个` : "自定义 JSON 语法错误" }}
           </span>
         </div>
       </div>

@@ -62,10 +62,18 @@ def _target_config_path(v2_root: Path, domain: str, astrbot_layout: bool) -> Pat
     return v2_root / "config" / name
 
 
-def _open_ro(db_path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+@contextmanager
+def _open_ro(db_path: Path) -> Iterator[sqlite3.Connection]:
+    resolved = db_path.resolve()
+    wal_path = resolved.with_name(resolved.name + "-wal")
+    has_pending_wal = wal_path.exists() and wal_path.stat().st_size > 0
+    query = "mode=ro" if has_pending_wal else "mode=ro&immutable=1"
+    conn = sqlite3.connect(f"{resolved.as_uri()}?{query}", uri=True)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 def _tables(conn: sqlite3.Connection) -> set[str]:
@@ -73,18 +81,59 @@ def _tables(conn: sqlite3.Connection) -> set[str]:
 
 
 def _loads(raw: Any, default: Any) -> Any:
+    expected_type: type | None = type(default) if isinstance(default, (dict, list)) else None
+    fallback = default.copy() if isinstance(default, (dict, list)) else default
     if isinstance(raw, (dict, list)):
+        if expected_type is not None and not isinstance(raw, expected_type):
+            return fallback
         return raw
-    if not raw:
-        return default
+    if raw is None or raw == "":
+        return fallback
     try:
-        return json.loads(str(raw).lstrip("\ufeff"))
+        parsed = json.loads(str(raw).lstrip("\ufeff"))
     except Exception:
-        return default
+        return fallback
+    if expected_type is not None and not isinstance(parsed, expected_type):
+        return fallback
+    return parsed
 
 
 def _dumps(obj: Any) -> str:
     return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def _safe_float(val: Any, default: float) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_presence_knob(raw: Any, fallback_threshold: Any = None) -> str | None:
+    if raw is not None:
+        val = str(raw).strip().lower()
+        if val == "quiet":
+            return "ghost"
+        if val in {"ghost", "sensible", "lively"}:
+            return val
+    if fallback_threshold is not None and not isinstance(fallback_threshold, bool):
+        try:
+            thr = float(fallback_threshold)
+            return "ghost" if thr >= 75 else ("lively" if thr <= 45 else "sensible")
+        except (TypeError, ValueError):
+            pass
+    return None
 
 
 def _to_epoch(value: Any, default: float | None = None) -> float:
@@ -145,6 +194,31 @@ def _chunks(rows: list[sqlite3.Row], size: int = BATCH_SIZE) -> Iterator[list[sq
         yield rows[i : i + size]
 
 
+def _iter_batches(cur: sqlite3.Cursor, size: int = BATCH_SIZE) -> Iterator[list[sqlite3.Row]]:
+    while True:
+        batch = cur.fetchmany(size)
+        if not batch:
+            break
+        yield batch
+
+
+def _existing_key_set(db_path: Path, table: str, cols: tuple[str, ...]) -> set[tuple[Any, ...]]:
+    if not db_path.exists():
+        return set()
+    try:
+        with _open_ro(db_path) as conn:
+            if table not in _tables(conn):
+                return set()
+            col_sql = ", ".join(f'"{c}"' for c in cols)
+            out: set[tuple[Any, ...]] = set()
+            for batch in _iter_batches(conn.execute(f'SELECT {col_sql} FROM "{table}"')):
+                for r in batch:
+                    out.add(tuple(r[i] for i in range(len(cols))))
+            return out
+    except Exception:
+        return set()
+
+
 def _ensure_ledger(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE TABLE IF NOT EXISTS _v1_migration_ledger (source_key TEXT PRIMARY KEY, migrated_at REAL NOT NULL)")
 
@@ -186,18 +260,135 @@ def _normalize_visual_image_provider(value: Any, default: str = "google") -> str
         "alibaba_cloud": "dashscope",
         "bailian": "dashscope",
         "dashscope": "dashscope",
+        "dashscope_images": "dashscope",
         "qwen": "dashscope",
         "wanx": "dashscope",
         "xai": "xai",
         "x.ai": "xai",
+        "xai_images": "xai",
         "grok": "xai",
         "google": "google",
+        "google_genai": "google",
+        "google_gemini": "google",
         "gemini": "google",
+        "gemini_image": "google",
         "imagen": "google",
         "openai": "openai",
+        "openai_images": "openai",
+        "openai-images": "openai",
+        "openai_compatible": "openai",
         "mock": "mock",
     }
     return aliases.get(raw, raw)
+
+
+def _normalize_visual_job_status(value: Any, default: str = "completed") -> str:
+    raw = str(value or "").strip().lower()
+    if not raw:
+        return default
+    mapping = {
+        "completed": "completed",
+        "succeeded": "completed",
+        "done": "completed",
+        "success": "completed",
+        "finished": "completed",
+        "ok": "completed",
+        "queued": "queued",
+        "pending": "queued",
+        "accepted": "queued",
+        "waiting": "queued",
+        "created": "queued",
+        "running": "running",
+        "in_progress": "running",
+        "processing": "running",
+        "working": "running",
+        "failed": "failed",
+        "error": "failed",
+        "cancelled": "failed",
+        "canceled": "failed",
+        "timeout": "failed",
+    }
+    return mapping.get(raw, "failed")
+
+
+def _extract_first_api_key(obj: dict[str, Any]) -> str:
+    direct = str(obj.get("api_key") or "").strip()
+    if direct:
+        return direct
+    keys = obj.get("api_keys")
+    if isinstance(keys, list):
+        for k in keys:
+            s = str(k or "").strip()
+            if s:
+                return s
+    return ""
+
+
+def _extract_v1_visual_provider_config(gen: dict[str, Any]) -> dict[str, str]:
+    """Extract image provider/base/key/model from real v1 `provider_overrides` or legacy flat `provider_settings`."""
+    gen_ps = gen.get("provider_settings") if isinstance(gen.get("provider_settings"), dict) else {}
+    raw_prov = str(gen_ps.get("provider") or gen.get("provider") or "").strip()
+    api_base = str(gen_ps.get("api_base") or gen.get("api_base") or "").strip()
+    api_key = _extract_first_api_key(gen_ps) or _extract_first_api_key(gen)
+    model = str(gen_ps.get("model") or gen.get("model") or "").strip()
+
+    overrides = gen_ps.get("provider_overrides")
+    if not isinstance(overrides, list):
+        overrides = gen.get("provider_overrides")
+    if isinstance(overrides, list):
+        dict_entries = [e for e in overrides if isinstance(e, dict)]
+        chosen: dict[str, Any] | None = None
+        for predicate in (
+            lambda e: bool(e.get("enabled", True)) and bool(_extract_first_api_key(e)),
+            lambda e: bool(e.get("enabled", True)) and bool(e.get("provider") or e.get("provider_id") or e.get("type") or e.get("name")),
+            lambda e: bool(_extract_first_api_key(e)),
+            lambda e: bool(e.get("provider") or e.get("provider_id") or e.get("type") or e.get("name")),
+        ):
+            chosen = next((e for e in dict_entries if predicate(e)), None)
+            if chosen is not None:
+                break
+        if chosen is not None:
+            ov_prov = str(chosen.get("provider") or chosen.get("provider_id") or chosen.get("type") or chosen.get("name") or "").strip()
+            ov_base = str(chosen.get("api_base") or chosen.get("base_url") or chosen.get("endpoint") or "").strip()
+            ov_key = _extract_first_api_key(chosen)
+            ov_model = str(chosen.get("model") or chosen.get("default_model") or "").strip()
+            if ov_prov:
+                raw_prov = ov_prov
+            if ov_base:
+                api_base = ov_base
+            if ov_key:
+                api_key = ov_key
+            if ov_model:
+                model = ov_model
+
+    out: dict[str, str] = {}
+    if raw_prov:
+        out["image_provider"] = _normalize_visual_image_provider(raw_prov)
+    if api_base:
+        out["image_api_base"] = api_base
+    if api_key:
+        out["image_api_key"] = api_key
+    if model:
+        out["image_model"] = model
+    return out
+
+
+def _extract_job_output_paths(item: dict[str, Any]) -> list[str]:
+    raw = item.get("output_paths")
+    if not isinstance(raw, list) or not raw:
+        raw = item.get("images")
+    if isinstance(raw, list) and raw:
+        out: list[str] = []
+        for elem in raw:
+            if isinstance(elem, str) and elem.strip():
+                out.append(elem.strip())
+            elif isinstance(elem, dict):
+                p = str(elem.get("path") or elem.get("file_path") or elem.get("output_path") or elem.get("url") or "").strip()
+                if p:
+                    out.append(p)
+        return out
+    single = str(item.get("output_path") or "").strip()
+    return [single] if single else []
 
 
 def _merge_non_clobbering_config(mgr: Any, existing_raw: dict[str, Any], v1_raw: dict[str, Any]) -> tuple[dict[str, Any], int]:
@@ -218,12 +409,41 @@ def _merge_non_clobbering_config(mgr: Any, existing_raw: dict[str, Any], v1_raw:
     return merged, filled
 
 
+def _read_v2_runtime_config_ro(domain: str, db_path: Path) -> dict[str, Any]:
+    """Read existing v2 runtime config overrides strictly read-only without mutating SQLite files."""
+    if not db_path.exists():
+        return {}
+    out: dict[str, Any] = {}
+    try:
+        with _open_ro(db_path) as conn:
+            tbls = _tables(conn)
+            if domain == "core" and "core_kv" in tbls:
+                for kv_key in ("config_override", "full_config"):
+                    row = conn.execute("SELECT value_json FROM core_kv WHERE key = ?", (kv_key,)).fetchone()
+                    if row is not None:
+                        val = _loads(row["value_json"], {})
+                        if isinstance(val, dict):
+                            out.update(val)
+            elif domain == "memory" and "memory_settings" in tbls:
+                row = conn.execute("SELECT value_json FROM memory_settings WHERE key = 'plugin_config'").fetchone()
+                if row is not None:
+                    saved = _loads(row["value_json"], {})
+                    if isinstance(saved, dict):
+                        out.update(saved)
+            elif domain == "world" and "world_config" in tbls:
+                rows = conn.execute(
+                    "SELECT key, value_json FROM world_config WHERE key NOT LIKE '\\_%' ESCAPE '\\'"
+                ).fetchall()
+                for r in rows:
+                    out[str(r["key"])] = _loads(r["value_json"], None)
+    except Exception:
+        return out
+    return out
+
+
 def _supplement_all_configs(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: bool) -> dict[str, Any]:
-    """Migrate all 587 schema-driven v1->v2 config keys across the 4 plugins without clobbering live edits/secrets."""
+    """Migrate all schema-driven v1->v2 config keys across plugins without clobbering live edits/secrets."""
     from chat_dynamics.sdk import ConfigSchemaManager
-    from chat_dynamics.store.session_store import CoreSessionStore
-    from dynamics_memory.store.memory_store import UnifiedMemoryStore
-    from dynamics_world.store.world_store import WorldSQLiteStore
 
     specs: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
         ("core", "chat_dynamics", (("config/astrbot_plugin_chat_dynamics_config.json", ""), ("chat_dynamics/config.json", ""))),
@@ -241,7 +461,9 @@ def _supplement_all_configs(v1_root: Path, v2_root: Path, dry_run: bool, astrbot
             "dynamics_world",
             (
                 ("config/astrbot_plugin_dynamics_world_config.json", ""),
+                ("dynamics_world/config.json", ""),
                 ("config/astrbot_plugin_dynamics_horizons_config.json", ""),
+                ("dynamics_horizons/config.json", ""),
             ),
         ),
         ("visual", "visual_media", (("config/astrbot_plugin_visual_media_config.json", ""), ("visual_media/config.json", ""))),
@@ -274,41 +496,54 @@ def _supplement_all_configs(v1_root: Path, v2_root: Path, dry_run: bool, astrbot
             if isinstance(raw, dict):
                 if domain == "steam" and isinstance(raw.get("steam_monitor"), dict):
                     raw = raw["steam_monitor"]
-                v1_flat.update(_flatten_v1_config(raw, pfx))
-                if pfx:
-                    for k, v in _flatten_v1_config(raw, "").items():
-                        if k.startswith(f"{pfx}_"):
-                            v1_flat[k] = v
+                is_horizons = domain == "world" and "horizons" in rel
+                if is_horizons:
+                    hz_flat = _flatten_v1_config(raw, "")
+                    hz_flat.pop("enabled", None)
+                    v1_flat.update(hz_flat)
+                else:
+                    v1_flat.update(_flatten_v1_config(raw, pfx))
+                    if pfx:
+                        for k, v in _flatten_v1_config(raw, "").items():
+                            if k.startswith(f"{pfx}_"):
+                                v1_flat[k] = v
                 if domain == "core":
-                    if "reply_probability_threshold" in raw and "presence_knob" not in v1_flat:
-                        thr = float(raw["reply_probability_threshold"])
-                        v1_flat["presence_knob"] = "quiet" if thr >= 75 else ("lively" if thr <= 45 else "sensible")
+                    pk = _normalize_presence_knob(v1_flat.get("presence_knob"), raw.get("reply_probability_threshold"))
+                    if pk:
+                        v1_flat["presence_knob"] = pk
                     if not v1_flat.get("decision_provider") and raw.get("decision_llm_provider") and raw.get("participation_backend") == "llm":
                         v1_flat["decision_provider"] = raw["decision_llm_provider"]
                 elif domain == "visual":
                     memes = raw.get("memes") if isinstance(raw.get("memes"), dict) else {}
                     gen = raw.get("generation") if isinstance(raw.get("generation"), dict) else {}
-                    gen_ps = gen.get("provider_settings") if isinstance(gen.get("provider_settings"), dict) else {}
                     if "steal_meme" in memes:
                         v1_flat["auto_collect_stickers"] = bool(memes["steal_meme"])
-                    raw_prov = gen_ps.get("provider") or gen.get("provider") or v1_flat.get("image_provider")
-                    if raw_prov:
-                        v1_flat["image_provider"] = _normalize_visual_image_provider(raw_prov)
-                    if gen_ps.get("api_base"):
-                        v1_flat["image_api_base"] = str(gen_ps["api_base"])
-                    if gen_ps.get("api_key"):
-                        v1_flat["image_api_key"] = str(gen_ps["api_key"])
-                    if gen_ps.get("model"):
-                        v1_flat["image_model"] = str(gen_ps["model"])
+                    prov_cfg = _extract_v1_visual_provider_config(gen)
+                    if prov_cfg:
+                        v1_flat.update(prov_cfg)
+                    elif v1_flat.get("image_provider"):
+                        v1_flat["image_provider"] = _normalize_visual_image_provider(v1_flat["image_provider"])
                 elif domain == "world":
-                    if "max_entries" in raw:
-                        v1_flat["worldbook_max_entries"] = int(raw["max_entries"])
-                    if "max_inject_chars" in raw:
-                        v1_flat["worldbook_max_chars"] = int(raw["max_inject_chars"])
-                    if "review_mode" in raw:
-                        v1_flat["horizons_review_mode"] = str(raw["review_mode"])
-                    if "daily_digest_quota" in raw:
-                        v1_flat["horizons_daily_read_limit"] = int(raw["daily_digest_quota"])
+                    inject_style = raw.get("inject_style")
+                    if isinstance(inject_style, dict):
+                        for ik, iv in inject_style.items():
+                            v1_flat[f"inject_{ik}"] = iv
+                    if is_horizons:
+                        if "enabled" in raw:
+                            v1_flat["enable_idle_reading"] = bool(raw["enabled"])
+                        if "sessions" in raw:
+                            v1_flat["horizons_sessions"] = raw["sessions"]
+                        if "model_timeout" in raw:
+                            v1_flat["horizons_model_timeout"] = _safe_int(raw["model_timeout"], 60)
+                        if "review_mode" in raw:
+                            v1_flat["horizons_review_mode"] = str(raw["review_mode"])
+                        if "daily_digest_quota" in raw:
+                            v1_flat["horizons_daily_read_limit"] = _safe_int(raw["daily_digest_quota"], 4)
+                    else:
+                        if "max_entries" in raw:
+                            v1_flat["worldbook_max_entries"] = _safe_int(raw["max_entries"], 12)
+                        if "max_inject_chars" in raw:
+                            v1_flat["worldbook_max_chars"] = _safe_int(raw["max_inject_chars"], 6000)
 
         if not found_any:
             stats[domain] = {"matched_keys": 0, "filled_non_default": 0, "total_schema_keys": mgr.total_keys}
@@ -317,32 +552,12 @@ def _supplement_all_configs(v1_root: Path, v2_root: Path, dry_run: bool, astrbot
         cfg_file = _target_config_path(v2_root, domain, astrbot_layout)
         existing: dict[str, Any] = _loads(cfg_file.read_text(encoding="utf-8-sig"), {}) if cfg_file.exists() else {}
 
-        # Read existing runtime override store too so newer v2 UI edits are never clobbered
+        # Read existing runtime override store strictly read-only so dry-run never touches SQLite files
         db_path = _target_db_path(v2_root, domain, astrbot_layout)
         vis_cfg_path = db_path.parent / "visual_config.json"
         steam_cfg_path = db_path.parent / "steam_config.json"
-        if domain == "core" and db_path.exists():
-            st = CoreSessionStore(db_path)
-            st.init()
-            try:
-                existing = {**existing, **(st.load_config_override() or {}), **(st.get_kv("full_config", {}) or {})}
-            finally:
-                st.close()
-        elif domain == "memory" and db_path.exists():
-            st = UnifiedMemoryStore(db_path)
-            st.init()
-            try:
-                saved = st.get_setting("plugin_config", {})
-                if isinstance(saved, dict):
-                    existing = {**existing, **saved}
-            finally:
-                st.close()
-        elif domain == "world" and db_path.exists():
-            st = WorldSQLiteStore(db_path)
-            try:
-                existing = {**existing, **(st.get_config_overrides() or {})}
-            finally:
-                st.close()
+        if domain in {"core", "memory", "world"} and db_path.exists():
+            existing = {**existing, **_read_v2_runtime_config_ro(domain, db_path)}
         elif domain == "visual" and vis_cfg_path.exists():
             existing = {**existing, **_loads(vis_cfg_path.read_text(encoding="utf-8-sig"), {})}
         elif domain == "steam" and steam_cfg_path.exists():
@@ -353,44 +568,63 @@ def _supplement_all_configs(v1_root: Path, v2_root: Path, dry_run: bool, astrbot
         stats[domain] = {"matched_keys": matched, "filled_non_default": filled, "total_schema_keys": mgr.total_keys}
 
         if not dry_run:
+            from chat_dynamics.store.session_store import CoreSessionStore
+            from dynamics_memory.store.memory_store import UnifiedMemoryStore
+            from dynamics_world.store.world_store import WorldSQLiteStore
+
             _write_json(cfg_file, merged, dry_run=False)
+            diff_only = mgr.diff_from_base(merged)
             if domain == "core":
+                core_native_keys = {
+                    "enable", "takeover_all", "takeover_groups", "exclude_groups",
+                    "private_chat_enabled", "shadow_mode", "bot_names", "presence_knob",
+                    "participation_backend", "decision_provider", "routing_backend",
+                    "rerank_provider", "reply_provider", "debounce_seconds", "max_concurrent_agents",
+                }
+                ext_diff = {k: v for k, v in diff_only.items() if k not in core_native_keys}
                 st = CoreSessionStore(db_path)
                 st.init()
                 try:
-                    st.save_config_override(merged)
-                    st.set_kv("full_config", merged)
+                    st.save_config_override({"_diff_version": 2})
+                    st.set_kv("full_config", {**ext_diff, "_diff_version": 2})
                 finally:
                     st.close()
             elif domain == "memory":
                 st = UnifiedMemoryStore(db_path)
                 st.init()
                 try:
-                    st.set_setting("plugin_config", merged)
+                    st.set_setting("plugin_config", {"_diff_version": 2})
                 finally:
                     st.close()
             elif domain == "world":
                 st = WorldSQLiteStore(db_path)
                 try:
-                    st.save_config_overrides(merged)
+                    st.save_config_overrides({"_diff_version": 2})
                 finally:
                     st.close()
             elif domain == "visual":
-                _write_json(vis_cfg_path, merged, dry_run=False)
+                _write_json(vis_cfg_path, {"_diff_version": 2}, dry_run=False)
             elif domain == "steam":
-                _write_json(steam_cfg_path, merged, dry_run=False)
+                _write_json(steam_cfg_path, {"_diff_version": 2}, dry_run=False)
     return stats
 
 
 def _backup_existing(v2_root: Path, backup_dir: Path | None) -> Path | None:
     if not v2_root.exists():
         return None
-    targets = [p for p in v2_root.rglob("*") if p.is_file() and p.suffix in {".db", ".sqlite3", ".json"} and "backups" not in p.parts]
-    if not targets:
-        return None
     dest = backup_dir or (v2_root / "backups" / f"pre_migrate_{int(time.time())}")
+    dest_resolved = dest.resolve()
+    base_targets = [
+        p for p in v2_root.rglob("*")
+        if p.is_file()
+        and (p.suffix in {".db", ".sqlite3", ".json"} or p.name.endswith((".db-wal", ".db-shm", ".sqlite3-wal", ".sqlite3-shm")))
+        and "backups" not in p.relative_to(v2_root).parts
+        and not p.resolve().is_relative_to(dest_resolved)
+    ]
+    if not base_targets:
+        return None
     dest.mkdir(parents=True, exist_ok=True)
-    for src in targets:
+    for src in base_targets:
         dst = dest / src.relative_to(v2_root)
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
@@ -402,6 +636,31 @@ def _write_json(path: Path, payload: dict[str, Any], dry_run: bool) -> None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _write_non_clobbering_json(path: Path, incoming: dict[str, Any], dry_run: bool) -> dict[str, Any]:
+    """Merge incoming v1 config into existing v2 JSON without overwriting existing user values or secrets."""
+    existing = _loads(path.read_text(encoding="utf-8-sig"), {}) if path.exists() else {}
+    if not isinstance(existing, dict):
+        existing = {}
+    merged = dict(existing)
+    for k, v in incoming.items():
+        if k not in merged or merged[k] in ("", None, []):
+            merged[k] = v
+    _write_json(path, merged, dry_run=dry_run)
+    return merged
+
+
+def _existing_ledger_keys(db_path: Path) -> set[str]:
+    if not db_path.exists():
+        return set()
+    try:
+        with _open_ro(db_path) as conn:
+            if "_v1_migration_ledger" not in _tables(conn):
+                return set()
+            return {str(r[0]) for r in conn.execute("SELECT source_key FROM _v1_migration_ledger").fetchall()}
+    except Exception:
+        return set()
 
 
 def _migrate_core(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: bool) -> dict[str, Any]:
@@ -421,28 +680,37 @@ def _migrate_core(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: b
         return stats
 
     raw = _loads(cfg_path.read_text(encoding="utf-8-sig"), {})
+    if not isinstance(raw, dict):
+        return stats
     direct_keys = (
         "enable", "takeover_all", "takeover_groups", "exclude_groups",
-        "private_chat_enabled", "shadow_mode", "bot_names",
+        "private_chat_enabled", "shadow_mode", "bot_names", "presence_knob",
         "participation_backend", "decision_provider", "routing_backend",
         "rerank_provider", "reply_provider", "debounce_seconds", "max_concurrent_agents",
     )
     migrated: dict[str, Any] = {k: raw[k] for k in direct_keys if k in raw}
     if not migrated.get("decision_provider") and raw.get("decision_llm_provider") and migrated.get("participation_backend") == "llm":
         migrated["decision_provider"] = raw["decision_llm_provider"]
-    if "reply_probability_threshold" in raw and "presence_knob" not in migrated:
-        thr = float(raw["reply_probability_threshold"])
-        migrated["presence_knob"] = "quiet" if thr >= 75 else ("lively" if thr <= 45 else "sensible")
+    pk = _normalize_presence_knob(migrated.get("presence_knob"), raw.get("reply_probability_threshold"))
+    if pk:
+        migrated["presence_knob"] = pk
+    else:
+        migrated.pop("presence_knob", None)
     stats["config_migrated"] = True
     stats["config_keys"] = len(migrated)
     stats["skipped_legacy_keys"] = max(0, len(raw) - len(migrated))
 
     if not dry_run:
-        _write_json(_target_config_path(v2_root, "core", astrbot_layout), migrated, dry_run=False)
+        merged_cfg = _write_non_clobbering_json(_target_config_path(v2_root, "core", astrbot_layout), migrated, dry_run=False)
         store = CoreSessionStore(_target_db_path(v2_root, "core", astrbot_layout))
         store.init()
         try:
-            store.save_config_override(migrated)
+            existing_override = store.load_config_override() or {}
+            clean_diff = {
+                k: v for k, v in existing_override.items()
+                if k in direct_keys and v != merged_cfg.get(k)
+            }
+            store.save_config_override({**clean_diff, "_diff_version": 2})
         finally:
             store.close()
     return stats
@@ -462,9 +730,12 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
     chron_db = _find_first(v1_root, ("plugin_data/astrbot_plugin_group_chronicle/history.sqlite3", "group_chronicle/history.sqlite3", "history.sqlite3"))
     chron_json = _find_first(v1_root, ("plugin_data/astrbot_plugin_group_chronicle/chronicles/chronicles.json", "group_chronicle/chronicles/chronicles.json", "chronicles.json"))
 
+    target_db = _target_db_path(v2_root, "memory", astrbot_layout)
+    dry_ledger = _existing_ledger_keys(target_db) if dry_run else set()
+    dry_hides = _existing_key_set(target_db, "privacy_hides", ("umo", "target_type", "target_id")) if dry_run else set()
     store: UnifiedMemoryStore | None = None
     if not dry_run:
-        store = UnifiedMemoryStore(_target_db_path(v2_root, "memory", astrbot_layout))
+        store = UnifiedMemoryStore(target_db)
         store.init()
 
     try:
@@ -472,12 +743,18 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
             with _open_ro(mem_db) as src:
                 tbls = _tables(src)
                 if "memory_atoms" in tbls:
-                    rows = src.execute("SELECT * FROM memory_atoms").fetchall()
+                    cur_src = src.execute("SELECT * FROM memory_atoms")
                     if dry_run:
-                        stats["memories"] += len(rows)
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                d = dict(row)
+                                if f"v1_mem_atom:{d.get('id')}" in dry_ledger:
+                                    stats["skipped_duplicates"] += 1
+                                elif str(d.get("content") or "").strip():
+                                    stats["memories"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 _ensure_ledger(dst)
                                 for row in batch:
@@ -517,12 +794,19 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                                     dst.execute("INSERT INTO memories_fts(content, memory_id) VALUES (?, ?)", (content, str(cur.lastrowid)))
                                     stats["memories"] += 1
                 if "documents" in tbls:
-                    rows = src.execute("SELECT * FROM documents").fetchall()
+                    cur_src = src.execute("SELECT * FROM documents")
                     if dry_run:
-                        stats["documents"] += len(rows)
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                d = dict(row)
+                                doc_key = d.get("doc_id") or d.get("id")
+                                if f"v1_mem_doc:{doc_key}" in dry_ledger:
+                                    stats["skipped_duplicates"] += 1
+                                elif str(d.get("text") or "").strip():
+                                    stats["documents"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 _ensure_ledger(dst)
                                 for row in batch:
@@ -562,12 +846,18 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
             with _open_ro(learn_db) as src:
                 tbls = _tables(src)
                 if "messages" in tbls:
-                    rows = src.execute("SELECT * FROM messages").fetchall()
+                    cur_src = src.execute("SELECT * FROM messages")
                     if dry_run:
-                        stats["evidence"] += len(rows)
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                d = dict(row)
+                                if f"v1_learn_msg:{d.get('id')}" in dry_ledger:
+                                    stats["skipped_duplicates"] += 1
+                                elif str(d.get("text") or "").strip():
+                                    stats["evidence"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 _ensure_ledger(dst)
                                 for row in batch:
@@ -589,12 +879,18 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                                     dst.execute("INSERT INTO evidence_fts(content, evidence_id) VALUES (?, ?)", (text, str(cur.lastrowid)))
                                     stats["evidence"] += 1
                 if "entries" in tbls:
-                    rows = src.execute("SELECT * FROM entries").fetchall()
+                    cur_src = src.execute("SELECT * FROM entries")
                     if dry_run:
-                        stats["traits"] += len(rows)
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                d = dict(row)
+                                if f"v1_learn_entry:{d.get('id')}" in dry_ledger:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    stats["traits"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 _ensure_ledger(dst)
                                 for row in batch:
@@ -627,12 +923,18 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
             with _open_ro(chron_db) as src:
                 tbls = _tables(src)
                 if "events" in tbls:
-                    rows = src.execute("SELECT * FROM events").fetchall()
+                    cur_src = src.execute("SELECT * FROM events")
                     if dry_run:
-                        stats["chronicle_events"] += len(rows)
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                d = dict(row)
+                                if f"v1_chron_ev:{d.get('id')}" in dry_ledger:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    stats["chronicle_events"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 _ensure_ledger(dst)
                                 for row in batch:
@@ -664,12 +966,18 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                                     )
                                     stats["chronicle_events"] += 1
                 if "culture_entries" in tbls:
-                    rows = src.execute("SELECT * FROM culture_entries").fetchall()
+                    cur_src = src.execute("SELECT * FROM culture_entries")
                     if dry_run:
-                        stats["chronicle_culture"] += len(rows)
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                d = dict(row)
+                                if f"v1_chron_cul:{d.get('id')}" in dry_ledger:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    stats["chronicle_culture"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 _ensure_ledger(dst)
                                 for row in batch:
@@ -696,18 +1004,23 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                                     )
                                     stats["chronicle_culture"] += 1
                 if "reports" in tbls:
-                    rows = src.execute("SELECT * FROM reports").fetchall()
+                    cur_src = src.execute("SELECT * FROM reports")
                     if dry_run:
-                        for row in rows:
-                            entry = _loads(dict(row).get("entry"), {})
-                            if isinstance(entry, dict) and isinstance(entry.get("biographies"), list):
-                                stats["chronicle_biographies"] += len(entry["biographies"])
-                            else:
-                                stats["chronicle_volumes"] += 1
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                d = dict(row)
+                                if f"v1_chron_rep:{d.get('id')}" in dry_ledger:
+                                    stats["skipped_duplicates"] += 1
+                                    continue
+                                entry = _loads(d.get("entry"), {})
+                                if isinstance(entry, dict) and isinstance(entry.get("biographies"), list):
+                                    stats["chronicle_biographies"] += len(entry["biographies"])
+                                else:
+                                    stats["chronicle_volumes"] += 1
                     else:
                         assert store is not None
                         idx = 0
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 _ensure_ledger(dst)
                                 for row in batch:
@@ -768,12 +1081,24 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                                         )
                                         stats["chronicle_volumes"] += 1
                 if "hides" in tbls:
-                    rows = src.execute("SELECT * FROM hides").fetchall()
+                    cur_src = src.execute("SELECT * FROM hides")
                     if dry_run:
-                        stats["privacy_hides"] += len(rows)
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                d = dict(row)
+                                target_type = "event" if d.get("event_id") else "member"
+                                target_id = str(d.get("event_id") or d.get("uid") or "")
+                                if not target_id:
+                                    continue
+                                hkey = (str(d.get("umo") or "default"), target_type, target_id)
+                                if hkey in dry_hides:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    dry_hides.add(hkey)
+                                    stats["privacy_hides"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -791,7 +1116,12 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
             ch_data = _loads(chron_json.read_text(encoding="utf-8-sig"), {})
             if isinstance(ch_data, dict):
                 if dry_run:
-                    stats["chronicle_volumes"] += len(ch_data)
+                    for ckey, item in sorted(ch_data.items()):
+                        if not isinstance(item, dict) or f"v1_chron_json:{ckey}" in dry_ledger:
+                            stats["skipped_duplicates"] += 1
+                            continue
+                        if str(item.get("chronicle_text") or item.get("content") or "").strip():
+                            stats["chronicle_volumes"] += 1
                 else:
                     assert store is not None
                     with store.transaction() as dst:
@@ -828,13 +1158,13 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
             m = _loads(mem_cfg.read_text(encoding="utf-8-sig"), {})
             recall = m.get("recall_engine") if isinstance(m.get("recall_engine"), dict) else {}
             if "top_k" in recall:
-                merged_cfg["recall_top_k"] = int(recall["top_k"])
+                merged_cfg["recall_top_k"] = _safe_int(recall["top_k"], 6)
             ps = m.get("provider_settings") if isinstance(m.get("provider_settings"), dict) else {}
             if ps.get("embedding_provider_id"):
                 merged_cfg["embedding_provider_id"] = str(ps["embedding_provider_id"])
         if merged_cfg:
             stats["config_migrated"] = True
-            _write_json(_target_config_path(v2_root, "memory", astrbot_layout), merged_cfg, dry_run=dry_run)
+            _write_non_clobbering_json(_target_config_path(v2_root, "memory", astrbot_layout), merged_cfg, dry_run=dry_run)
     finally:
         if store is not None:
             store.close()
@@ -1226,15 +1556,38 @@ def _supplement_world_v4(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_la
                         int(sdata.get("revision") or 1), _to_epoch(sdata.get("updated_at")),
                     ))
 
+    target_db = _target_db_path(v2_root, "world", astrbot_layout)
+    if dry_run:
+        stats["skipped_duplicates"] = 0
+        dry_specs = (
+            ("residents", "world_residents", ("resident_id",), residents_rows, 0),
+            ("invitations", "world_invitations", ("invitation_id",), invite_rows, 0),
+            ("visitor_policies", "world_visitor_policy", ("persona_id",), policy_rows, 0),
+            ("ecology", "world_ecology", ("persona_id",), ecology_rows, 0),
+            ("keepsakes", "world_keepsakes", ("persona_id",), keepsake_rows, 0),
+            ("activity_feed", "world_activity_feed", ("entry_id",), activity_rows, 0),
+            ("avatar_models", "world_avatar_models", ("model_id",), avatar_model_rows, 0),
+            ("avatar_selections", "world_avatar_selection", ("persona_id",), avatar_sel_rows, 0),
+        )
+        for stat_key, tbl, pk_cols, rows_list, pk_idx in dry_specs:
+            existing_pks = _existing_key_set(target_db, tbl, pk_cols)
+            seen_batch: set[tuple[Any, ...]] = set()
+            for r in rows_list:
+                key = (r[pk_idx],)
+                if key in existing_pks or key in seen_batch:
+                    stats["skipped_duplicates"] += 1
+                else:
+                    seen_batch.add(key)
+                    stats[stat_key] += 1
+        return stats
+
     stats.update({
         "residents": len(residents_rows), "invitations": len(invite_rows), "visitor_policies": len(policy_rows),
         "ecology": len(ecology_rows), "activity_feed": len(activity_rows), "keepsakes": len(keepsake_rows),
         "avatar_models": len(avatar_model_rows), "avatar_selections": len(avatar_sel_rows),
     })
-    if dry_run:
-        return stats
 
-    store = WorldSQLiteStore(_target_db_path(v2_root, "world", astrbot_layout))
+    store = WorldSQLiteStore(target_db)
     try:
         with store.transaction() as dst:
             if residents_rows:
@@ -1291,68 +1644,100 @@ def _supplement_memory_relations(v1_root: Path, v2_root: Path, dry_run: bool, as
     if not learn_db:
         return stats
 
-    with _open_ro(learn_db) as src:
-        tbls = _tables(src)
-        rel_rows = src.execute("SELECT * FROM relations").fetchall() if "relations" in tbls else []
-        usr_rows = src.execute("SELECT * FROM users").fetchall() if "users" in tbls else []
-
+    target_db = _target_db_path(v2_root, "memory", astrbot_layout)
     if dry_run:
-        stats["social_relations"] = len(rel_rows)
-        stats["social_members"] = len(usr_rows)
+        existing_members = _existing_key_set(target_db, "social_members", ("umo", "member_id"))
+        existing_rels = _existing_key_set(target_db, "social_relations", ("umo", "member_a", "member_b"))
+        with _open_ro(learn_db) as src:
+            tbls = _tables(src)
+            if "users" in tbls:
+                for batch in _iter_batches(src.execute("SELECT * FROM users")):
+                    for row in batch:
+                        d = dict(row)
+                        umo = str(d.get("group_id") or "").strip()
+                        mid = str(d.get("user_id") or "").strip()
+                        if not umo or not mid:
+                            continue
+                        key = (umo, mid)
+                        if key in existing_members:
+                            stats["skipped_duplicates"] += 1
+                        else:
+                            existing_members.add(key)
+                            stats["social_members"] += 1
+            if "relations" in tbls:
+                for batch in _iter_batches(src.execute("SELECT * FROM relations")):
+                    for row in batch:
+                        d = dict(row)
+                        umo = str(d.get("group_id") or "").strip()
+                        raw_a = str(d.get("a") or "").strip()
+                        raw_b = str(d.get("b") or "").strip()
+                        if not umo or not raw_a or not raw_b or raw_a == raw_b:
+                            continue
+                        ma, mb = (raw_a, raw_b) if raw_a <= raw_b else (raw_b, raw_a)
+                        rkey = (umo, ma, mb)
+                        if rkey in existing_rels:
+                            stats["skipped_duplicates"] += 1
+                        else:
+                            existing_rels.add(rkey)
+                            stats["social_relations"] += 1
         return stats
 
-    store = UnifiedMemoryStore(_target_db_path(v2_root, "memory", astrbot_layout))
+    store = UnifiedMemoryStore(target_db)
     store.init()
     try:
-        for batch in _chunks(usr_rows):
-            with store.transaction() as dst:
-                for row in batch:
-                    d = dict(row)
-                    umo = str(d.get("group_id") or "").strip()
-                    mid = str(d.get("user_id") or "").strip()
-                    if not umo or not mid:
-                        continue
-                    cur = dst.execute(
-                        """
-                        INSERT OR IGNORE INTO social_members(umo, member_id, member_name, message_count, last_seen)
-                        VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (umo, mid, str(d.get("name") or mid), int(d.get("message_count") or 0), _to_epoch(d.get("last_seen"), 0.0)),
-                    )
-                    stats["social_members" if cur.rowcount > 0 else "skipped_duplicates"] += 1
+        with _open_ro(learn_db) as src:
+            tbls = _tables(src)
+            if "users" in tbls:
+                for batch in _iter_batches(src.execute("SELECT * FROM users")):
+                    with store.transaction() as dst:
+                        for row in batch:
+                            d = dict(row)
+                            umo = str(d.get("group_id") or "").strip()
+                            mid = str(d.get("user_id") or "").strip()
+                            if not umo or not mid:
+                                continue
+                            cur = dst.execute(
+                                """
+                                INSERT OR IGNORE INTO social_members(umo, member_id, member_name, message_count, last_seen)
+                                VALUES (?, ?, ?, ?, ?)
+                                """,
+                                (umo, mid, str(d.get("name") or mid), int(d.get("message_count") or 0), _to_epoch(d.get("last_seen"), 0.0)),
+                            )
+                            stats["social_members" if cur.rowcount > 0 else "skipped_duplicates"] += 1
 
-        for batch in _chunks(rel_rows):
-            with store.transaction() as dst:
-                for row in batch:
-                    d = dict(row)
-                    umo = str(d.get("group_id") or "").strip()
-                    raw_a = str(d.get("a") or "").strip()
-                    raw_b = str(d.get("b") or "").strip()
-                    if not umo or not raw_a or not raw_b or raw_a == raw_b:
-                        continue
-                    ma, mb = (raw_a, raw_b) if raw_a <= raw_b else (raw_b, raw_a)
-                    cur = dst.execute(
-                        """
-                        INSERT OR IGNORE INTO social_relations(
-                            umo, member_a, member_b, score, hits, friendly_score, hostile_score,
-                            directed_hits, reply_hits, at_hits, active_days, reasons, last_ts
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            umo, ma, mb,
-                            float(d.get("score") or 0.0),
-                            int(d.get("hits") or 0),
-                            float(d.get("friendly_score") or 0.0),
-                            float(d.get("hostile_score") or 0.0),
-                            int(d.get("directed_hits") or 0),
-                            int(d.get("reply_hits") or 0),
-                            int(d.get("at_hits") or 0),
-                            int(d.get("active_days") or 0),
-                            str(d.get("reasons") or ""),
-                            _to_epoch(d.get("last_ts"), 0.0),
-                        ),
-                    )
-                    stats["social_relations" if cur.rowcount > 0 else "skipped_duplicates"] += 1
+            if "relations" in tbls:
+                for batch in _iter_batches(src.execute("SELECT * FROM relations")):
+                    with store.transaction() as dst:
+                        for row in batch:
+                            d = dict(row)
+                            umo = str(d.get("group_id") or "").strip()
+                            raw_a = str(d.get("a") or "").strip()
+                            raw_b = str(d.get("b") or "").strip()
+                            if not umo or not raw_a or not raw_b or raw_a == raw_b:
+                                continue
+                            ma, mb = (raw_a, raw_b) if raw_a <= raw_b else (raw_b, raw_a)
+                            cur = dst.execute(
+                                """
+                                INSERT OR IGNORE INTO social_relations(
+                                    umo, member_a, member_b, score, hits, friendly_score, hostile_score,
+                                    directed_hits, reply_hits, at_hits, active_days, reasons, last_ts
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    umo, ma, mb,
+                                    float(d.get("score") or 0.0),
+                                    int(d.get("hits") or 0),
+                                    float(d.get("friendly_score") or 0.0),
+                                    float(d.get("hostile_score") or 0.0),
+                                    int(d.get("directed_hits") or 0),
+                                    int(d.get("reply_hits") or 0),
+                                    int(d.get("at_hits") or 0),
+                                    int(d.get("active_days") or 0),
+                                    str(d.get("reasons") or ""),
+                                    _to_epoch(d.get("last_ts"), 0.0),
+                                ),
+                            )
+                            stats["social_relations" if cur.rowcount > 0 else "skipped_duplicates"] += 1
     finally:
         store.close()
     return stats
@@ -1369,12 +1754,15 @@ def _supplement_visual_governance(v1_root: Path, v2_root: Path, dry_run: bool, a
     if v_cfg:
         vc = _loads(v_cfg.read_text(encoding="utf-8-sig"), {})
         media = vc.get("media") if isinstance(vc.get("media"), dict) else {}
-        daily_limit = int(media.get("make_meme_daily_limit") or 0)
+        daily_limit = _safe_int(media.get("make_meme_daily_limit"), 0)
+    target_db = _target_db_path(v2_root, "visual", astrbot_layout)
     if dry_run:
-        stats["quota_rules_migrated"] = 1 if daily_limit > 0 else 0
+        if daily_limit > 0:
+            existing_rules = _existing_key_set(target_db, "quota_rules", ("rule_id",))
+            stats["quota_rules_migrated"] = 0 if ("v1_global_daily",) in existing_rules else 1
         return stats
 
-    store = VisualStore(_target_db_path(v2_root, "visual", astrbot_layout))
+    store = VisualStore(target_db)
     store.init()
     try:
         gov = GovernanceStore(store)
@@ -1397,6 +1785,46 @@ def _supplement_visual_governance(v1_root: Path, v2_root: Path, dry_run: bool, a
     return stats
 
 
+def _is_empty_clock_val(val: Any) -> bool:
+    return val is None or val == "" or val == [] or val == {}
+
+
+def _merge_carrier_notes_v2_wins(existing_notes: Any, incoming_notes: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int, int]:
+    """Union carrier_notes by id preserving existing v2 entries; returns (merged, added_count, skipped_count)."""
+    merged: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    if isinstance(existing_notes, list):
+        for item in existing_notes:
+            if isinstance(item, dict):
+                nid = str(item.get("id") or "")
+                if nid:
+                    seen_ids.add(nid)
+                merged.append(item)
+    added = 0
+    skipped = 0
+    for note in incoming_notes:
+        nid = str(note.get("id") or "")
+        if nid and nid in seen_ids:
+            skipped += 1
+            continue
+        if nid:
+            seen_ids.add(nid)
+        merged.append(note)
+        added += 1
+    return merged, added, skipped
+
+
+def _merge_clock_bundle_v2_wins(existing: dict[str, Any], bundle: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Merge v1 schedule/body/growth/keyframes bundle into v2 persona_clock ONLY for missing/empty v2 fields."""
+    merged = dict(existing)
+    changed = False
+    for key, val in bundle.items():
+        if _is_empty_clock_val(merged.get(key)) and not _is_empty_clock_val(val):
+            merged[key] = val
+            changed = True
+    return merged, changed
+
+
 def _migrate_world_supplement(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: bool) -> dict[str, Any]:
     """Idempotently supplement an existing v2 dynamics_world.db with v1 stories, carrier notes, schedule, body, and keyframes."""
     from dynamics_world.models import PersonaClockState
@@ -1405,6 +1833,7 @@ def _migrate_world_supplement(v1_root: Path, v2_root: Path, dry_run: bool, astrb
     stats = {
         "written_stories": 0, "commitments_tagged": 0, "carrier_notes": 0,
         "clocks_enriched": 0, "daily_plan_items": 0, "agenda_items": 0, "timeline_keyframes": 0,
+        "skipped_duplicates": 0,
     }
     world_db = _resolve_v1_world_db(v1_root)
     if not world_db:
@@ -1424,39 +1853,84 @@ def _migrate_world_supplement(v1_root: Path, v2_root: Path, dry_run: bool, astrb
                     stories_by_pid.setdefault(pid, []).extend(projs)
                     notes_by_pid.setdefault(pid, []).extend(notes)
 
-        for b in schedule_bundles.values():
-            stats["daily_plan_items"] += len(b.get("daily_plan") or [])
-            stats["agenda_items"] += len(b.get("agenda") or [])
-            stats["timeline_keyframes"] += len(b.get("timeline_keyframes") or [])
-        stats["written_stories"] = sum(len(v) for v in stories_by_pid.values())
-        stats["carrier_notes"] = sum(len(v) for v in notes_by_pid.values())
-        stats["clocks_enriched"] = len(schedule_bundles)
-
+        target_db = _target_db_path(v2_root, "world", astrbot_layout)
         if dry_run:
+            existing_projs = _existing_key_set(target_db, "creative_projects", ("project_id",))
+            seen_projs: set[str] = set()
+            for projs in stories_by_pid.values():
+                for proj in projs:
+                    pid_val = str(proj["project_id"])
+                    if (pid_val,) in existing_projs or pid_val in seen_projs:
+                        stats["skipped_duplicates"] += 1
+                    else:
+                        seen_projs.add(pid_val)
+                        stats["written_stories"] += 1
+
+            existing_scenes: dict[str, dict[str, Any]] = {}
+            existing_clocks: dict[str, dict[str, Any]] = {}
+            if target_db.exists():
+                try:
+                    with _open_ro(target_db) as v2_conn:
+                        v2_tbls = _tables(v2_conn)
+                        if "creative_projects" in v2_tbls:
+                            for crow in v2_conn.execute("SELECT project_id, project_json FROM creative_projects WHERE project_id LIKE 'cmt_%'").fetchall():
+                                pjson = _loads(crow["project_json"], {})
+                                if isinstance(pjson, dict) and pjson.get("kind") != "commitment":
+                                    stats["commitments_tagged"] += 1
+                        if "room_scenes" in v2_tbls:
+                            for srow in v2_conn.execute("SELECT persona_id, scene_json FROM room_scenes").fetchall():
+                                existing_scenes[str(srow["persona_id"])] = _loads(srow["scene_json"], {})
+                        if "persona_clock" in v2_tbls:
+                            for crow in v2_conn.execute("SELECT persona_id, state_json FROM persona_clock").fetchall():
+                                existing_clocks[str(crow["persona_id"])] = _loads(crow["state_json"], {})
+                except Exception:
+                    pass
+
+            for pid, notes in notes_by_pid.items():
+                if not notes:
+                    continue
+                sdoc = existing_scenes.get(pid, {})
+                _, added_n, skipped_n = _merge_carrier_notes_v2_wins(sdoc.get("carrier_notes"), notes)
+                stats["carrier_notes"] += added_n
+                stats["skipped_duplicates"] += skipped_n
+
+            for pid, bundle in schedule_bundles.items():
+                if not bundle:
+                    continue
+                existing = existing_clocks.get(pid) or PersonaClockState(persona_id=pid).to_dict()
+                _, changed = _merge_clock_bundle_v2_wins(existing, bundle)
+                if changed or pid not in existing_clocks:
+                    stats["clocks_enriched"] += 1
+                    if _is_empty_clock_val(existing.get("daily_plan")):
+                        stats["daily_plan_items"] += len(bundle.get("daily_plan") or [])
+                    if _is_empty_clock_val(existing.get("agenda")):
+                        stats["agenda_items"] += len(bundle.get("agenda") or [])
+                    if _is_empty_clock_val(existing.get("timeline_keyframes")):
+                        stats["timeline_keyframes"] += len(bundle.get("timeline_keyframes") or [])
+                else:
+                    stats["skipped_duplicates"] += 1
             return stats
 
-        store = WorldSQLiteStore(_target_db_path(v2_root, "world", astrbot_layout))
+        store = WorldSQLiteStore(target_db)
         try:
             with store.transaction() as dst:
-                # 1. Upsert real written stories into creative_projects
+                # 1. Insert missing v1 stories into creative_projects (never clobbering live v2 projects)
                 for projs in stories_by_pid.values():
                     for proj in projs:
-                        dst.execute(
+                        cur = dst.execute(
                             """
-                            INSERT INTO creative_projects(project_id, persona_id, title, status, stage, project_json, updated_at)
+                            INSERT OR IGNORE INTO creative_projects(project_id, persona_id, title, status, stage, project_json, updated_at)
                             VALUES (?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(project_id) DO UPDATE SET
-                                title = excluded.title,
-                                status = excluded.status,
-                                stage = excluded.stage,
-                                project_json = excluded.project_json,
-                                updated_at = excluded.updated_at
                             """,
                             (
                                 proj["project_id"], proj["persona_id"], proj["title"],
                                 proj["status"], proj["stage"], _dumps(proj), proj["updated_at"],
                             ),
                         )
+                        if cur.rowcount > 0:
+                            stats["written_stories"] += 1
+                        else:
+                            stats["skipped_duplicates"] += 1
 
                 # 2. Ensure migrated commitments are clearly tagged as stage='commitment' & kind='commitment'
                 for crow in dst.execute("SELECT project_id, project_json FROM creative_projects WHERE project_id LIKE 'cmt_%'").fetchall():
@@ -1470,7 +1944,7 @@ def _migrate_world_supplement(v1_root: Path, v2_root: Path, dry_run: bool, astrb
                         )
                         stats["commitments_tagged"] += 1
 
-                # 3. Merge carrier_notes into existing room_scenes without clobbering keepsakes/style
+                # 3. Union carrier_notes by id into existing room_scenes preserving live v2 entries
                 for pid, notes in notes_by_pid.items():
                     if not notes:
                         continue
@@ -1478,19 +1952,26 @@ def _migrate_world_supplement(v1_root: Path, v2_root: Path, dry_run: bool, astrb
                     if srow:
                         sdoc = _loads(srow["scene_json"], {})
                         if isinstance(sdoc, dict):
-                            sdoc["carrier_notes"] = notes
-                            dst.execute(
-                                "UPDATE room_scenes SET scene_json = ?, updated_at = ? WHERE persona_id = ?",
-                                (_dumps(sdoc), time.time(), pid),
-                            )
+                            merged_notes, added_n, skipped_n = _merge_carrier_notes_v2_wins(sdoc.get("carrier_notes"), notes)
+                            stats["carrier_notes"] += added_n
+                            stats["skipped_duplicates"] += skipped_n
+                            if added_n > 0 or not isinstance(sdoc.get("carrier_notes"), list):
+                                sdoc["carrier_notes"] = merged_notes
+                                dst.execute(
+                                    "UPDATE room_scenes SET scene_json = ?, updated_at = ? WHERE persona_id = ?",
+                                    (_dumps(sdoc), time.time(), pid),
+                                )
                     else:
-                        sdoc = {"persona_id": pid, "revision": 1, "cabin_style": "cottage", "current_room": "study", "rooms": {}, "carrying": [], "keepsakes": [], "carrier_notes": notes, "updated_at": time.time()}
+                        merged_notes, added_n, skipped_n = _merge_carrier_notes_v2_wins(None, notes)
+                        stats["carrier_notes"] += added_n
+                        stats["skipped_duplicates"] += skipped_n
+                        sdoc = {"persona_id": pid, "revision": 1, "cabin_style": "cottage", "current_room": "study", "rooms": {}, "carrying": [], "keepsakes": [], "carrier_notes": merged_notes, "updated_at": time.time()}
                         dst.execute(
                             "INSERT OR IGNORE INTO room_scenes(persona_id, revision, scene_json, updated_at) VALUES (?, 1, ?, ?)",
                             (pid, _dumps(sdoc), time.time()),
                         )
 
-                # 4. Merge schedule, body, growth, subjective_state, timeline_keyframes into existing persona_clock
+                # 4. Fill only missing/empty schedule, body, growth, subjective_state, keyframes into persona_clock (v2 wins)
                 for pid, bundle in schedule_bundles.items():
                     if not bundle:
                         continue
@@ -1498,14 +1979,24 @@ def _migrate_world_supplement(v1_root: Path, v2_root: Path, dry_run: bool, astrb
                     existing = _loads(crow["state_json"], {}) if crow else PersonaClockState(persona_id=pid).to_dict()
                     if not isinstance(existing, dict):
                         existing = PersonaClockState(persona_id=pid).to_dict()
-                    merged = {**existing, **bundle}
-                    dst.execute(
-                        """
-                        INSERT INTO persona_clock(persona_id, state_json, updated_at) VALUES (?, ?, ?)
-                        ON CONFLICT(persona_id) DO UPDATE SET state_json = excluded.state_json
-                        """,
-                        (pid, _dumps(merged), float(merged.get("updated_at") or time.time())),
-                    )
+                    merged, changed = _merge_clock_bundle_v2_wins(existing, bundle)
+                    if crow is None or changed:
+                        stats["clocks_enriched"] += 1
+                        if _is_empty_clock_val(existing.get("daily_plan")):
+                            stats["daily_plan_items"] += len(bundle.get("daily_plan") or [])
+                        if _is_empty_clock_val(existing.get("agenda")):
+                            stats["agenda_items"] += len(bundle.get("agenda") or [])
+                        if _is_empty_clock_val(existing.get("timeline_keyframes")):
+                            stats["timeline_keyframes"] += len(bundle.get("timeline_keyframes") or [])
+                        dst.execute(
+                            """
+                            INSERT INTO persona_clock(persona_id, state_json, updated_at) VALUES (?, ?, ?)
+                            ON CONFLICT(persona_id) DO UPDATE SET state_json = excluded.state_json
+                            """,
+                            (pid, _dumps(merged), float(merged.get("updated_at") or time.time())),
+                        )
+                    else:
+                        stats["skipped_duplicates"] += 1
         finally:
             store.close()
     return stats
@@ -1526,9 +2017,10 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
     wb_json = _resolve_v1_worldbook_json(v1_root)
     hz_db = _find_first(v1_root, ("plugin_data/astrbot_plugin_dynamics_horizons/horizons.sqlite3", "dynamics_horizons/horizons.sqlite3", "horizons.sqlite3"))
 
+    target_db = _target_db_path(v2_root, "world", astrbot_layout)
     store: WorldSQLiteStore | None = None
     if not dry_run:
-        store = WorldSQLiteStore(_target_db_path(v2_root, "world", astrbot_layout))
+        store = WorldSQLiteStore(target_db)
 
     primary_persona = "default"
     try:
@@ -1539,8 +2031,26 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                 books = wb_data.get("books") if isinstance(wb_data.get("books"), dict) else {}
                 cards = wb_data.get("cards") if isinstance(wb_data.get("cards"), dict) else {}
                 if dry_run:
-                    stats["worldbooks"] += len(books)
-                    stats["character_cards"] += len(cards)
+                    existing_wb = _existing_key_set(target_db, "worldbooks", ("book_id",))
+                    existing_cards = _existing_key_set(target_db, "character_cards", ("card_id",))
+                    for bid, bdict in books.items():
+                        if not isinstance(bdict, dict):
+                            continue
+                        b_id = str(bdict.get("id") or bid)
+                        if (b_id,) in existing_wb:
+                            stats["skipped_duplicates"] += 1
+                        else:
+                            existing_wb.add((b_id,))
+                            stats["worldbooks"] += 1
+                    for cid, cdict in cards.items():
+                        if not isinstance(cdict, dict):
+                            continue
+                        c_id = str(cdict.get("id") or cid)
+                        if (c_id,) in existing_cards:
+                            stats["skipped_duplicates"] += 1
+                        else:
+                            existing_cards.add((c_id,))
+                            stats["character_cards"] += 1
                 else:
                     assert store is not None
                     for bid, bdict in books.items():
@@ -1573,12 +2083,22 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
             with _open_ro(world_db) as src:
                 tbls = _tables(src)
                 if "lives" in tbls:
-                    rows = src.execute("SELECT * FROM lives").fetchall()
+                    cur_src = src.execute("SELECT * FROM lives")
                     if dry_run:
-                        stats["persona_clocks"] += len(rows)
+                        existing_clocks = _existing_key_set(target_db, "persona_clock", ("persona_id",))
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                pid = _normalize_persona_id(dict(row).get("identity"))
+                                if primary_persona == "default" and pid != "default":
+                                    primary_persona = pid
+                                if (pid,) in existing_clocks:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    existing_clocks.add((pid,))
+                                    stats["persona_clocks"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -1606,12 +2126,20 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                                     )
                                     stats["persona_clocks" if cur.rowcount > 0 else "skipped_duplicates"] += 1
                 if "events" in tbls:
-                    rows = src.execute("SELECT * FROM events").fetchall()
+                    cur_src = src.execute("SELECT * FROM events")
                     if dry_run:
-                        stats["life_events"] += len(rows)
+                        existing_evs = _existing_key_set(target_db, "life_events", ("event_id",))
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                eid = str(dict(row).get("event_id"))
+                                if (eid,) in existing_evs:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    existing_evs.add((eid,))
+                                    stats["life_events"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -1635,12 +2163,23 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                                     )
                                     stats["life_events" if cur.rowcount > 0 else "skipped_duplicates"] += 1
                 if "diary" in tbls:
-                    rows = src.execute("SELECT * FROM diary").fetchall()
+                    cur_src = src.execute("SELECT * FROM diary")
                     if dry_run:
-                        stats["diary_events"] += len(rows)
+                        existing_evs = _existing_key_set(target_db, "life_events", ("event_id",))
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                d = dict(row)
+                                if not str(d.get("text") or "").strip():
+                                    continue
+                                eid = f"diary_{d.get('entry_id')}"
+                                if (eid,) in existing_evs:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    existing_evs.add((eid,))
+                                    stats["diary_events"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -1665,12 +2204,20 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                                     )
                                     stats["diary_events" if cur.rowcount > 0 else "skipped_duplicates"] += 1
                 if "intents" in tbls:
-                    rows = src.execute("SELECT * FROM intents").fetchall()
+                    cur_src = src.execute("SELECT * FROM intents")
                     if dry_run:
-                        stats["outreach_intents"] += len(rows)
+                        existing_intents = _existing_key_set(target_db, "outreach_intents", ("intent_id",))
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                iid = str(dict(row).get("intent_id"))
+                                if (iid,) in existing_intents:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    existing_intents.add((iid,))
+                                    stats["outreach_intents"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -1694,32 +2241,41 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                                     )
                                     stats["outreach_intents" if cur.rowcount > 0 else "skipped_duplicates"] += 1
                 if "commitments" in tbls:
-                    rows = src.execute("SELECT * FROM commitments").fetchall()
+                    cur_src = src.execute("SELECT * FROM commitments")
                     if dry_run:
-                        stats["creative_projects"] += len(rows)
+                        existing_projs = _existing_key_set(target_db, "creative_projects", ("project_id",))
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                cid = str(dict(row).get("commitment_id"))
+                                if (cid,) in existing_projs:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    existing_projs.add((cid,))
+                                    stats["creative_projects"] += 1
                     else:
                         assert store is not None
-                        with store.transaction() as dst:
-                            for row in rows:
-                                d = dict(row)
-                                pl = _loads(d.get("payload"), {})
-                                pid = _normalize_persona_id(d.get("identity"))
-                                cid = str(d.get("commitment_id"))
-                                title = str(pl.get("title") or pl.get("description") or cid)[:80]
-                                c_status = "completed" if str(d.get("status") or "").lower() in {"done", "completed"} else "active"
-                                now_ts = _to_epoch(pl.get("updated_at") or pl.get("created_at"))
-                                proj = {
-                                    "project_id": cid, "persona_id": pid, "kind": "commitment", "title": title,
-                                    "outline": str(pl.get("description") or ""), "status": c_status,
-                                    "stage": "commitment",
-                                    "target_parts": 1, "parts": [], "chapters": [], "revision": 1,
-                                    "created_at": _to_epoch(pl.get("created_at"), now_ts), "updated_at": now_ts,
-                                }
-                                cur = dst.execute(
-                                    "INSERT OR IGNORE INTO creative_projects(project_id, persona_id, title, status, stage, project_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                    (cid, pid, title, c_status, "commitment", _dumps(proj), now_ts),
-                                )
-                                stats["creative_projects" if cur.rowcount > 0 else "skipped_duplicates"] += 1
+                        for batch in _iter_batches(cur_src):
+                            with store.transaction() as dst:
+                                for row in batch:
+                                    d = dict(row)
+                                    pl = _loads(d.get("payload"), {})
+                                    pid = _normalize_persona_id(d.get("identity"))
+                                    cid = str(d.get("commitment_id"))
+                                    title = str(pl.get("title") or pl.get("description") or cid)[:80]
+                                    c_status = "completed" if str(d.get("status") or "").lower() in {"done", "completed"} else "active"
+                                    now_ts = _to_epoch(pl.get("updated_at") or pl.get("created_at"))
+                                    proj = {
+                                        "project_id": cid, "persona_id": pid, "kind": "commitment", "title": title,
+                                        "outline": str(pl.get("description") or ""), "status": c_status,
+                                        "stage": "commitment",
+                                        "target_parts": 1, "parts": [], "chapters": [], "revision": 1,
+                                        "created_at": _to_epoch(pl.get("created_at"), now_ts), "updated_at": now_ts,
+                                    }
+                                    cur = dst.execute(
+                                        "INSERT OR IGNORE INTO creative_projects(project_id, persona_id, title, status, stage, project_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                        (cid, pid, title, c_status, "commitment", _dumps(proj), now_ts),
+                                    )
+                                    stats["creative_projects" if cur.rowcount > 0 else "skipped_duplicates"] += 1
                 if "world_maps" in tbls:
                     rows = src.execute("SELECT * FROM world_maps").fetchall()
                     pos_by_pid: dict[str, dict[str, Any]] = {}
@@ -1727,7 +2283,14 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                         for pr in src.execute("SELECT identity, state FROM world_positions").fetchall():
                             pos_by_pid[_normalize_persona_id(pr["identity"])] = _loads(pr["state"], {})
                     if dry_run:
-                        stats["world_maps"] += len(rows)
+                        existing_maps = _existing_key_set(target_db, "world_maps", ("persona_id",))
+                        for row in rows:
+                            pid = _normalize_persona_id(dict(row).get("identity"))
+                            if (pid,) in existing_maps:
+                                stats["skipped_duplicates"] += 1
+                            else:
+                                existing_maps.add((pid,))
+                                stats["world_maps"] += 1
                     else:
                         assert store is not None
                         with store.transaction() as dst:
@@ -1752,7 +2315,13 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                             env_pid = _normalize_persona_id(erow["identity"], primary_persona)
                             env_settings = _loads(erow["settings"], {})
                     if dry_run:
-                        stats["weather_cache"] += max(len(w_rows), 1 if env_settings else 0)
+                        existing_weather = _existing_key_set(target_db, "weather_cache", ("persona_id",))
+                        if w_rows or env_settings:
+                            if (env_pid,) in existing_weather:
+                                stats["skipped_duplicates"] += max(len(w_rows), 1)
+                            else:
+                                stats["weather_cache"] += 1
+                                stats["skipped_duplicates"] += max(0, len(w_rows) - 1)
                     else:
                         assert store is not None
                         with store.transaction() as dst:
@@ -1795,11 +2364,16 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                                     if isinstance(obj, dict):
                                         items.append({"title": obj.get("title", ""), "note": obj.get("summary", ""), **obj})
                             keepsakes_by_pid[kpid] = items
+                    pids = {_normalize_persona_id(r["identity"]) for r in scene_rows} | set(keepsakes_by_pid)
                     if dry_run:
-                        stats["room_scenes"] += max(len(scene_rows), len(keepsakes_by_pid))
+                        existing_scenes = _existing_key_set(target_db, "room_scenes", ("persona_id",))
+                        for spid in sorted(pids):
+                            if (spid,) in existing_scenes:
+                                stats["skipped_duplicates"] += 1
+                            else:
+                                stats["room_scenes"] += 1
                     else:
                         assert store is not None
-                        pids = {_normalize_persona_id(r["identity"]) for r in scene_rows} | set(keepsakes_by_pid)
                         with store.transaction() as dst:
                             for spid in sorted(pids):
                                 raw_scene = next((_loads(r["state"], {}) for r in scene_rows if _normalize_persona_id(r["identity"]) == spid), {})
@@ -1831,12 +2405,20 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
             with _open_ro(hz_db) as src:
                 tbls = _tables(src)
                 if "sources" in tbls:
-                    rows = src.execute("SELECT * FROM sources").fetchall()
+                    cur_src = src.execute("SELECT * FROM sources")
                     if dry_run:
-                        stats["horizon_sources"] += len(rows)
+                        existing_src = _existing_key_set(target_db, "horizon_sources", ("source_id",))
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                sid = str(dict(row).get("source_id"))
+                                if (sid,) in existing_src:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    existing_src.add((sid,))
+                                    stats["horizon_sources"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -1865,12 +2447,20 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                                     )
                                     stats["horizon_sources" if cur.rowcount > 0 else "skipped_duplicates"] += 1
                 if "books" in tbls:
-                    rows = src.execute("SELECT * FROM books").fetchall()
+                    cur_src = src.execute("SELECT * FROM books")
                     if dry_run:
-                        stats["horizon_books"] += len(rows)
+                        existing_books = _existing_key_set(target_db, "horizon_books", ("book_id",))
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                bid = str(dict(row).get("book_id"))
+                                if (bid,) in existing_books:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    existing_books.add((bid,))
+                                    stats["horizon_books"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -1896,12 +2486,20 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                                     )
                                     stats["horizon_books" if cur.rowcount > 0 else "skipped_duplicates"] += 1
                 if "candidate_items" in tbls:
-                    rows = src.execute("SELECT * FROM candidate_items").fetchall()
+                    cur_src = src.execute("SELECT * FROM candidate_items")
                     if dry_run:
-                        stats["horizon_candidates"] += len(rows)
+                        existing_cands = _existing_key_set(target_db, "horizon_candidates", ("candidate_id",))
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                cid = str(dict(row).get("candidate_id"))
+                                if (cid,) in existing_cands:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    existing_cands.add((cid,))
+                                    stats["horizon_candidates"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -1931,12 +2529,20 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                                     )
                                     stats["horizon_candidates" if cur.rowcount > 0 else "skipped_duplicates"] += 1
                 if "reading_logs" in tbls:
-                    rows = src.execute("SELECT * FROM reading_logs").fetchall()
+                    cur_src = src.execute("SELECT * FROM reading_logs")
                     if dry_run:
-                        stats["reading_notes"] += len(rows)
+                        existing_notes = _existing_key_set(target_db, "reading_notes", ("note_id",))
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                nid = str(dict(row).get("log_id"))
+                                if (nid,) in existing_notes:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    existing_notes.add((nid,))
+                                    stats["reading_notes"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -1961,12 +2567,20 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                                     )
                                     stats["reading_notes" if cur.rowcount > 0 else "skipped_duplicates"] += 1
                 if "staged_interests" in tbls:
-                    rows = src.execute("SELECT * FROM staged_interests").fetchall()
+                    cur_src = src.execute("SELECT * FROM staged_interests")
                     if dry_run:
-                        stats["staged_interests"] += len(rows)
+                        existing_ints = _existing_key_set(target_db, "staged_interests", ("interest_id",))
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                iid = str(dict(row).get("interest_id"))
+                                if (iid,) in existing_ints:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    existing_ints.add((iid,))
+                                    stats["staged_interests"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -1987,12 +2601,20 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                                     )
                                     stats["staged_interests" if cur.rowcount > 0 else "skipped_duplicates"] += 1
                 if "discussion_questions" in tbls:
-                    rows = src.execute("SELECT * FROM discussion_questions").fetchall()
+                    cur_src = src.execute("SELECT * FROM discussion_questions")
                     if dry_run:
-                        stats["discussion_topics"] += len(rows)
+                        existing_topics = _existing_key_set(target_db, "discussion_topics", ("topic_id",))
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                tid = str(dict(row).get("question_id"))
+                                if (tid,) in existing_topics:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    existing_topics.add((tid,))
+                                    stats["discussion_topics"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -2022,26 +2644,40 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
             if "enabled" in wc:
                 merged["enabled"] = bool(wc["enabled"])
             if "max_entries" in wc:
-                merged["worldbook_max_entries"] = int(wc["max_entries"])
+                merged["worldbook_max_entries"] = _safe_int(wc["max_entries"], 12)
             if "max_inject_chars" in wc:
-                merged["worldbook_max_chars"] = int(wc["max_inject_chars"])
+                merged["worldbook_max_chars"] = _safe_int(wc["max_inject_chars"], 6000)
+            if isinstance(wc.get("inject_style"), dict):
+                for ik, iv in wc["inject_style"].items():
+                    merged[f"inject_{ik}"] = iv
         if h_cfg:
             hc = _loads(h_cfg.read_text(encoding="utf-8-sig"), {})
+            if "enabled" in hc:
+                merged["enable_idle_reading"] = bool(hc["enabled"])
+            if "sessions" in hc:
+                merged["horizons_sessions"] = hc["sessions"]
+            if "model_timeout" in hc:
+                merged["horizons_model_timeout"] = _safe_int(hc["model_timeout"], 60)
             if "review_mode" in hc:
                 merged["horizons_review_mode"] = str(hc["review_mode"])
             if "daily_digest_quota" in hc:
-                merged["horizons_daily_read_limit"] = int(hc["daily_digest_quota"])
+                merged["horizons_daily_read_limit"] = _safe_int(hc["daily_digest_quota"], 4)
             if "interest_half_life_days" in hc:
-                merged["interest_half_life_days"] = float(hc["interest_half_life_days"])
+                merged["interest_half_life_days"] = _safe_float(hc["interest_half_life_days"], 6.0)
+            if isinstance(hc.get("inject_style"), dict):
+                for ik, iv in hc["inject_style"].items():
+                    merged[f"inject_{ik}"] = iv
         if merged:
             stats["config_migrated"] = True
-            _write_json(_target_config_path(v2_root, "world", astrbot_layout), merged, dry_run=dry_run)
+            _write_non_clobbering_json(_target_config_path(v2_root, "world", astrbot_layout), merged, dry_run=dry_run)
     finally:
         if store is not None:
             store.close()
     # Always supplement with resolved written stories, carrier notes, schedule, body, growth, and keyframes
     sup = _migrate_world_supplement(v1_root, v2_root, dry_run, astrbot_layout)
+    sup_skipped = int(sup.pop("skipped_duplicates", 0))
     stats.update(sup)
+    stats["skipped_duplicates"] += sup_skipped
     return stats
 
 
@@ -2074,9 +2710,10 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
         ),
     )
 
+    target_db = _target_db_path(v2_root, "visual", astrbot_layout)
     store: VisualStore | None = None
     if not dry_run:
-        store = VisualStore(_target_db_path(v2_root, "visual", astrbot_layout))
+        store = VisualStore(target_db)
         store.init()
 
     try:
@@ -2086,18 +2723,32 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                 tags_by_path: dict[str, list[str]] = {}
                 scenes_by_path: dict[str, list[str]] = {}
                 if "emoji_tag" in tbls:
-                    for r in src.execute("SELECT path, tag FROM emoji_tag").fetchall():
-                        tags_by_path.setdefault(r["path"], []).append(r["tag"])
+                    for batch in _iter_batches(src.execute("SELECT path, tag FROM emoji_tag")):
+                        for r in batch:
+                            tags_by_path.setdefault(r["path"], []).append(r["tag"])
                 if "emoji_scene" in tbls:
-                    for r in src.execute("SELECT path, scene FROM emoji_scene").fetchall():
-                        scenes_by_path.setdefault(r["path"], []).append(r["scene"])
+                    for batch in _iter_batches(src.execute("SELECT path, scene FROM emoji_scene")):
+                        for r in batch:
+                            scenes_by_path.setdefault(r["path"], []).append(r["scene"])
                 if "emoji" in tbls:
-                    rows = src.execute("SELECT * FROM emoji").fetchall()
+                    cur_src = src.execute("SELECT * FROM emoji")
                     if dry_run:
-                        stats["stickers"] += len(rows)
+                        existing_sids = _existing_key_set(target_db, "stickers", ("sticker_id",))
+                        existing_shas = _existing_key_set(target_db, "stickers", ("sha256",))
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                d = dict(row)
+                                sha = str(d.get("hash") or hashlib.sha256(str(d.get("path")).encode("utf-8")).hexdigest())
+                                sid = sha[:16]
+                                if (sid,) in existing_sids or (sha,) in existing_shas:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    existing_sids.add((sid,))
+                                    existing_shas.add((sha,))
+                                    stats["stickers"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -2131,15 +2782,23 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                                     )
                                     stats["stickers" if cur.rowcount > 0 else "skipped_duplicates"] += 1
 
+        dry_chars = _existing_key_set(target_db, "character_profiles", ("key",)) if dry_run else set()
         if lib_db:
             with _open_ro(lib_db) as src:
                 if "profiles" in _tables(src):
-                    rows = src.execute("SELECT * FROM profiles").fetchall()
+                    cur_src = src.execute("SELECT * FROM profiles")
                     if dry_run:
-                        stats["characters"] += len(rows)
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                key = (str(dict(row).get("key")),)
+                                if key in dry_chars:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    dry_chars.add(key)
+                                    stats["characters"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -2166,12 +2825,21 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
             with _open_ro(beh_db) as src:
                 tbls = _tables(src)
                 if "preferences" in tbls:
-                    rows = src.execute("SELECT * FROM preferences").fetchall()
+                    cur_src = src.execute("SELECT * FROM preferences")
                     if dry_run:
-                        stats["preferences"] += len(rows)
+                        existing_prefs = _existing_key_set(target_db, "media_preferences", ("scope_key", "persona_id"))
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                d = dict(row)
+                                pkey = (str(d.get("scope") or "default"), str(d.get("member") or ""))
+                                if pkey in existing_prefs:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    existing_prefs.add(pkey)
+                                    stats["preferences"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -2197,15 +2865,23 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                                     )
                                     stats["preferences" if cur.rowcount > 0 else "skipped_duplicates"] += 1
 
+        dry_jobs = _existing_key_set(target_db, "generation_jobs", ("job_id",)) if dry_run else set()
         if jobs_db:
             with _open_ro(jobs_db) as src:
                 if "jobs" in _tables(src):
-                    rows = src.execute("SELECT * FROM jobs").fetchall()
+                    cur_src = src.execute("SELECT * FROM jobs")
                     if dry_run:
-                        stats["jobs"] += len(rows)
+                        for batch in _iter_batches(cur_src):
+                            for row in batch:
+                                jkey = (str(dict(row).get("job_id")),)
+                                if jkey in dry_jobs:
+                                    stats["skipped_duplicates"] += 1
+                                else:
+                                    dry_jobs.add(jkey)
+                                    stats["jobs"] += 1
                     else:
                         assert store is not None
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     d = dict(row)
@@ -2220,9 +2896,9 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                                         (
                                             str(d.get("job_id")),
                                             str(req.get("mode") or "generate"),
-                                            str(d.get("state") or "done"),
+                                            _normalize_visual_job_status(d.get("state") or "completed"),
                                             str(req.get("prompt") or ""),
-                                            _dumps(res.get("output_paths") or []),
+                                            _dumps(_extract_job_output_paths(res)),
                                             str(d.get("error_message") or ""),
                                             _to_epoch(d.get("created_at")),
                                             _to_epoch(d.get("updated_at")),
@@ -2233,31 +2909,55 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
         char_info_path = _find_first(v1_root, ("plugin_data/astrbot_plugin_visual_media/memes/character_info.json", "visual_media/memes/character_info.json"))
         if char_info_path:
             cinfo = _loads(char_info_path.read_text(encoding="utf-8-sig"), {})
-            if isinstance(cinfo, dict) and not dry_run:
-                assert store is not None
-                with store.transaction() as dst:
+            if isinstance(cinfo, dict):
+                if dry_run:
                     for ckey, cval in cinfo.items():
                         if not isinstance(cval, dict):
                             continue
-                        desc = str(cval.get("desc") or cval.get("appearance") or "").strip()
-                        cname = str(cval.get("name") or ckey).strip()
-                        existing = dst.execute("SELECT appearance FROM character_profiles WHERE key = ?", (str(ckey),)).fetchone()
-                        if existing is None:
-                            dst.execute(
-                                "INSERT OR IGNORE INTO character_profiles(key, name, appearance, style, references_json, isolate_references, updated_at) VALUES (?, ?, ?, '', '[]', 0, ?)",
-                                (str(ckey), cname, desc, time.time()),
-                            )
+                        key = (str(ckey),)
+                        if key in dry_chars:
+                            stats["skipped_duplicates"] += 1
+                        else:
+                            dry_chars.add(key)
                             stats["characters"] += 1
-                        elif desc and not str(existing["appearance"] or "").strip():
-                            dst.execute("UPDATE character_profiles SET appearance = ?, updated_at = ? WHERE key = ?", (desc, time.time(), str(ckey)))
+                else:
+                    assert store is not None
+                    with store.transaction() as dst:
+                        for ckey, cval in cinfo.items():
+                            if not isinstance(cval, dict):
+                                continue
+                            desc = str(cval.get("desc") or cval.get("appearance") or "").strip()
+                            cname = str(cval.get("name") or ckey).strip()
+                            existing = dst.execute("SELECT appearance FROM character_profiles WHERE key = ?", (str(ckey),)).fetchone()
+                            if existing is None:
+                                dst.execute(
+                                    "INSERT OR IGNORE INTO character_profiles(key, name, appearance, style, references_json, isolate_references, updated_at) VALUES (?, ?, ?, '', '[]', 0, ?)",
+                                    (str(ckey), cname, desc, time.time()),
+                                )
+                                stats["characters"] += 1
+                            elif desc and not str(existing["appearance"] or "").strip():
+                                dst.execute("UPDATE character_profiles SET appearance = ?, updated_at = ? WHERE key = ?", (desc, time.time(), str(ckey)))
 
         gen_hist_path = _find_first(v1_root, ("plugin_data/astrbot_plugin_visual_media/generation_history.json", "visual_media/generation_history.json"))
         if gen_hist_path:
-            gh = _loads(gen_hist_path.read_text(encoding="utf-8-sig"), {})
-            entries = gh if isinstance(gh, list) else (gh.get("items") or gh.get("records") or gh.get("history") or [] if isinstance(gh, dict) else [])
+            gh = _loads(gen_hist_path.read_text(encoding="utf-8-sig"), None)
+            if isinstance(gh, list):
+                entries = gh
+            elif isinstance(gh, dict):
+                entries = gh.get("jobs") or gh.get("items") or gh.get("records") or gh.get("history") or []
+            else:
+                entries = []
             if isinstance(entries, list):
                 if dry_run:
-                    stats["jobs"] += len(entries)
+                    for idx, item in enumerate(entries):
+                        if not isinstance(item, dict):
+                            continue
+                        jid = str(item.get("job_id") or item.get("id") or f"v1_hist_{idx}")
+                        if (jid,) in dry_jobs:
+                            stats["skipped_duplicates"] += 1
+                        else:
+                            dry_jobs.add((jid,))
+                            stats["jobs"] += 1
                 else:
                     assert store is not None
                     with store.transaction() as dst:
@@ -2266,10 +2966,11 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                                 continue
                             jid = str(item.get("job_id") or item.get("id") or f"v1_hist_{idx}")
                             ts = _to_epoch(item.get("created_at") or item.get("timestamp"))
-                            outs = item.get("output_paths") or ([item["output_path"]] if item.get("output_path") else [])
+                            outs = _extract_job_output_paths(item)
+                            status_val = _normalize_visual_job_status(item.get("status") or item.get("state") or "completed")
                             cur = dst.execute(
                                 "INSERT OR IGNORE INTO generation_jobs(job_id, mode, status, prompt, output_paths_json, error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                                (jid, str(item.get("mode") or "generate"), str(item.get("status") or "done"), str(item.get("prompt") or ""), _dumps(outs), str(item.get("error") or ""), ts, ts),
+                                (jid, str(item.get("mode") or "generate"), status_val, str(item.get("prompt") or ""), _dumps(outs), str(item.get("error") or item.get("error_message") or ""), ts, ts),
                             )
                             stats["jobs" if cur.rowcount > 0 else "skipped_duplicates"] += 1
 
@@ -2278,21 +2979,21 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
             vc = _loads(v_cfg.read_text(encoding="utf-8-sig"), {})
             memes = vc.get("memes") if isinstance(vc.get("memes"), dict) else {}
             gen = vc.get("generation") if isinstance(vc.get("generation"), dict) else {}
-            gen_ps = gen.get("provider_settings") if isinstance(gen.get("provider_settings"), dict) else {}
             media = vc.get("media") if isinstance(vc.get("media"), dict) else {}
+            prov_cfg = _extract_v1_visual_provider_config(gen)
             flat: dict[str, Any] = {
                 "auto_collect_stickers": bool(memes.get("steal_meme", memes.get("auto_collect", False))),
                 "default_sticker_frequency": str(media.get("default_frequency", "auto")),
                 "enable_embedding_search": bool(memes.get("enable_embedding_search", True)),
                 "embedding_provider_id": str(memes.get("embedding_provider_id", "")),
-                "image_provider": _normalize_visual_image_provider(gen_ps.get("provider") or gen.get("provider") or "google"),
-                "image_api_base": str(gen_ps.get("api_base") or gen.get("api_base") or ""),
-                "image_api_key": str(gen_ps.get("api_key") or gen.get("api_key") or ""),
-                "image_model": str(gen_ps.get("model") or gen.get("model") or ""),
+                "image_provider": prov_cfg.get("image_provider", "google"),
+                "image_api_base": prov_cfg.get("image_api_base", ""),
+                "image_api_key": prov_cfg.get("image_api_key", ""),
+                "image_model": prov_cfg.get("image_model", ""),
                 "character_check_enabled": bool(media.get("character_check_enabled", gen.get("character_check_enabled", True))),
             }
             stats["config_migrated"] = True
-            _write_json(_target_config_path(v2_root, "visual", astrbot_layout), flat, dry_run=dry_run)
+            _write_non_clobbering_json(_target_config_path(v2_root, "visual", astrbot_layout), flat, dry_run=dry_run)
     finally:
         if store is not None:
             store.close()
@@ -2330,16 +3031,28 @@ def _open_v1_steam_db(v1_root: Path) -> Iterator[Path | None]:
 
     with tempfile.TemporaryDirectory(prefix="dynamics_v1_steam_") as tmp:
         with tarfile.open(archive, "r:*") as tf:
-            members = [m for m in tf.getmembers() if m.isfile() and Path(m.name).name == "steam_monitor.db"]
+            all_members = tf.getmembers()
+            members = [m for m in all_members if m.isfile() and Path(m.name).name == "steam_monitor.db"]
             if not members:
                 yield None
                 return
-            extracted_fh = tf.extractfile(members[0])
+            db_member = members[0]
+            extracted_fh = tf.extractfile(db_member)
             if extracted_fh is None:
                 yield None
                 return
             out_path = Path(tmp) / "steam_monitor.db"
             out_path.write_bytes(extracted_fh.read())
+            # Also extract sibling SQLite WAL/SHM files so uncommitted transactions are not lost.
+            db_parent = Path(db_member.name).parent
+            for suffix in ("-wal", "-shm"):
+                sib_name = f"steam_monitor.db{suffix}"
+                for m in all_members:
+                    if m.isfile() and Path(m.name).name == sib_name and Path(m.name).parent == db_parent:
+                        sib_fh = tf.extractfile(m)
+                        if sib_fh is not None:
+                            (Path(tmp) / sib_name).write_bytes(sib_fh.read())
+                        break
             yield out_path
 
 
@@ -2423,6 +3136,19 @@ def _migrate_steam(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
         "secrets_preserved": [],
     }
 
+    table_pk_cols: dict[str, tuple[str, ...]] = {
+        "kv_meta": ("key",),
+        "group_settings": ("group_id",),
+        "group_players": ("group_id", "steam_id"),
+        "push_routes": ("steam_id", "target_group_id"),
+        "player_bindings": ("steam_id",),
+        "active_sessions": ("steam_id",),
+        "play_sessions": ("steam_id", "game_id", "started_at", "ended_at"),
+        "legacy_daily_playtime": ("day_key", "steam_id", "game_id"),
+        "game_cache": ("game_id",),
+        "achievement_events": ("steam_id", "game_id", "apiname"),
+    }
+
     db_path = _target_db_path(v2_root, "steam", astrbot_layout)
     store: SteamStore | None = None
     if not dry_run:
@@ -2433,8 +3159,7 @@ def _migrate_steam(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
         with _open_v1_steam_db(v1_root) as src_db:
             if src_db is not None and src_db.exists():
                 stats["db_found"] = True
-                src = _open_ro(src_db)
-                try:
+                with _open_ro(src_db) as src:
                     existing_tables = _tables(src)
                     for table, target_cols in table_specs:
                         if table not in existing_tables:
@@ -2444,14 +3169,27 @@ def _migrate_steam(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                         if not cols:
                             continue
                         col_sql = ", ".join(cols)
-                        rows = src.execute(f'SELECT {col_sql} FROM "{table}"').fetchall()
+                        cur_src = src.execute(f'SELECT {col_sql} FROM "{table}"')
                         if dry_run:
-                            stats[table] = len(rows)
+                            pk_cols = table_pk_cols.get(table)
+                            if pk_cols and all(c in cols for c in pk_cols):
+                                existing_pks = _existing_key_set(db_path, table, pk_cols)
+                                for batch in _iter_batches(cur_src):
+                                    for row in batch:
+                                        key = tuple(row[c] for c in pk_cols)
+                                        if key in existing_pks:
+                                            stats["skipped_duplicates"] += 1
+                                        else:
+                                            existing_pks.add(key)
+                                            stats[table] += 1
+                            else:
+                                for batch in _iter_batches(cur_src):
+                                    stats[table] += len(batch)
                             continue
                         assert store is not None
                         placeholders = ", ".join("?" for _ in cols)
                         insert_sql = f'INSERT OR IGNORE INTO "{table}"({col_sql}) VALUES ({placeholders})'
-                        for batch in _chunks(rows):
+                        for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
                                     cur = dst.execute(insert_sql, tuple(row[c] for c in cols))
@@ -2459,8 +3197,6 @@ def _migrate_steam(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                                         stats[table] += 1
                                     else:
                                         stats["skipped_duplicates"] += 1
-                finally:
-                    src.close()
 
         cfg_src = _find_first(
             v1_root,
@@ -2493,7 +3229,7 @@ def _migrate_steam(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                     )
                     if not dry_run:
                         _write_json(cfg_file, merged, dry_run=False)
-                        _write_json(runtime_cfg_file, merged, dry_run=False)
+                        _write_json(runtime_cfg_file, {"_diff_version": 2}, dry_run=False)
     finally:
         if store is not None:
             store.close()
@@ -2503,14 +3239,21 @@ def _migrate_steam(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
 def _backup_steam_existing(v2_root: Path, backup_dir: Path | None, astrbot_layout: bool) -> Path | None:
     db_path = _target_db_path(v2_root, "steam", astrbot_layout)
     cfg_path = _target_config_path(v2_root, "steam", astrbot_layout)
+    dest = backup_dir or (v2_root / "backups" / f"pre_steam_migrate_{int(time.time())}")
+    dest_resolved = dest.resolve()
     candidates = [
         p
-        for p in (db_path, db_path.parent / "steam_config.json", cfg_path)
-        if p.exists() and p.is_file()
+        for p in (
+            db_path,
+            db_path.with_name(db_path.name + "-wal"),
+            db_path.with_name(db_path.name + "-shm"),
+            db_path.parent / "steam_config.json",
+            cfg_path,
+        )
+        if p.exists() and p.is_file() and not p.resolve().is_relative_to(dest_resolved)
     ]
     if not candidates:
         return None
-    dest = backup_dir or (v2_root / "backups" / f"pre_steam_migrate_{int(time.time())}")
     dest.mkdir(parents=True, exist_ok=True)
     for src in candidates:
         dst = dest / src.relative_to(v2_root)
@@ -2534,6 +3277,30 @@ def migrate_all(
     """Run offline v1 -> v2 migration across selected domains."""
     if not v1_root.exists():
         raise FileNotFoundError(f"v1 root directory does not exist: {v1_root}")
+
+    v1_res = v1_root.resolve()
+    v2_res = v2_root.resolve()
+    if v1_res == v2_res or v1_res.is_relative_to(v2_res) or v2_res.is_relative_to(v1_res):
+        raise ValueError(
+            f"v1_root and v2_root must not be identical or nested inside each other: v1={v1_res}, v2={v2_res}"
+        )
+
+    supplement_modes = sum(bool(flag) for flag in (world_supplement_only, steam_supplement_only, supplement_all))
+    if supplement_modes > 1:
+        raise ValueError(
+            "Cannot combine multiple supplement modes (--world-supplement-only, --steam-supplement-only, --supplement-all)."
+        )
+
+    clean_domains = tuple(domains)
+    if supplement_modes:
+        if clean_domains != ALL_DOMAINS:
+            raise ValueError("--plugins / domains cannot be combined with supplement modes.")
+    else:
+        if not clean_domains:
+            raise ValueError("At least one domain must be specified.")
+        unknown = [d for d in clean_domains if d not in ALL_DOMAINS]
+        if unknown:
+            raise ValueError(f"Unknown domain(s) {unknown}. Choose from {ALL_DOMAINS}.")
 
     if dry_run:
         backup_path = None
@@ -2579,7 +3346,7 @@ def migrate_all(
         "visual": _migrate_visual,
         "steam": _migrate_steam,
     }
-    for domain in domains:
+    for domain in clean_domains:
         report["domains"][domain] = handlers[domain](v1_root, v2_root, dry_run, astrbot_layout)
     return report
 
@@ -2590,30 +3357,46 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--v2-root", type=Path, required=True, help="Target v2 data directory")
     parser.add_argument("--dry-run", action="store_true", help="Inspect and report counts without modifying v2-root")
     parser.add_argument("--astrbot-layout", action="store_true", help="Write to plugin_data/astrbot_plugin_<name>/ and config/astrbot_plugin_<name>_config.json")
-    parser.add_argument("--world-supplement-only", action="store_true", help="Safely upsert v1 written stories, carrier notes, daily schedule, body, growth, and keyframes into existing dynamics_world.db without touching live events")
-    parser.add_argument("--steam-supplement-only", action="store_true", help="Safely migrate v1 steam_monitor.db (including from astrbot_plugin_dynamics_games.tar.gz) & steam_monitor config (preserving API keys) into astrbot_plugin_steam_monitor without touching other plugins")
-    parser.add_argument("--supplement-all", action="store_true", help="Safely supplement live v2 DBs & configs with ALL remaining v1 config keys, World v4 residents/invitations/ecology/activity/keepsakes/avatars, Memory social relations, Visual governance, and Steam Monitor data without clobbering live v2 data")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--world-supplement-only", action="store_true", help="Safely supplement v1 written stories, carrier notes, daily schedule, body, growth, and keyframes into existing dynamics_world.db without overwriting live v2 data")
+    mode_group.add_argument("--steam-supplement-only", action="store_true", help="Safely migrate v1 steam_monitor.db (including from astrbot_plugin_dynamics_games.tar.gz) & steam_monitor config (preserving API keys) into astrbot_plugin_steam_monitor without touching other plugins")
+    mode_group.add_argument("--supplement-all", action="store_true", help="Safely supplement live v2 DBs & configs with ALL remaining v1 config keys, World v4 residents/invitations/ecology/activity/keepsakes/avatars, Memory social relations, Visual governance, and Steam Monitor data without clobbering live v2 data")
     parser.add_argument("--backup-dir", type=Path, default=None, help="Optional custom backup directory for existing v2 files")
-    parser.add_argument("--plugins", default=",".join(ALL_DOMAINS), help="Comma-separated domains: core,memory,world,visual,steam")
+    parser.add_argument("--plugins", default=None, help="Comma-separated domains: core,memory,world,visual,steam (cannot be combined with supplement modes)")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Output machine-readable JSON report")
     args = parser.parse_args(argv)
 
-    domains = tuple(d.strip() for d in args.plugins.split(",") if d.strip())
-    for d in domains:
-        if d not in ALL_DOMAINS:
-            parser.error(f"Unknown domain '{d}'. Choose from {ALL_DOMAINS}.")
+    has_supplement_mode = bool(args.world_supplement_only or args.steam_supplement_only or args.supplement_all)
+    if args.plugins is not None:
+        if has_supplement_mode:
+            parser.error("--plugins cannot be combined with --supplement-all, --world-supplement-only, or --steam-supplement-only.")
+        domains = tuple(d.strip() for d in args.plugins.split(",") if d.strip())
+        if not domains:
+            parser.error("--plugins must specify at least one domain.")
+        for d in domains:
+            if d not in ALL_DOMAINS:
+                parser.error(f"Unknown domain '{d}'. Choose from {ALL_DOMAINS}.")
+    else:
+        domains = ALL_DOMAINS
 
-    report = migrate_all(
-        args.v1_root,
-        args.v2_root,
-        dry_run=args.dry_run,
-        backup_dir=args.backup_dir,
-        domains=domains,
-        astrbot_layout=args.astrbot_layout,
-        world_supplement_only=args.world_supplement_only,
-        steam_supplement_only=args.steam_supplement_only,
-        supplement_all=args.supplement_all,
-    )
+    try:
+        report = migrate_all(
+            args.v1_root,
+            args.v2_root,
+            dry_run=args.dry_run,
+            backup_dir=args.backup_dir,
+            domains=domains,
+            astrbot_layout=args.astrbot_layout,
+            world_supplement_only=args.world_supplement_only,
+            steam_supplement_only=args.steam_supplement_only,
+            supplement_all=args.supplement_all,
+        )
+    except Exception as exc:
+        if args.as_json:
+            print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False, indent=2))
+        else:
+            print(f"[ERROR] 迁移失败（{type(exc).__name__}）：{exc}", file=sys.stderr)
+        return 1
     if args.as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
