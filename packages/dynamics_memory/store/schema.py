@@ -243,6 +243,202 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_social_members_umo_msgs ON social_members(umo, message_count DESC)",
+    # 7. Utterance Feedback Loop, Expression Lessons & RL Prompt Snapshots
+    """
+    CREATE TABLE IF NOT EXISTS rl_prompt_snapshots (
+        prompt_hash TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        content TEXT NOT NULL,
+        created_at REAL NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS utterance_feedback (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        umo TEXT NOT NULL,
+        group_id TEXT NOT NULL DEFAULT '',
+        persona_id TEXT NOT NULL DEFAULT '',
+        is_private INTEGER NOT NULL DEFAULT 0,
+        bot_evidence_id INTEGER NOT NULL DEFAULT 0,
+        bot_msg_id TEXT NOT NULL DEFAULT '',
+        platform_msg_ids_json TEXT NOT NULL DEFAULT '[]',
+        trigger_msg_id TEXT NOT NULL DEFAULT '',
+        target_member_id TEXT NOT NULL DEFAULT '',
+        target_member_name TEXT NOT NULL DEFAULT '',
+        context_summary TEXT NOT NULL DEFAULT '',
+        trigger_text TEXT NOT NULL DEFAULT '',
+        reply_text TEXT NOT NULL,
+        draft_text TEXT NOT NULL DEFAULT '',
+        sent_segments_json TEXT NOT NULL DEFAULT '[]',
+        vibe_mode TEXT NOT NULL DEFAULT '',
+        is_direct INTEGER NOT NULL DEFAULT 0,
+        is_ongoing INTEGER NOT NULL DEFAULT 0,
+        replied_at REAL NOT NULL,
+        window_status TEXT NOT NULL DEFAULT 'pending',
+        window_closed_at REAL NOT NULL DEFAULT 0.0,
+        followup_count INTEGER NOT NULL DEFAULT 0,
+        reaction_summary TEXT NOT NULL DEFAULT '',
+        reaction_window_json TEXT NOT NULL DEFAULT '[]',
+        emoji_reactions_json TEXT NOT NULL DEFAULT '[]',
+        emoji_reaction_bonus REAL NOT NULL DEFAULT 0.0,
+        evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+        verdict TEXT NOT NULL DEFAULT '',
+        signal_type TEXT NOT NULL DEFAULT '',
+        is_cold_room INTEGER NOT NULL DEFAULT 0,
+        confidence REAL NOT NULL DEFAULT 0.0,
+        reward REAL NOT NULL DEFAULT 0.0,
+        reward_breakdown_json TEXT NOT NULL DEFAULT '{}',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        diagnosis TEXT NOT NULL DEFAULT '',
+        suggested_rewrite TEXT NOT NULL DEFAULT '',
+        eval_model TEXT NOT NULL DEFAULT '',
+        eval_error TEXT NOT NULL DEFAULT '',
+        human_verdict TEXT NOT NULL DEFAULT '',
+        human_rewrite TEXT NOT NULL DEFAULT '',
+        human_note TEXT NOT NULL DEFAULT '',
+        human_verified INTEGER NOT NULL DEFAULT 0,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active',
+        rl_excluded INTEGER NOT NULL DEFAULT 0,
+        injected_case_ids_json TEXT NOT NULL DEFAULT '[]',
+        injected_lesson_ids_json TEXT NOT NULL DEFAULT '[]',
+        hit_count INTEGER NOT NULL DEFAULT 0,
+        outcome_pos INTEGER NOT NULL DEFAULT 0,
+        outcome_neu INTEGER NOT NULL DEFAULT 0,
+        outcome_neg INTEGER NOT NULL DEFAULT 0,
+        outcome_cold INTEGER NOT NULL DEFAULT 0,
+        effectiveness_score REAL NOT NULL DEFAULT 0.5,
+        last_injected_at REAL NOT NULL DEFAULT 0.0,
+        provider_id TEXT NOT NULL DEFAULT '',
+        model_name TEXT NOT NULL DEFAULT '',
+        persona_prompt_hash TEXT NOT NULL DEFAULT '',
+        system_prompt_hash TEXT NOT NULL DEFAULT '',
+        user_prompt TEXT NOT NULL DEFAULT '',
+        history_messages_json TEXT NOT NULL DEFAULT '[]',
+        distilled INTEGER NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_uf_umo_window ON utterance_feedback(umo, window_status, replied_at)",
+    "CREATE INDEX IF NOT EXISTS idx_uf_umo_persona_verdict ON utterance_feedback(umo, persona_id, verdict, status)",
+    "CREATE INDEX IF NOT EXISTS idx_uf_persona_distilled ON utterance_feedback(persona_id, distilled, window_status)",
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS utterance_feedback_fts
+    USING fts5(content, feedback_id UNINDEXED, tokenize='unicode61')
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS expression_lessons (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scope_type TEXT NOT NULL DEFAULT 'group',
+        umo TEXT NOT NULL DEFAULT '',
+        persona_id TEXT NOT NULL DEFAULT '',
+        member_id TEXT NOT NULL DEFAULT '',
+        lesson_key TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'do',
+        situation TEXT NOT NULL DEFAULT '',
+        guidance TEXT NOT NULL DEFAULT '',
+        examples_json TEXT NOT NULL DEFAULT '[]',
+        source_feedback_ids_json TEXT NOT NULL DEFAULT '[]',
+        confidence REAL NOT NULL DEFAULT 0.7,
+        revision INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL DEFAULT 'active',
+        hit_count INTEGER NOT NULL DEFAULT 0,
+        outcome_pos INTEGER NOT NULL DEFAULT 0,
+        outcome_neu INTEGER NOT NULL DEFAULT 0,
+        outcome_neg INTEGER NOT NULL DEFAULT 0,
+        outcome_cold INTEGER NOT NULL DEFAULT 0,
+        effectiveness_score REAL NOT NULL DEFAULT 0.5,
+        last_injected_at REAL NOT NULL DEFAULT 0.0,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        UNIQUE(scope_type, umo, persona_id, member_id, lesson_key)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_lessons_scope_status ON expression_lessons(scope_type, umo, persona_id, status)",
+    """
+    CREATE TABLE IF NOT EXISTS expression_lesson_revisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lesson_id INTEGER NOT NULL,
+        revision INTEGER NOT NULL,
+        scope_type TEXT NOT NULL DEFAULT 'group',
+        umo TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'do',
+        situation TEXT NOT NULL DEFAULT '',
+        guidance TEXT NOT NULL DEFAULT '',
+        examples_json TEXT NOT NULL DEFAULT '[]',
+        source_feedback_ids_json TEXT NOT NULL DEFAULT '[]',
+        confidence REAL NOT NULL DEFAULT 0.7,
+        reason TEXT NOT NULL DEFAULT '',
+        actor TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL,
+        FOREIGN KEY(lesson_id) REFERENCES expression_lessons(id) ON DELETE CASCADE
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_lesson_rev_lesson ON expression_lesson_revisions(lesson_id, revision DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS feedback_platform_msgs (
+        umo TEXT NOT NULL,
+        platform_msg_id TEXT NOT NULL,
+        feedback_id INTEGER NOT NULL,
+        created_at REAL NOT NULL,
+        PRIMARY KEY(umo, platform_msg_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_feedback_pmsg_fid ON feedback_platform_msgs(feedback_id)",
+    # 8. Short-Lived Bot Reply <-> Injected Memory Links (TTL 14d, for Quoted-Reply Self-Correction)
+    """
+    CREATE TABLE IF NOT EXISTS bot_reply_memory_links (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        umo TEXT NOT NULL,
+        persona_id TEXT NOT NULL DEFAULT '',
+        bot_msg_id TEXT NOT NULL DEFAULT '',
+        platform_msg_ids_json TEXT NOT NULL DEFAULT '[]',
+        injected_memory_ids_json TEXT NOT NULL DEFAULT '[]',
+        reply_text TEXT NOT NULL DEFAULT '',
+        target_member_id TEXT NOT NULL DEFAULT '',
+        target_member_name TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_brml_umo_created ON bot_reply_memory_links(umo, created_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_brml_expires ON bot_reply_memory_links(expires_at)",
+    """
+    CREATE TABLE IF NOT EXISTS bot_reply_link_msg_ids (
+        umo TEXT NOT NULL,
+        msg_id TEXT NOT NULL,
+        link_id INTEGER NOT NULL,
+        expires_at REAL NOT NULL,
+        PRIMARY KEY(umo, msg_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_brml_msg_expires ON bot_reply_link_msg_ids(expires_at)",
+    # 9. Lightweight Natural Follow-Up Queue (Deduped, TTL 12-72h)
+    """
+    CREATE TABLE IF NOT EXISTS followup_cues (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        umo TEXT NOT NULL,
+        persona_id TEXT NOT NULL DEFAULT '',
+        member_id TEXT NOT NULL,
+        member_name TEXT NOT NULL DEFAULT '',
+        is_private INTEGER NOT NULL DEFAULT 0,
+        cue_key TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'event',
+        summary TEXT NOT NULL,
+        source_evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+        due_at REAL NOT NULL,
+        expires_at REAL NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        injected_at REAL NOT NULL DEFAULT 0.0,
+        consumed_at REAL NOT NULL DEFAULT 0.0,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        UNIQUE(umo, member_id, cue_key)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_followup_cues_lookup ON followup_cues(umo, member_id, status, expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_followup_cues_private_due ON followup_cues(is_private, status, due_at, expires_at)",
 )
 
 
@@ -250,3 +446,11 @@ def apply_unified_schema(conn: sqlite3.Connection) -> None:
     """Apply all idempotent DDL statements for the unified Memory/Learning/Chronicle DB."""
     for stmt in SCHEMA_STATEMENTS:
         conn.execute(stmt)
+    uf_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(utterance_feedback)").fetchall()}
+    for col_name, col_ddl in (
+        ("platform_msg_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("emoji_reactions_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("emoji_reaction_bonus", "REAL NOT NULL DEFAULT 0.0"),
+    ):
+        if col_name not in uf_cols:
+            conn.execute(f"ALTER TABLE utterance_feedback ADD COLUMN {col_name} {col_ddl}")

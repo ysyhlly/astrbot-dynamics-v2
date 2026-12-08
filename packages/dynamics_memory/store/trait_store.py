@@ -118,9 +118,9 @@ class TraitStore:
         if category:
             clauses.append("category = ?")
             params.append(category)
-        if status and status != "all":
+        if status and str(status).strip().lower() != "all":
             clauses.append("status = ?")
-            params.append(status)
+            params.append(str(status).strip())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self.store.fetchall(f"SELECT * FROM learning_traits {where} ORDER BY updated_at DESC, id DESC", params)
         return [self._row_to_trait(r) for r in rows]
@@ -285,9 +285,9 @@ class TraitStore:
         if category:
             clauses.append("category = ?")
             params.append(category)
-        if status and status != "all":
+        if status and str(status).strip().lower() != "all":
             clauses.append("status = ?")
-            params.append(status)
+            params.append(str(status).strip())
         if query:
             clauses.append("(trait_key LIKE ? OR value_json LIKE ? OR member_id LIKE ?)")
             like = f"%{query}%"
@@ -304,7 +304,7 @@ class TraitStore:
         return page
 
     def list_member_profiles(
-        self, umo: str = "", *, limit: int = 50, offset: int = 0
+        self, umo: str = "", *, limit: int = 50, offset: int = 0, include_traits: bool = True
     ) -> dict[str, Any]:
         """Paginated member profiles with traits, relations, and privacy flags (fast on large DBs)."""
         lim = max(1, min(int(limit), 200))
@@ -350,8 +350,9 @@ class TraitStore:
         hide_params = (*mids, umo) if umo else tuple(mids)
         hides = {(str(r["umo"]), str(r["target_id"])) for r in self.store.fetchall(hide_sql, hide_params)}
 
+        cat_clause = "" if include_traits else " AND category IN ('relationship', 'preference', 'typing_habit', 'impression')"
         tr_sql = (
-            f"SELECT * FROM learning_traits WHERE status = 'active' AND member_id IN ({ph})"
+            f"SELECT * FROM learning_traits WHERE status = 'active'{cat_clause} AND member_id IN ({ph})"
             + (" AND umo = ?" if umo else "")
             + " ORDER BY updated_at DESC, id DESC"
         )
@@ -362,31 +363,47 @@ class TraitStore:
         for r in page_rows:
             key = (str(r["umo"]), str(r["member_id"]))
             ordered_keys.append(key)
-            profiles[key] = {
+            prof: dict[str, Any] = {
                 "umo": key[0],
                 "member_id": key[1],
                 "member_name": str(r["member_name"] or key[1]),
                 "evidence_count": int(r["evidence_count"] or 0),
                 "last_seen": float(r["last_seen"] or 0.0),
                 "hidden": key in hides,
-                "traits": [],
+                "trait_count": int(r["trait_count"] or 0),
                 "relations": [],
                 "preferences": [],
                 "typing_habits": [],
+                "impression": None,
             }
+            if include_traits:
+                prof["traits"] = []
+            profiles[key] = prof
+        cat_cap = 0 if include_traits else 6
         for t in tr_rows:
             key = (t.umo, t.member_id)
             prof = profiles.get(key)
             if prof is None:
                 continue
             td = t.to_dict()
-            prof["traits"].append(td)
-            if t.category == "relationship":
+            if include_traits:
+                prof["traits"].append(td)
+            if t.category == "relationship" and (not cat_cap or len(prof["relations"]) < cat_cap):
                 prof["relations"].append(td)
-            elif t.category == "preference":
+            elif t.category == "preference" and (not cat_cap or len(prof["preferences"]) < cat_cap):
                 prof["preferences"].append(td)
-            elif t.category == "typing_habit":
+            elif t.category == "typing_habit" and (not cat_cap or len(prof["typing_habits"]) < cat_cap):
                 prof["typing_habits"].append(td)
+            elif t.category == "impression" and prof["impression"] is None:
+                val = t.value if isinstance(t.value, dict) else {}
+                prof["impression"] = {
+                    "trait_id": t.id,
+                    "revision": t.revision,
+                    "summary": str(val.get("summary") or ""),
+                    "highlights": list(val.get("highlights") or [])[:5],
+                    "aliases": list(val.get("aliases") or [])[:6],
+                    "updated_at": float(val.get("updated_at") or t.updated_at or 0.0),
+                }
 
         return {"items": [profiles[k] for k in ordered_keys], "total": total, "limit": lim, "offset": off}
 

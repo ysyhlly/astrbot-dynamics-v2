@@ -17,9 +17,21 @@ MAX_CACHE_FILES = 500
 MAX_BATCH_IDS = 100
 
 
+_QQ_PLATFORM_PREFIXES = ("qq", "aiocqhttp", "napcat", "onebot", "gocq", "llonebot", "lagrange")
+
+
 def is_valid_qq(member_id: str) -> bool:
     """Return True iff member_id is a pure ASCII QQ number (5-13 digits)."""
     return bool(_QQ_RE.fullmatch(str(member_id or "").strip()))
+
+
+def is_qq_umo(umo: str) -> bool:
+    """Return True when umo is empty/unknown or clearly belongs to a QQ-compatible platform."""
+    raw = str(umo or "").strip().lower()
+    if not raw or ":" not in raw:
+        return True
+    platform = raw.split(":", 1)[0]
+    return any(platform.startswith(p) for p in _QQ_PLATFORM_PREFIXES)
 
 
 def _detect_image_mime(data: bytes) -> str | None:
@@ -91,12 +103,15 @@ async def fetch_qq_avatars(
     cache_dir: Path,
     member_ids: Sequence[str],
     *,
+    umo: str = "",
     fetcher: Callable[[str], bytes | None] | None = None,
     concurrency: int = 8,
     timeout: float = 4.0,
     ttl_seconds: float = AVATAR_TTL_SECONDS,
 ) -> dict[str, bytes]:
-    """Fetch & disk-cache QQ avatars concurrently, skipping non-QQ IDs and failures gracefully."""
+    """Fetch & disk-cache QQ avatars concurrently, skipping non-QQ IDs/platforms and failures gracefully."""
+    if umo and not is_qq_umo(umo):
+        return {}
     clean_ids: list[str] = []
     seen: set[str] = set()
     for raw in member_ids:

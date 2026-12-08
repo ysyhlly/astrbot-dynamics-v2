@@ -238,6 +238,16 @@ class ChronicleService:
         self.store.set_review_status(review.id, "approved", actor=actor)
         return {"review_id": review.id, "target_id": tid, "status": "approved"}
 
+    def reject_review(self, review: ReviewItem, *, actor: str = "admin") -> dict[str, Any]:
+        tid = _to_int(review.target_id, 0) or 0
+        if tid > 0:
+            if review.kind == "chronicle_event":
+                self.cstore.set_event_status(tid, "rejected")
+            elif review.kind == "chronicle_culture":
+                self.cstore.set_culture_status(tid, "rejected")
+        self.store.set_review_status(review.id, "rejected", actor=actor)
+        return {"review_id": review.id, "domain": review.domain, "target_id": tid, "status": "rejected"}
+
     def rollback_review(self, review: ReviewItem, *, actor: str = "admin") -> dict[str, Any]:
         tid = int(review.target_id)
         prev = str(review.before.get("status", "pending")) if isinstance(review.before, dict) else "pending"
@@ -258,7 +268,10 @@ class ChronicleService:
         major_core = 0
         times: list[float] = []
         for ev in positive_events:
-            role = max((int(p.get("role", 1)) for p in ev.participants if str(p.get("uid")) == member_id), default=1)
+            role = max(
+                (int(p.get("role", 1)) for p in ev.participants if isinstance(p, dict) and str(p.get("uid")) == member_id),
+                default=1,
+            )
             points += ev.importance * role * 2
             if ev.importance >= 2 and role >= 3:
                 major_core += 1
@@ -297,23 +310,30 @@ class ChronicleService:
         force: bool = False,
     ) -> BiographyResult:
         """Compile or return cached biography (小记/小传/列传), honoring instant privacy hiding."""
-        rev = self.cstore.privacy_revision(umo)
-        if self.cstore.is_hidden(umo, "member", member_id):
+        def _prepare() -> tuple[int, bool, BiographyResult | None, list[dict[str, Any]], dict[str, Any] | None]:
+            rev_val = self.cstore.privacy_revision(umo)
+            if self.cstore.is_hidden(umo, "member", member_id):
+                return rev_val, True, None, [], None
+            if not force:
+                cached_bio = self.cstore.get_cached_biography(umo, member_id, style, rev_val)
+                if cached_bio is not None:
+                    return rev_val, False, cached_bio, [], None
+            turns_page = self.store.list_evidence(umo, sender_id=member_id, limit=20)
+            grade_info = self.evaluate_member_tier(umo, member_id)
+            return rev_val, False, None, turns_page["items"], grade_info
+
+        rev, is_hidden, cached, turns, grade = await self.store.arun(_prepare)
+        if is_hidden:
             return BiographyResult(
                 umo=umo, member_id=member_id, member_name=member_name or member_id,
                 tier="小记", points=0, event_count=0, span_days=0.0,
                 style=style, content="该成员档案已隐藏。", hidden=True, privacy_revision=rev,
             )
+        if cached is not None:
+            return cached
 
-        if not force:
-            cached = self.cstore.get_cached_biography(umo, member_id, style, rev)
-            if cached is not None:
-                return cached
-
-        turns_page = self.store.list_evidence(umo, sender_id=member_id, limit=20)
-        turns = turns_page["items"]
+        assert grade is not None
         resolved_name = member_name or (turns[0]["sender_name"] if turns else "") or member_id
-        grade = self.evaluate_member_tier(umo, member_id)
         max_chars = int(grade["max_chars"])
         events: list[ChronicleEvent] = grade["events"]
 
@@ -321,11 +341,12 @@ class ChronicleService:
             f"## {resolved_name}·{grade['tier']}\n"
             f"贡献 {grade['points']} 分，正式入史 {grade['event_count']} 件，时间跨度 {grade['span_days']} 天。\n"
         )
-        if not turns and not events:
+        has_materials = bool(turns or events)
+        if not has_materials:
             content = header + "该成员暂无可用发言与正式事件记录，暂保留基础小记。"
         else:
             content = await self._compose_biography_text(
-                resolved_name, grade["tier"], max_chars, style, events, turns, header
+                resolved_name, grade["tier"], max_chars, style, events, turns, header, umo=umo
             )
 
         result = BiographyResult(
@@ -341,8 +362,16 @@ class ChronicleService:
             hidden=False,
             privacy_revision=rev,
         )
-        self.cstore.save_biography(result)
+        if has_materials:
+            await self.store.arun(lambda: self.cstore.save_biography(result))
         return result
+
+    def _chronicle_provider_id(self) -> str:
+        return str(
+            self.config.get("chronicle_llm_provider_id")
+            or self.config.get("provider_settings_llm_provider_id")
+            or ""
+        ).strip()
 
     async def _compose_biography_text(
         self,
@@ -353,6 +382,8 @@ class ChronicleService:
         events: list[ChronicleEvent],
         turns: list[dict[str, Any]],
         header: str,
+        *,
+        umo: str = "",
     ) -> str:
         ev_lines = [f"- [{datetime.fromtimestamp(e.event_at).strftime('%Y-%m-%d')}] {e.title}：{e.detail}" for e in events[:15]]
         msg_lines = [f"- [{datetime.fromtimestamp(t['timestamp']).strftime('%m-%d %H:%M')}] {str(t['text'])[:140]}" for t in turns[:8]]
@@ -363,7 +394,12 @@ class ChronicleService:
             "代表发言：\n" + ("\n".join(msg_lines) if msg_lines else "(无)")
         )
         try:
-            text = await self.handle.llm.chat(prompt, system=f"{BIOGRAPHY_SYSTEM_PROMPT}\n{style_note}")
+            text = await self.handle.llm.chat(
+                prompt,
+                system=f"{BIOGRAPHY_SYSTEM_PROMPT}\n{style_note}",
+                provider_id=self._chronicle_provider_id(),
+                umo=umo,
+            )
             if text and text.strip():
                 return text.strip()[:max_chars]
         except Exception as exc:
@@ -382,8 +418,11 @@ class ChronicleService:
         style: str = "official",
     ) -> ChronicleVolume:
         """Compile admitted events for a group into a persistent ChronicleVolume."""
-        events = list(reversed(self.cstore.list_events(umo, status="admitted", since=since, limit=80)))
-        rev = self.cstore.privacy_revision(umo)
+        def _load_inputs() -> tuple[list[ChronicleEvent], int]:
+            evs = list(reversed(self.cstore.list_events(umo, status="admitted", since=since, limit=80)))
+            return evs, self.cstore.privacy_revision(umo)
+
+        events, rev = await self.store.arun(_load_inputs)
         now = time.time()
         p_start = events[0].event_at if events else (since or now)
         p_end = events[-1].event_at if events else now
@@ -396,7 +435,12 @@ class ChronicleService:
             style_note = CHRONICLE_STYLE_INSTRUCTIONS.get(style, CHRONICLE_STYLE_INSTRUCTIONS["official"])
             prompt = f"卷名：{vol_title}\n正式入史事件（按时间升序）：\n" + "\n".join(ev_lines)
             try:
-                llm_text = await self.handle.llm.chat(prompt, system=f"{VOLUME_SYSTEM_PROMPT}\n{style_note}")
+                llm_text = await self.handle.llm.chat(
+                    prompt,
+                    system=f"{VOLUME_SYSTEM_PROMPT}\n{style_note}",
+                    provider_id=self._chronicle_provider_id(),
+                    umo=umo,
+                )
                 content = llm_text.strip() if llm_text and llm_text.strip() else f"# {vol_title}\n" + "\n".join(ev_lines)
             except Exception:
                 content = f"# {vol_title}\n" + "\n".join(ev_lines)
@@ -413,7 +457,7 @@ class ChronicleService:
             privacy_revision=rev,
             created_at=now,
         )
-        return self.cstore.save_volume(vol)
+        return await self.store.arun(lambda: self.cstore.save_volume(vol))
 
     # ---- Instant Privacy API ----------------------------------------------
 

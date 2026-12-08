@@ -1,0 +1,506 @@
+"""Utterance feedback tracking, batched LLM evaluation, reward calculation, and reply injection."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from typing import Any
+
+from chat_dynamics.sdk import ExtensionHandle, ReplySentEvent
+
+from ..defaults import (
+    DEFAULT_CONFIG,
+    FEEDBACK_EVAL_SYSTEM_PROMPT,
+    FEEDBACK_SIGNAL_TYPES,
+    FEEDBACK_VERDICTS,
+    PERSONA_REDLINE_FORBIDDEN_PHRASES,
+)
+from ..models import UtteranceFeedback
+from ..store import UnifiedMemoryStore
+from .commands import normalize_persona_id
+from .feedback_emoji import compute_emoji_score_for_config
+from .feedback_utils import (
+    SIGNAL_BASE_REWARD as _SIGNAL_BASE_REWARD,  # noqa: F401
+)
+from .feedback_utils import (
+    SIGNAL_TO_VERDICT as _SIGNAL_TO_VERDICT,
+)
+from .feedback_utils import (
+    cfg_float as _cfg_float,
+)
+from .feedback_utils import (
+    cfg_int as _cfg_int,
+)
+from .feedback_utils import (
+    coerce_int_list as _coerce_int_list,
+)
+from .feedback_utils import (
+    compact_user_prompt,
+    compute_reward,
+    find_redline_violation,
+    is_timing_miss,
+    is_timing_miss_values,
+)
+from .feedback_utils import (
+    is_meta_advice_rewrite as _is_meta_advice_rewrite,
+)
+from .feedback_utils import (
+    is_perfunctory_followup as _is_perfunctory_followup,
+)
+from .feedback_utils import (
+    safe_int as _safe_int,
+)
+from .feedback_utils import (
+    sanitize_history as _sanitize_history,
+)
+from .learning import LearningService, _clip
+from .text_utils import build_fts_query, index_text, parse_json_object
+
+logger = logging.getLogger("dynamics_memory.feedback_eval")
+
+_EVAL_CHAT_TIMEOUT_S = 90.0
+_FEEDBACK_GUARDRAIL_HEADER = (
+    "以下为过往真实互动效果参考，仅用于拿捏表达节奏、分寸与避坑；"
+    "严禁照抄复读原话，严禁为了迎合群友而改变自身人设、立场与核心喜恶。"
+)
+_COLD_SIGNALS = frozenset({"cold_room_ignored", "topic_shift"})
+_ZERO_FOLLOWUP_DOWNGRADE_NOTE = "（无后续回应证据，已降级为中性）"
+
+
+class FeedbackEvalService:
+    """Tracks bot replies, evaluates matured reaction windows in batches, and injects expression feedback."""
+
+    def __init__(
+        self,
+        store: UnifiedMemoryStore,
+        learning: LearningService,
+        handle: ExtensionHandle,
+        config: dict[str, Any] | None = None,
+    ) -> None:
+        self.store = store
+        self.learning = learning
+        self.handle = handle
+        if config is not None:
+            for k, v in DEFAULT_CONFIG.items():
+                config.setdefault(k, v)
+            self.config = config
+        else:
+            self.config = dict(DEFAULT_CONFIG)
+        self.last_error: str = ""
+        self.last_error_at: float = 0.0
+        self._umo_locks: dict[str, asyncio.Lock] = {}
+
+    def _get_umo_lock(self, key: str) -> asyncio.Lock:
+        if len(self._umo_locks) > 512:
+            self._umo_locks = {k: v for k, v in self._umo_locks.items() if v.locked()}
+        lock = self._umo_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._umo_locks[key] = lock
+        return lock
+
+    def _select_provider_id(self) -> str:
+        return str(
+            self.config.get("feedback_eval_provider_id")
+            or self.config.get("provider_settings_background_llm_provider_id")
+            or self.config.get("learning_analysis_provider")
+            or self.config.get("provider_settings_llm_provider_id")
+            or ""
+        ).strip()
+
+    def _forbidden_phrases(self) -> list[str]:
+        try:
+            return list(self.learning.get_redlines().get("forbidden_phrases") or ())
+        except Exception:
+            return list(PERSONA_REDLINE_FORBIDDEN_PHRASES)
+
+    # ---- 1. Record Bot Reply ----------------------------------------------
+
+    def record_bot_reply(self, event: ReplySentEvent, bot_evidence_id: int) -> UtteranceFeedback | None:
+        """Persist a newly sent bot reply as a pending utterance for window observation."""
+        if self.config.get("feedback_learning_enabled", True) is False:
+            return None
+        reply_text = str(event.reply_text or "").strip()
+        if not event.umo or not reply_text:
+            return None
+
+        meta = event.metadata if isinstance(event.metadata, dict) else {}
+        bot_msg_id = str(meta.get("bot_msg_id") or "").strip()[:120]
+        trigger_msg_id = str(meta.get("trigger_msg_id") or "").strip()[:120]
+        target_id = str(meta.get("trigger_sender_id") or "").strip()[:120]
+        target_name = str(meta.get("trigger_sender_name") or "").strip()[:120]
+        trigger_text = str(meta.get("trigger_text") or "").strip()[:1000]
+
+        if (not target_id or not trigger_text) and trigger_msg_id:
+            row = self.store.fetchone(
+                "SELECT sender_id, sender_name, text FROM evidence WHERE umo = ? AND message_id = ? ORDER BY id DESC LIMIT 1",
+                (event.umo, trigger_msg_id),
+            )
+            if row:
+                target_id = target_id or str(row["sender_id"] or "").strip()[:120]
+                target_name = target_name or str(row["sender_name"] or "").strip()[:120]
+                trigger_text = trigger_text or str(row["text"] or "").strip()[:1000]
+
+        if target_id and self.store.fetchone(
+            "SELECT 1 FROM privacy_hides WHERE umo = ? AND target_type = 'member' AND target_id = ?",
+            (event.umo, target_id),
+        ) is not None:
+            return None
+
+        rl = meta.get("rl_rollout") if isinstance(meta.get("rl_rollout"), dict) else {}
+        p_prompt, s_prompt = str(rl.get("persona_prompt") or ""), str(rl.get("system_prompt") or "")
+        persona_hash = self.store.feedback.put_prompt_snapshot("persona", p_prompt) if p_prompt else ""
+        system_hash = self.store.feedback.put_prompt_snapshot("system", s_prompt) if s_prompt else ""
+        hidden_members = {
+            str(r["target_id"])
+            for r in self.store.fetchall("SELECT target_id FROM privacy_hides WHERE umo = ? AND target_type = 'member'", (event.umo,))
+        }
+        history = [
+            h for h in _sanitize_history(rl.get("history"))
+            if not hidden_members or str(h.get("user_id") or "") not in hidden_members
+        ]
+
+        ctx_parts = [f"{h['sender_name'] or h['role']}: {_clip(h['text'], 80)}" for h in history[-3:]]
+        ctx_summary = " | ".join(ctx_parts)[:500] if ctx_parts else _clip(trigger_text, 240)
+        segments = [str(s).strip() for s in (event.segments or []) if str(s or "").strip()] or [reply_text]
+        p_msg_ids = [str(x).strip() for x in (meta.get("platform_msg_ids") or []) if str(x).strip()][:16]
+
+        item = UtteranceFeedback(
+            umo=event.umo, group_id=str(event.group_id or ""),
+            persona_id=normalize_persona_id(event.persona_id, self.config),
+            is_private=bool(meta.get("is_private", False)), bot_evidence_id=max(0, int(bot_evidence_id or 0)),
+            bot_msg_id=bot_msg_id, trigger_msg_id=trigger_msg_id, target_member_id=target_id,
+            target_member_name=target_name, context_summary=ctx_summary, trigger_text=trigger_text,
+            reply_text=reply_text[:4000], draft_text=str(meta.get("draft_text") or "").strip()[:4000],
+            sent_segments=segments, vibe_mode=str(meta.get("vibe_mode") or "").strip()[:64],
+            is_direct=bool(meta.get("is_direct", False)), is_ongoing=bool(meta.get("is_ongoing", False)),
+            replied_at=float(event.timestamp or time.time()), platform_msg_ids=p_msg_ids,
+            injected_case_ids=_coerce_int_list(meta.get("feedback_injected_case_ids")),
+            injected_lesson_ids=_coerce_int_list(meta.get("feedback_injected_lesson_ids")),
+            provider_id=str(rl.get("provider_id") or "").strip()[:120],
+            model_name=str(rl.get("model_name") or "").strip()[:120],
+            persona_prompt_hash=persona_hash, system_prompt_hash=system_hash,
+            user_prompt=compact_user_prompt(str(rl.get("user_prompt") or ""), max_chars=4000), history_messages=history,
+        )
+        tok = str(self.config.get("tokenizer", "builtin"))
+        idx_src = " ".join(p for p in (trigger_text, reply_text, ctx_summary, target_name) if p)
+        return self.store.feedback.create_pending_utterance(item, indexed_tokens=index_text(idx_src, tokenizer=tok))
+
+    # ---- 2. Batched Window Evaluation & Closed-Loop Backprop --------------
+
+    def _build_eval_prompt(self, candidates: list[dict[str, Any]], now: float) -> str:
+        items: list[dict[str, Any]] = []
+        for cand in candidates:
+            fb: UtteranceFeedback = cand["feedback"]
+            pre = [{"role": p["role"], "sender_name": p["sender_name"] or p["sender_id"], "text": _clip(str(p["text"]), 200)} for p in cand["pre_context"][-5:]]
+            fups = [
+                {
+                    "dt_seconds": f["dt_seconds"], "sender_name": f["sender_name"] or f["sender_id"],
+                    "is_target_speaker": bool(f["is_target_speaker"]), "reply_to_bot": bool(f["reply_to_bot"]),
+                    "mentions_bot": bool(f["mentions_bot"]), "text": _clip(str(f["text"]), 240),
+                }
+                for f in cand["followups"][:8]
+            ]
+            item_d: dict[str, Any] = {
+                "feedback_id": fb.id, "is_private": bool(fb.is_private), "vibe_mode": fb.vibe_mode,
+                "is_direct": bool(fb.is_direct), "is_ongoing": bool(fb.is_ongoing),
+                "target_speaker": fb.target_member_name or fb.target_member_id,
+                "pre_context": pre, "trigger_text": _clip(fb.trigger_text, 400),
+                "reply_text": _clip(fb.reply_text, 600), "followups": fups,
+                "followup_count": len(fups), "window_elapsed_seconds": round(max(0.0, now - fb.replied_at), 1),
+            }
+            if fb.emoji_reactions:
+                es = compute_emoji_score_for_config(fb.emoji_reactions, self.config)
+                item_d["emoji_reactions"] = {
+                    "summary": es["summary"], "bonus": es["bonus"],
+                    "items": [{"emoji": r.get("emoji_name") or r.get("emoji_id"), "polarity": r.get("polarity"), "trusted": bool(r.get("is_trusted"))} for r in fb.emoji_reactions[:12]],
+                }
+            items.append(item_d)
+        return json.dumps({"items": items}, ensure_ascii=False, separators=(",", ":"))
+
+    async def evaluate_matured_batch(
+        self,
+        umo: str = "",
+        *,
+        persona_id: str = "",
+        force_all: bool = False,
+        retry_failed: bool = False,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate a batch of matured bot utterances via background LLM and backprop outcomes."""
+        async with self._get_umo_lock(umo or "__all__"):
+            return await self._evaluate_matured_batch_unlocked(
+                umo, persona_id=persona_id, force_all=force_all, retry_failed=retry_failed, limit=limit
+            )
+
+    async def _evaluate_matured_batch_unlocked(
+        self,
+        umo: str = "",
+        *,
+        persona_id: str = "",
+        force_all: bool = False,
+        retry_failed: bool = False,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        now = time.time()
+        if retry_failed:
+            await self.store.arun(lambda: self.store.feedback.reset_failed_for_retry(umo, persona_id=persona_id))
+        min_w = max(0.0, _cfg_float(self.config, "feedback_window_min_seconds", 60.0))
+        max_w = max(min_w, _cfg_float(self.config, "feedback_window_max_seconds", 300.0))
+        fup_n = max(1, _cfg_int(self.config, "feedback_window_followup_count", 6))
+        batch_lim = max(1, min(20, int(limit) if limit is not None else _cfg_int(self.config, "feedback_eval_batch_size", 5)))
+        fetch_lim = min(50, batch_lim * 3) if persona_id else batch_lim
+
+        def _fetch() -> list[dict[str, Any]]:
+            raw = self.store.feedback.find_matured_pending(
+                umo, now=now, min_wait_s=min_w, max_wait_s=max_w,
+                followup_trigger_count=fup_n, limit=fetch_lim, force_all=force_all,
+            )
+            if persona_id:
+                raw = [c for c in raw if not c["feedback"].persona_id or c["feedback"].persona_id == persona_id]
+            return raw[:batch_lim]
+
+        candidates = await self.store.arun(_fetch)
+        if not candidates:
+            return {"evaluated": 0, "failed": 0, "skipped": 0, "results": []}
+
+        prompt = self._build_eval_prompt(candidates, now)
+        pid = self._select_provider_id()
+        first_umo = candidates[0]["feedback"].umo
+        custom_rubric = str(self.config.get("feedback_eval_custom_rubric") or "").strip()[:1200]
+        sys_prompt = (
+            f"{FEEDBACK_EVAL_SYSTEM_PROMPT}\n补充严格评判准则：\n{custom_rubric}"
+            if custom_rubric else FEEDBACK_EVAL_SYSTEM_PROMPT
+        )
+        try:
+            raw_reply = await self.handle.llm.chat(
+                prompt, system=sys_prompt, provider_id=pid,
+                timeout=_EVAL_CHAT_TIMEOUT_S, umo=umo or first_umo,
+            )
+            parsed = parse_json_object(raw_reply)
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            self.last_error, self.last_error_at = err_msg[:240], time.time()
+            logger.warning("Feedback evaluation batch failed (%s): %s", umo or first_umo, err_msg)
+            if isinstance(exc, (ValueError, TypeError, json.JSONDecodeError)):
+                cids = [int(c["feedback"].id) for c in candidates]
+                await self.store.arun(lambda: [self.store.feedback.mark_eval_failed(fid, err_msg) for fid in cids])
+            return {"evaluated": 0, "failed": len(candidates), "skipped": 0, "error": err_msg, "results": []}
+
+        self.last_error, self.last_error_at = "", 0.0
+        raw_evals = parsed.get("evaluations")
+        if not isinstance(raw_evals, list):
+            raw_evals = [parsed] if "feedback_id" in parsed else []
+
+        cand_map = {int(c["feedback"].id): c for c in candidates}
+        forbidden = await self.store.arun(self._forbidden_phrases)
+        tok = str(self.config.get("tokenizer", "builtin"))
+        evaluated, failed, seen_ids, results = 0, 0, set(), []
+
+        for entry in raw_evals:
+            if not isinstance(entry, dict):
+                continue
+            fid = _safe_int(entry.get("feedback_id"))
+            if fid is None or fid not in cand_map or fid in seen_ids:
+                continue
+            seen_ids.add(fid)
+            cand = cand_map[fid]
+            fb: UtteranceFeedback = cand["feedback"]
+            followups, pre_ctx = cand["followups"], cand["pre_context"]
+
+            sig = str(entry.get("signal_type") or "").strip().lower()
+            verdict = str(entry.get("verdict") or "").strip().lower()
+            if verdict not in FEEDBACK_VERDICTS:
+                verdict = _SIGNAL_TO_VERDICT.get(sig, "")
+            if verdict not in FEEDBACK_VERDICTS:
+                await self.store.arun(lambda i=fid: self.store.feedback.mark_eval_failed(i, "Invalid verdict in eval output"))
+                failed += 1
+                continue
+
+            is_cold = (bool(entry.get("is_cold_room", False)) or sig in _COLD_SIGNALS) and verdict != "positive" and sig != "natural_closure"
+            if sig not in FEEDBACK_SIGNAL_TYPES:
+                sig = "continued_engagement" if verdict == "positive" else "natural_closure" if verdict == "neutral" else ("cold_room_ignored" if is_cold else "explicit_negative")
+
+            conf = max(0.0, min(1.0, _cfg_float(entry, "confidence", 0.7)))
+            raw_tags = entry.get("tags")
+            tags = [str(t).strip()[:32] for t in raw_tags if str(t or "").strip()][:8] if isinstance(raw_tags, list) else []
+            diagnosis = str(entry.get("diagnosis") or "").strip()[:1000]
+            rewrite = str(entry.get("suggested_rewrite") or "").strip()[:2000]
+
+            # Deterministic strict RL judge calibration guardrails (exempt positive block/cap when clear human emoji positive)
+            emoji_info = compute_emoji_score_for_config(fb.emoji_reactions, self.config)
+            if verdict == "positive" and not emoji_info["has_clear_positive"]:
+                if not followups:
+                    verdict, sig, is_cold = "neutral", "natural_closure", False
+                    conf = min(conf, 0.45)
+                    if _ZERO_FOLLOWUP_DOWNGRADE_NOTE not in diagnosis:
+                        diagnosis = (diagnosis + _ZERO_FOLLOWUP_DOWNGRADE_NOTE)[:1000]
+                elif all(_is_perfunctory_followup(f) for f in followups):
+                    conf = min(conf, 0.48)
+                    if sig == "explicit_positive":
+                        sig = "continued_engagement"
+            if is_cold:
+                conf = min(conf, 0.85)
+            timing_miss = is_timing_miss_values(
+                verdict=verdict,
+                signal_type=sig,
+                is_cold_room=is_cold,
+                tags=tags,
+                emoji_reactions=fb.emoji_reactions,
+                emoji_reaction_bonus=float(emoji_info["bonus"]),
+            )
+            if timing_miss:
+                rewrite = ""
+            if verdict == "negative" and rewrite and _is_meta_advice_rewrite(rewrite):
+                logger.debug("Dropped meta-advice suggested_rewrite for feedback #%d", fid)
+                rewrite = ""
+            if rewrite and (viol := find_redline_violation(rewrite, forbidden)):
+                logger.debug("Dropped unsafe suggested_rewrite for feedback #%d (matched %r)", fid, viol)
+                rewrite = ""
+
+            reward, breakdown = compute_reward(verdict, sig, is_cold, conf)
+            breakdown["is_timing_miss"] = timing_miss
+            breakdown["feedback_layer"] = (
+                "timing_miss" if timing_miss else ("content_mistake" if verdict == "negative" else verdict)
+            )
+            emoji_bonus = float(emoji_info["bonus"])
+            if fb.emoji_reactions or emoji_bonus != 0.0:
+                breakdown["base_reward_before_emoji"] = reward
+                breakdown["emoji_reaction_bonus"] = emoji_bonus
+                breakdown["emoji_summary"] = emoji_info["summary"]
+                reward = round(max(-1.0, min(1.0, reward + emoji_bonus)), 4)
+                breakdown["final"] = reward
+            react_summary = (
+                "；".join(f"+{f['dt_seconds']}s {f['sender_name'] or f['sender_id']}: {_clip(f['text'], 60)}" for f in followups[:4])[:1000]
+                if followups else ("无后续回复（冷场）" if is_cold else "无后续回复（自然收尾）")
+            )
+            ev_ids = [i for i in (fb.bot_evidence_id, *(p["evidence_id"] for p in pre_ctx), *(f["evidence_id"] for f in followups)) if i > 0]
+            idx_src = " ".join(p for p in (fb.trigger_text, fb.reply_text, fb.context_summary, diagnosis, " ".join(tags), rewrite, fb.target_member_name) if p)
+            indexed = index_text(idx_src, tokenizer=tok)
+
+            def _persist(
+                i: int = fid, f_obj: UtteranceFeedback = fb, v: str = verdict, s: str = sig, cold: bool = is_cold,
+                c_val: float = conf, rew: float = reward, brk: dict[str, Any] = breakdown, tgs: list[str] = tags,
+                diag: str = diagnosis, rw: str = rewrite, fups: list[dict[str, Any]] = followups,
+                rs: str = react_summary, eids: list[int] = ev_ids, idx: str = indexed, eb: float = emoji_bonus,
+                tm: bool = timing_miss,
+            ) -> UtteranceFeedback | None:
+                saved = self.store.feedback.save_evaluation(
+                    i, verdict=v, signal_type=s, is_cold_room=cold, confidence=c_val, reward=rew,
+                    reward_breakdown=brk, tags=tgs, diagnosis=diag, suggested_rewrite=rw,
+                    eval_model=pid or "default", followup_count=len(fups), reaction_summary=rs,
+                    reaction_window=fups, evidence_ids=eids, window_closed_at=now, indexed_tokens=idx,
+                )
+                if saved and (f_obj.emoji_reactions or eb != 0.0):
+                    saved = self.store.feedback.update_emoji_reactions(i, emoji_reactions=f_obj.emoji_reactions, emoji_reaction_bonus=eb) or saved
+                if saved and (f_obj.injected_case_ids or f_obj.injected_lesson_ids):
+                    if not tm:
+                        self.store.feedback.apply_closed_loop_outcome(
+                            f_obj.injected_case_ids, f_obj.injected_lesson_ids,
+                            verdict=v, is_cold_room=cold,
+                        )
+                return saved
+
+            saved_fb = await self.store.arun(_persist)
+            if saved_fb is not None:
+                evaluated += 1
+                results.append(saved_fb.to_dict())
+            else:
+                failed += 1
+
+        return {"evaluated": evaluated, "failed": failed, "skipped": max(0, len(candidates) - len(seen_ids)), "results": results}
+
+    # ---- 3. Pre-Reply Zero-LLM Recall & Injection -------------------------
+
+    def build_reply_feedback_block(
+        self,
+        umo: str,
+        *,
+        persona_id: str = "",
+        sender_id: str = "",
+        query: str = "",
+        config: dict[str, Any] | None = None,
+    ) -> tuple[str, list[int], list[int]]:
+        """Recall relevant positive/negative cases and active lessons into a budgeted prompt block."""
+        cfg = config if config is not None else self.config
+        if not umo or cfg.get("feedback_learning_enabled", True) is False or cfg.get("feedback_inject_enabled", True) is False:
+            return "", [], []
+
+        budget = max(200, _cfg_int(cfg, "feedback_inject_budget", 1200))
+        min_conf = max(0.0, min(1.0, _cfg_float(cfg, "feedback_inject_min_confidence", 0.55)))
+        cooldown_s = max(0.0, _cfg_float(cfg, "feedback_inject_cooldown_minutes", 15.0)) * 60.0
+        max_pos = max(0, _cfg_int(cfg, "feedback_inject_max_positive", 2))
+        max_neg = max(0, _cfg_int(cfg, "feedback_inject_max_negative", 2))
+        max_lessons = max(0, _cfg_int(cfg, "feedback_inject_max_lessons", 3))
+        include_global = bool(cfg.get("feedback_cross_group_lessons_enabled", True))
+        tok = str(cfg.get("tokenizer", "builtin"))
+
+        fts_q = build_fts_query(query, tokenizer=tok, max_terms=10) if str(query or "").strip() else ""
+        candidates = self.store.feedback.search_relevant_cases(
+            umo, persona_id=persona_id, sender_id=sender_id, fts_query=fts_q,
+            min_confidence=min_conf, cooldown_s=cooldown_s, limit=24,
+        )
+        eligible = [c for c in candidates if c.pinned or c.effectiveness_score > 0.25]
+        pos_cases = [c for c in eligible if c.effective_verdict == "positive"][:max_pos]
+        neg_cases = [
+            c for c in eligible
+            if c.effective_verdict == "negative" and (c.pinned or not is_timing_miss(c))
+        ][:max_neg]
+
+        forbidden = self._forbidden_phrases()
+        raw_lessons = self.store.feedback.list_active_lessons(
+            umo, persona_id=persona_id, include_global=include_global, member_id=sender_id,
+        )
+        lessons = [
+            ls for ls in raw_lessons
+            if not (ls.hit_count >= 3 and ls.effectiveness_score < 0.30)
+            and (sender_id or not ls.member_id)
+            and not find_redline_violation(f"{ls.situation} {ls.guidance}", forbidden)
+        ][:max_lessons]
+
+        if not pos_cases and not neg_cases and not lessons:
+            return "", [], []
+
+        lines: list[str] = [_FEEDBACK_GUARDRAIL_HEADER]
+        used_chars = len(_FEEDBACK_GUARDRAIL_HEADER) + 1
+        used_case_ids: list[int] = []
+        used_lesson_ids: list[int] = []
+
+        def _try_add(line: str) -> bool:
+            nonlocal used_chars
+            if not line or used_chars + len(line) + 1 > budget:
+                return False
+            lines.append(line)
+            used_chars += len(line) + 1
+            return True
+
+        for ls in lessons:
+            scope_lbl = "本群" if ls.scope_type == "group" else "跨群通用"
+            sit, guid = _clip(ls.situation, 60), _clip(ls.guidance, 140)
+            line = f"- [策略/{scope_lbl}/{ls.kind}] {sit}：{guid}" if sit else f"- [策略/{scope_lbl}/{ls.kind}] {guid}"
+            if _try_add(line):
+                used_lesson_ids.append(ls.id)
+
+        for c in pos_cases:
+            trig, rep, diag = _clip(c.trigger_text or c.context_summary, 48), _clip(c.reply_text, 72), _clip(c.diagnosis, 60)
+            line = f"- [正例] 语境「{trig}」→「{rep}」" + (f"（亮点：{diag}）" if diag else "")
+            if _try_add(line):
+                used_case_ids.append(c.id)
+
+        for c in neg_cases:
+            trig, rep, diag, rw = _clip(c.trigger_text or c.context_summary, 48), _clip(c.reply_text, 64), _clip(c.diagnosis, 68), _clip(c.effective_rewrite, 84)
+            line = f"- [{'避坑·冷场' if c.is_cold_room else '避坑'}] 语境「{trig}」→欠佳「{rep}」"
+            if diag:
+                line += f"；原因：{diag}"
+            if rw:
+                line += f"；改法参考：{rw}"
+            if _try_add(line):
+                used_case_ids.append(c.id)
+
+        if not used_case_ids and not used_lesson_ids:
+            return "", [], []
+
+        self.store.feedback.record_injection(used_case_ids, used_lesson_ids)
+        return "\n".join(lines), used_case_ids, used_lesson_ids

@@ -9,7 +9,14 @@ from typing import Any
 from chat_dynamics.sdk import ConfigSchemaManager, ExtensionHandle
 
 from .api_extra import register_learning_chronicle_api
-from .defaults import API_PREFIX
+from .api_feedback import register_feedback_api, resolve_feedback_services
+from .defaults import (
+    API_PREFIX,
+    DIFF_VERSION,
+    DIFF_VERSION_KEY,
+    migrate_memory_overrides,
+    normalize_memory_overrides,
+)
 from .models import MemoryRecord, compute_ttl
 from .services import (
     ChronicleService,
@@ -107,8 +114,19 @@ def register_memory_api(
     learning: LearningService,
     chronicle: ChronicleService,
     extraction: UnifiedExtractionService,
+    *,
+    runtime_config: dict[str, Any] | None = None,
+    base_config: dict[str, Any] | None = None,
+    feedback_eval: Any = None,
+    feedback_distill: Any = None,
+    feedback_export: Any = None,
 ) -> None:
     """Register the official 'memory' SPA tab and all `/api/dynamics/memory/*` routes."""
+    _base_cfg = dict(base_config) if isinstance(base_config, dict) else dict(recall.config)
+    fb_eval, fb_distill, fb_export = resolve_feedback_services(
+        handle, store, learning, recall.config,
+        feedback_eval=feedback_eval, feedback_distill=feedback_distill, feedback_export=feedback_export,
+    )
     handle.register_official_tab(
         tab_id="memory",
         title="群间记忆",
@@ -146,10 +164,18 @@ def register_memory_api(
                 "biographies_total": cnt(f"SELECT COUNT(*) AS cnt FROM chronicle_biographies{where_umo}"),
                 "hidden_targets_total": cnt(f"SELECT COUNT(*) AS cnt FROM privacy_hides{where_umo}"),
                 "relations_total": cnt(f"SELECT COUNT(*) AS cnt FROM social_relations{where_umo}"),
+                "feedback_evaluated_total": cnt(f"SELECT COUNT(*) AS cnt FROM utterance_feedback WHERE window_status = 'evaluated'{and_umo}"),
+                "feedback_pending_total": cnt(f"SELECT COUNT(*) AS cnt FROM utterance_feedback WHERE window_status = 'pending'{and_umo}"),
+                "lessons_active": cnt(
+                    "SELECT COUNT(*) AS cnt FROM expression_lessons WHERE status = 'active'"
+                    + (" AND ((scope_type = 'group' AND umo = ?) OR scope_type = 'persona_global')" if umo else "")
+                ),
                 "by_atom_type": {str(r["atom_type"]): int(r["cnt"]) for r in by_type_rows},
                 "by_status": {str(r["status"]): int(r["cnt"]) for r in by_status_rows},
                 "active_retriever": handle.slots.get_active("memory.retriever"),
                 "active_reranker": handle.slots.get_active("memory.reranker"),
+                "last_extraction_error": extraction.last_error,
+                "last_extraction_error_at": extraction.last_error_at,
             }
 
         return await store.arun(_query)
@@ -216,8 +242,10 @@ def register_memory_api(
         if not umo or not content:
             raise ValueError("'umo' and 'content' are required.")
         atom_type = str(q.get("atom_type", "factual")).strip().lower() or "factual"
-        importance = max(0.0, min(1.0, float(q.get("importance", 0.6))))
-        confidence = max(0.0, min(1.0, float(q.get("confidence", 0.85))))
+        imp_opt = _as_opt_float(q.get("importance"))
+        conf_opt = _as_opt_float(q.get("confidence"))
+        importance = max(0.0, min(1.0, 0.6 if imp_opt is None else imp_opt))
+        confidence = max(0.0, min(1.0, 0.85 if conf_opt is None else conf_opt))
         ttl_days, decay_type = compute_ttl(atom_type, importance)
         raw_entities = q.get("entities") if isinstance(q.get("entities"), list) else []
         raw_eids = q.get("evidence_ids") if isinstance(q.get("evidence_ids"), list) else []
@@ -251,6 +279,18 @@ def register_memory_api(
             raise ValueError("memory_id (>0) is required.")
         content = str(q["content"]).strip() if q.get("content") is not None else None
         tok = str(recall.config.get("tokenizer", "builtin"))
+        new_emb: list[float] | None = None
+        clear_emb = False
+        if content is not None:
+            clear_emb = True
+            if content and recall.config.get("enable_vectors", True):
+                try:
+                    vecs = await handle.llm.embed([content], provider_id=str(recall.config.get("embedding_provider_id", "")).strip())
+                    if vecs and vecs[0]:
+                        new_emb = vecs[0]
+                        clear_emb = False
+                except Exception:
+                    pass
         updated = await store.arun(
             lambda: store.update_memory(
                 memory_id,
@@ -261,6 +301,8 @@ def register_memory_api(
                 confidence=_as_opt_float(q.get("confidence")),
                 status=str(q["status"]).strip() if q.get("status") is not None else None,
                 indexed_tokens=index_text(content, tokenizer=tok) if content is not None else "",
+                embedding=new_emb,
+                clear_embedding=clear_emb,
             )
         )
         if updated is None:
@@ -279,8 +321,17 @@ def register_memory_api(
         q = _args(body=body, **kwargs)
         umo = str(q.get("umo", "")).strip()
         query = str(q.get("query", "")).strip()
-        if not umo or not query:
-            raise ValueError("Both 'umo' and 'query' are required for recall.")
+        if not query:
+            raise ValueError("'query' is required for recall.")
+        if not umo:
+            def _fallback_umo() -> str:
+                row = store.fetchone("SELECT umo FROM memories WHERE status = 'active' ORDER BY last_accessed_at DESC LIMIT 1")
+                if row and row.get("umo"):
+                    return str(row["umo"])
+                umos = store.list_active_umos()
+                return umos[0] if umos else ""
+
+            umo = await store.arun(_fallback_umo)
         draft = q.get("draft_config") if isinstance(q.get("draft_config"), dict) else {}
         top_k = _as_int(draft.get("recall_top_k", q.get("top_k")), int(recall.config.get("recall_top_k", 8)))
         bm25_w = _as_opt_float(draft.get("bm25_weight", q.get("bm25_weight")))
@@ -292,19 +343,25 @@ def register_memory_api(
         raw_use_rerank = draft.get("enable_rerank", q.get("use_rerank"))
         use_vector = _as_bool(raw_use_vec, True) if raw_use_vec is not None else None
         use_rerank = _as_bool(raw_use_rerank, True) if raw_use_rerank is not None else None
-        hits = await recall.recall(
-            umo,
-            query,
-            persona_id=str(q.get("persona_id", "")).strip(),
-            top_k=max(1, min(top_k, 50)),
-            touch=False,
-            bm25_weight=bm25_w,
-            vector_weight=vec_w,
-            agreement_bonus=agree_b,
-            temporal_weight=temp_w,
-            decay_half_life_days=half_life,
-            use_vector=use_vector,
-            use_rerank=use_rerank,
+        hits = (
+            await recall.recall(
+                umo,
+                query,
+                persona_id=str(q.get("persona_id", "")).strip(),
+                sender_id=str(q.get("sender_id", "")).strip(),
+                sender_name=str(q.get("sender_name", "")).strip(),
+                top_k=max(1, min(top_k, 50)),
+                touch=False,
+                bm25_weight=bm25_w,
+                vector_weight=vec_w,
+                agreement_bonus=agree_b,
+                temporal_weight=temp_w,
+                decay_half_life_days=half_life,
+                use_vector=use_vector,
+                use_rerank=use_rerank,
+            )
+            if umo
+            else []
         )
         rendered = recall.format_context_block(hits)
         return {
@@ -318,7 +375,7 @@ def register_memory_api(
                 "bm25_weight": float(recall.config.get("bm25_weight", 0.5) if bm25_w is None else bm25_w),
                 "vector_weight": float(recall.config.get("vector_weight", 0.5) if vec_w is None else vec_w),
                 "agreement_bonus": float(recall.config.get("agreement_bonus", 0.15) if agree_b is None else agree_b),
-                "temporal_weight": float(recall.config.get("temporal_weight", 0.3) if temp_w is None else temp_w),
+                "temporal_weight": float(recall.config.get("temporal_weight", 0.12) if temp_w is None else temp_w),
                 "decay_half_life_days": half_life,
                 "enable_vectors": bool(recall.config.get("enable_vectors", True) if use_vector is None else use_vector),
                 "enable_rerank": bool(recall.config.get("enable_rerank", True) if use_rerank is None else use_rerank),
@@ -377,25 +434,65 @@ def register_memory_api(
         _ = _args(params, **kwargs)
         mgr = get_config_manager()
         saved = await store.arun(lambda: store.get_setting("plugin_config", {}) or {})
-        merged_raw = {**recall.config, **(saved if isinstance(saved, dict) else {})}
-        current = mgr.normalize(merged_raw)
+        migrated, was_migrated = migrate_memory_overrides(mgr, _base_cfg, saved)
+        if was_migrated:
+            await store.arun(lambda: store.set_setting("plugin_config", migrated))
+        current = normalize_memory_overrides(mgr, _base_cfg, migrated)
         return {**mgr.to_api_payload(current), "schema": _load_conf_schema()}
 
     async def update_config(body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = _args(body=body, **kwargs)
         mgr = get_config_manager()
         saved = await store.arun(lambda: store.get_setting("plugin_config", {}) or {})
-        current = mgr.normalize({**recall.config, **(saved if isinstance(saved, dict) else {})})
+        saved_overrides, _ = migrate_memory_overrides(mgr, _base_cfg, saved)
+        current = normalize_memory_overrides(mgr, _base_cfg, saved_overrides)
+        defs = mgr.defaults()
         if _as_bool(q.get("reset"), False):
             gid = str(q.get("group_id") or "").strip() or None
             new_cfg = mgr.reset_group(current, gid)
+            if not gid:
+                new_overrides: dict[str, Any] = {DIFF_VERSION_KEY: DIFF_VERSION}
+                for k in mgr.items_by_key:
+                    if new_cfg.get(k) != _base_cfg.get(k, defs.get(k)):
+                        new_overrides[k] = new_cfg[k]
+            else:
+                grp_keys = {it["key"] for g in mgr.groups if g["id"] == gid for it in g["items"]}
+                new_overrides = {k: v for k, v in saved_overrides.items() if k not in grp_keys}
+                new_overrides[DIFF_VERSION_KEY] = DIFF_VERSION
+                for k in grp_keys:
+                    if new_cfg.get(k) != _base_cfg.get(k, defs.get(k)):
+                        new_overrides[k] = new_cfg[k]
         else:
-            raw_updates = q.get("config") if isinstance(q.get("config"), dict) else q
+            raw_updates = dict(q.get("config") if isinstance(q.get("config"), dict) else q)
+            clear_keys: set[str] = set()
+            for k in list(raw_updates.keys()):
+                if k.endswith("__clear"):
+                    if _as_bool(raw_updates.pop(k), False):
+                        clear_keys.add(k[:-7])
             _validate_select_options(raw_updates, mgr)
             new_cfg = mgr.merge_patch(current, raw_updates)
-        await store.arun(lambda: store.set_setting("plugin_config", new_cfg))
+            for ck in clear_keys:
+                if ck in mgr.items_by_key:
+                    new_cfg[ck] = ""
+            # Persist only explicitly modified diff keys against AstrBot base_config
+            new_overrides = dict(saved_overrides)
+            new_overrides[DIFF_VERSION_KEY] = DIFF_VERSION
+            for k in (*raw_updates.keys(), *clear_keys):
+                if k not in mgr.items_by_key:
+                    continue
+                if new_cfg[k] == _base_cfg.get(k, defs.get(k)):
+                    new_overrides.pop(k, None)
+                else:
+                    new_overrides[k] = new_cfg[k]
+        await store.arun(lambda: store.set_setting("plugin_config", new_overrides))
+        if runtime_config is not None:
+            runtime_config.update(new_cfg)
         recall.config.update(new_cfg)
         extraction.config.update(new_cfg)
+        chronicle.config.update(new_cfg)
+        for svc in (fb_eval, fb_distill):
+            if svc is not None and isinstance(getattr(svc, "config", None), dict):
+                svc.config.update(new_cfg)
         return {**mgr.to_api_payload(new_cfg), "schema": _load_conf_schema()}
 
     async def batch_review_action(body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
@@ -453,12 +550,11 @@ def register_memory_api(
         handle.register_api(method, path, fn, summary=summary)
 
     register_learning_chronicle_api(
-        handle,
-        store,
-        chronicle_store,
-        learning,
-        chronicle,
-        extract_args=_args,
-        as_bool=_as_bool,
-        as_int=_as_int,
+        handle, store, chronicle_store, learning, chronicle,
+        extract_args=_args, as_bool=_as_bool, as_int=_as_int,
+    )
+    register_feedback_api(
+        handle, store, learning,
+        feedback_eval=fb_eval, feedback_distill=fb_distill, feedback_export=fb_export,
+        extract_args=_args, as_bool=_as_bool, as_int=_as_int, as_opt_float=_as_opt_float,
     )

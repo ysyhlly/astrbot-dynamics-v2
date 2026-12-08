@@ -27,6 +27,19 @@ def _relation_tone(friendly: float, hostile: float) -> str:
     return "中性"
 
 
+_FRIENDLY_CUES = ("谢谢", "感谢", "厉害", "牛", "点赞", "贴贴", "爱你", "辛苦", "太强", "好评", "支持", "开心", "赞")
+_HOSTILE_CUES = ("菜", "滚", "爬", "离谱", "怼", "欠揍", "笨", "闭嘴", "气死", "胡说", "差评", "拉倒")
+
+
+def _tone_deltas(text: str) -> tuple[float, float]:
+    s = str(text or "")
+    if not s:
+        return 0.0, 0.0
+    fr = 0.6 if any(w in s for w in _FRIENDLY_CUES) else 0.0
+    ho = 0.6 if any(w in s for w in _HOSTILE_CUES) else 0.0
+    return fr, ho
+
+
 def _canonical_pair(a: str, b: str) -> tuple[str, str]:
     sa, sb = str(a).strip(), str(b).strip()
     return (sa, sb) if sa <= sb else (sb, sa)
@@ -65,9 +78,9 @@ class RelationStore:
         hits: int = 0,
         friendly_score: float = 0.0,
         hostile_score: float = 0.0,
-        directed_hits: int = 0,
-        reply_hits: int = 0,
-        at_hits: int = 0,
+        directed_hits: int | None = None,
+        reply_hits: int | None = None,
+        at_hits: int | None = None,
         active_days: int = 0,
         reasons: str = "",
         last_ts: float | None = None,
@@ -76,37 +89,45 @@ class RelationStore:
         if not pa or not pb or pa == pb:
             raise ValueError("member_a and member_b must be two distinct non-empty IDs.")
         ts = time.time() if last_ts is None else float(last_ts)
-        self.store.execute(
-            """
-            INSERT INTO social_relations(
-                umo, member_a, member_b, score, hits, friendly_score, hostile_score,
-                directed_hits, reply_hits, at_hits, active_days, reasons, last_ts
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(umo, member_a, member_b) DO UPDATE SET
-                score = excluded.score,
-                hits = excluded.hits,
-                friendly_score = excluded.friendly_score,
-                hostile_score = excluded.hostile_score,
-                directed_hits = excluded.directed_hits,
-                reply_hits = excluded.reply_hits,
-                at_hits = excluded.at_hits,
-                active_days = excluded.active_days,
-                reasons = excluded.reasons,
-                last_ts = excluded.last_ts
-            """,
-            (
-                umo, pa, pb, float(score), int(hits), float(friendly_score), float(hostile_score),
-                int(directed_hits), int(reply_hits), int(at_hits), int(active_days), str(reasons)[:240], ts,
-            ),
-        )
+        with self.store.transaction() as conn:
+            existing = conn.execute(
+                "SELECT directed_hits, reply_hits, at_hits FROM social_relations WHERE umo = ? AND member_a = ? AND member_b = ?",
+                (umo, pa, pb),
+            ).fetchone()
+            eff_directed = int(directed_hits) if directed_hits is not None else (int(existing["directed_hits"]) if existing else 0)
+            eff_reply = int(reply_hits) if reply_hits is not None else (int(existing["reply_hits"]) if existing else 0)
+            eff_at = int(at_hits) if at_hits is not None else (int(existing["at_hits"]) if existing else 0)
+            conn.execute(
+                """
+                INSERT INTO social_relations(
+                    umo, member_a, member_b, score, hits, friendly_score, hostile_score,
+                    directed_hits, reply_hits, at_hits, active_days, reasons, last_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(umo, member_a, member_b) DO UPDATE SET
+                    score = excluded.score,
+                    hits = excluded.hits,
+                    friendly_score = excluded.friendly_score,
+                    hostile_score = excluded.hostile_score,
+                    directed_hits = excluded.directed_hits,
+                    reply_hits = excluded.reply_hits,
+                    at_hits = excluded.at_hits,
+                    active_days = excluded.active_days,
+                    reasons = excluded.reasons,
+                    last_ts = excluded.last_ts
+                """,
+                (
+                    umo, pa, pb, float(score), int(hits), float(friendly_score), float(hostile_score),
+                    eff_directed, eff_reply, eff_at, int(active_days), str(reasons)[:240], ts,
+                ),
+            )
         return self._format_row(
             {
                 "umo": umo, "member_a": pa, "member_b": pb, "score": float(score), "hits": int(hits),
                 "friendly_score": float(friendly_score), "hostile_score": float(hostile_score),
-                "directed_hits": int(directed_hits), "reply_hits": int(reply_hits), "at_hits": int(at_hits),
+                "directed_hits": eff_directed, "reply_hits": eff_reply, "at_hits": eff_at,
                 "active_days": int(active_days), "reasons": str(reasons)[:240], "last_ts": ts,
             },
-            {},
+            self._load_name_map(umo),
         )
 
     def record_turn_interaction(
@@ -116,6 +137,7 @@ class RelationStore:
         sender_name: str,
         timestamp: float,
         *,
+        text: str = "",
         adjacency_window_s: float = 90.0,
         adjacency_weight: float = 1.5,
         reply_to_id: str = "",
@@ -127,6 +149,7 @@ class RelationStore:
         if not umo or not sender_id:
             return
         now_ts = float(timestamp or time.time())
+        fr_delta, ho_delta = _tone_deltas(text)
         with self.store.transaction() as conn:
             conn.execute(
                 """
@@ -161,11 +184,11 @@ class RelationStore:
                     conn.execute(
                         """
                         INSERT INTO social_relations(
-                            umo, member_a, member_b, score, hits, directed_hits, reply_hits,
-                            at_hits, active_days, reasons, last_ts
-                        ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, 1, ?, ?)
+                            umo, member_a, member_b, score, hits, friendly_score, hostile_score,
+                            directed_hits, reply_hits, at_hits, active_days, reasons, last_ts
+                        ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, 1, ?, ?)
                         """,
-                        (umo, pa, pb, delta, d_hit, r_hit, a_hit, reason, now_ts),
+                        (umo, pa, pb, delta, fr_delta, ho_delta, d_hit, r_hit, a_hit, reason, now_ts),
                     )
                 else:
                     old_day = int(float(row["last_ts"]) // 86400)
@@ -177,12 +200,17 @@ class RelationStore:
                     conn.execute(
                         """
                         UPDATE social_relations
-                        SET score = score + ?, hits = hits + 1, directed_hits = directed_hits + ?,
+                        SET score = score + ?, hits = hits + 1,
+                            friendly_score = friendly_score + ?, hostile_score = hostile_score + ?,
+                            directed_hits = directed_hits + ?,
                             reply_hits = reply_hits + ?, at_hits = at_hits + ?,
                             active_days = active_days + ?, reasons = ?, last_ts = MAX(last_ts, ?)
                         WHERE umo = ? AND member_a = ? AND member_b = ?
                         """,
-                        (delta, d_hit, r_hit, a_hit, add_day, "、".join(reason_parts[:6]), now_ts, umo, pa, pb),
+                        (
+                            delta, fr_delta, ho_delta, d_hit, r_hit, a_hit,
+                            add_day, "、".join(reason_parts[:6]), now_ts, umo, pa, pb,
+                        ),
                     )
         self._last_speaker[umo] = (sender_id, now_ts)
 
@@ -224,6 +252,11 @@ class RelationStore:
                 like = f"%{query}%"
                 params.extend([like, like, like])
 
+        clauses.append(
+            "NOT EXISTS (SELECT 1 FROM privacy_hides ph "
+            "WHERE ph.umo = social_relations.umo AND ph.target_type = 'member' "
+            "AND (ph.target_id = social_relations.member_a OR ph.target_id = social_relations.member_b))"
+        )
         where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
         total_row = self.store.fetchone(f"SELECT COUNT(*) AS cnt FROM social_relations {where}", params)
         total = int(total_row["cnt"]) if total_row else 0
@@ -231,11 +264,7 @@ class RelationStore:
             f"SELECT * FROM social_relations {where}ORDER BY score DESC, hits DESC LIMIT ? OFFSET ?",
             (*params, lim, off),
         )
-        items = [
-            self._format_row(r, name_map)
-            for r in rows
-            if (str(r["umo"]), str(r["member_a"])) not in hides and (str(r["umo"]), str(r["member_b"])) not in hides
-        ]
+        items = [self._format_row(r, name_map) for r in rows]
 
         top_where = "WHERE umo = ? " if umo else ""
         top_rows = self.store.fetchall(
@@ -259,14 +288,16 @@ class RelationStore:
         where = "WHERE umo = ?" if umo else ""
         params = (umo,) if umo else ()
         names: dict[tuple[str, str], str] = {}
-        for r in self.store.fetchall(
-            f"SELECT umo, sender_id, MAX(sender_name) AS name FROM evidence {where} GROUP BY umo, sender_id", params
-        ):
-            if r["name"]:
-                names[(str(r["umo"]), str(r["sender_id"]))] = str(r["name"])
         for r in self.store.fetchall(f"SELECT umo, member_id, member_name FROM social_members {where}", params):
             if r["member_name"]:
                 names[(str(r["umo"]), str(r["member_id"]))] = str(r["member_name"])
+        for r in self.store.fetchall(
+            f"SELECT umo, sender_id, sender_name FROM evidence {where} ORDER BY timestamp DESC, id DESC LIMIT 2000",
+            params,
+        ):
+            key = (str(r["umo"]), str(r["sender_id"]))
+            if key not in names and r["sender_name"]:
+                names[key] = str(r["sender_name"])
         return names
 
     def _format_row(self, r: dict[str, Any], name_map: dict[tuple[str, str], str]) -> dict[str, Any]:

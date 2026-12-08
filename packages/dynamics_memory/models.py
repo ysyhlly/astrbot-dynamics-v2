@@ -25,12 +25,12 @@ class DecayType(str, Enum):
 
 
 _ATOM_TTL_DEFAULTS: dict[AtomType, tuple[float, DecayType]] = {
-    AtomType.EPISODIC: (7.0, DecayType.EXPONENTIAL),
-    AtomType.PLANNED: (2.0, DecayType.STEP),
+    AtomType.EPISODIC: (45.0, DecayType.EXPONENTIAL),
+    AtomType.PLANNED: (3.0, DecayType.STEP),
     AtomType.FACTUAL: (180.0, DecayType.EXPONENTIAL),
-    AtomType.RELATIONAL: (90.0, DecayType.LINEAR),
-    AtomType.PREFERENCE: (60.0, DecayType.EXPONENTIAL),
-    AtomType.UNKNOWN: (30.0, DecayType.EXPONENTIAL),
+    AtomType.RELATIONAL: (150.0, DecayType.EXPONENTIAL),
+    AtomType.PREFERENCE: (120.0, DecayType.EXPONENTIAL),
+    AtomType.UNKNOWN: (60.0, DecayType.EXPONENTIAL),
 }
 
 
@@ -104,9 +104,38 @@ class MemoryRecord:
     id: int = 0
 
     def temporal_score(self, now: float | None = None) -> float:
-        ref = time.time() if now is None else now
-        days = max(0.0, (ref - self.last_accessed_at) / 86400.0)
-        return compute_decay_score(self.decay_type, self.ttl_days, days)
+        """Gentle created_at-anchored decay that breaks the last_accessed_at Matthew Effect."""
+        ref = time.time() if now is None else float(now)
+        try:
+            enum_type = AtomType(str(self.atom_type))
+        except ValueError:
+            enum_type = AtomType.UNKNOWN
+        base_ttl, default_decay = _ATOM_TTL_DEFAULTS[enum_type]
+        if enum_type == AtomType.PLANNED:
+            effective_ttl = max(1.0, float(self.ttl_days or base_ttl))
+            decay_kind = self.decay_type or default_decay.value
+        else:
+            effective_ttl = max(float(self.ttl_days or 0.0), base_ttl)
+            decay_kind = (
+                DecayType.EXPONENTIAL.value
+                if (enum_type == AtomType.RELATIONAL and self.decay_type == DecayType.LINEAR.value)
+                else (self.decay_type or default_decay.value)
+            )
+
+        anchor_ts = (
+            float(self.created_at)
+            if self.created_at and self.created_at > 0
+            else float(self.last_accessed_at or ref)
+        )
+        age_days = max(0.0, (ref - anchor_ts) / 86400.0)
+        base_score = compute_decay_score(decay_kind, effective_ttl, age_days)
+        reinf_bonus = min(0.10, math.log1p(max(0, int(self.reinforcement_count))) * 0.035)
+        score = min(1.0, base_score + reinf_bonus)
+        if enum_type != AtomType.PLANNED:
+            imp = max(0.0, min(1.0, float(self.importance)))
+            floor = (0.45 + 0.15 * ((imp - 0.45) / 0.55)) if imp >= 0.45 else 0.25
+            score = max(floor, score)
+        return min(1.0, max(0.0, score))
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -126,6 +155,7 @@ class RecallHit:
     evidence: list[dict[str, Any]] = field(default_factory=list)
     conflicts: list[dict[str, Any]] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    created_at: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -244,6 +274,115 @@ class ChronicleVolume:
     event_ids: list[int] = field(default_factory=list)
     privacy_revision: int = 0
     created_at: float = field(default_factory=time.time)
+    id: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class UtteranceFeedback:
+    umo: str
+    reply_text: str = ""
+    group_id: str = ""
+    persona_id: str = ""
+    is_private: bool = False
+    bot_evidence_id: int = 0
+    bot_msg_id: str = ""
+    platform_msg_ids: list[str] = field(default_factory=list)
+    trigger_msg_id: str = ""
+    target_member_id: str = ""
+    target_member_name: str = ""
+    context_summary: str = ""
+    trigger_text: str = ""
+    draft_text: str = ""
+    sent_segments: list[str] = field(default_factory=list)
+    vibe_mode: str = ""
+    is_direct: bool = False
+    is_ongoing: bool = False
+    replied_at: float = field(default_factory=time.time)
+    window_status: str = "pending"
+    window_closed_at: float = 0.0
+    followup_count: int = 0
+    reaction_summary: str = ""
+    reaction_window: list[dict[str, Any]] = field(default_factory=list)
+    emoji_reactions: list[dict[str, Any]] = field(default_factory=list)
+    emoji_reaction_bonus: float = 0.0
+    evidence_ids: list[int] = field(default_factory=list)
+    verdict: str = ""
+    signal_type: str = ""
+    is_cold_room: bool = False
+    confidence: float = 0.0
+    reward: float = 0.0
+    reward_breakdown: dict[str, Any] = field(default_factory=dict)
+    tags: list[str] = field(default_factory=list)
+    diagnosis: str = ""
+    suggested_rewrite: str = ""
+    eval_model: str = ""
+    eval_error: str = ""
+    human_verdict: str = ""
+    human_rewrite: str = ""
+    human_note: str = ""
+    human_verified: bool = False
+    pinned: bool = False
+    status: str = "active"
+    rl_excluded: bool = False
+    injected_case_ids: list[int] = field(default_factory=list)
+    injected_lesson_ids: list[int] = field(default_factory=list)
+    hit_count: int = 0
+    outcome_pos: int = 0
+    outcome_neu: int = 0
+    outcome_neg: int = 0
+    outcome_cold: int = 0
+    effectiveness_score: float = 0.5
+    last_injected_at: float = 0.0
+    provider_id: str = ""
+    model_name: str = ""
+    persona_prompt_hash: str = ""
+    system_prompt_hash: str = ""
+    user_prompt: str = ""
+    history_messages: list[dict[str, Any]] = field(default_factory=list)
+    distilled: bool = False
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    id: int = 0
+
+    @property
+    def effective_verdict(self) -> str:
+        return self.human_verdict or self.verdict
+
+    @property
+    def effective_rewrite(self) -> str:
+        return self.human_rewrite or self.suggested_rewrite
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class ExpressionLesson:
+    scope_type: str = "group"  # "group" | "persona_global"
+    umo: str = ""
+    persona_id: str = ""
+    member_id: str = ""
+    lesson_key: str = ""
+    kind: str = "do"  # "do" | "avoid" | "rhythm" | "tone"
+    situation: str = ""
+    guidance: str = ""
+    examples: list[dict[str, Any]] = field(default_factory=list)
+    source_feedback_ids: list[int] = field(default_factory=list)
+    confidence: float = 0.7
+    revision: int = 1
+    status: str = "active"  # active | pending_review | disabled | rolled_back
+    hit_count: int = 0
+    outcome_pos: int = 0
+    outcome_neu: int = 0
+    outcome_neg: int = 0
+    outcome_cold: int = 0
+    effectiveness_score: float = 0.5
+    last_injected_at: float = 0.0
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
     id: int = 0
 
     def to_dict(self) -> dict[str, Any]:

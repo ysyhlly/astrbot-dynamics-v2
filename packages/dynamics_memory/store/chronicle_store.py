@@ -28,15 +28,21 @@ class ChronicleStore:
         )
         return row is not None
 
-    def hidden_ids(self, umo: str, target_type: str) -> set[str]:
+    def hidden_pairs(self, umo: str, target_type: str) -> set[tuple[str, str]]:
         if umo:
             rows = self.store.fetchall(
-                "SELECT target_id FROM privacy_hides WHERE umo = ? AND target_type = ?",
+                "SELECT umo, target_id FROM privacy_hides WHERE umo = ? AND target_type = ?",
                 (umo, target_type),
             )
-            return {str(r["target_id"]) for r in rows}
-        rows = self.store.fetchall("SELECT target_id FROM privacy_hides WHERE target_type = ?", (target_type,))
-        return {str(r["target_id"]) for r in rows}
+        else:
+            rows = self.store.fetchall(
+                "SELECT umo, target_id FROM privacy_hides WHERE target_type = ?",
+                (target_type,),
+            )
+        return {(str(r["umo"]), str(r["target_id"])) for r in rows}
+
+    def hidden_ids(self, umo: str, target_type: str) -> set[str]:
+        return {tid for _, tid in self.hidden_pairs(umo, target_type)}
 
     def list_privacy_hides(self, umo: str = "") -> list[dict[str, Any]]:
         if umo:
@@ -78,6 +84,14 @@ class ChronicleStore:
                     (umo, tid),
                 )
                 conn.execute("DELETE FROM chronicle_biographies WHERE umo = ? AND member_id = ?", (umo, tid))
+                conn.execute(
+                    "UPDATE learning_traits SET status = 'hidden' WHERE umo = ? AND member_id = ? AND status = 'active'",
+                    (umo, tid),
+                )
+                conn.execute(
+                    "UPDATE expression_lessons SET status = 'hidden' WHERE umo = ? AND member_id = ? AND status = 'active'",
+                    (umo, tid),
+                )
             elif target_type == "event":
                 conn.execute("UPDATE chronicle_events SET status = 'hidden' WHERE umo = ? AND id = ?", (umo, int(tid)))
             elif target_type == "culture":
@@ -90,6 +104,7 @@ class ChronicleStore:
                 (umo, new_rev, now),
             )
             conn.execute("DELETE FROM chronicle_biographies WHERE umo = ? AND privacy_revision < ?", (umo, new_rev))
+            conn.execute("DELETE FROM chronicle_volumes WHERE umo = ? AND privacy_revision < ?", (umo, new_rev))
         return new_rev
 
     def unhide_target(self, umo: str, target_type: str, target_id: str) -> int:
@@ -102,6 +117,14 @@ class ChronicleStore:
             )
             if target_type == "member":
                 conn.execute("UPDATE evidence SET hidden = 0 WHERE umo = ? AND sender_id = ?", (umo, tid))
+                conn.execute(
+                    "UPDATE learning_traits SET status = 'active' WHERE umo = ? AND member_id = ? AND status = 'hidden'",
+                    (umo, tid),
+                )
+                conn.execute(
+                    "UPDATE expression_lessons SET status = 'active' WHERE umo = ? AND member_id = ? AND status = 'hidden'",
+                    (umo, tid),
+                )
                 conn.execute(
                     """
                     UPDATE memories SET status = 'active'
@@ -173,9 +196,15 @@ class ChronicleStore:
             if k not in allowed or v is None:
                 continue
             if k in {"positive", "risk", "corroborated"}:
-                v = 1 if v else 0
+                if isinstance(v, str):
+                    v = 1 if v.strip().lower() in {"1", "true", "yes", "on"} else 0
+                else:
+                    v = 1 if v else 0
             elif k == "importance":
-                v = max(1, min(3, int(v)))
+                try:
+                    v = max(1, min(3, int(v)))
+                except (TypeError, ValueError):
+                    continue
             sets.append(f"{k} = ?")
             params.append(v)
         if sets:
@@ -195,16 +224,16 @@ class ChronicleStore:
         since: float = 0.0,
         limit: int = 100,
     ) -> list[ChronicleEvent]:
-        hidden_events = self.hidden_ids(umo, "event")
-        hidden_members = self.hidden_ids(umo, "member")
+        hidden_events = self.hidden_pairs(umo, "event")
+        hidden_members = self.hidden_pairs(umo, "member")
         clauses: list[str] = []
         params: list[Any] = []
         if umo:
             clauses.append("umo = ?")
             params.append(umo)
-        if status and status != "all":
+        if status and str(status).strip().lower() != "all":
             clauses.append("status = ?")
-            params.append(status)
+            params.append(str(status).strip())
         if since > 0:
             clauses.append("event_at >= ?")
             params.append(float(since))
@@ -217,9 +246,13 @@ class ChronicleStore:
         out: list[ChronicleEvent] = []
         for r in rows:
             ev = self._row_to_event(r)
-            if str(ev.id) in hidden_events:
+            if (ev.umo, str(ev.id)) in hidden_events:
                 continue
-            ev.participants = [p for p in ev.participants if str(p.get("uid", "")) not in hidden_members]
+            raw_parts = [p for p in ev.participants if isinstance(p, dict)]
+            had_participants = bool(raw_parts)
+            ev.participants = [p for p in raw_parts if (ev.umo, str(p.get("uid", ""))) not in hidden_members]
+            if had_participants and not ev.participants:
+                continue
             if member_id and not any(str(p.get("uid", "")) == member_id for p in ev.participants):
                 continue
             out.append(ev)
@@ -242,7 +275,7 @@ class ChronicleStore:
                 merged_eids = list(dict.fromkeys([*old.evidence_ids, *entry.evidence_ids]))
                 merged_timeline = [*old.timeline, *entry.timeline][-20:]
                 indep = max(old.independent_count, entry.independent_count)
-                status = entry.status if old.status != "hidden" else "hidden"
+                status = old.status if old.status in {"hidden", "rejected", "approved"} else entry.status
                 conn.execute(
                     """
                     UPDATE chronicle_culture
@@ -316,14 +349,22 @@ class ChronicleStore:
                 sets.append(f"{k} = ?")
                 params.append(str(fields[k]).strip())
         if fields.get("aliases") is not None:
+            raw_aliases = fields["aliases"]
+            if not isinstance(raw_aliases, (list, tuple)):
+                raise ValueError("'aliases' must be a list of strings.")
             sets.append("aliases_json = ?")
-            params.append(self.store.dumps_json(list(fields["aliases"])[:10]))
+            params.append(self.store.dumps_json([str(a).strip() for a in raw_aliases if str(a or "").strip()][:10]))
         if fields.get("subjects") is not None:
+            raw_subjects = fields["subjects"]
+            if not isinstance(raw_subjects, (list, tuple)):
+                raise ValueError("'subjects' must be a list of strings.")
             sets.append("subjects_json = ?")
-            params.append(self.store.dumps_json(list(fields["subjects"])[:20]))
+            params.append(self.store.dumps_json([str(s).strip() for s in raw_subjects if str(s or "").strip()][:20]))
         if fields.get("risk") is not None:
+            raw_risk = fields["risk"]
+            risk_int = (1 if raw_risk.strip().lower() in {"1", "true", "yes", "on"} else 0) if isinstance(raw_risk, str) else (1 if raw_risk else 0)
             sets.append("risk = ?")
-            params.append(1 if fields["risk"] else 0)
+            params.append(risk_int)
         params.append(int(culture_id))
         self.store.execute(f"UPDATE chronicle_culture SET {', '.join(sets)} WHERE id = ?", params)
         return self.get_culture(culture_id)
@@ -332,16 +373,16 @@ class ChronicleStore:
         return bool(self.store.execute("DELETE FROM chronicle_culture WHERE id = ?", (int(culture_id),)).rowcount)
 
     def list_culture(self, umo: str = "", *, status: str = "approved", kind: str = "", limit: int = 100) -> list[CultureEntry]:
-        hidden_culture = self.hidden_ids(umo, "culture")
-        hidden_members = self.hidden_ids(umo, "member")
+        hidden_culture = self.hidden_pairs(umo, "culture")
+        hidden_members = self.hidden_pairs(umo, "member")
         clauses: list[str] = []
         params: list[Any] = []
         if umo:
             clauses.append("umo = ?")
             params.append(umo)
-        if status and status != "all":
+        if status and str(status).strip().lower() != "all":
             clauses.append("status = ?")
-            params.append(status)
+            params.append(str(status).strip())
         if kind:
             clauses.append("kind = ?")
             params.append(kind)
@@ -354,9 +395,9 @@ class ChronicleStore:
         out: list[CultureEntry] = []
         for r in rows:
             item = self._row_to_culture(r)
-            if str(item.id) in hidden_culture:
+            if (item.umo, str(item.id)) in hidden_culture:
                 continue
-            item.subjects = [s for s in item.subjects if s not in hidden_members]
+            item.subjects = [s for s in item.subjects if (item.umo, str(s)) not in hidden_members]
             out.append(item)
         return out
 
@@ -404,16 +445,16 @@ class ChronicleStore:
         )
 
     def list_biographies(self, umo: str = "") -> list[dict[str, Any]]:
-        hidden_members = self.hidden_ids(umo, "member")
+        hidden_members = self.hidden_pairs(umo, "member")
         if umo:
             rev = self.privacy_revision(umo)
             rows = self.store.fetchall(
                 "SELECT * FROM chronicle_biographies WHERE umo = ? AND privacy_revision = ? ORDER BY points DESC, updated_at DESC",
                 (umo, rev),
             )
-            return [r for r in rows if str(r["member_id"]) not in hidden_members]
+            return [r for r in rows if (str(r["umo"]), str(r["member_id"])) not in hidden_members]
         rows = self.store.fetchall("SELECT * FROM chronicle_biographies ORDER BY points DESC, updated_at DESC LIMIT 100")
-        return [r for r in rows if str(r["member_id"]) not in hidden_members]
+        return [r for r in rows if (str(r["umo"]), str(r["member_id"])) not in hidden_members]
 
     def save_volume(self, vol: ChronicleVolume) -> ChronicleVolume:
         with self.store.transaction() as conn:

@@ -344,8 +344,8 @@ def test_idle_tick_skips_below_threshold_umos_uses_extended_timeouts_and_backs_o
             await hub.llm.shutdown()
 
         asyncio.run(_tick_timeout_then_backoff())
-        assert recorded["bg_timeouts"] == [50.0]
-        assert recorded["chat_timeouts"] == [35.0]
+        assert recorded["bg_timeouts"] == [110.0]
+        assert recorded["chat_timeouts"] == [90.0]
         assert recorded["chat_calls"] == 1
         assert ready_umo in plugin.runtime._extract_cooldown_until
         assert len(plugin.store.list_unextracted_evidence(ready_umo)) == 4

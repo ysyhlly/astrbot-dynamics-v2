@@ -37,45 +37,61 @@ def _load_graph_inputs(
 ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, int]]:
     where = "WHERE umo = ?" if umo else ""
     params = (umo,) if umo else ()
-    hide_sql = "SELECT target_id FROM privacy_hides WHERE target_type = 'member'" + (" AND umo = ?" if umo else "")
-    hidden = {str(r["target_id"]) for r in store.fetchall(hide_sql, params)}
+    hide_sql = "SELECT umo, target_id FROM privacy_hides WHERE target_type = 'member'" + (" AND umo = ?" if umo else "")
+    hidden_pairs = {(str(r["umo"]), str(r["target_id"])) for r in store.fetchall(hide_sql, params)}
 
     names: dict[str, str] = {}
     msg_counts: dict[str, int] = defaultdict(int)
-    for r in store.fetchall(f"SELECT sender_id, MAX(sender_name) AS nm FROM evidence {where} GROUP BY sender_id", params):
-        if r["nm"]:
-            names[str(r["sender_id"])] = str(r["nm"])
     for r in store.fetchall(
-        f"SELECT member_id, MAX(member_name) AS nm, SUM(message_count) AS mc FROM social_members {where} GROUP BY member_id",
+        f"SELECT umo, member_id, member_name, message_count FROM social_members {where} ORDER BY last_seen DESC",
         params,
     ):
-        uid = str(r["member_id"])
-        if r["nm"]:
-            names[uid] = str(r["nm"])
-        msg_counts[uid] = int(r["mc"] or 0)
+        ru, uid = str(r["umo"]), str(r["member_id"])
+        if (ru, uid) in hidden_pairs:
+            continue
+        if uid not in names and r["member_name"]:
+            names[uid] = str(r["member_name"])
+        msg_counts[uid] += int(r["message_count"] or 0)
+    for r in store.fetchall(
+        f"SELECT umo, sender_id, sender_name FROM evidence {where} ORDER BY timestamp DESC, id DESC LIMIT 2000",
+        params,
+    ):
+        ru, uid = str(r["umo"]), str(r["sender_id"])
+        if (ru, uid) in hidden_pairs:
+            continue
+        if uid not in names and r["sender_name"]:
+            names[uid] = str(r["sender_name"])
 
     if umo:
         raw_edges = store.fetchall("SELECT * FROM social_relations WHERE umo = ? ORDER BY score DESC", (umo,))
     else:
         raw_edges = store.fetchall(
             """
-            SELECT member_a, member_b, SUM(score) AS score, SUM(hits) AS hits,
-                   SUM(friendly_score) AS friendly_score, SUM(hostile_score) AS hostile_score,
-                   SUM(directed_hits) AS directed_hits, SUM(reply_hits) AS reply_hits,
-                   SUM(at_hits) AS at_hits, MAX(active_days) AS active_days,
-                   MAX(reasons) AS reasons, MAX(last_ts) AS last_ts
-            FROM social_relations GROUP BY member_a, member_b ORDER BY score DESC
+            SELECT MAX(sr.umo) AS umo, sr.member_a, sr.member_b, SUM(sr.score) AS score, SUM(sr.hits) AS hits,
+                   SUM(sr.friendly_score) AS friendly_score, SUM(sr.hostile_score) AS hostile_score,
+                   SUM(sr.directed_hits) AS directed_hits, SUM(sr.reply_hits) AS reply_hits,
+                   SUM(sr.at_hits) AS at_hits, MAX(sr.active_days) AS active_days,
+                   MAX(sr.reasons) AS reasons, MAX(sr.last_ts) AS last_ts
+            FROM social_relations sr
+            WHERE NOT EXISTS (
+                SELECT 1 FROM privacy_hides ph
+                WHERE ph.umo = sr.umo AND ph.target_type = 'member'
+                  AND (ph.target_id = sr.member_a OR ph.target_id = sr.member_b)
+            )
+            GROUP BY sr.member_a, sr.member_b ORDER BY score DESC
             """
         )
     edges: list[dict[str, Any]] = []
     for r in raw_edges:
+        ru = str(r.get("umo") or umo or "")
         a, b = str(r["member_a"]), str(r["member_b"])
-        if a in hidden or b in hidden or a == b:
+        if a == b or (umo and ((umo, a) in hidden_pairs or (umo, b) in hidden_pairs)):
             continue
         score = float(r["score"] or 0.0)
         fr, ho = float(r["friendly_score"] or 0.0), float(r["hostile_score"] or 0.0)
         days = int(r["active_days"] or 0)
         edges.append({
+            "umo": str(r.get("umo") or umo or ""),
             "source": a, "target": b, "source_name": names.get(a, a), "target_name": names.get(b, b),
             "score": round(score, 2), "hits": int(r["hits"] or 0),
             "friendly_score": round(fr, 2), "hostile_score": round(ho, 2),

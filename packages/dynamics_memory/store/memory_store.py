@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 import sqlite3
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ from chat_dynamics.sdk import SQLiteStore
 
 from ..defaults import SCHEMA_VERSION
 from ..models import EvidenceTurn, LearningTrait, MemoryRecord, ReviewItem, compute_ttl
+from .feedback_store import FeedbackStore
 from .relation_store import RelationStore
 from .schema import apply_unified_schema
 from .trait_store import TraitStore
@@ -40,6 +42,7 @@ class UnifiedMemoryStore(SQLiteStore):
         super().__init__(db_path, schema_version=SCHEMA_VERSION)
         self.traits = TraitStore(self)
         self.relations = RelationStore(self)
+        self.feedback = FeedbackStore(self)
 
     def _apply_schema(self, conn: sqlite3.Connection, current_version: int) -> None:
         _ = current_version
@@ -57,18 +60,9 @@ class UnifiedMemoryStore(SQLiteStore):
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    turn.umo,
-                    turn.group_id,
-                    turn.persona_id,
-                    turn.sender_id,
-                    turn.sender_name,
-                    turn.role,
-                    turn.text,
-                    turn.message_id,
-                    float(turn.timestamp),
-                    1 if turn.extracted else 0,
-                    1 if turn.hidden else 0,
-                    self.dumps_json(turn.metadata),
+                    turn.umo, turn.group_id, turn.persona_id, turn.sender_id, turn.sender_name,
+                    turn.role, turn.text, turn.message_id, float(turn.timestamp),
+                    1 if turn.extracted else 0, 1 if turn.hidden else 0, self.dumps_json(turn.metadata),
                 ),
             )
             turn.id = int(cur.lastrowid or 0)
@@ -77,15 +71,30 @@ class UnifiedMemoryStore(SQLiteStore):
                 conn.execute("INSERT INTO evidence_fts(evidence_id, content) VALUES (?, ?)", (turn.id, fts_text))
         return turn
 
-    def get_evidence_by_ids(self, umo: str, ids: list[int], *, include_hidden: bool = False) -> list[EvidenceTurn]:
+    def _umo_clause(self, umo: str | Sequence[str], col: str = "umo") -> tuple[str, list[Any]]:
+        if isinstance(umo, str):
+            return f"{col} = ?", [umo]
+        clean = [str(u).strip() for u in dict.fromkeys(umo) if str(u).strip()]
+        if not clean:
+            return "1 = 0", []
+        if len(clean) == 1:
+            return f"{col} = ?", clean
+        return f"{col} IN ({','.join('?' for _ in clean)})", clean
+
+    def get_evidence_by_ids(
+        self, umo: str | Sequence[str], ids: list[int], *, include_hidden: bool = False
+    ) -> list[EvidenceTurn]:
         clean_ids = [int(i) for i in dict.fromkeys(ids) if int(i) > 0]
         if not clean_ids:
+            return []
+        umo_sql, umo_params = self._umo_clause(umo)
+        if not umo_params:
             return []
         ph = ",".join("?" for _ in clean_ids)
         hidden_sql = "" if include_hidden else " AND hidden = 0"
         rows = self.fetchall(
-            f"SELECT * FROM evidence WHERE umo = ? AND id IN ({ph}){hidden_sql} ORDER BY timestamp ASC, id ASC",
-            (umo, *clean_ids),
+            f"SELECT * FROM evidence WHERE {umo_sql} AND id IN ({ph}){hidden_sql} ORDER BY timestamp ASC, id ASC",
+            (*umo_params, *clean_ids),
         )
         return [self._row_to_evidence(r) for r in rows]
 
@@ -150,6 +159,8 @@ class UnifiedMemoryStore(SQLiteStore):
                 UNION SELECT umo FROM chronicle_volumes
                 UNION SELECT umo FROM chronicle_biographies
                 UNION SELECT umo FROM social_relations
+                UNION SELECT umo FROM utterance_feedback
+                UNION SELECT umo FROM expression_lessons
             ) WHERE TRIM(umo) != '' ORDER BY umo ASC
             """
         )
@@ -229,22 +240,11 @@ class UnifiedMemoryStore(SQLiteStore):
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    record.umo,
-                    record.persona_id,
-                    record.atom_type,
-                    record.content,
-                    self.dumps_json(record.entities),
-                    self.dumps_json([int(i) for i in record.evidence_ids]),
-                    float(record.importance),
-                    float(record.confidence),
-                    record.decay_type,
-                    float(record.ttl_days),
-                    int(record.reinforcement_count),
-                    record.status,
-                    record.superseded_by,
-                    blob,
-                    float(record.created_at),
-                    float(record.last_accessed_at),
+                    record.umo, record.persona_id, record.atom_type, record.content,
+                    self.dumps_json(record.entities), self.dumps_json([int(i) for i in record.evidence_ids]),
+                    float(record.importance), float(record.confidence), record.decay_type,
+                    float(record.ttl_days), int(record.reinforcement_count), record.status,
+                    record.superseded_by, blob, float(record.created_at), float(record.last_accessed_at),
                     self.dumps_json(record.metadata),
                 ),
             )
@@ -277,9 +277,9 @@ class UnifiedMemoryStore(SQLiteStore):
         if persona_id:
             clauses.append("persona_id = ?")
             params.append(persona_id)
-        if status and status != "all":
+        if status and str(status).strip().lower() != "all":
             clauses.append("status = ?")
-            params.append(status)
+            params.append(str(status).strip())
         if atom_type:
             clauses.append("atom_type = ?")
             params.append(atom_type)
@@ -309,6 +309,8 @@ class UnifiedMemoryStore(SQLiteStore):
         confidence: float | None = None,
         status: str | None = None,
         indexed_tokens: str = "",
+        embedding: list[float] | None = None,
+        clear_embedding: bool = False,
     ) -> MemoryRecord | None:
         with self.transaction() as conn:
             row = conn.execute("SELECT * FROM memories WHERE id = ?", (int(memory_id),)).fetchone()
@@ -334,6 +336,11 @@ class UnifiedMemoryStore(SQLiteStore):
             if status is not None:
                 sets.append("status = ?")
                 params.append(status)
+            if embedding is not None:
+                sets.append("embedding = ?")
+                params.append(pack_vector(embedding))
+            elif clear_embedding:
+                sets.append("embedding = NULL")
             params.append(int(memory_id))
             conn.execute(f"UPDATE memories SET {', '.join(sets)} WHERE id = ?", params)
             if content is not None:
@@ -350,7 +357,20 @@ class UnifiedMemoryStore(SQLiteStore):
             cur = conn.execute("DELETE FROM memories WHERE id = ?", (int(memory_id),))
             return bool(cur.rowcount)
 
-    def update_memory_status(self, memory_id: int, status: str, *, superseded_by: int | None = None) -> None:
+    def update_memory_status(
+        self,
+        memory_id: int,
+        status: str,
+        *,
+        superseded_by: int | None = None,
+        clear_superseded: bool = False,
+    ) -> None:
+        if clear_superseded:
+            self.execute(
+                "UPDATE memories SET status = ?, superseded_by = NULL WHERE id = ?",
+                (status, int(memory_id)),
+            )
+            return
         self.execute(
             "UPDATE memories SET status = ?, superseded_by = COALESCE(?, superseded_by) WHERE id = ?",
             (status, superseded_by, int(memory_id)),
@@ -367,9 +387,12 @@ class UnifiedMemoryStore(SQLiteStore):
             (ts, *clean),
         )
 
+    def _has_hidden_evidence(self, umo_sql: str, umo_params: list[Any]) -> bool:
+        return self.fetchone(f"SELECT 1 FROM evidence WHERE {umo_sql} AND hidden = 1 LIMIT 1", umo_params) is not None
+
     def search_memories_fts(
         self,
-        umo: str,
+        umo: str | Sequence[str],
         fts_query: str,
         *,
         persona_id: str = "",
@@ -377,13 +400,17 @@ class UnifiedMemoryStore(SQLiteStore):
     ) -> list[tuple[MemoryRecord, float]]:
         if not fts_query.strip():
             return []
-        clauses = [
-            "m.umo = ?",
-            "m.status = 'active'",
-            "NOT EXISTS (SELECT 1 FROM json_each(m.evidence_ids_json) je "
-            "JOIN evidence e ON e.id = CAST(je.value AS INTEGER) WHERE e.umo = m.umo AND e.hidden = 1)",
-        ]
-        params: list[Any] = [fts_query, umo]
+        umo_sql, umo_params = self._umo_clause(umo, col="m.umo")
+        if not umo_params:
+            return []
+        clauses = [umo_sql, "m.status = 'active'"]
+        raw_umo_sql, _ = self._umo_clause(umo)
+        if self._has_hidden_evidence(raw_umo_sql, umo_params):
+            clauses.append(
+                "(m.evidence_ids_json = '[]' OR NOT EXISTS (SELECT 1 FROM json_each(m.evidence_ids_json) je "
+                "JOIN evidence e ON e.id = CAST(je.value AS INTEGER) WHERE e.umo = m.umo AND e.hidden = 1))"
+            )
+        params: list[Any] = [fts_query, *umo_params]
         if persona_id:
             clauses.append("(m.persona_id = '' OR m.persona_id = ?)")
             params.append(persona_id)
@@ -402,22 +429,27 @@ class UnifiedMemoryStore(SQLiteStore):
         return [(self._row_to_memory(r), float(r["bm25_raw"])) for r in rows]
 
     def fetch_memories_with_vectors(
-        self, umo: str, *, persona_id: str = "", limit: int = 500
+        self, umo: str | Sequence[str], *, persona_id: str = "", limit: int | None = 20000
     ) -> list[tuple[MemoryRecord, bytes]]:
-        clauses = [
-            "umo = ?",
-            "status = 'active'",
-            "embedding IS NOT NULL",
-            "NOT EXISTS (SELECT 1 FROM json_each(memories.evidence_ids_json) je "
-            "JOIN evidence e ON e.id = CAST(je.value AS INTEGER) WHERE e.umo = memories.umo AND e.hidden = 1)",
-        ]
-        params: list[Any] = [umo]
+        umo_sql, umo_params = self._umo_clause(umo)
+        if not umo_params:
+            return []
+        clauses = [umo_sql, "status = 'active'", "embedding IS NOT NULL"]
+        if self._has_hidden_evidence(umo_sql, umo_params):
+            clauses.append(
+                "(memories.evidence_ids_json = '[]' OR NOT EXISTS (SELECT 1 FROM json_each(memories.evidence_ids_json) je "
+                "JOIN evidence e ON e.id = CAST(je.value AS INTEGER) WHERE e.umo = memories.umo AND e.hidden = 1))"
+            )
+        params: list[Any] = [*umo_params]
         if persona_id:
             clauses.append("(persona_id = '' OR persona_id = ?)")
             params.append(persona_id)
-        params.append(max(1, int(limit)))
+        limit_sql = ""
+        if limit is not None and int(limit) > 0:
+            limit_sql = " LIMIT ?"
+            params.append(int(limit))
         rows = self.fetchall(
-            f"SELECT * FROM memories WHERE {' AND '.join(clauses)} ORDER BY last_accessed_at DESC LIMIT ?",
+            f"SELECT * FROM memories WHERE {' AND '.join(clauses)} ORDER BY last_accessed_at DESC{limit_sql}",
             params,
         )
         return [(self._row_to_memory(r), bytes(r["embedding"])) for r in rows if r["embedding"]]
@@ -437,20 +469,10 @@ class UnifiedMemoryStore(SQLiteStore):
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    item.umo,
-                    item.persona_id,
-                    item.domain,
-                    item.kind,
-                    str(item.target_id),
-                    item.title,
-                    self.dumps_json(item.payload),
-                    self.dumps_json(item.before),
+                    item.umo, item.persona_id, item.domain, item.kind, str(item.target_id), item.title,
+                    self.dumps_json(item.payload), self.dumps_json(item.before),
                     self.dumps_json([int(i) for i in item.evidence_ids]),
-                    item.reason,
-                    item.status,
-                    item.actor,
-                    float(item.created_at),
-                    float(item.updated_at),
+                    item.reason, item.status, item.actor, float(item.created_at), float(item.updated_at),
                 ),
             )
             item.id = int(cur.lastrowid or 0)
@@ -477,9 +499,9 @@ class UnifiedMemoryStore(SQLiteStore):
         if domain:
             clauses.append("domain = ?")
             params.append(domain)
-        if status and status != "all":
+        if status and str(status).strip().lower() != "all":
             clauses.append("status = ?")
-            params.append(status)
+            params.append(str(status).strip())
         page = self.paginate(
             "review_queue",
             where=" AND ".join(clauses),
@@ -540,57 +562,35 @@ class UnifiedMemoryStore(SQLiteStore):
 
     def _row_to_evidence(self, row: dict[str, Any]) -> EvidenceTurn:
         return EvidenceTurn(
-            id=int(row["id"]),
-            umo=str(row["umo"]),
-            group_id=str(row["group_id"]),
-            persona_id=str(row["persona_id"]),
-            sender_id=str(row["sender_id"]),
-            sender_name=str(row["sender_name"]),
-            role=str(row["role"]),
-            text=str(row["text"]),
-            message_id=str(row["message_id"]),
-            timestamp=float(row["timestamp"]),
-            extracted=bool(row["extracted"]),
-            hidden=bool(row["hidden"]),
-            metadata=self.loads_json(row["metadata_json"], {}),
+            id=int(row["id"]), umo=str(row["umo"]), group_id=str(row["group_id"]),
+            persona_id=str(row["persona_id"]), sender_id=str(row["sender_id"]),
+            sender_name=str(row["sender_name"]), role=str(row["role"]),
+            text=str(row["text"]), message_id=str(row["message_id"]),
+            timestamp=float(row["timestamp"]), extracted=bool(row["extracted"]),
+            hidden=bool(row["hidden"]), metadata=self.loads_json(row["metadata_json"], {}),
         )
 
     def _row_to_memory(self, row: dict[str, Any]) -> MemoryRecord:
         return MemoryRecord(
-            id=int(row["id"]),
-            umo=str(row["umo"]),
-            persona_id=str(row["persona_id"]),
-            atom_type=str(row["atom_type"]),
-            content=str(row["content"]),
+            id=int(row["id"]), umo=str(row["umo"]), persona_id=str(row["persona_id"]),
+            atom_type=str(row["atom_type"]), content=str(row["content"]),
             entities=self.loads_json(row["entities_json"], []),
             evidence_ids=[int(i) for i in self.loads_json(row["evidence_ids_json"], [])],
-            importance=float(row["importance"]),
-            confidence=float(row["confidence"]),
-            decay_type=str(row["decay_type"]),
-            ttl_days=float(row["ttl_days"]),
-            reinforcement_count=int(row["reinforcement_count"]),
-            status=str(row["status"]),
+            importance=float(row["importance"]), confidence=float(row["confidence"]),
+            decay_type=str(row["decay_type"]), ttl_days=float(row["ttl_days"]),
+            reinforcement_count=int(row["reinforcement_count"]), status=str(row["status"]),
             superseded_by=int(row["superseded_by"]) if row["superseded_by"] is not None else None,
-            created_at=float(row["created_at"]),
-            last_accessed_at=float(row["last_accessed_at"]),
+            created_at=float(row["created_at"]), last_accessed_at=float(row["last_accessed_at"]),
             metadata=self.loads_json(row["metadata_json"], {}),
         )
 
     def _row_to_review(self, row: dict[str, Any]) -> ReviewItem:
         return ReviewItem(
-            id=int(row["id"]),
-            umo=str(row["umo"]),
-            persona_id=str(row["persona_id"]),
-            domain=str(row["domain"]),
-            kind=str(row["kind"]),
-            target_id=str(row["target_id"]),
-            title=str(row["title"]),
-            payload=self.loads_json(row["payload_json"], {}),
+            id=int(row["id"]), umo=str(row["umo"]), persona_id=str(row["persona_id"]),
+            domain=str(row["domain"]), kind=str(row["kind"]), target_id=str(row["target_id"]),
+            title=str(row["title"]), payload=self.loads_json(row["payload_json"], {}),
             before=self.loads_json(row["before_json"], {}),
             evidence_ids=[int(i) for i in self.loads_json(row["evidence_ids_json"], [])],
-            reason=str(row["reason"]),
-            status=str(row["status"]),
-            actor=str(row["actor"]),
-            created_at=float(row["created_at"]),
-            updated_at=float(row["updated_at"]),
+            reason=str(row["reason"]), status=str(row["status"]), actor=str(row["actor"]),
+            created_at=float(row["created_at"]), updated_at=float(row["updated_at"]),
         )

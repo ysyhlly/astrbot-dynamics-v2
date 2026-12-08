@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -14,12 +15,12 @@ from ..models import EvidenceTurn, MemoryRecord, ReviewItem, compute_ttl
 from ..store import UnifiedMemoryStore
 from .chronicle import ChronicleService
 from .learning import LearningService, PersonaRedlineError
-from .text_utils import has_substantive_signal, index_text, parse_json_object
+from .text_utils import build_fts_query, has_substantive_signal, index_text, parse_json_object
 
 logger = logging.getLogger("dynamics_memory.extraction")
 
 _MAX_BATCH_POISON_RETRIES = 2
-_EXTRACTION_CHAT_TIMEOUT_S = 35.0
+_EXTRACTION_CHAT_TIMEOUT_S = 90.0
 _EXTRACTION_EMBED_TIMEOUT_S = 12.0
 
 
@@ -65,14 +66,36 @@ class UnifiedExtractionService:
         chronicle: ChronicleService,
         handle: ExtensionHandle,
         config: dict[str, Any] | None = None,
+        *,
+        feedback_distill: Any = None,
+        followup_queue: Any = None,
     ) -> None:
         self.store = store
         self.learning = learning
         self.chronicle = chronicle
         self.handle = handle
-        self.config = {**DEFAULT_CONFIG, **(config or {})}
+        self.feedback_distill = feedback_distill
+        self.followup_queue = followup_queue
+        if config is not None:
+            for k, v in DEFAULT_CONFIG.items():
+                config.setdefault(k, v)
+            self.config = config
+        else:
+            self.config = dict(DEFAULT_CONFIG)
         self._embed_warned = False
         self._poison_counts: dict[tuple[int, ...], int] = {}
+        self._umo_locks: dict[str, asyncio.Lock] = {}
+        self.last_error: str = ""
+        self.last_error_at: float = 0.0
+
+    def _get_umo_lock(self, umo: str) -> asyncio.Lock:
+        if len(self._umo_locks) > 512:
+            self._umo_locks = {k: v for k, v in self._umo_locks.items() if v.locked()}
+        lock = self._umo_locks.get(umo)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._umo_locks[umo] = lock
+        return lock
 
     def _record_poison(self, batch_key: tuple[int, ...]) -> bool:
         """Increment failure count for a batch; return True once retry budget is exhausted."""
@@ -91,6 +114,19 @@ class UnifiedExtractionService:
         min_turns: int | None = None,
     ) -> dict[str, Any]:
         """Run a single unified extraction pass over unextracted evidence turns for one UMO."""
+        async with self._get_umo_lock(umo):
+            return await self._extract_pending_turns_unlocked(
+                umo, persona_id=persona_id, batch_size=batch_size, min_turns=min_turns
+            )
+
+    async def _extract_pending_turns_unlocked(
+        self,
+        umo: str,
+        *,
+        persona_id: str = "",
+        batch_size: int | None = None,
+        min_turns: int | None = None,
+    ) -> dict[str, Any]:
         limit = max(1, int(batch_size or self.config["extraction_batch_size"]))
         threshold = max(1, int(min_turns if min_turns is not None else self.config["extraction_min_turns"]))
         turns = await self.store.arun(lambda: self.store.list_unextracted_evidence(umo, limit=limit))
@@ -105,13 +141,31 @@ class UnifiedExtractionService:
             return {"skipped": True, "reason": "no_substantive_signal", "processed_turns": len(turn_ids)}
 
         effective_persona = persona_id or next((t.persona_id for t in reversed(turns) if t.persona_id), "")
-        existing = await self.store.arun(
-            lambda: self.store.list_memories(umo, persona_id=effective_persona, limit=10)["items"]
-        )
+        tok = str(self.config.get("tokenizer", "builtin"))
+
+        def _load_existing() -> list[dict[str, Any]]:
+            batch_q = build_fts_query(" ".join(t.text[:160] for t in turns), tokenizer=tok, max_terms=16)
+            matched = (
+                [rec.to_dict() for rec, _ in self.store.search_memories_fts(umo, batch_q, persona_id=effective_persona, limit=6)]
+                if batch_q
+                else []
+            )
+            recent = self.store.list_memories(umo, persona_id=effective_persona, limit=6)["items"]
+            merged: list[dict[str, Any]] = []
+            seen_ids: set[int] = set()
+            for m in (*matched, *recent):
+                mid = int(m.get("id") or 0)
+                if mid and mid not in seen_ids:
+                    seen_ids.add(mid)
+                    merged.append(m)
+            return merged[:10]
+
+        existing = await self.store.arun(_load_existing)
         prompt = self._build_batch_prompt(turns, existing)
 
         llm_pid = str(
             self.config.get("provider_settings_background_llm_provider_id")
+            or self.config.get("learning_analysis_provider")
             or self.config.get("provider_settings_llm_provider_id")
             or ""
         ).strip()
@@ -125,20 +179,28 @@ class UnifiedExtractionService:
             )
             extracted = parse_json_object(raw_reply)
         except Exception as exc:
+            import time as _t
+
             err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            poisoned = self._record_poison(batch_key)
+            self.last_error = err_msg[:240]
+            self.last_error_at = _t.time()
+            # Only poison-count deterministic JSON/payload parse errors; never silently drop turns on transient LLM outage.
+            is_parse_err = isinstance(exc, (ValueError, json.JSONDecodeError, TypeError))
+            poisoned = self._record_poison(batch_key) if is_parse_err else False
             if poisoned:
-                logger.warning("Marking poisoned extraction batch for %s after repeated failure: %s", umo, err_msg)
+                logger.warning("Marking poisoned extraction batch for %s after repeated parse failure: %s", umo, err_msg)
                 await self.store.arun(lambda: self.store.mark_evidence_extracted(turn_ids))
                 self._poison_counts.pop(batch_key, None)
             else:
-                logger.warning("Unified extraction failed for %s: %s", umo, err_msg)
+                logger.warning("Unified extraction failed for %s (will retry): %s", umo, err_msg)
             return {
                 "skipped": False,
                 "error": err_msg,
                 "poisoned": poisoned,
                 "processed_turns": len(turn_ids) if poisoned else 0,
             }
+        self.last_error = ""
+        self.last_error_at = 0.0
 
         try:
             summary = await self.apply_extraction_payload(umo, effective_persona, turns, extracted)
@@ -155,7 +217,7 @@ class UnifiedExtractionService:
         payload = {
             "existing_memories": [
                 {"id": m["id"], "atom_type": m["atom_type"], "content": str(m["content"])[:200]}
-                for m in existing_memories[:8]
+                for m in existing_memories[:10]
             ],
             "evidence": [
                 {
@@ -221,6 +283,7 @@ class UnifiedExtractionService:
                         exc,
                     )
 
+        saved_memories: list[MemoryRecord] = []
         for idx, item in enumerate(raw_memories):
             try:
                 eids = _valid_evidence_ids(item.get("evidence_ids"), valid_ids)
@@ -255,6 +318,7 @@ class UnifiedExtractionService:
                         r, indexed_tokens=index_text(r.content, tokenizer=tokenizer), embedding=emb
                     )
                 )
+                saved_memories.append(saved)
                 stats["memories_added"] += 1
 
                 raw_supersedes = item.get("supersedes")
@@ -349,6 +413,16 @@ class UnifiedExtractionService:
                 logger.debug("Dropped chronicle culture candidate: %s", exc)
                 stats["items_skipped"] += 1
 
+        if saved_memories and self.followup_queue is not None:
+            try:
+                stats["followups_captured"] = await self.store.arun(
+                    lambda: self.followup_queue.capture_from_extraction(
+                        umo, turns, saved_memories, persona_id=persona_id
+                    )
+                )
+            except Exception as exc:
+                logger.debug("Followup cue capture skipped: %s", exc)
+
         return stats
 
     # ---- Unified Review Queue Actions (Approve / Reject / Rollback) -------
@@ -373,6 +447,11 @@ class UnifiedExtractionService:
             trait = self.learning.apply_review(item, actor=actor)
             return {"review_id": item.id, "domain": "learning", "status": "approved", "trait": trait.to_dict()}
 
+        if item.kind == "expression_lesson":
+            if self.feedback_distill is None:
+                raise ValueError("Expression lesson review handler is not configured.")
+            return self.feedback_distill.apply_review(item, actor=actor)
+
         if item.kind in {"chronicle_event", "chronicle_culture"}:
             return self.chronicle.apply_review(item, actor=actor)
 
@@ -382,6 +461,10 @@ class UnifiedExtractionService:
         item = self.store.get_review(review_id)
         if item is None:
             raise KeyError(f"Review item {review_id} not found.")
+        if item.status != "pending":
+            raise ValueError(f"Review item {review_id} is '{item.status}', expected 'pending'.")
+        if item.kind in {"chronicle_event", "chronicle_culture"}:
+            return self.chronicle.reject_review(item, actor=actor)
         self.store.set_review_status(item.id, "rejected", actor=actor)
         return {"review_id": item.id, "domain": item.domain, "status": "rejected"}
 
@@ -392,15 +475,30 @@ class UnifiedExtractionService:
         if item.status != "approved":
             raise ValueError(f"Only approved review items can be rolled back (got '{item.status}').")
 
-        if item.kind == "memory_conflict":
+        if item.kind in {"memory_conflict", "memory_self_correction"}:
             old_id = int(item.payload["old_memory_id"])
             prev_status = str(item.before.get("status", "active"))
-            self.store.update_memory_status(old_id, prev_status, superseded_by=None)
+            prev_sup = item.before.get("superseded_by") if isinstance(item.before, dict) else None
+            self.store.update_memory_status(
+                old_id,
+                prev_status,
+                superseded_by=int(prev_sup) if prev_sup is not None else None,
+                clear_superseded=prev_sup is None,
+            )
+            if item.kind == "memory_self_correction":
+                new_id = _safe_int(item.payload.get("new_memory_id"))
+                if new_id is not None and new_id > 0:
+                    self.store.update_memory_status(new_id, "rolled_back")
             self.store.set_review_status(item.id, "rolled_back", actor=actor)
             return {"review_id": item.id, "domain": "memory", "status": "rolled_back", "restored_memory_id": old_id}
 
         if item.kind == "learning_trait":
             return self.learning.rollback_review(item, actor=actor)
+
+        if item.kind == "expression_lesson":
+            if self.feedback_distill is None:
+                raise ValueError("Expression lesson review handler is not configured.")
+            return self.feedback_distill.rollback_review(item, actor=actor)
 
         if item.kind in {"chronicle_event", "chronicle_culture"}:
             return self.chronicle.rollback_review(item, actor=actor)
@@ -415,7 +513,8 @@ class UnifiedExtractionService:
         deduped = 0
         if self.config.get("forgetting_agent_auto_cleanup_enabled", True):
             days_th = max(1.0, float(self.config.get("forgetting_agent_cleanup_days_threshold", 120) or 120))
-            imp_th = float(self.config.get("forgetting_agent_cleanup_importance_threshold", 0.25) or 0.25)
+            raw_imp = self.config.get("forgetting_agent_cleanup_importance_threshold")
+            imp_th = max(0.0, 0.25 if raw_imp is None or raw_imp == "" else float(raw_imp))
             target_status = "dormant" if self.config.get("forgetting_agent_auto_archived_enabled", True) else "forgotten"
             cutoff = time.time() - days_th * 86400.0
             cur = self.store.execute(

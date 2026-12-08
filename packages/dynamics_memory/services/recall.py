@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from collections.abc import Sequence
 from typing import Any
 
 from chat_dynamics.sdk import ExtensionHandle
@@ -12,12 +13,31 @@ from chat_dynamics.sdk import ExtensionHandle
 from ..defaults import DEFAULT_CONFIG
 from ..models import DecayType, MemoryRecord, RecallHit, compute_decay_score
 from ..store import UnifiedMemoryStore
-from .text_utils import build_fts_query, cosine_similarities, scoring_excerpt, tokenize
+from .speaker_recall import (
+    apply_protagonist_weighting,
+    build_speaker_rerank_query,
+    detect_speaker_recall_intent,
+    extract_query_person_focus,
+    merge_speaker_hits,
+    resolve_mentioned_members,
+    resolve_recall_umos,
+    resolve_speaker_identities,
+)
+from .text_utils import (
+    assemble_balanced_hits,
+    build_fts_query,
+    context_excerpt,
+    cosine_similarities,
+    format_memory_time_tag,
+    has_negation_polarity,
+    scoring_excerpt,
+    tokenize,
+)
 
 logger = logging.getLogger("dynamics_memory.recall")
 
-_NEGATION_RE = re.compile(r"不|没|未|否|取消|改为|不再|讨厌|\b(?:not|never|no|cancel|hate)\b", re.IGNORECASE)
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+_has_negation_polarity = has_negation_polarity
 
 
 def estimate_tokens(text: str) -> int:
@@ -42,7 +62,7 @@ def normalize_bm25_scores(rows: list[tuple[MemoryRecord, float]]) -> list[tuple[
             out.append((rec, val))
         return out
     span = max_s - min_s
-    return [(rec, (max_s - raw) / span) for rec, raw in rows]
+    return [(rec, 0.2 + 0.8 * (max_s - raw) / span) for rec, raw in rows]
 
 
 def fuse_scores(
@@ -53,8 +73,9 @@ def fuse_scores(
     bm25_weight: float = 0.5,
     vector_weight: float | None = None,
     agreement_bonus: float = 0.15,
-    temporal_weight: float = 0.3,
+    temporal_weight: float = 0.12,
     decay_half_life_days: float | None = None,
+    protected_importance_threshold: float = 0.0,
     now: float | None = None,
 ) -> list[RecallHit]:
     """Score-level hybrid fusion with cross-route agreement bonus and temporal decay."""
@@ -81,32 +102,36 @@ def fuse_scores(
             return {}
         vals = {r.id: float(s) for r, s in items}
         lo, hi = min(vals.values()), max(vals.values())
+        if 0.0 <= lo and hi <= 1.0:
+            return vals
         if hi - lo < 1e-9:
-            return {k: max(0.0, min(1.0, v)) if 0.0 <= v <= 1.0 else (v / (v + 1.0) if v > 0 else 0.5) for k, v in vals.items()}
-        return {k: (v - lo) / (hi - lo) for k, v in vals.items()}
+            return {k: (v / (v + 1.0) if v > 0 else 0.5) for k, v in vals.items()}
+        return {k: 0.15 + 0.85 * (v - lo) / (hi - lo) for k, v in vals.items()}
 
     b_norm, v_norm = _norm(bm25_hits), _norm(vector_hits)
     span = max(len(bm25_hits), len(vector_hits), 1)
     ref_time = time.time() if now is None else now
     fused: list[RecallHit] = []
 
+    both_routes = bool(b_norm) and bool(v_norm)
     for mid, rec in records.items():
-        w_sum, w_tot = 0.0, 0.0
-        if mid in b_norm:
-            w_sum += weight * b_norm[mid]
-            w_tot += weight
-        if mid in v_norm:
-            w_sum += (1.0 - weight) * v_norm[mid]
-            w_tot += 1.0 - weight
-        base = w_sum / w_tot if w_tot > 0 else 0.0
+        if both_routes:
+            base = weight * b_norm.get(mid, 0.0) + (1.0 - weight) * v_norm.get(mid, 0.0)
+        elif mid in b_norm:
+            base = b_norm[mid]
+        else:
+            base = v_norm.get(mid, 0.0)
         if agreement_bonus > 0 and mid in bm25_rank and mid in vec_rank:
             gap = abs(bm25_rank[mid] - vec_rank[mid])
             base += agreement_bonus * (1.0 - gap / span)
         if decay_half_life_days is not None and float(decay_half_life_days) > 0:
-            age_days = max(0.0, (ref_time - rec.last_accessed_at) / 86400.0)
+            anchor_ts = rec.created_at if rec.created_at and rec.created_at > 0 else rec.last_accessed_at
+            age_days = max(0.0, (ref_time - anchor_ts) / 86400.0)
             t_score = compute_decay_score(DecayType.EXPONENTIAL, float(decay_half_life_days) * 2.0, age_days)
         else:
             t_score = rec.temporal_score(ref_time)
+        if protected_importance_threshold > 0 and rec.importance >= protected_importance_threshold and t_score < 0.7:
+            t_score = 0.7
         final = base * ((1.0 - t_weight) + t_weight * t_score) * (0.85 + 0.3 * max(0.0, min(1.0, rec.importance)))
         fused.append(
             RecallHit(
@@ -119,6 +144,7 @@ def fuse_scores(
                 atom_type=rec.atom_type,
                 evidence_ids=list(rec.evidence_ids),
                 metadata=dict(rec.metadata),
+                created_at=float(rec.created_at or 0.0),
             )
         )
 
@@ -137,7 +163,12 @@ class HybridRecallService:
     ) -> None:
         self.store = store
         self.handle = handle
-        self.config = {**DEFAULT_CONFIG, **(config or {})}
+        if config is not None:
+            for k, v in DEFAULT_CONFIG.items():
+                config.setdefault(k, v)
+            self.config = config
+        else:
+            self.config = dict(DEFAULT_CONFIG)
         self._embed_warned = False
 
     async def builtin_retrieve(
@@ -156,36 +187,69 @@ class HybridRecallService:
     ) -> list[RecallHit]:
         """Builtin hybrid retriever combining FTS5/BM25, lazy-numpy Vector search, evidence & conflicts."""
         limit = max(1, int(top_k or self.config["recall_top_k"]))
+        fetch_k = max(limit * 3, 36)
+        umos = resolve_recall_umos(umo, persona_id=persona_id, config=self.config)
+        if not umos:
+            return []
         tokenizer = str(self.config.get("tokenizer", "builtin"))
-        fts_q = build_fts_query(query, tokenizer=tokenizer)
+        clean_q = str(query or "").strip()
+        fts_q = build_fts_query(clean_q, tokenizer=tokenizer)
         bm25_raw = (
-            await self.store.arun(lambda: self.store.search_memories_fts(umo, fts_q, persona_id=persona_id, limit=limit * 3))
+            await self.store.arun(lambda: self.store.search_memories_fts(umos, fts_q, persona_id=persona_id, limit=fetch_k))
             if fts_q
             else []
         )
+        if not bm25_raw and len(clean_q) == 1 and _CJK_CHAR_RE.fullmatch(clean_q):
+            def _like_search() -> list[tuple[MemoryRecord, float]]:
+                umo_sql, umo_params = self.store._umo_clause(umos)
+                cl = [
+                    umo_sql,
+                    "status = 'active'",
+                    "content LIKE ?",
+                    "NOT EXISTS (SELECT 1 FROM json_each(memories.evidence_ids_json) je "
+                    "JOIN evidence e ON e.id = CAST(je.value AS INTEGER) WHERE e.umo = memories.umo AND e.hidden = 1)",
+                ]
+                ps: list[Any] = [*umo_params, f"%{clean_q}%"]
+                if persona_id:
+                    cl.append("(persona_id = '' OR persona_id = ?)")
+                    ps.append(persona_id)
+                ps.append(fetch_k)
+                rows = self.store.fetchall(
+                    f"SELECT * FROM memories WHERE {' AND '.join(cl)} ORDER BY last_accessed_at DESC LIMIT ?", ps
+                )
+                return [(self.store._row_to_memory(r), -1.0) for r in rows]
+
+            bm25_raw = await self.store.arun(_like_search)
         bm25_hits = normalize_bm25_scores(bm25_raw)
 
         vec_hits: list[tuple[MemoryRecord, float]] = []
         vectors_enabled = self.config.get("enable_vectors", True) if use_vector is None else bool(use_vector)
-        if vectors_enabled and query.strip():
-            vec_hits = await self._vector_search(umo, query, persona_id=persona_id, limit=limit * 3)
+        if vectors_enabled and clean_q:
+            vec_hits = await self._vector_search(umos, clean_q, persona_id=persona_id, limit=fetch_k)
 
+        raw_pth = self.config.get("importance_decay_protected_importance_threshold", 0.6)
+        protected_th = 0.6 if raw_pth is None or raw_pth == "" else max(0.0, float(raw_pth))
         hits = fuse_scores(
             bm25_hits,
             vec_hits,
-            top_k=limit * 2,
+            top_k=max(limit * 2, 36),
             bm25_weight=float(self.config.get("bm25_weight", 0.5) if bm25_weight is None else bm25_weight),
             vector_weight=vector_weight if vector_weight is not None else self.config.get("vector_weight"),
             agreement_bonus=float(self.config.get("agreement_bonus", 0.15) if agreement_bonus is None else agreement_bonus),
-            temporal_weight=float(self.config.get("temporal_weight", 0.3) if temporal_weight is None else temporal_weight),
+            temporal_weight=float(self.config.get("temporal_weight", 0.12) if temporal_weight is None else temporal_weight),
             decay_half_life_days=decay_half_life_days,
+            protected_importance_threshold=protected_th,
         )
+        rec_map = {rec.id: rec for rec, _ in (*bm25_hits, *vec_hits)}
+        if len(umos) > 1:
+            for h in hits:
+                rec = rec_map.get(h.memory_id)
+                if rec is not None and rec.umo != umo:
+                    h.metadata.setdefault("source_umo", rec.umo)
         # Apply runtime retrieval filters from config_schema.json
         min_imp = float(self.config.get("recall_engine_min_importance_for_retrieval", 0.0) or 0.0)
         type_filter = str(self.config.get("recall_engine_memory_type_filter", "all") or "all").strip().lower()
-        protected_th = float(self.config.get("importance_decay_protected_importance_threshold", 0.6) or 0.6)
-        if min_imp > 0 or (type_filter and type_filter != "all") or protected_th > 0:
-            rec_map = {rec.id: rec for rec, _ in (*bm25_hits, *vec_hits)}
+        if min_imp > 0 or (type_filter and type_filter != "all"):
             filtered: list[RecallHit] = []
             for h in hits:
                 rec = rec_map.get(h.memory_id)
@@ -196,15 +260,14 @@ class HybridRecallService:
                         continue
                 elif type_filter and type_filter != "all" and h.atom_type.lower() != type_filter:
                     continue
-                if rec is not None and rec.importance >= protected_th and h.temporal_score < 0.7:
-                    h.temporal_score = 0.7
                 filtered.append(h)
             hits = filtered
-        await self._attach_evidence_and_conflicts(umo, hits)
-        return hits[:limit]
+        hits = hits[:limit]
+        await self._attach_evidence_and_conflicts(umos, hits)
+        return hits
 
     async def _vector_search(
-        self, umo: str, query: str, *, persona_id: str = "", limit: int = 24
+        self, umo: str | Sequence[str], query: str, *, persona_id: str = "", limit: int = 24
     ) -> list[tuple[MemoryRecord, float]]:
         provider_id = str(self.config.get("embedding_provider_id", "")).strip()
         try:
@@ -224,9 +287,10 @@ class HybridRecallService:
         rows = await self.store.arun(lambda: self.store.fetch_memories_with_vectors(umo, persona_id=persona_id))
         if not rows:
             return []
-        min_sim = float(self.config.get("recall_engine_min_similarity_for_retrieval", 0.05) or 0.05)
+        raw_min_sim = self.config.get("recall_engine_min_similarity_for_retrieval", 0.05)
+        min_sim = 0.05 if raw_min_sim is None or raw_min_sim == "" else float(raw_min_sim)
         sims = cosine_similarities(query_vec, [blob for _, blob in rows])
-        scored = [(rec, max(0.0, float(sim))) for (rec, _), sim in zip(rows, sims, strict=False) if sim > min(0.95, max(0.05, min_sim))]
+        scored = [(rec, max(0.0, float(sim))) for (rec, _), sim in zip(rows, sims, strict=False) if sim > min(0.95, max(0.0, min_sim))]
         scored.sort(key=lambda pair: (-pair[1], pair[0].id))
         return scored[:limit]
 
@@ -241,8 +305,10 @@ class HybridRecallService:
         if not hits:
             return []
         limit = max(1, int(top_k or self.config["recall_top_k"]))
+        if not self.config.get("enable_rerank", True):
+            return hits[:limit]
         excerpt_chars = max(120, int(self.config.get("recall_engine_rerank_excerpt_max_chars", 360) or 360))
-        if self.config.get("enable_rerank", True) and len(hits) > 1:
+        if len(hits) > 1:
             docs = [scoring_excerpt(query, h.content, target_chars=excerpt_chars) for h in hits]
             rerank_pid = str(self.config.get("rerank_provider_id", "")).strip()
             try:
@@ -285,6 +351,8 @@ class HybridRecallService:
         query: str,
         *,
         persona_id: str = "",
+        sender_id: str = "",
+        sender_name: str = "",
         top_k: int | None = None,
         touch: bool = True,
         bm25_weight: float | None = None,
@@ -295,9 +363,10 @@ class HybridRecallService:
         use_vector: bool | None = None,
         use_rerank: bool | None = None,
     ) -> list[RecallHit]:
-        """Run full slot-mediated hybrid recall: `memory.retriever` -> `memory.reranker`."""
+        """Run full slot-mediated hybrid recall: `memory.retriever` -> `memory.reranker` (with speaker augmentation)."""
         limit = max(1, int(top_k or self.config["recall_top_k"]))
-        ret_kwargs: dict[str, Any] = {"persona_id": persona_id, "top_k": limit}
+        candidate_limit = min(max(limit * 3, 30), max(limit * 2, 48))
+        ret_kwargs: dict[str, Any] = {"persona_id": persona_id, "top_k": candidate_limit}
         if bm25_weight is not None:
             ret_kwargs["bm25_weight"] = bm25_weight
         if vector_weight is not None:
@@ -310,26 +379,97 @@ class HybridRecallService:
             ret_kwargs["decay_half_life_days"] = decay_half_life_days
         if use_vector is not None:
             ret_kwargs["use_vector"] = use_vector
+
         raw_hits = await self.handle.slots.invoke("memory.retriever", umo, query, **ret_kwargs)
         hits = [h if isinstance(h, RecallHit) else RecallHit(**h) for h in (raw_hits or [])]
+        rerank_query = query
+        focus_terms: list[str] = []
+        focus_sender_id = ""
+        umos = resolve_recall_umos(umo, persona_id=persona_id, config=self.config)
+
+        intent = detect_speaker_recall_intent(query, sender_id=sender_id, sender_name=sender_name)
+        if intent != "none":
+            identities = await self.store.arun(
+                lambda: resolve_speaker_identities(
+                    self.store, umos, sender_id=sender_id, sender_name=sender_name, config=self.config
+                )
+            )
+            if intent == "check_alias":
+                q_cf = str(query or "").casefold()
+                matched_any = any(ident.casefold() in q_cf for ident in identities)
+                has_extra = any(ident.casefold() not in q_cf for ident in identities)
+                intent = "weak" if (matched_any and has_extra) else "none"
+            if intent in {"strong", "weak"} and identities:
+                spk_limit = candidate_limit if intent == "strong" else max(6, min(candidate_limit, candidate_limit // 2 + 2))
+                spk_raw = await self.handle.slots.invoke(
+                    "memory.retriever", umo, " ".join(identities), **{**ret_kwargs, "top_k": spk_limit}
+                )
+                spk_hits = [h if isinstance(h, RecallHit) else RecallHit(**h) for h in (spk_raw or [])]
+                hits = merge_speaker_hits(
+                    hits, spk_hits, identities=identities, sender_id=sender_id, intent=intent, limit=limit
+                )
+                rerank_query = build_speaker_rerank_query(query, identities, intent=intent)
+                focus_terms = list(identities)
+                focus_sender_id = sender_id
+
+        if intent == "none" and hits and umos:
+            mentioned = await self.store.arun(
+                lambda: resolve_mentioned_members(
+                    self.store, umos, query, exclude_member_ids=[sender_id] if sender_id else ()
+                )
+            )
+            if mentioned:
+                for m in mentioned:
+                    focus_terms.extend(m.get("aliases") or [])
+                    if m.get("member_id"):
+                        focus_terms.append(str(m["member_id"]))
+                focus_terms = list(dict.fromkeys(focus_terms))
+            else:
+                focus_terms = extract_query_person_focus(query)
+            if focus_terms:
+                hits = apply_protagonist_weighting(hits, focus_terms, strength=1.0)
+
         if hits and (use_rerank is None or use_rerank):
-            reranked = await self.handle.slots.invoke("memory.reranker", query, hits, top_k=limit)
+            rerank_k = min(len(hits), candidate_limit)
+            reranked = await self.handle.slots.invoke("memory.reranker", rerank_query, hits, top_k=rerank_k)
             hits = [h if isinstance(h, RecallHit) else RecallHit(**h) for h in (reranked or hits)]
+            if focus_terms:
+                hits = apply_protagonist_weighting(hits, focus_terms, sender_id=focus_sender_id, strength=0.5)
+
+        hits = self._assemble_final_hits(hits, query=query, limit=limit)
         if touch and hits:
-            ids = [h.memory_id for h in hits if h.memory_id > 0]
+            ids = [h.memory_id for h in hits[:limit] if h.memory_id > 0]
             await self.store.arun(lambda: self.store.touch_memories(ids))
         return hits[:limit]
 
-    async def _attach_evidence_and_conflicts(self, umo: str, hits: list[RecallHit]) -> None:
+    def _assemble_final_hits(
+        self,
+        hits: list[RecallHit],
+        *,
+        query: str,
+        limit: int,
+        now: float | None = None,
+    ) -> list[RecallHit]:
+        """Suppress recent short-term echoes, deduplicate near-duplicates, and enforce aged soft floor."""
+        raw_win = self.config.get("recent_echo_suppress_seconds", 1800.0)
+        echo_win = 1800.0 if raw_win is None or raw_win == "" else float(raw_win)
+        return assemble_balanced_hits(hits, query=query, limit=limit, echo_window_seconds=echo_win, now=now)
+
+    async def _attach_evidence_and_conflicts(self, umo: str | Sequence[str], hits: list[RecallHit]) -> None:
         if not hits:
             return
+        umos = [umo] if isinstance(umo, str) else [str(u).strip() for u in dict.fromkeys(umo) if str(u).strip()]
         all_eids = [eid for h in hits for eid in h.evidence_ids]
-        ev_rows = await self.store.arun(lambda: self.store.get_evidence_by_ids(umo, all_eids))
+        ev_rows = await self.store.arun(lambda: self.store.get_evidence_by_ids(umos, all_eids))
         ev_map = {e.id: e for e in ev_rows}
 
-        pending_conflicts = await self.store.arun(
-            lambda: self.store.list_reviews(umo, domain="memory", status="pending", limit=100)["items"]
-        )
+        def _fetch_conflicts() -> list[dict[str, Any]]:
+            items: list[dict[str, Any]] = []
+            for u in umos:
+                items.extend(self.store.list_reviews(u, domain="memory", status="pending", limit=100)["items"])
+            return items
+
+        pending_conflicts = await self.store.arun(_fetch_conflicts)
         conflict_by_target: dict[int, list[dict[str, Any]]] = {}
         for item in pending_conflicts:
             if item["kind"] == "memory_conflict" and str(item["target_id"]).isdigit():
@@ -338,8 +478,11 @@ class HybridRecallService:
                 )
 
         # Also detect inline polarity contradictions among recalled hits sharing significant lexical overlap
-        hit_tokens = [set(tokenize(h.content, remove_stopwords=True)) for h in hits]
-        hit_neg = [bool(_NEGATION_RE.search(h.content)) for h in hits]
+        hit_tokens = [
+            {t for t in tokenize(h.content, remove_stopwords=True) if len(t) >= 2}
+            for h in hits
+        ]
+        hit_neg = [_has_negation_polarity(h.content) for h in hits]
 
         for idx, hit in enumerate(hits):
             hit.evidence = [
@@ -368,13 +511,36 @@ class HybridRecallService:
                     )
             hit.conflicts = conflicts
 
-    def format_context_block(self, hits: list[RecallHit]) -> str:
-        """Render recalled memories with evidence provenance & conflict warnings for ReplyContext."""
+    def format_context_block(
+        self,
+        hits: list[RecallHit],
+        *,
+        query: str = "",
+        focus_terms: Sequence[str] = (),
+        max_chars: int = 5400,
+        now: float | None = None,
+    ) -> str:
+        """Render recalled memories with time labels, smart narrative excerpts, provenance & conflict warnings."""
         if not hits:
             return ""
+        budget = max(200, int(max_chars or 5400))
         lines: list[str] = []
+        used = 0
         for h in hits:
+            t_label = format_memory_time_tag(h.created_at, now=now)
+            t_tag = f" {t_label}" if t_label else ""
+            body = (
+                context_excerpt(h.content, query=query, focus_terms=focus_terms, max_chars=260)
+                if len(h.content) > 260
+                else h.content
+            )
             ev_tag = f" [ev:{','.join(str(i) for i in h.evidence_ids[:3])}]" if h.evidence_ids else ""
             warn = " [存在待审冲突]" if h.conflicts else ""
-            lines.append(f"- ({h.atom_type}) {h.content}{ev_tag}{warn}")
+            line = f"- ({h.atom_type}){t_tag} {body}{ev_tag}{warn}"
+            if used + len(line) > budget:
+                if not lines:
+                    lines.append(line[: max(1, budget - 1)].rstrip() + "…")
+                break
+            lines.append(line)
+            used += len(line) + 1
         return "\n".join(lines)

@@ -117,6 +117,10 @@ def test_chat_commands_and_llm_tools_end_to_end(tmp_path: Path) -> None:
             MemoryRecord(umo=umo, content="安安喜欢在雨天画水彩画", importance=0.85),
             indexed_tokens=index_text("安安喜欢在雨天画水彩画"),
         )
+        from datetime import datetime as _dt
+
+        now_dt = _dt.now()
+        last_year_ts = now_dt.replace(year=now_dt.year - 1, day=min(now_dt.day, 28) if (now_dt.month == 2 and now_dt.day == 29) else now_dt.day).timestamp()
         plugin.chronicle_store.add_event(
             ChronicleEvent(
                 umo=umo,
@@ -125,7 +129,7 @@ def test_chat_commands_and_llm_tools_end_to_end(tmp_path: Path) -> None:
                 detail="全群举办线上画展",
                 participants=[{"uid": "u1", "role": 3}],
                 status="admitted",
-                event_at=time.time(),
+                event_at=last_year_ts,
             )
         )
         plugin.chronicle_store.upsert_culture(
