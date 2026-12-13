@@ -133,6 +133,8 @@ def test_vis2_on_turn_ingested_collects_external_path_and_http_url(monkeypatch: 
                     },
                 ),
             )
+            assert rt.tools is not None
+            await rt.tools.wait_pending_auto_collect()
             stks = rt.store.all_stickers()
             assert len(stks) == 2
             assert all(s.scope_mode == "pending" for s in stks)

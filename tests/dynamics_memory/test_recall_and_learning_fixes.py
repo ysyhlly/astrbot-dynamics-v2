@@ -145,11 +145,13 @@ def test_speaker_aware_auto_recall_and_memory_recall_tool(tmp_path: Path) -> Non
             ),
             indexed_tokens=index_text("2026-10-14，2239861749投喂夏目安安蛋糕并抱抱揉脸，夏目安安坦承与2239861749相处很安心"),
         )
+        alias_ev = plugin.store.add_evidence(EvidenceTurn(umo=umo, sender_id="2239861749", text="我喜欢安安，聊聊魔裁吧"))
+        other_ev = plugin.store.add_evidence(EvidenceTurn(umo=umo, sender_id="other", sender_name="小明", text="分享手冲咖啡配方"))
         m_alias = plugin.store.add_memory(
             MemoryRecord(
                 umo=umo,
                 persona_id="wb_natsuume_anan",
-                content="永环千织向夏目安安表达好感并讨论《魔裁》角色设定",
+                content="永环千织向夏目安安表达好感并讨论《魔裁》角色设定", evidence_ids=[alias_ev.id],
                 importance=0.85,
             ),
             indexed_tokens=index_text("永环千织向夏目安安表达好感并讨论《魔裁》角色设定"),
@@ -158,7 +160,7 @@ def test_speaker_aware_auto_recall_and_memory_recall_tool(tmp_path: Path) -> Non
             MemoryRecord(
                 umo=umo,
                 persona_id="wb_natsuume_anan",
-                content="小明昨天在群里分享了手冲咖啡配方",
+                content="小明昨天在群里分享了手冲咖啡配方", evidence_ids=[other_ev.id],
                 importance=0.8,
             ),
             indexed_tokens=index_text("小明昨天在群里分享了手冲咖啡配方"),

@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from .. import defaults as d
 from ..defaults import (
     AMBIENT_BUDGET_PER_MINUTE,
     DEFAULT_AMBIENT_COOLDOWN_SECONDS,
     DEFAULT_BASE_THINKING_DELAY,
+    DEFAULT_BG_IDLE_GRACE_SECONDS,
+    DEFAULT_BG_PREEMPT_LOCAL_SAME_ORIGIN,
     DEFAULT_CHARS_PER_SECOND,
     DEFAULT_DEBOUNCE_MAX_CAP,
+    DEFAULT_DIRECT_COMPLETE_TAIL_SECONDS,
     DEFAULT_DIRECT_TAIL_SECONDS,
     DEFAULT_EXTENDED_COOLDOWN,
     DEFAULT_INTER_BURST_INTERVAL,
@@ -21,11 +26,18 @@ from ..defaults import (
     DEFAULT_MAX_REPLY_FRAGMENTS,
     DEFAULT_NAME_REPLY_THRESHOLD,
     DEFAULT_ONGOING_THREAD_WINDOW_SECONDS,
+    DEFAULT_OPENING_FLOOR_WAIVE_ON_SLOW_GEN,
     DEFAULT_PENDING_INPUT_SOFT_TIMEOUT,
     DEFAULT_PENDING_INPUT_TIMEOUT,
     DEFAULT_PRIVATE_DELAY_SCALE,
     DEFAULT_QUOTE_REPLY_THRESHOLD,
+    DEFAULT_REPLY_CONTEXT_TIMEOUT_SECONDS,
+    DEFAULT_REPLY_HISTORY_MESSAGES,
+    DEFAULT_SPECULATIVE_PREFETCH_ENABLED,
+    DEFAULT_TIERED_CONTEXT_BUDGET_ENABLED,
+    DEFAULT_TIERED_TOOL_ROUTING_ENABLED,
     LENGTH_GOALS_ZH,
+    REPLY_HYGIENE_PROMPT_ZH,
 )
 from .delivery_control import (
     ActiveDelivery,
@@ -48,7 +60,10 @@ __all__ = [
     "cancel_active_delivery",
     "canonicalize_turn_metadata",
     "collect_staged_attachments",
+    "configure_budget_safe",
+    "default_runtime_tuning",
     "deliver_paced_segments",
+    "emit_idle_ticks",
     "evict_session_runtime",
     "handle_post_decision_wait",
     "is_ambient_skip_reply",
@@ -72,15 +87,12 @@ def restore_persisted_state(scheduler: CoreDialogueScheduler) -> None:
     """Restore diff-v2 config overrides and slot selections from store on startup."""
     from ..models import CoreConfig
 
-    saved_cfg = scheduler.store.load_config_override()
-    if saved_cfg:
+    if saved_cfg := scheduler.store.load_config_override():
         base = scheduler._base_config.to_dict()
-        is_v2 = saved_cfg.get("_diff_version") == 2
         clean = {k: v for k, v in saved_cfg.items() if k in base}
-        if not is_v2:
-            pruned = {k: v for k, v in clean.items() if v != base.get(k)}
-            scheduler.store.save_config_override({**pruned, "_diff_version": 2})
-            clean = pruned
+        if saved_cfg.get("_diff_version") != 2:
+            clean = {k: v for k, v in clean.items() if v != base.get(k)}
+            scheduler.store.save_config_override({**clean, "_diff_version": 2})
         if clean:
             scheduler.apply_config(CoreConfig.from_mapping({**base, **clean}), persist=False)
     for slot_id, active in scheduler.store.load_slot_selections().items():
@@ -90,6 +102,65 @@ def restore_persisted_state(scheduler: CoreDialogueScheduler) -> None:
             pass
 
 
+def default_runtime_tuning() -> dict[str, Any]:
+    """Return initial runtime_tuning dictionary with all latency optimization defaults."""
+    return {
+        "reply_prompt": "", "peer_bot_ids": [], "peer_bot_max_rounds": 3, "peer_bot_reset_seconds": 1800.0,
+        "proactive_quota_enabled": True, "proactive_quota_per_hour": 2, "console_show_message_content": False,
+        "discussion_llm_provider": "", "private_reply_provider_id": "", "deep_cooling_minutes": 15.0,
+        "reply_timeout": 60.0, "command_prefix": "/",
+        "bg_idle_grace_seconds": DEFAULT_BG_IDLE_GRACE_SECONDS,
+        "bg_preempt_local_same_origin": DEFAULT_BG_PREEMPT_LOCAL_SAME_ORIGIN,
+        "tiered_tool_routing_enabled": DEFAULT_TIERED_TOOL_ROUTING_ENABLED,
+        "tiered_context_budget_enabled": DEFAULT_TIERED_CONTEXT_BUDGET_ENABLED,
+        "reply_context_timeout_seconds": DEFAULT_REPLY_CONTEXT_TIMEOUT_SECONDS,
+        "speculative_prefetch_enabled": DEFAULT_SPECULATIVE_PREFETCH_ENABLED,
+        "direct_complete_tail_seconds": DEFAULT_DIRECT_COMPLETE_TAIL_SECONDS,
+        "opening_floor_waive_on_slow_gen": DEFAULT_OPENING_FLOOR_WAIVE_ON_SLOW_GEN,
+    }
+
+
+async def emit_idle_ticks(scheduler: CoreDialogueScheduler, *, default_persona_id: str = "") -> int:
+    """Broadcast `on_idle_tick` events across active sessions and fallback persona heartbeat."""
+    import time as _time
+
+    from ..sdk import IdleTickEvent
+
+    now, fallback_pid = _time.time(), str(default_persona_id or "").strip()
+    if not scheduler._sessions:
+        await scheduler.hub.bus.emit("on_idle_tick", IdleTickEvent(umo="", persona_id=fallback_pid or "default", now=now, idle_seconds=0.0, metadata={"heartbeat": True}))
+        return 1
+    emitted, seen_personas = 0, set()
+    for sess in list(scheduler._sessions.values()):
+        if sess.persona_id:
+            seen_personas.add(sess.persona_id)
+        await scheduler.hub.bus.emit("on_idle_tick", IdleTickEvent(umo=sess.umo, persona_id=sess.persona_id, now=now, idle_seconds=max(0.0, now - sess.last_activity), metadata={"group_id": sess.group_id}))
+        emitted += 1
+    if fallback_pid and fallback_pid not in seen_personas:
+        await scheduler.hub.bus.emit("on_idle_tick", IdleTickEvent(umo="", persona_id=fallback_pid, now=now, idle_seconds=0.0, metadata={"heartbeat": True}))
+        emitted += 1
+    return emitted
+
+
+def configure_budget_safe(
+    budget: Any,
+    *,
+    capacity: int,
+    bg_idle_grace_seconds: float,
+    preempt_local_same_origin: bool = DEFAULT_BG_PREEMPT_LOCAL_SAME_ORIGIN,
+) -> None:
+    """Configure `AgentBudgetScheduler` defensively across SDK versions (optional `preempt_local_same_origin`)."""
+    params = inspect.signature(budget.configure).parameters
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs: dict[str, Any] = {
+        "capacity": capacity,
+        "bg_idle_grace_seconds": max(0.0, float(bg_idle_grace_seconds)),
+    }
+    if has_varkw or "preempt_local_same_origin" in params:
+        kwargs["preempt_local_same_origin"] = bool(preempt_local_same_origin)
+    budget.configure(**kwargs)
+
+
 def sync_runtime_tuning(scheduler: CoreDialogueScheduler, cfg: dict[str, Any]) -> None:
     """Apply extended runtime knobs from schema keys to live scheduler components."""
     base_db = float(cfg.get("debounce_seconds", scheduler.config.debounce_seconds))
@@ -97,6 +168,7 @@ def sync_runtime_tuning(scheduler: CoreDialogueScheduler, cfg: dict[str, Any]) -
     ext_db = max(base_db + 1.5, raw_ext) if raw_ext <= base_db else raw_ext
     raw_cap = float(cfg.get("debounce_max_cap", 10.0))
     cap_db = max(ext_db, raw_cap if raw_cap >= ext_db else DEFAULT_DEBOUNCE_MAX_CAP)
+    dir_complete_tail = float(cfg.get("direct_complete_tail_seconds", DEFAULT_DIRECT_COMPLETE_TAIL_SECONDS))
     scheduler.debounce.configure(
         base_cooldown=base_db,
         extended_cooldown=ext_db,
@@ -104,6 +176,7 @@ def sync_runtime_tuning(scheduler: CoreDialogueScheduler, cfg: dict[str, Any]) -
         max_fragments=DEFAULT_MAX_FRAGMENTS,
         room_batch_enabled=bool(cfg.get("room_batch_debounce_enabled", True)),
         direct_tail_seconds=float(cfg.get("direct_tail_seconds", DEFAULT_DIRECT_TAIL_SECONDS)),
+        direct_complete_tail_seconds=dir_complete_tail,
         pending_input_timeout=float(cfg.get("pending_input_timeout", DEFAULT_PENDING_INPUT_TIMEOUT)),
         pending_input_soft_timeout=float(cfg.get("pending_input_soft_timeout", DEFAULT_PENDING_INPUT_SOFT_TIMEOUT)),
     )
@@ -120,6 +193,7 @@ def sync_runtime_tuning(scheduler: CoreDialogueScheduler, cfg: dict[str, Any]) -
         llm_timeout=float(cfg.get("discussion_llm_timeout", 4.0)),
         enabled=bool(cfg.get("conversation_router_enabled", True)),
         ongoing_thread_window=float(cfg.get("ongoing_thread_window_seconds", DEFAULT_ONGOING_THREAD_WINDOW_SECONDS)),
+        history_messages=int(cfg.get("reply_history_messages", DEFAULT_REPLY_HISTORY_MESSAGES)),
     )
     dec_timeout = float(
         cfg.get("jev_timeout", 6.0)
@@ -137,7 +211,12 @@ def sync_runtime_tuning(scheduler: CoreDialogueScheduler, cfg: dict[str, Any]) -
         name_reply_threshold=float(cfg.get("name_reply_threshold", DEFAULT_NAME_REPLY_THRESHOLD)),
         semantic_completion_enabled=bool(cfg.get("semantic_completion_enabled", True)),
         decision_prompt=str(cfg.get("decision_prompt") or ""),
+        calibrated_ambient_enabled=bool(cfg.get("calibrated_ambient_enabled", d.DEFAULT_CALIBRATED_AMBIENT_ENABLED)),
+        calibrated_ambient_lively_floor=float(cfg.get("calibrated_ambient_lively_floor", d.DEFAULT_CALIBRATED_AMBIENT_LIVELY_FLOOR)),
+        calibrated_ambient_sensible_floor=float(cfg.get("calibrated_ambient_sensible_floor", d.DEFAULT_CALIBRATED_AMBIENT_SENSIBLE_FLOOR)),
+        calibrated_ambient_quote_penalty=float(cfg.get("calibrated_ambient_quote_penalty", d.DEFAULT_CALIBRATED_AMBIENT_QUOTE_PENALTY)),
     )
+    waive_floor = bool(cfg.get("opening_floor_waive_on_slow_gen", DEFAULT_OPENING_FLOOR_WAIVE_ON_SLOW_GEN))
     scheduler.pacer.configure(
         chars_per_second=float(cfg.get("chars_per_second", DEFAULT_CHARS_PER_SECOND)),
         base_thinking_delay=float(cfg.get("base_thinking_delay", DEFAULT_BASE_THINKING_DELAY)),
@@ -146,12 +225,21 @@ def sync_runtime_tuning(scheduler: CoreDialogueScheduler, cfg: dict[str, Any]) -
         max_fragment_chars=int(cfg.get("max_fragment_chars", DEFAULT_MAX_FRAGMENT_CHARS)),
         private_delay_scale=float(cfg.get("private_delay_scale", DEFAULT_PRIVATE_DELAY_SCALE)),
         strip_markdown_in_banter=bool(cfg.get("strip_markdown_in_banter", True)),
+        waive_floor_on_slow_gen=waive_floor,
     )
     scheduler.room_budget.configure(
         ambient_cooldown_seconds=float(cfg.get("ambient_cooldown_seconds", DEFAULT_AMBIENT_COOLDOWN_SECONDS)),
         budget_sensible=int(cfg.get("ambient_budget_per_minute_sensible", AMBIENT_BUDGET_PER_MINUTE["sensible"])),
         budget_lively=int(cfg.get("ambient_budget_per_minute_lively", AMBIENT_BUDGET_PER_MINUTE["lively"])),
         homeostatic_enabled=bool(cfg.get("homeostatic_pacing_enabled", True)),
+    )
+    bg_grace = max(0.0, float(cfg.get("bg_idle_grace_seconds", DEFAULT_BG_IDLE_GRACE_SECONDS)))
+    bg_preempt = bool(cfg.get("bg_preempt_local_same_origin", DEFAULT_BG_PREEMPT_LOCAL_SAME_ORIGIN))
+    configure_budget_safe(
+        scheduler.budget,
+        capacity=scheduler.config.max_concurrent_agents,
+        bg_idle_grace_seconds=bg_grace,
+        preempt_local_same_origin=bg_preempt,
     )
     scheduler.hub.llm.configure(concurrency_limit=scheduler.config.max_concurrent_agents)
     scheduler.runtime_tuning.update(
@@ -169,6 +257,14 @@ def sync_runtime_tuning(scheduler: CoreDialogueScheduler, cfg: dict[str, Any]) -
             "reply_timeout": max(5.0, float(cfg.get("reply_timeout", 60.0))),
             "command_prefix": str(cfg.get("command_prefix") or "/").strip() or "/",
             "debounce_extended_cooldown": ext_db,
+            "direct_complete_tail_seconds": dir_complete_tail,
+            "opening_floor_waive_on_slow_gen": waive_floor,
+            "bg_idle_grace_seconds": bg_grace,
+            "bg_preempt_local_same_origin": bg_preempt,
+            "tiered_tool_routing_enabled": bool(cfg.get("tiered_tool_routing_enabled", DEFAULT_TIERED_TOOL_ROUTING_ENABLED)),
+            "tiered_context_budget_enabled": bool(cfg.get("tiered_context_budget_enabled", DEFAULT_TIERED_CONTEXT_BUDGET_ENABLED)),
+            "reply_context_timeout_seconds": max(0.3, min(30.0, float(cfg.get("reply_context_timeout_seconds", DEFAULT_REPLY_CONTEXT_TIMEOUT_SECONDS)))),
+            "speculative_prefetch_enabled": bool(cfg.get("speculative_prefetch_enabled", DEFAULT_SPECULATIVE_PREFETCH_ENABLED)),
             "max_context_images": max(1, min(8, int(cfg.get("max_context_images", 4)))),
             "image_lookback_seconds": max(15.0, float(cfg.get("image_lookback_seconds", 180.0))),
             "image_lead_in_seconds": max(5.0, float(cfg.get("image_lead_in_seconds", 60.0))),
@@ -253,9 +349,25 @@ AMBIENT_SKIP_PROMPT_ZH = (
 )
 
 
+_GROUP_CLOSE_PROMPT_ZH = (
+    "【当前话题收尾】只回一句自然的 1–5 字确认或告别（如「嗯」「行」「去吧」「晚安」），"
+    "或者只输出 [SKIP] 保持沉默。省略追问、叮嘱、建议、复述和附件。"
+)
+_SHORT_CLOSURE_RE = re.compile(
+    r"(?:嗯+[呐啊哼]?|好(?:的|嘞|呀|啊|啦|哦)?|行[呀啊吧]?|成|可以|收到|了解|明白|知道了|没事|"
+    r"不客气|不用谢|去吧|去睡吧|睡吧|拜拜|回见|晚点聊|回头聊|晚安[呀啦]?|安|稳[了啦]?|ok)[。！!～~.]*",
+    re.IGNORECASE,
+)
+
+
 def is_ambient_skip_reply(text: str) -> bool:
     """Return True when the reply model intentionally invoked the ambient silence escape hatch."""
     return bool(text and _AMBIENT_SKIP_RE.match(text))
+
+
+def is_short_group_closure(text: str) -> bool:
+    text = text.strip()
+    return 1 <= len(text) <= 5 and bool(_SHORT_CLOSURE_RE.fullmatch(text))
 
 
 def build_reply_goal_block(
@@ -263,19 +375,28 @@ def build_reply_goal_block(
     *,
     multi_speaker_ambient: bool = False,
     allow_ambient_skip: bool = False,
+    group_close: bool = False,
+    expression: str = "",
 ) -> str:
     """Compose the `dynamics_goal` block with action goal, length cap, and batch focus cue."""
-    lines = [f"action={decision.action} length={decision.length}"]
-    if decision.goal:
-        lines.append(decision.goal)
-    if length_hint := LENGTH_GOALS_ZH.get(decision.length):
-        lines.append(f"篇幅要求：{length_hint}")
+    if group_close:
+        return _GROUP_CLOSE_PROMPT_ZH
+    if expression:
+        lines = [f"action={decision.action}", expression]
+        if decision.length == "detailed" or (multi_speaker_ambient and decision.length == "brief"):
+            lines.append(LENGTH_GOALS_ZH[decision.length])
+    else:
+        lines = [f"action={decision.action} length={decision.length}"]
+        if decision.goal:
+            lines.append(decision.goal)
+        if length_hint := LENGTH_GOALS_ZH.get(decision.length):
+            lines.append(f"篇幅要求：{length_hint}")
     if multi_speaker_ambient:
         lines.append(SINGLE_POINT_BATCH_PROMPT_ZH)
     if allow_ambient_skip:
         lines.append(AMBIENT_SKIP_PROMPT_ZH)
     if len(lines) > 1:
-        lines.append("直接输出自然聊天文本，不要手写「[图片]」「[表情]」「[表情包]」等媒体占位符。")
+        lines.append(REPLY_HYGIENE_PROMPT_ZH)
         return "\n".join(lines)
     return ""
 
@@ -465,14 +586,8 @@ async def handle_post_decision_wait(
     decision.action = action
     decision.reason = reason
     scheduler.store.record_decision(
-        umo=turn.umo,
-        msg_id=msg_id,
-        user_id=target_uid,
-        should_reply=False,
-        action=action,
-        reason=reason,
-        backend=f"{decision.backend}:shadow" if eff_shadow else decision.backend,
-        confidence=decision.confidence,
+        umo=turn.umo, msg_id=msg_id, user_id=target_uid, should_reply=False, action=action, reason=reason,
+        backend=f"{decision.backend}:shadow" if eff_shadow else decision.backend, confidence=decision.confidence,
     )
     if dec_input is not None:
         from .decision_replay import capture_decision_snapshot

@@ -5,14 +5,27 @@ from __future__ import annotations
 import contextlib
 import inspect
 import logging
+import time
+import weakref
 from typing import Any
+from urllib.parse import urlparse
 
 logger = logging.getLogger("chat_dynamics.host")
 
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "host.docker.internal"})
+_DEFAULT_PROVIDER_ALIASES = frozenset({"", "default", "host_default"})
+_LOCALITY_TTL_SECONDS = 30.0
+_LOCALITY_CACHE_MAX = 256
+# (id(context), provider_id) -> (expires_mono, weakref_or_none, (is_local, resource_group))
+_LOCALITY_CACHE: dict[tuple[int, str], tuple[float, Any, tuple[bool, str]]] = {}
+
 __all__ = [
     "collect_host_providers",
+    "read_host_fallback_provider_ids",
+    "resolve_chat_provider_chain",
     "resolve_chat_provider_id",
     "resolve_embedding_provider",
+    "resolve_provider_locality",
 ]
 
 
@@ -36,6 +49,79 @@ async def resolve_chat_provider_id(context: Any, umo: str, configured_provider_i
             if callable(meta_fn := getattr(prov, "meta", None)) and getattr(meta := meta_fn(), "id", ""):
                 return str(meta.id)
     return ""
+
+
+# AstrBot Agent Runner fallback model config locations, newest format first.
+_FALLBACK_CONFIG_PATHS: tuple[tuple[str, ...], ...] = (
+    ("agent", "config", "model", "fallback_provider_ids"),
+    ("agent_runner", "config", "model", "fallback_provider_ids"),
+    ("provider_settings", "fallback_chat_models"),
+)
+
+
+def _mapping_get(cfg: Any, path: tuple[str, ...]) -> Any:
+    value: Any = cfg
+    for key in path:
+        if value is None:
+            return None
+        getter = getattr(value, "get", None)
+        if not callable(getter):
+            return None
+        try:
+            value = getter(key)
+        except Exception:
+            return None
+    return value
+
+
+def read_host_fallback_provider_ids(context: Any, umo: str = "") -> list[str]:
+    """Read AstrBot Agent Runner's ordered fallback chat provider IDs (fail-open).
+
+    Tries the UMO-effective config first, then the default profile config.
+    Returns de-duplicated provider IDs exactly as configured, including IDs
+    whose providers are not loaded.
+    """
+    sources: list[Any] = []
+    if callable(getter := getattr(context, "get_config", None)):
+        try:
+            sources.append(getter(umo=umo) if umo else getter())
+        except Exception as exc:
+            logger.debug("get_config(%r) failed: %s", umo, exc)
+    for attr in ("_config", "config"):
+        if (cfg := getattr(context, attr, None)) is not None:
+            sources.append(cfg)
+    for cfg in sources:
+        for path in _FALLBACK_CONFIG_PATHS:
+            raw = _mapping_get(cfg, path)
+            if not isinstance(raw, (list, tuple)):
+                continue
+            ids = [str(item).strip() for item in raw if isinstance(item, str) and str(item).strip()]
+            if ids:
+                return list(dict.fromkeys(ids))
+    return []
+
+
+async def resolve_chat_provider_chain(context: Any, umo: str, configured_provider_id: str = "") -> list[str]:
+    """Resolved primary chat provider ID followed by host-configured fallback IDs.
+
+    Primary comes from ``resolve_chat_provider_id``; fallbacks come from AstrBot
+    Agent Runner config and are de-duplicated. Fail-open: returns at least the
+    resolved primary (possibly empty when nothing resolves).
+    """
+    primary = await resolve_chat_provider_id(context, umo, configured_provider_id)
+    chain = [primary] if primary else []
+    getter = getattr(context, "get_provider_by_id", None)
+    for fpid in read_host_fallback_provider_ids(context, umo):
+        if fpid in chain:
+            continue
+        if callable(getter):
+            try:
+                if getter(fpid) is None:
+                    continue
+            except Exception:
+                continue
+        chain.append(fpid)
+    return chain
 
 
 def resolve_embedding_provider(context: Any, provider_id: str = "") -> Any:
@@ -116,3 +202,146 @@ def collect_host_providers(context: Any) -> dict[str, list[dict[str, str]]]:
     seen_all: set[str] = set()
     pools["all"] = [item for key in ("chat", "decision", "rerank", "embedding", "stt") for item in pools[key] if item["id"] not in seen_all and not seen_all.add(item["id"])]
     return pools
+
+
+def _provider_id_of(prov: Any) -> str:
+    if prov is None:
+        return ""
+    meta_fn = getattr(prov, "meta", None)
+    meta = None
+    if callable(meta_fn):
+        with contextlib.suppress(Exception):
+            meta = meta_fn()
+    cfg = getattr(prov, "provider_config", None)
+    pid = getattr(meta, "id", "") or getattr(prov, "id", "") or (cfg.get("id", "") if isinstance(cfg, dict) else "")
+    return str(pid or "").strip()
+
+
+def _find_provider_instance(context: Any, provider_id: str) -> Any:
+    if context is None:
+        return None
+    pid = provider_id.strip()
+    prov_mgr = getattr(context, "provider_manager", None)
+    if not pid:
+        return getattr(prov_mgr, "curr_provider_inst", None) if prov_mgr is not None else None
+    if callable(getter := getattr(context, "get_provider_by_id", None)):
+        with contextlib.suppress(Exception):
+            if (prov := getter(pid)) is not None:
+                return prov
+
+    candidates: list[Any] = []
+    if prov_mgr is not None:
+        for attr in (
+            "provider_insts", "curr_provider_inst",
+            "decision_provider_insts", "curr_decision_provider_inst",
+            "rerank_provider_insts", "curr_rerank_prov", "curr_rerank_provider_inst",
+            "embedding_provider_insts", "embedding_providers", "curr_embedding_prov", "curr_embedding_provider_inst",
+        ):
+            val = getattr(prov_mgr, attr, None)
+            if isinstance(val, (list, tuple, set)):
+                candidates.extend(val)
+            elif val is not None:
+                candidates.append(val)
+    for fn_name in ("get_all_providers", "get_all_decision_providers", "get_all_rerank_providers", "get_all_embedding_providers"):
+        if callable(fn := getattr(context, fn_name, None)):
+            with contextlib.suppress(Exception):
+                candidates.extend(list(fn() or ()))
+    for item in candidates:
+        if _provider_id_of(item) == pid:
+            return item
+    if pid.lower() in _DEFAULT_PROVIDER_ALIASES and prov_mgr is not None:
+        return getattr(prov_mgr, "curr_provider_inst", None)
+    return None
+
+
+def _extract_provider_base_url(prov: Any) -> str:
+    if prov is None:
+        return ""
+    for attr in ("api_base", "base_url", "endpoint", "api_url"):
+        val = getattr(prov, attr, None)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    cfg = getattr(prov, "provider_config", None)
+    if isinstance(cfg, dict):
+        for key in ("api_base", "base_url", "endpoint", "api_url", "url"):
+            val = cfg.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        mc = cfg.get("model_config")
+        if isinstance(mc, dict):
+            for key in ("api_base", "base_url", "endpoint", "api_url", "url"):
+                val = mc.get(key)
+                if val is not None and str(val).strip():
+                    return str(val).strip()
+    client = getattr(prov, "client", None)
+    if client is not None:
+        for attr in ("base_url", "_base_url"):
+            val = getattr(client, attr, None)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+    meta_fn = getattr(prov, "meta", None)
+    if callable(meta_fn):
+        with contextlib.suppress(Exception):
+            meta = meta_fn()
+            for attr in ("api_base", "base_url"):
+                val = getattr(meta, attr, None)
+                if val is not None and str(val).strip():
+                    return str(val).strip()
+    return ""
+
+
+def _classify_endpoint_url(raw_url: str, fallback_id: str) -> tuple[bool, str]:
+    url = str(raw_url or "").strip()
+    if url:
+        candidate = url if "://" in url else f"http://{url}"
+        try:
+            parsed = urlparse(candidate)
+            host = (parsed.hostname or "").strip().lower()
+            if host:
+                if host in _LOCAL_HOSTS:
+                    try:
+                        port = parsed.port
+                    except ValueError:
+                        port = None
+                    if port is None:
+                        port = 443 if parsed.scheme.lower() == "https" else 80
+                    return True, f"local:{host}:{port}"
+                return False, f"remote:{host}"
+        except Exception:
+            pass
+    return False, f"remote:{fallback_id or 'default'}"
+
+
+def resolve_provider_locality(context: Any, provider_id: str) -> tuple[bool, str]:
+    """Return ``(is_local, resource_group)`` for ``provider_id`` with short-TTL caching (fail-open)."""
+    pid = str(provider_id or "").strip()
+    if context is None:
+        return False, f"remote:{pid or 'default'}"
+
+    now = time.monotonic()
+    cache_key = (id(context), pid)
+    cached = _LOCALITY_CACHE.get(cache_key)
+    if cached is not None:
+        expires_at, ctx_ref, result = cached
+        if expires_at > now and (ctx_ref is None or ctx_ref() is context):
+            return result
+        _LOCALITY_CACHE.pop(cache_key, None)
+
+    result = (False, f"remote:{pid or 'default'}")
+    with contextlib.suppress(Exception):
+        prov = _find_provider_instance(context, pid)
+        raw_url = _extract_provider_base_url(prov)
+        result = _classify_endpoint_url(raw_url, pid or _provider_id_of(prov))
+
+    if len(_LOCALITY_CACHE) >= _LOCALITY_CACHE_MAX:
+        expired = [k for k, (exp, _, _) in _LOCALITY_CACHE.items() if exp <= now]
+        for k in expired:
+            _LOCALITY_CACHE.pop(k, None)
+        if len(_LOCALITY_CACHE) >= _LOCALITY_CACHE_MAX:
+            _LOCALITY_CACHE.clear()
+
+    ctx_ref: Any = None
+    with contextlib.suppress(TypeError):
+        ctx_ref = weakref.ref(context)
+    _LOCALITY_CACHE[cache_key] = (now + _LOCALITY_TTL_SECONDS, ctx_ref, result)
+    return result

@@ -10,8 +10,18 @@ import logging
 import time
 from typing import Any
 
+from ..defaults import (
+    DEFAULT_HOST_HISTORY_MESSAGES,
+    DEFAULT_PERSONA_CACHE_TTL_SECONDS,
+    DEFAULT_QUOTE_MAX_CHARS,
+    DEFAULT_REPLY_HISTORY_MESSAGES,
+)
 from ..sdk import ReplyContext
+from . import host_providers as hp
+from . import group_interaction as gi
+from . import comfort
 from .command_guard import get_consumed_wake_prefix, is_symbolic_prefix
+from .decider import private_topic_closed
 from .host_providers import collect_host_providers, resolve_chat_provider_id, resolve_embedding_provider
 from .image_context import (
     INSPECT_IMAGES_TOOL_NAME,
@@ -22,13 +32,15 @@ from .image_context import (
 )
 from .jev_adapter import bind_host_jev_evaluator, resolve_decision_provider
 from .platform_send import deliver_segment_with_receipts
+from .reply_clock import direct_clock_reply, format_clock_context
+from .tool_profiles import resolve_history_limit
 
 logger = logging.getLogger("chat_dynamics.host")
 
 __all__ = [
-    "bind_host_jev_evaluator", "bind_host_llm_gateway", "build_reply_inputs", "collect_host_providers",
-    "extract_event_fields", "extract_image_urls", "generate_host_reply", "resolve_chat_provider_id",
-    "resolve_decision_provider", "resolve_embedding_provider", "resolve_persona",
+    "bind_host_budget_locality", "bind_host_jev_evaluator", "bind_host_llm_gateway", "build_reply_inputs",
+    "collect_host_providers", "extract_event_fields", "extract_image_urls", "generate_host_reply",
+    "resolve_chat_provider_id", "resolve_decision_provider", "resolve_embedding_provider", "resolve_persona",
     "send_segment_with_attachments", "suppress_native_llm",
 ]
 
@@ -212,8 +224,16 @@ def _is_redundant_world_card(persona_prompt: str, card_block: str) -> bool:
     return (len(p_shingles & c_shingles) / len(c_shingles)) >= 0.25
 
 
-def build_reply_inputs(ctx: ReplyContext, *, persona_prompt: str = "") -> tuple[str, str]:
+def build_reply_inputs(
+    ctx: ReplyContext,
+    *,
+    persona_prompt: str = "",
+    history_messages: int = DEFAULT_REPLY_HISTORY_MESSAGES,
+    quote_max_chars: int = DEFAULT_QUOTE_MAX_CHARS,
+) -> tuple[str, str]:
     """Assemble `(system_prompt, user_prompt)` honoring static prefix & explicit placement hints."""
+    history_limit = resolve_history_limit(history_messages, str(ctx.extra.get("context_tier") or "full"))
+    quote_limit = max(50, int(quote_max_chars))
     sys_parts: list[str] = [persona_prompt.strip()] if persona_prompt.strip() else []
     dyn_parts: list[str] = []
     wc_place = str(ctx.extra.get("world_card_placement") or "").strip().lower()
@@ -232,34 +252,79 @@ def build_reply_inputs(ctx: ReplyContext, *, persona_prompt: str = "") -> tuple[
         else:
             to_sys = bool(tag and tag in _STATIC_BLOCK_TAGS)
         (sys_parts if to_sys else dyn_parts).append(block)
+    if not ctx.extra.get("is_private") and ctx.extra.get("expression_mode") in {"reaction", "brief"}:
+        if ctx.extra["expression_mode"] == "reaction":
+            sys_parts.append("本轮例外，像群里秒回一样，只发1～6个字的短反应，不用逗号，不追问。不要猜对方找你有事。不必凑满平时字数。")
+        else:
+            sys_parts.append("本轮是短接话，可低于平常字数，保留角色口吻。说到意思就停。")
+    if ctx.group_id and not ctx.extra.get("is_private"):
+        mode = ctx.extra.get("expression_mode")
+        if mode in gi.SCENE_RULES or mode == "comfort":
+            # The role card ends with sample answers including unsolicited advice.
+            # Keep its identity and boundaries, omit only the known demonstration list.
+            head, marker, demos = persona_prompt.partition("【群聊语感示范（只学节奏与分寸，不照抄）】")
+            if marker and head.strip() and demos.strip().endswith("安安：[SKIP]") and sys_parts:
+                sys_parts[0] = head.strip()
+            if mode == "comfort":
+                sys_parts.append(comfort.instruction(ctx.extra["comfort_kind"]))
+            else:
+                sys_parts.append(gi.SCENE_RULES[mode])
+        elif mode == "reaction" and gi.CALL.fullmatch(ctx.trigger_text.strip()):
+            sys_parts.append("被叫到时用一两个字应声，可以带疑问语气，不用接着说。")
     system_prompt = "\n\n".join(sys_parts)
 
-    img_ctx = ctx.extra.get("_image_context") if isinstance(ctx.extra.get("_image_context"), dict) else {}
+    img_ctx = ctx.extra.get("_image_context") or {}
+    text_takes_priority = bool(img_ctx.get("text_takes_priority"))
+    if text_takes_priority:
+        img_ctx = {}
     att_by_msg = img_ctx.get("attached_by_msg") if isinstance(img_ctx.get("attached_by_msg"), dict) else {}
     avail_by_msg = img_ctx.get("available_by_msg") if isinstance(img_ctx.get("available_by_msg"), dict) else {}
 
     lines: list[str] = ["\n\n".join(dyn_parts), ""] if dyn_parts else []
-    if ctx.history:
+    history = ctx.history[-history_limit:]
+    if text_takes_priority and not ctx.extra.get("is_private"):
+        speaker_msg_ids = {row["id"] for row in history if row.get("user_id") == ctx.sender_id and row.get("id")}
+        history = [
+            row for row in history
+            if row.get("user_id") == ctx.sender_id
+            or (row.get("is_bot") and row.get("reply_to_id") in speaker_msg_ids)
+        ]
+    if ctx.extra.get("is_private"):
+        for index in range(len(history) - 1, -1, -1):
+            row = history[index]
+            if (
+                not row.get("is_bot")
+                and row.get("user_id") == ctx.sender_id
+                and private_topic_closed(str(row.get("text") or ""))
+            ):
+                history = history[index:]
+                break
+    if history:
         lines.append("[Recent Conversation]")
-        for row in ctx.history[-12:]:
+        for row in history:
             name = str(row.get("sender_name") or row.get("user_id") or "user").strip()
             if row.get("is_bot"):
                 name = f"{name}(bot)"
             rid = str(row.get("id") or "").strip()
-            txt = apply_image_tags(
-                str(row.get("text") or "").strip(), anchors=att_by_msg.get(rid), handles=avail_by_msg.get(rid)
-            )
+            raw_text = str(row.get("text") or "").strip()
+            if text_takes_priority:
+                raw_text = raw_text.replace("[图片]", "").strip()
+            txt = apply_image_tags(raw_text, anchors=att_by_msg.get(rid), handles=avail_by_msg.get(rid))
             if txt:
                 lines.append(f"{name}: {txt}")
         lines.append("")
     speaker = ctx.sender_name or ctx.sender_id or "user"
     q_anchors = img_ctx.get("quoted_anchors") if isinstance(img_ctx.get("quoted_anchors"), list) else []
-    q_text = apply_image_tags(str(ctx.extra.get("reply_text") or "").strip()[:300], anchors=q_anchors)
+    q_text = apply_image_tags(str(ctx.extra.get("reply_text") or "").strip()[:quote_limit], anchors=q_anchors)
     if q_text:
         q_who = str(ctx.extra.get("reply_sender_name") or ctx.extra.get("reply_sender_id") or "someone").strip()
         lines.append(f"[Quoted {q_who}] {q_text}")
+    lines.append(format_clock_context(ctx))
+    trigger_text = (ctx.trigger_text or "").strip()
+    if text_takes_priority:
+        trigger_text = trigger_text.replace("[图片]", "").strip()
     trig = apply_image_tags(
-        (ctx.trigger_text or "").strip(),
+        trigger_text,
         anchors=img_ctx.get("current_anchors") if isinstance(img_ctx.get("current_anchors"), list) else [],
     )
     first_line = trig.splitlines()[0] if trig else ""
@@ -269,6 +334,34 @@ def build_reply_inputs(ctx: ReplyContext, *, persona_prompt: str = "") -> tuple[
         lines.append(f"[Current Turn] {speaker}: {trig}")
     if img_note := format_image_context_note(img_ctx):
         lines.append(img_note)
+    if text_takes_priority and not ctx.extra.get("is_private"):
+        lines.append(
+            "[Reply Guidance] 接 [Current Turn] 这位群友文字里的意思和语气。"
+            "按原文理解括号和标点。对方在调侃时，轻松接一句，省掉复述和辩解。"
+        )
+    if ctx.extra.get("is_private"):
+        turn_guidance = (
+            "私聊中把 [Current Turn] 当作对方这一轮发言。历史只作背景，"
+            "对方叫停的话题就到此为止。被打趣时自然接梗，省掉反问和辩解。"
+        )
+        if q_text:
+            routing = ctx.extra.get("routing") or {}
+            quote_origin = (
+                "引用框的原作者是你，其中「我」「吾辈」等第一人称指你自己。"
+                if ctx.extra.get("reply_to_bot") or routing.get("explicit_reply_to_bot")
+                else "引用框是旧消息，其中第一人称指原发言人。"
+            )
+            lines.append("[Quote Attribution] " + quote_origin)
+        elif history:
+            turn_guidance += "历史中标为 (bot) 的是你自己的发言。"
+        if img_ctx.get("attached_count"):
+            turn_guidance += (
+                "对方请你辨认或读图中文字时，准确回答所问，原样引用所问的文字。"
+                "随手发表情包属于聊天，接住它的语气、情绪或梗，用一句话回应发图的人。"
+                "比如收到表示委屈的表情时可以回「好嘛，算你赢」。"
+                "省略主动解说画面和汇报自己的状态。遇到带文字的消息就接对方的文字。"
+            )
+        system_prompt = "\n\n".join(filter(None, (system_prompt, turn_guidance)))
     return system_prompt, "\n".join(lines).strip()
 
 
@@ -293,8 +386,8 @@ def _extract_reply_text(resp: Any) -> str:
     return "" if structured else str(resp or "")
 
 
-def _resolve_tool_set(context: Any, *, allow_names: set[str] | None = None) -> Any:
-    """Resolve an active-only AstrBot `ToolSet` (optionally filtered by `allow_names`) from `FunctionToolManager`."""
+def _resolve_tool_set(context: Any, *, allow_names: set[str] | None = None, omit_image_inspector: bool = False) -> Any:
+    """Resolve the active AstrBot tools available to this turn."""
     prov_mgr = getattr(context, "provider_manager", None)
     llm_tools = getattr(prov_mgr, "llm_tools", None)
     if llm_tools is None:
@@ -309,18 +402,23 @@ def _resolve_tool_set(context: Any, *, allow_names: set[str] | None = None) -> A
         return None
     raw_tools = getattr(llm_tools, "tools", None)
     if isinstance(raw_tools, list):
-        active = [
-            t for t in raw_tools
-            if bool(getattr(t, "active", True)) and (allow_names is None or str(getattr(t, "name", "")) in allow_names)
-        ]
+        active = sorted(
+            (
+                t for t in raw_tools
+                if bool(getattr(t, "active", True))
+                and (allow_names is None or str(getattr(t, "name", "")) in allow_names)
+                and (not omit_image_inspector or getattr(t, "name", "") != INSPECT_IMAGES_TOOL_NAME)
+            ),
+            key=lambda t: str(getattr(t, "name", "") or ""),
+        )
         if not active:
             return None
-        if len(active) < len(raw_tools) or allow_names is not None:
+        if len(active) < len(raw_tools) or allow_names is not None or active != raw_tools:
             try:
                 return type(llm_tools)(active)
             except TypeError:
                 return type(llm_tools)(tools=active)
-    elif allow_names is not None:
+    elif allow_names is not None or omit_image_inspector:
         return None
     return llm_tools
 
@@ -338,7 +436,7 @@ def _check_err_response(resp: Any) -> None:
         raise RuntimeError(detail[:300])
 
 
-async def _load_host_history(context: Any, umo: str, limit: int = 8) -> list[dict[str, Any]]:
+async def _load_host_history(context: Any, umo: str, limit: int = DEFAULT_HOST_HISTORY_MESSAGES) -> list[dict[str, Any]]:
     """Best-effort load recent AstrBot conversation history when in-memory DAG is cold (e.g. after restart)."""
     if (conv_mgr := getattr(context, "conversation_manager", None)) is None or not umo:
         return []
@@ -364,13 +462,30 @@ async def _load_host_history(context: Any, umo: str, limit: int = 8) -> list[dic
 
 
 async def generate_host_reply(
-    context: Any, llm: Any, ctx: ReplyContext, *, configured_provider_id: str = "", timeout: float = 60.0
+    context: Any, llm: Any, ctx: ReplyContext, *, configured_provider_id: str = "", timeout: float = 60.0,
+    history_messages: int = DEFAULT_REPLY_HISTORY_MESSAGES,
+    quote_max_chars: int = DEFAULT_QUOTE_MAX_CHARS,
+    host_history_messages: int = DEFAULT_HOST_HISTORY_MESSAGES,
 ) -> str:
     """Generate reply using AstrBot `tool_loop_agent` (preserving tools & multimodal) with clean `llm_generate` fallback."""
-    _, persona_prompt = await resolve_persona(context, ctx.umo)
+    history_messages = max(1, min(200, int(history_messages)))
+    quote_max_chars = max(50, min(4000, int(quote_max_chars)))
+    host_history_messages = max(0, min(100, int(host_history_messages)))
+    cached_p = str(ctx.extra.get("_cached_persona_prompt") or "")
+    cached_at = float(ctx.extra.get("_cached_persona_at") or 0.0)
+    if cached_p and (cached_at <= 0.0 or (time.monotonic() - cached_at) <= DEFAULT_PERSONA_CACHE_TTL_SECONDS):
+        persona_prompt = cached_p
+    else:
+        _, persona_prompt = await resolve_persona(context, ctx.umo)
     if not ctx.history:
-        ctx.history = await _load_host_history(context, ctx.umo)
-    system_prompt, user_prompt = build_reply_inputs(ctx, persona_prompt=persona_prompt)
+        ctx.history = await _load_host_history(context, ctx.umo, limit=host_history_messages)
+    if clock_reply := direct_clock_reply(ctx):
+        return clock_reply
+    system_prompt, user_prompt = build_reply_inputs(
+        ctx, persona_prompt=persona_prompt,
+        history_messages=history_messages, quote_max_chars=quote_max_chars,
+    )
+    ctx.extra["_prompt_chars"] = len(system_prompt) + len(user_prompt)
     pid = await resolve_chat_provider_id(context, ctx.umo, configured_provider_id)
     prov = None
     if pid and callable(getter := getattr(context, "get_provider_by_id", None)):
@@ -382,15 +497,31 @@ async def generate_host_reply(
         "provider_id": pid, "model_name": str(m_raw or "").strip(),
         "persona_prompt": persona_prompt, "system_prompt": system_prompt, "user_prompt": user_prompt,
     }
-    image_urls = extract_image_urls(ctx.extra.get("image_attachments"))
+    image_context = ctx.extra.get("_image_context") or {}
+    text_takes_priority = bool(image_context.get("text_takes_priority"))
+    image_urls = [] if text_takes_priority else extract_image_urls(ctx.extra.get("image_attachments"))
 
     agent_fn = getattr(context, "tool_loop_agent", None)
     event_obj = ctx.extra.get("event")
+    tool_profile = str(ctx.extra.get("tool_profile") or "").strip().lower()
     is_multi_ambient = bool(ctx.extra.get("multi_speaker_ambient"))
-    resolved_tools = _resolve_tool_set(context, allow_names={INSPECT_IMAGES_TOOL_NAME} if is_multi_ambient else None)
-    allow_agent_tools = (not is_multi_ambient) or (resolved_tools is not None)
+    if tool_profile == "lean":
+        resolved_tools = None
+        allow_agent_tools = False
+        ctx.extra["_tool_profile"] = "lean"
+        ctx.extra["_tool_count"] = 0
+    else:
+        resolved_tools = _resolve_tool_set(
+            context, allow_names={INSPECT_IMAGES_TOOL_NAME} if is_multi_ambient else None,
+            omit_image_inspector=text_takes_priority,
+        )
+        allow_agent_tools = (not is_multi_ambient) or (resolved_tools is not None)
+        raw_t = getattr(resolved_tools, "tools", None) if resolved_tools is not None else None
+        ctx.extra["_tool_profile"] = tool_profile or "full"
+        ctx.extra["_tool_count"] = len(raw_t) if isinstance(raw_t, list) else (1 if resolved_tools is not None else 0)
     if callable(agent_fn) and allow_agent_tools:
         t0 = time.perf_counter()
+        agent_kwargs: dict[str, Any] = {}
         try:
             params = inspect.signature(agent_fn).parameters
             has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
@@ -401,16 +532,16 @@ async def generate_host_reply(
                     "image_urls": image_urls or None, "tools": resolved_tools,
                     "tool_call_timeout": max(5, int(min(float(timeout), 120.0))),
                 }
-                kwargs = {k: v for k, v in candidates.items() if v is not None and (has_varkw or k in params)}
+                agent_kwargs = {k: v for k, v in candidates.items() if v is not None and (has_varkw or k in params)}
                 t0 = time.perf_counter()
                 try:
-                    resp = await asyncio.wait_for(agent_fn(**kwargs), timeout=max(1.0, float(timeout)))
+                    resp = await asyncio.wait_for(agent_fn(**agent_kwargs), timeout=max(1.0, float(timeout)))
                     _check_err_response(resp)
                 except Exception as first_exc:
-                    if image_urls and "image_urls" in kwargs and _is_image_bad_request(first_exc):
+                    if image_urls and "image_urls" in agent_kwargs and _is_image_bad_request(first_exc):
                         logger.warning("tool_loop_agent rejected image payload (%s); retrying text-only.", first_exc)
-                        kwargs.pop("image_urls", None)
-                        resp = await asyncio.wait_for(agent_fn(**kwargs), timeout=max(1.0, float(timeout)))
+                        agent_kwargs.pop("image_urls", None)
+                        resp = await asyncio.wait_for(agent_fn(**agent_kwargs), timeout=max(1.0, float(timeout)))
                         _check_err_response(resp)
                     else:
                         raise
@@ -447,11 +578,27 @@ async def generate_host_reply(
                 latency_ms=(time.perf_counter() - t0) * 1000.0, ok=False,
                 error=f"tool_loop_agent:{type(exc).__name__}: {str(exc)[:180]}",
             )
-            logger.warning("Host tool_loop_agent failed (%s); falling back to llm_generate.", exc)
+            if has_sent_or_staged:
+                return ""
+            # A failed agent may already have executed a tool. Never replay the tool loop.
+            logger.warning("Tool loop failed; retrying without tools: %s", exc)
+            fallbacks = hp.read_host_fallback_provider_ids(context, ctx.umo)
+            pid = next((f for f in fallbacks if f != pid), pid)
 
     extra_kw: dict[str, Any] = {"image_urls": image_urls} if image_urls else {}
     try:
-        return await llm.chat(user_prompt, system=system_prompt, provider_id=pid, umo=ctx.umo, timeout=max(1.0, float(timeout)), **extra_kw)
+        trace: dict[str, str] = {}
+        if hasattr(llm, "capture_provider_id"):
+            extra_kw["reply_trace"] = trace
+            if not image_urls and (profile := gi.sampling_mode(ctx)):
+                extra_kw["group_sampling"] = profile
+        answer = await llm.chat(user_prompt, system=system_prompt, provider_id=pid, umo=ctx.umo, timeout=max(1.0, float(timeout)), **extra_kw)
+        actual = trace.get("provider_id", pid)
+        if trace.get("sampling"):
+            ctx.extra["_rl_rollout"]["sampling"] = trace["sampling"]
+        if actual != ctx.extra["_rl_rollout"]["provider_id"]:
+            ctx.extra["_rl_rollout"].update(provider_id=actual, model_name="")
+        return gi.guard_short_reply(ctx, answer)
     except Exception as exc:
         if image_urls and _is_image_bad_request(exc):
             logger.warning("Host llm_generate rejected image payload (%s); retrying text-only.", exc)
@@ -466,27 +613,77 @@ async def send_segment_with_attachments(
     return await deliver_segment_with_receipts(context, umo, text, attachments, reply_to_msg_id=reply_to_msg_id)
 
 
-def bind_host_llm_gateway(context: Any, llm: Any, get_config: Any) -> None:
+def bind_host_budget_locality(context: Any, budget: Any) -> bool:
+    """Bind `host_providers.resolve_provider_locality` onto `budget` when both sides support it."""
+    resolver = getattr(hp, "resolve_provider_locality", None)
+    binder = getattr(budget, "bind_locality_resolver", None)
+    if callable(resolver) and callable(binder):
+        binder(lambda pid: resolver(context, pid))
+        return True
+    return False
+
+
+def bind_host_llm_gateway(context: Any, llm: Any, get_config: Any, *, budget: Any = None) -> None:
     """Bind AstrBot host chat, rerank, and embedding providers onto SDK `LLMGateway`."""
+    if budget is not None:
+        bind_host_budget_locality(context, budget)
+
+    def _register_bg(pid: str) -> None:
+        if not pid:
+            return
+        eff_budget = budget if budget is not None else getattr(llm, "_budget", None)
+        if eff_budget is not None and callable(reg := getattr(eff_budget, "register_bg_provider", None)):
+            reg(pid)
+
     async def _chat(
         prompt: str, *, system: str = "", provider_id: str = "", umo: str = "", image_urls: list[str] | None = None, **_kw: Any
     ) -> str:
         gen = getattr(context, "llm_generate", None)
         if not callable(gen):
             raise RuntimeError("Host context has no llm_generate().")
-        pid = await resolve_chat_provider_id(context, umo, provider_id or get_config().reply_provider)
-        if pid and callable(cap_pid := getattr(llm, "capture_provider_id", None)):
-            cap_pid(pid)
-        gen_kwargs: dict[str, Any] = {"chat_provider_id": pid, "prompt": prompt, "system_prompt": system}
-        if image_urls:
-            with contextlib.suppress(TypeError, ValueError):
-                sig = inspect.signature(gen)
-                if "image_urls" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                    gen_kwargs["image_urls"] = image_urls
-        resp = await gen(**gen_kwargs)
-        _check_err_response(resp)
-        llm.capture_raw_response(resp)
-        return _extract_reply_text(resp)
+        chain = await hp.resolve_chat_provider_chain(context, umo, provider_id or get_config().reply_provider)
+        if not chain:
+            # Hosts without provider introspection (older AstrBot) resolve nothing. Keep the previous
+            # contract: an empty ID delegates to the host's active chat provider instead of failing.
+            logger.debug("No chat provider resolved for %s; delegating to host default provider.", umo)
+            chain = [""]
+        last_exc: BaseException | None = None
+        for idx, cand in enumerate(chain):
+            if isinstance(trace := _kw.get("reply_trace"), dict):
+                trace["provider_id"] = cand
+            if idx:
+                logger.info("Host chat falling back to provider '%s'.", cand)
+            if callable(cap_pid := getattr(llm, "capture_provider_id", None)):
+                cap_pid(cand)
+            _register_bg(cand)
+            gen_kwargs: dict[str, Any] = {"chat_provider_id": cand, "prompt": prompt, "system_prompt": system}
+            if image_urls:
+                with contextlib.suppress(TypeError, ValueError):
+                    sig = inspect.signature(gen)
+                    if "image_urls" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                        gen_kwargs["image_urls"] = image_urls
+            try:
+                if isinstance(trace, dict):
+                    trace.pop("sampling", None)
+                resp = await gi.generate(context, gen, gen_kwargs, _kw.get("group_sampling"), trace)
+                _check_err_response(resp)
+                llm.capture_raw_response(resp)
+                return _extract_reply_text(resp)
+            except Exception as exc:
+                last_exc = exc
+                if image_urls and "image_urls" in gen_kwargs and _is_image_bad_request(exc):
+                    logger.warning("Host llm_generate rejected image payload (%s); retrying text-only.", exc)
+                    gen_kwargs.pop("image_urls", None)
+                    try:
+                        resp = await gen(**gen_kwargs)
+                        _check_err_response(resp)
+                        llm.capture_raw_response(resp)
+                        return _extract_reply_text(resp)
+                    except Exception as exc2:
+                        last_exc = exc2
+                else:
+                    logger.warning("Host llm_generate failed on '%s': %s", cand, exc)
+        raise last_exc if last_exc is not None else RuntimeError("Host chat failed.")
 
     async def _rerank(query: str, documents: list[str], *, top_n: int | None = None, provider_id: str = "") -> list[dict[str, Any]]:
         getter = getattr(context, "get_provider_by_id", None)
@@ -496,6 +693,7 @@ def bind_host_llm_gateway(context: Any, llm: Any, get_config: Any) -> None:
             raise RuntimeError("Rerank provider is not configured.")
         if callable(cap_pid := getattr(llm, "capture_provider_id", None)):
             cap_pid(pid)
+        _register_bg(pid)
         prov = getter(pid)
         rerank_fn = getattr(prov, "rerank", None)
         if not callable(rerank_fn):

@@ -400,7 +400,7 @@ def test_time_labels_and_smart_excerpt_fit_12_long_memories(tmp_path: Path) -> N
         # 4. Backwards-compatible call without query/focus_terms and with created_at=0
         compat_hit = RecallHit(memory_id=99, content="简短事实记忆", score=0.8, atom_type="factual", created_at=0.0)
         compat_block = plugin.recall_service.format_context_block([compat_hit])
-        assert compat_block == "- (factual) 简短事实记忆"
+        assert compat_block == "- (factual) 简短事实记忆 [摘要·无原文]"
     finally:
         plugin.dispose()
 

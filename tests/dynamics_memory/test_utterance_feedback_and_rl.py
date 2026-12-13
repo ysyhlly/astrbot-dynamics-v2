@@ -361,7 +361,7 @@ def test_batch_eval_reward_math_cold_room_vs_natural_closure_and_redlines(tmp_pa
         umo = "qq:GroupMessage:4001"
         old = time.time() - 400.0
         fb_store = plugin.store.feedback
-        c_pos = fb_store.create_pending_utterance(UtteranceFeedback(umo=umo, trigger_text="晚饭吃啥", reply_text="推荐番茄肥牛面", replied_at=old))
+        c_pos = fb_store.create_pending_utterance(UtteranceFeedback(umo=umo, target_member_id="u_food", trigger_text="晚饭吃啥", reply_text="推荐番茄肥牛面", replied_at=old))
         plugin.store.add_evidence(
             EvidenceTurn(
                 umo=umo,
@@ -435,12 +435,13 @@ def test_batch_eval_reward_math_cold_room_vs_natural_closure_and_redlines(tmp_pa
         got_bad = fb_store.get_feedback(c_bad_rw.id)
         assert got_pos is not None and got_pos.verdict == "positive" and got_pos.reward > 0.7
         assert got_neu is not None and got_neu.verdict == "neutral" and got_neu.is_cold_room is False and got_neu.reward == 0.0
-        assert got_cold is not None and got_cold.verdict == "negative" and got_cold.is_cold_room is True and got_cold.suggested_rewrite == "哈哈这梗真离谱，我都笑喷了"
-        assert got_bad is not None and got_bad.verdict == "negative" and got_bad.suggested_rewrite == ""
+        assert got_cold.verdict == "neutral" and not got_cold.is_cold_room and not got_cold.suggested_rewrite
+        assert got_cold.reward == 0 and got_cold.reward_breakdown["insufficient"]
+        assert got_bad.verdict == "neutral" and not got_bad.suggested_rewrite
 
         # Parse error marks pending candidate as failed
         c_fail = fb_store.create_pending_utterance(UtteranceFeedback(umo=umo, reply_text="触发解析失败", replied_at=old))
-        llm_queue.append("not valid json at all")
+        llm_queue.extend(["not valid json at all"] * 2)
         fail_res = asyncio.run(plugin.runtime.feedback_eval.evaluate_matured_batch(umo))
         assert fail_res["failed"] == 1
         got_fail = fb_store.get_feedback(c_fail.id)
@@ -1069,7 +1070,7 @@ def test_rl_export_all_four_formats_filters_and_dedup(tmp_path: Path) -> None:
         exporter = plugin.runtime.feedback_export
 
         # DPO: 2 negative cases with rewrites; human_rewrite wins over suggested_rewrite
-        dpo = exporter.export_dataset(fmt="dpo", umo=umo, anonymize=False)
+        dpo = exporter.export_dataset(reviewed_only=False, allow_synthetic_rewrite=True, fmt="dpo", umo=umo, anonymize=False)
         assert dpo["count"] == 2
         dpo_rows = [json.loads(line) for line in dpo["jsonl"].splitlines()]
         chosen_set = {r["chosen"] for r in dpo_rows}
@@ -1082,7 +1083,7 @@ def test_rl_export_all_four_formats_filters_and_dedup(tmp_path: Path) -> None:
         assert json.loads(dpo_human_only["jsonl"])["chosen"] == "人工黄金改写示范"
 
         # KTO: 1 deduped positive + 2 negative = 3
-        kto = exporter.export_dataset(fmt="kto", umo=umo, anonymize=False, dedup=True)
+        kto = exporter.export_dataset(reviewed_only=False, allow_synthetic_rewrite=True, fmt="kto", umo=umo, anonymize=False, dedup=True)
         assert kto["count"] == 3
         assert kto["stats"]["skipped_by_reason"].get("duplicate") == 1
         kto_rows = [json.loads(line) for line in kto["jsonl"].splitlines()]
@@ -1090,18 +1091,18 @@ def test_rl_export_all_four_formats_filters_and_dedup(tmp_path: Path) -> None:
         assert sum(1 for r in kto_rows if r["label"] is False) == 2
 
         # KTO excluding cold room -> drops c_neg_human (is_cold_room=True)
-        kto_no_cold = exporter.export_dataset(fmt="kto", umo=umo, include_cold_room=False, anonymize=False)
+        kto_no_cold = exporter.export_dataset(reviewed_only=False, allow_synthetic_rewrite=True, fmt="kto", umo=umo, include_cold_room=False, anonymize=False)
         assert kto_no_cold["count"] == 2
 
         # SFT: positive reply + human_rewrite + synthetic_rewrite = 3
-        sft = exporter.export_dataset(fmt="sft", umo=umo, anonymize=False)
+        sft = exporter.export_dataset(reviewed_only=False, allow_synthetic_rewrite=True, fmt="sft", umo=umo, anonymize=False)
         assert sft["count"] == 3
         sft_rows = [json.loads(line) for line in sft["jsonl"].splitlines()]
         assert all(r["messages"][-1]["role"] == "assistant" for r in sft_rows)
         assert all("不要导出这条" not in r["messages"][-1]["content"] for r in sft_rows)
 
         # RL Trajectory: all 4 unique non-excluded cases (including neutral)
-        traj = exporter.export_dataset(fmt="rl_trajectory", umo=umo, anonymize=False, dedup=True)
+        traj = exporter.export_dataset(reviewed_only=False, allow_synthetic_rewrite=True, fmt="rl_trajectory", umo=umo, anonymize=False, dedup=True)
         assert traj["count"] == 4
         t0 = json.loads(traj["jsonl"].splitlines()[0])
         assert {"system_prompt", "persona_prompt", "prompt_messages", "completion", "reaction_window", "reward", "provider_id", "model_name"} <= set(t0)
@@ -1138,7 +1139,7 @@ def test_rl_export_privacy_anonymizer_consistency_and_pii_scrubbing(tmp_path: Pa
                 }
             ],
         )
-        res = plugin.runtime.feedback_export.export_dataset(fmt="rl_trajectory", umo=umo, anonymize=True)
+        res = plugin.runtime.feedback_export.export_dataset(reviewed_only=False, allow_synthetic_rewrite=True, fmt="rl_trajectory", umo=umo, anonymize=True)
         assert res["count"] == 1
         blob = res["jsonl"]
         # Raw PII & identifiers must not appear anywhere
@@ -1239,7 +1240,7 @@ def test_all_12_feedback_rest_api_endpoints_and_stats_contract(tmp_path: Path) -
 
         # 3. GET /feedback/cases (filter by verdict / cold_room / query)
         cases_page = asyncio.run(
-            hub.panel.dispatch("GET", f"{API_PREFIX}/feedback/cases", params={"umo": umo, "is_cold_room": True, "q": "散步"})
+            hub.panel.dispatch("GET", f"{API_PREFIX}/feedback/cases", params={"umo": umo, "is_cold_room": False, "q": "散步"})
         )
         assert cases_page["total"] == 1 and cases_page["items"][0]["id"] == pending.id
 
@@ -1362,6 +1363,47 @@ def test_all_12_feedback_rest_api_endpoints_and_stats_contract(tmp_path: Path) -
         plugin.dispose()
 
 
+def test_blind_review_and_split(tmp_path):
+    hub = DynamicsHub()
+    async def chat(*args, **kwargs):
+        return '{"choices":["甲","乙","丙","丁"]}'
+    hub.llm.bind_chat(chat)
+    plugin = DynamicsMemoryPlugin(hub=hub,data_dir=tmp_path)
+    try:
+        f = _seed_evaluated_case(plugin, verdict="negative",signal_type="topic_shift",suggested_rewrite="模型")
+        def post(path, **body):
+            return asyncio.run(hub.panel.dispatch("POST",f"{API_PREFIX}/feedback/{path}",body=dict(feedback_id=f.id,**body)))
+        assert post("export",format="dpo")["count"] == 0
+        items = asyncio.run(hub.panel.dispatch("GET",f"{API_PREFIX}/feedback/queue",params={"umo":f.umo}))["items"]
+        assert items[0]["id"]==f.id
+        choices = post("replay")["options"]
+        assert len(set(choices))==4 and f.reply_text in choices
+        post("cases/override",manual_layer="content",human_rewrite="乙",human_verdict="negative",selected=["乙"])
+        assert sum(post("export",format="dpo",split=s)["count"] for s in ("train","validation"))==1
+        post("cases/override",manual_layer="timing",human_rewrite="",human_verdict="negative")
+        assert post("export",format="decision_timing")["count"]==1
+        assert post("export",format="dpo")["count"]==0
+    finally:
+        plugin.dispose()
+
+
+def test_quote_is_owned_by_only_one_window(tmp_path):
+    plugin = DynamicsMemoryPlugin(hub=DynamicsHub(),data_dir=tmp_path)
+    try:
+        store=plugin.store
+        umo="qq:GroupMessage:1001"
+        old=time.time()-500
+        for i in range(3):
+            store.feedback.create_pending_utterance(UtteranceFeedback(umo=umo,reply_text="嗯",bot_msg_id=str(261+i),replied_at=old+i))
+        store.add_evidence(EvidenceTurn(umo=umo,sender_id="u1",role="user",text="不对",timestamp=old+5,
+                                        metadata={"reply_to_id":"261","reply_to_bot":True}))
+        windows=store.feedback.find_matured_pending(umo,force_all=True)
+        assert len(windows)==3
+        assert [(w["feedback"].bot_msg_id,r["attribution"]) for w in windows for r in w["followups"]]==[("261","exact")]
+    finally:
+        plugin.dispose()
+
+
 def test_strict_rl_judge_guardrails_and_custom_rubric(tmp_path: Path) -> None:
     """Verify strict RL judge prompt clauses, custom rubric injection, and all deterministic post-parse guardrails."""
     # 1. Verify strict RL prompt clauses in defaults.py
@@ -1374,7 +1416,7 @@ def test_strict_rl_judge_guardrails_and_custom_rubric(tmp_path: Path) -> None:
 
     async def fake_chat(prompt: str, *, system: str = "", **_kw: Any) -> str:
         seen_systems.append(system)
-        return llm_queue.pop(0)
+        return llm_queue[0]
 
     hub.llm.bind_chat(fake_chat)
     custom_rubric = "凡出现客服式总结或强行端水，一律严判 negative 且 confidence<=0.7。"
@@ -1397,7 +1439,7 @@ def test_strict_rl_judge_guardrails_and_custom_rubric(tmp_path: Path) -> None:
         # Case 2: Perfunctory-only followups ("嗯", "哈哈", "ok") -> stays positive, conf capped <= 0.48, explicit_positive -> continued_engagement
         umo_perf = "qq:GroupMessage:9502"
         c_perf = fb_store.create_pending_utterance(
-            UtteranceFeedback(umo=umo_perf, trigger_text="推荐首歌", reply_text="听听这首老歌吧", replied_at=old, user_prompt="推荐首歌")
+            UtteranceFeedback(umo=umo_perf, target_member_id="u_p0", trigger_text="推荐首歌", reply_text="听听这首老歌吧", replied_at=old, user_prompt="推荐首歌")
         )
         for idx, txt in enumerate(("嗯", "哈哈", "ok")):
             plugin.store.add_evidence(
@@ -1407,7 +1449,7 @@ def test_strict_rl_judge_guardrails_and_custom_rubric(tmp_path: Path) -> None:
         # Case 3: Substantive multi-char followup -> keeps explicit_positive and high confidence (0.90)
         umo_sub = "qq:GroupMessage:9503"
         c_sub = fb_store.create_pending_utterance(
-            UtteranceFeedback(umo=umo_sub, trigger_text="今天代码又炸了", reply_text="快把报错甩出来一起抓虫", replied_at=old, user_prompt="今天代码又炸了")
+            UtteranceFeedback(umo=umo_sub, target_member_id="u_dev", trigger_text="今天代码又炸了", reply_text="快把报错甩出来一起抓虫", replied_at=old, user_prompt="今天代码又炸了")
         )
         plugin.store.add_evidence(
             EvidenceTurn(
@@ -1496,7 +1538,7 @@ def test_strict_rl_judge_guardrails_and_custom_rubric(tmp_path: Path) -> None:
         assert res["evaluated"] == 5 and res["failed"] == 0
 
         # Custom rubric appended to system prompt
-        assert len(seen_systems) == 1
+        assert len(seen_systems) == 5
         assert "补充严格评判准则：" in seen_systems[0]
         assert custom_rubric in seen_systems[0]
 
@@ -1525,24 +1567,21 @@ def test_strict_rl_judge_guardrails_and_custom_rubric(tmp_path: Path) -> None:
         assert got_sub.verdict == "positive"
         assert got_sub.signal_type == "explicit_positive"
         assert got_sub.confidence == pytest.approx(0.90)
-        kto_sub = plugin.runtime.feedback_export.export_dataset(fmt="kto", umo=umo_sub, min_confidence=0.55, anonymize=False)
+        kto_sub = plugin.runtime.feedback_export.export_dataset(reviewed_only=False, fmt="kto", umo=umo_sub, min_confidence=0.55, anonymize=False)
         assert kto_sub["count"] == 1
 
         # Assert Case 4 (meta-advice rewrite stripped & cold-room conf capped at 0.85)
         got_meta = fb_store.get_feedback(c_meta.id)
         assert got_meta is not None
-        assert got_meta.verdict == "negative"
-        assert got_meta.is_cold_room is True
-        assert got_meta.confidence == pytest.approx(0.85)
+        assert got_meta.verdict == "neutral" and got_meta.reward == 0
+        assert got_meta.reward_breakdown["insufficient"]
         assert got_meta.suggested_rewrite == ""
 
         # Assert Case 5 (sendable rewrite preserved & cold-room conf capped at 0.85)
         got_valid = fb_store.get_feedback(c_valid_rw.id)
         assert got_valid is not None
-        assert got_valid.verdict == "negative"
-        assert got_valid.is_cold_room is True
-        assert got_valid.confidence == pytest.approx(0.85)
-        assert got_valid.suggested_rewrite == "太非了吧，这波保底必出金！"
+        assert got_valid.verdict == "neutral" and got_valid.reward == 0
+        assert not got_valid.suggested_rewrite
     finally:
         plugin.dispose()
 
@@ -1870,7 +1909,7 @@ def test_emoji_rl_export_human_signal_anonymization_and_api_filters(tmp_path: Pa
                 hub.panel.dispatch(
                     "POST",
                     f"{API_PREFIX}/feedback/export",
-                    body={"format": fmt, "umo": umo, "human_signal_only": True, "anonymize": True},
+                    body={"format": fmt, "umo": umo, "reviewed_only": False, "allow_synthetic_rewrite": True, "human_signal_only": True, "anonymize": True},
                 )
             )
             assert exp["count"] == 1

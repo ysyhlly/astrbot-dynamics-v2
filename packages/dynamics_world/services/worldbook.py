@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -126,6 +128,77 @@ class WorldBookService:
         self.auto_scenario: bool = True
         self.dedupe_same_content: bool = True
         self.templates: dict[str, str] = {}
+        self._cache_lock = threading.RLock()
+        self._cache_version: int = 0
+        self._cards_cache: list[CharacterCard] | None = None
+        self._card_by_persona_cache: dict[str, CharacterCard | None] = {}
+        self._worldbooks_cache: list[WorldBook] | None = None
+        self._attach_store_invalidation_hooks()
+
+    def _attach_store_invalidation_hooks(self) -> None:
+        hooks: list[Callable[[], Any]] | None = getattr(self.store, "_wb_cache_invalidators", None)
+        if hooks is not None:
+            hooks.append(self.invalidate_cache)
+            return
+        hooks = [self.invalidate_cache]
+        self.store._wb_cache_invalidators = hooks  # type: ignore[attr-defined]
+        for name in ("save_card", "delete_card", "save_worldbook", "delete_worldbook"):
+            orig = getattr(self.store, name, None)
+            if callable(orig):
+                def _make_wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
+                    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+                        res = fn(*args, **kwargs)
+                        for cb in list(hooks):
+                            cb()
+                        return res
+                    return _wrapped
+                setattr(self.store, name, _make_wrap(orig))
+
+    @property
+    def cache_version(self) -> int:
+        return self._cache_version
+
+    def invalidate_cache(self) -> int:
+        with self._cache_lock:
+            self._cache_version += 1
+            self._cards_cache = None
+            self._worldbooks_cache = None
+            self._card_by_persona_cache.clear()
+            return self._cache_version
+
+    def get_card_by_persona(self, persona_id: str) -> CharacterCard | None:
+        key = str(persona_id or "")
+        with self._cache_lock:
+            if key in self._card_by_persona_cache:
+                return self._card_by_persona_cache[key]
+            ver = self._cache_version
+        card = self.store.get_card_by_persona(persona_id)
+        with self._cache_lock:
+            if self._cache_version == ver:
+                self._card_by_persona_cache[key] = card
+        return card
+
+    def list_cards_cached(self) -> list[CharacterCard]:
+        with self._cache_lock:
+            if self._cards_cache is not None:
+                return list(self._cards_cache)
+            ver = self._cache_version
+        cards = self.store.list_cards()
+        with self._cache_lock:
+            if self._cache_version == ver:
+                self._cards_cache = list(cards)
+        return cards
+
+    def list_worldbooks_cached(self) -> list[WorldBook]:
+        with self._cache_lock:
+            if self._worldbooks_cache is not None:
+                return list(self._worldbooks_cache)
+            ver = self._cache_version
+        books = self.store.list_worldbooks()
+        with self._cache_lock:
+            if self._cache_version == ver:
+                self._worldbooks_cache = list(books)
+        return books
 
     def apply_config(self, cfg: dict[str, Any]) -> None:
         self.enabled = bool(cfg.get("worldbook_enabled", True))
@@ -189,6 +262,7 @@ class WorldBookService:
         if embedded is not None:
             self.store.save_worldbook(embedded)
         self.store.save_card(card)
+        self.invalidate_cache()
         return card.to_dict()
 
     def build_card_prompt(self, card: CharacterCard, *, is_group: bool = False) -> str:
@@ -215,6 +289,7 @@ class WorldBookService:
     def save_worldbook(self, payload: dict[str, Any]) -> dict[str, Any]:
         book = WorldBook.from_dict(payload)
         self.store.save_worldbook(book)
+        self.invalidate_cache()
         return book.to_dict()
 
     def export_card_tavern_v2(self, card_id: str) -> dict[str, Any]:
@@ -256,6 +331,7 @@ class WorldBookService:
             else:
                 book.entries.append(WorldEntry.from_dict(entry_data))
         self.store.save_worldbook(book)
+        self.invalidate_cache()
         return book.to_dict()
 
     def batch_toggle_entries(self, book_id: str, *, uids: list[str], enabled: bool) -> dict[str, Any]:
@@ -269,18 +345,19 @@ class WorldBookService:
                 entry.enabled = bool(enabled)
                 affected += 1
         self.store.save_worldbook(book)
+        self.invalidate_cache()
         return {"book": book.to_dict(), "affected": affected, "enabled": bool(enabled)}
 
     def resolve_persona_book_ids(self, persona_id: str) -> list[str] | None:
         """Scope worldbooks to global books + this persona's `linked_book_id`, isolating other personas' linked books."""
-        cards = self.store.list_cards()
+        cards = self.list_cards_cached()
         linked_all = {c.linked_book_id for c in cards if c.linked_book_id}
-        own_card = self.store.get_card_by_persona(persona_id)
+        own_card = self.get_card_by_persona(persona_id)
         own_linked = own_card.linked_book_id if own_card else ""
         if not linked_all:
             return None
         allowed: list[str] = []
-        for book in self.store.list_worldbooks():
+        for book in self.list_worldbooks_cached():
             if book.id == own_linked or book.id not in linked_all:
                 allowed.append(book.id)
         return allowed
@@ -295,7 +372,7 @@ class WorldBookService:
         max_constant_entries: int | None = None,
         max_chars: int | None = None,
     ) -> MatchResult:
-        books = self.store.list_worldbooks()
+        books = self.list_worldbooks_cached()
         if book_ids is not None:
             allowed = set(book_ids)
             books = [b for b in books if b.id in allowed]

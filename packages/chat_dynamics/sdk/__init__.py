@@ -7,6 +7,7 @@ from typing import Any
 
 from .bus import EVENT_NAMES, MIDDLEWARE_NAMES, EventBus
 from .config_schema import SECRET_MASK, ConfigSchemaManager
+from .embed_cache import EmbedCache
 from .gateway import LLMGateway, TokenUsageRecord, estimate_tokens, extract_or_estimate_usage
 from .hub import DynamicsHub, ExtensionHandle, get_hub, register_extension, reset_hub
 from .io_runner import IORunner
@@ -60,7 +61,7 @@ if __name__ != "chat_dynamics.sdk":
     sys.modules["chat_dynamics.sdk"] = sys.modules[__name__]
     _parent.sdk = sys.modules[__name__]  # type: ignore[attr-defined]
     for _sub in (
-        "types", "bus", "slots", "store", "gateway", "io_runner", "panel", "hub",
+        "types", "bus", "slots", "store", "gateway", "embed_cache", "io_runner", "panel", "hub",
         "config_schema", "qq_sticker", "turn_context",
     ):
         if (_mod := sys.modules.get(f"{__name__}.{_sub}")) is not None:
@@ -69,7 +70,7 @@ if __name__ != "chat_dynamics.sdk":
 __all__ = [
     "BUILTIN_PROVIDER_ID", "EVENT_NAMES", "MIDDLEWARE_NAMES", "OFFICIAL_SLOTS", "SDK_API_VERSION", "SECRET_MASK",
     "STICKER_SUMMARY", "ActiveTurnStaging", "ApiRoute", "CapabilityInfo", "ConfigSchemaManager", "DynamicsHub",
-    "EventBus", "ExtensionHandle", "IORunner", "IdleTickEvent", "LLMGateway", "PanelRouter", "PersonaChangedEvent",
+    "EventBus", "EmbedCache", "ExtensionHandle", "IORunner", "IdleTickEvent", "LLMGateway", "PanelRouter", "PersonaChangedEvent",
     "ReplyContext", "ReplyDraft", "ReplySentEvent", "SQLiteStore", "SlotCandidate", "SlotHealth", "SlotRegistry",
     "SlotSpec", "TabSpec", "TokenUsageRecord", "TurnEvent", "TurnStagingRegistry", "build_qq_sticker_segments",
     "estimate_tokens", "extract_or_estimate_usage", "get_hub", "is_in_active_turn", "is_sticker_attachment",

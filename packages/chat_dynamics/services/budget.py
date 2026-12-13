@@ -7,6 +7,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from ..defaults import (
@@ -21,9 +22,35 @@ from ..defaults import (
 logger = logging.getLogger("chat_dynamics.budget")
 T = TypeVar("T")
 
-_PRIORITY_PURPOSES = frozenset({"reply", "routing"})
+_PRIORITY_PURPOSES = frozenset({"reply", "routing", "decision"})
 _LOCAL_ERROR_NAMES = frozenset({"ValueError", "KeyError", "TypeError", "AttributeError", "LookupError"})
 _IN_FG_BUDGET: ContextVar[bool] = ContextVar("_dynamics_budget_fg", default=False)
+
+
+@dataclass(slots=True)
+class _BgTaskSlot:
+    preempted: bool = False
+    provider_id: str = ""
+    is_local: bool = False
+    resource_group: str = ""
+
+
+_CURRENT_BG_SLOT: ContextVar[_BgTaskSlot | None] = ContextVar("_dynamics_budget_bg_slot", default=None)
+
+
+def _norm_local_group(group: str) -> str:
+    return str(group or "").strip().lower().removeprefix("local:")
+
+
+def _matches_local_origin(fg_group: str, slot: _BgTaskSlot) -> bool:
+    fg_key = _norm_local_group(fg_group)
+    if not fg_key:
+        return False
+    slot_local = slot.is_local or slot.resource_group.strip().lower().startswith("local:")
+    if not slot_local:
+        return False
+    slot_key = _norm_local_group(slot.resource_group)
+    return bool(slot_key) and slot_key == fg_key
 
 
 class BudgetBusyError(RuntimeError):
@@ -47,6 +74,7 @@ class AgentBudgetScheduler:
         circuit_base_cooldown: float = DEFAULT_CIRCUIT_BASE_COOLDOWN,
         circuit_max_cooldown: float = DEFAULT_CIRCUIT_MAX_COOLDOWN,
         bg_idle_grace_seconds: float = 0.0,
+        preempt_local_same_origin: bool = True,
     ) -> None:
         self.capacity = max(1, int(capacity))
         self._configured_reply_reserve = max(0, int(reply_reserve))
@@ -56,23 +84,65 @@ class AgentBudgetScheduler:
         self.circuit_base_cooldown = max(1.0, float(circuit_base_cooldown))
         self.circuit_max_cooldown = max(self.circuit_base_cooldown, float(circuit_max_cooldown))
         self.bg_idle_grace_seconds = max(0.0, float(bg_idle_grace_seconds))
+        self.preempt_local_same_origin = bool(preempt_local_same_origin)
 
         self._active_total = 0
         self._active_bg = 0
         self._last_foreground_mono = 0.0
-        self._active_bg_tasks: dict[asyncio.Task[Any], list[bool]] = {}
+        self._locality_resolver: Callable[[str], tuple[bool, str]] | None = None
+        self._active_bg_tasks: dict[asyncio.Task[Any], _BgTaskSlot] = {}
         self._waiters: list[tuple[int, float, asyncio.Future[bool]]] = []
         # provider_id -> (consecutive_failures, open_until_mono, last_error)
         self._circuits: dict[str, tuple[int, float, str]] = {}
         self._probes: set[str] = set()
         self._stats = {"completed": 0, "rejected": 0, "circuit_skips": 0, "errors": 0, "preempted": 0}
 
-    def configure(self, *, capacity: int, bg_idle_grace_seconds: float | None = None) -> None:
-        self.capacity = max(1, int(capacity))
-        self.reply_reserve = min(self._configured_reply_reserve, max(0, self.capacity - 1))
+    def configure(
+        self,
+        *,
+        capacity: int | None = None,
+        bg_idle_grace_seconds: float | None = None,
+        preempt_local_same_origin: bool | None = None,
+    ) -> None:
+        if capacity is not None:
+            self.capacity = max(1, int(capacity))
+            self.reply_reserve = min(self._configured_reply_reserve, max(0, self.capacity - 1))
         if bg_idle_grace_seconds is not None:
             self.bg_idle_grace_seconds = max(0.0, float(bg_idle_grace_seconds))
+        if preempt_local_same_origin is not None:
+            self.preempt_local_same_origin = bool(preempt_local_same_origin)
         self._wake_waiters()
+
+    def bind_locality_resolver(self, fn: Callable[[str], tuple[bool, str]] | None) -> None:
+        """Bind a fail-open resolver ``(provider_id) -> (is_local, resource_group)``."""
+        self._locality_resolver = fn
+
+    def _resolve_locality(self, provider_id: str) -> tuple[bool, str]:
+        if self._locality_resolver is None:
+            return False, ""
+        try:
+            is_local, group = self._locality_resolver(str(provider_id or "").strip())
+            return bool(is_local), str(group or "").strip()
+        except Exception:
+            return False, ""
+
+    def register_bg_provider(self, provider_id: str) -> None:
+        """Record the active background task's provider locality for same-origin preemption."""
+        cur = asyncio.current_task()
+        slot = self._active_bg_tasks.get(cur) if cur is not None else None
+        if slot is None:
+            slot = _CURRENT_BG_SLOT.get()
+        if slot is None:
+            return
+        pid = str(provider_id or "").strip()
+        if not pid and slot.resource_group:
+            return
+        is_local, group = self._resolve_locality(pid)
+        if pid:
+            slot.provider_id = pid
+        if group or is_local:
+            slot.is_local = is_local
+            slot.resource_group = group
 
     def mark_foreground_activity(self) -> None:
         self._last_foreground_mono = time.monotonic()
@@ -88,10 +158,22 @@ class AgentBudgetScheduler:
             return 0.0
         return max(0.0, self.bg_idle_grace_seconds - (time.monotonic() - self._last_foreground_mono))
 
-    def _preempt_one_background(self) -> bool:
-        for task, flag in list(self._active_bg_tasks.items()):
-            if not task.done() and not flag[0]:
-                flag[0] = True
+    def _preempt_local_same_origin(self, fg_group: str) -> int:
+        count = 0
+        for task, slot in list(self._active_bg_tasks.items()):
+            if not task.done() and not slot.preempted and _matches_local_origin(fg_group, slot):
+                slot.preempted = True
+                task.cancel()
+                self._stats["preempted"] += 1
+                count += 1
+        return count
+
+    def _preempt_one_background(self, preferred_local_group: str = "") -> bool:
+        if preferred_local_group and self._preempt_local_same_origin(preferred_local_group) > 0:
+            return True
+        for task, slot in list(self._active_bg_tasks.items()):
+            if not task.done() and not slot.preempted:
+                slot.preempted = True
                 task.cancel()
                 self._stats["preempted"] += 1
                 return True
@@ -174,18 +256,25 @@ class AgentBudgetScheduler:
                 owns_probe = True
 
         prio = 0 if purpose in _PRIORITY_PURPOSES else 1
+        fg_local_group = ""
         if prio == 0:
             self.mark_foreground_activity()
+            if self.preempt_local_same_origin and self._active_bg > 0:
+                fg_is_local, fg_group = self._resolve_locality(provider_id)
+                if fg_is_local and fg_group:
+                    fg_local_group = fg_group
         acquired = False
         try:
             if self._can_admit(purpose):
+                if fg_local_group:
+                    self._preempt_local_same_origin(fg_local_group)
                 self._active_total += 1
                 if prio != 0:
                     self._active_bg += 1
                 acquired = True
             else:
                 if prio == 0 and self._active_bg > 0:
-                    self._preempt_one_background()
+                    self._preempt_one_background(preferred_local_group=fg_local_group)
                 if len(self._waiters) >= self.max_queue:
                     self._stats["rejected"] += 1
                     raise BudgetBusyError("Agent concurrency queue is full.")
@@ -211,15 +300,29 @@ class AgentBudgetScheduler:
                     raise
 
             if prio != 0:
-                preempted = [False]
-                bg_task = asyncio.create_task(fn())
-                self._active_bg_tasks[bg_task] = preempted
+                init_local, init_group = self._resolve_locality(provider_id) if provider_id else (False, "")
+                slot = _BgTaskSlot(
+                    preempted=False,
+                    provider_id=str(provider_id or "").strip(),
+                    is_local=init_local,
+                    resource_group=init_group,
+                )
+
+                async def _run_bg() -> T:
+                    tok = _CURRENT_BG_SLOT.set(slot)
+                    try:
+                        return await fn()
+                    finally:
+                        _CURRENT_BG_SLOT.reset(tok)
+
+                bg_task = asyncio.create_task(_run_bg())
+                self._active_bg_tasks[bg_task] = slot
                 try:
                     result = await bg_task
                 except asyncio.CancelledError as exc:
                     if not bg_task.done():
                         bg_task.cancel()
-                    if preempted[0]:
+                    if slot.preempted:
                         raise BackgroundPreemptedError("Background task preempted by foreground reply.") from exc
                     raise
                 finally:
@@ -259,6 +362,8 @@ class AgentBudgetScheduler:
         return {
             "capacity": self.capacity,
             "reply_reserve": self.reply_reserve,
+            "bg_idle_grace_seconds": self.bg_idle_grace_seconds,
+            "preempt_local_same_origin": self.preempt_local_same_origin,
             "active": self._active_total,
             "active_background": self._active_bg,
             "queued": len(self._waiters),

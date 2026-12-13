@@ -89,6 +89,159 @@ def test_extract_event_fields_captures_reply_chain_images() -> None:
     assert fields["image_attachments"][0]["file_path"] == "/tmp/current.png"
 
 
+def test_private_stickers_corrections_and_explicit_image_questions(tmp_path: Path) -> None:
+    async def run() -> None:
+        calls: list[tuple[str, str, str, list[dict[str, Any]]]] = []
+        sent: list[str] = []
+        first = "https://example.com/first.png"
+        second = "https://example.com/second.png"
+        quote = "这图里的人脸红了，吾辈可没那么容易生气。"
+
+        async def model_chat(_prompt: str, **kwargs: Any) -> str:
+            assert not kwargs.get("image_urls")
+            return "嗯哼"
+
+        async def reply(ctx: ReplyContext, decision: Any) -> str:
+            system, prompt = build_reply_inputs(ctx)
+            calls.append((ctx.trigger_text, system, prompt, ctx.extra.get("image_attachments", [])))
+            if ctx.trigger_text == "[图片]":
+                return "这图里画了一只猪。"
+            if "写了什么" in ctx.trigger_text:
+                return "你是要气死妈妈么"
+            if "笨蛋安安" in ctx.trigger_text:
+                return await generate_host_reply(SimpleNamespace(), SimpleNamespace(chat=model_chat), ctx)
+            return "嗯哼"
+
+        async def send(_umo: str, _group_id: str, text: str, _metadata: dict) -> None:
+            sent.append(text)
+
+        async def no_wait(_seconds: float) -> None:
+            pass
+
+        sched, store, _ = _make_scheduler(tmp_path, reply_generator=reply)
+        sched.config.private_chat_enabled = True
+        sched._segment_sender, sched._sleep = send, no_wait
+        sched.decider.configure(semantic_completion_enabled=False)
+        umo = "qq:FriendMessage:u1"
+
+        async def ingest(msg_id: str, text: str, *, image: str = "", reply_id: str = "", quote_text: str = "") -> None:
+            metadata: dict[str, Any] = {"image_attachments": [{"url": image}]} if image else {}
+            if quote_text:
+                metadata.update(reply_to_sender_id="bot", reply_to_sender_name="安安", reply_to_text=quote_text)
+            await sched.ingest_message(
+                umo=umo, group_id="", user_id="u1", sender_name="Alice", text=text, msg_id=msg_id,
+                reply_to_id=reply_id, is_private=True, bot_id="bot", metadata=metadata, immediate=True,
+            )
+
+        try:
+            await ingest("m0", "刚才说的是画画软件")
+            await ingest("m1", "好吧别纠结上面的了")
+            assert sent[-1] == "好啦"
+            assert len(calls) == 1
+
+            await ingest("m2", "[图片]", image=first)
+            assert sent[-1] == "嗯？"
+            assert "刚才说的是画画软件" not in calls[-1][2]
+            assert "随手发表情包属于聊天" in calls[-1][1]
+            assert [x["url"] for x in calls[-1][3]] == [first]
+
+            await ingest("m3", "[图片]\n笨蛋安安", image=second)
+            assert [x["url"] for x in calls[-1][3]] == [second]
+            assert "[Current Turn] Alice: 笨蛋安安" in calls[-1][2]
+            assert sent[-1] == "嗯哼"
+
+            await ingest("m4", "不需要描述图片啦", reply_id="q1", quote_text=quote)
+            await ingest("m5", "不许顶嘴喵")
+            assert sent[-2:] == ["好啦", "好啦"]
+            assert len(calls) == 3
+
+            await ingest("m6", "你说的吾辈是谁呀？", reply_id="q1", quote_text=quote)
+            assert "[Quoted 安安]" in calls[-1][2]
+            assert "引用框的原作者是你" in calls[-1][2]
+            assert not calls[-1][3]
+
+            await ingest("m7", "那张图片下方写了什么？", reply_id="m3")
+            assert [x["url"] for x in calls[-1][3]] == [second]
+            assert sent[-1] == "你是要气死妈妈么"
+
+            await ingest("m8", "请翻译这个句子：\n不许顶嘴")
+            assert calls[-1][0] == "请翻译这个句子：\n不许顶嘴"
+            n = len(sent)
+            await ingest("m9", "别回了")
+            assert len(sent) == n
+        finally:
+            await sched.close()
+            sched.handle.dispose()
+            store.close()
+
+    asyncio.run(run())
+
+
+def test_group_sticker_with_text_uses_words_and_blocks_invented_punctuation(tmp_path: Path) -> None:
+    async def run() -> None:
+        image = "https://example.com/sticker.jpg"
+        requests: list[dict[str, Any]] = []
+        sent: list[str] = []
+        answers = iter(("这串连着八个问号，吾辈看了真得扶着墙站稳", "怎么还给吾辈记账了", "她举着望远镜"))
+
+        async def agent(**kwargs: Any) -> Any:
+            requests.append(kwargs)
+            return SimpleNamespace(completion_text=next(answers))
+
+        tool_set = _FakeToolSet([_FakeTool(INSPECT_IMAGES_TOOL_NAME), _FakeTool("steam_search_games")])
+        host = SimpleNamespace(tool_loop_agent=agent, get_llm_tool_manager=lambda: tool_set)
+        llm = SimpleNamespace(record_usage=lambda **_kwargs: None)
+
+        async def reply(ctx: ReplyContext, _decision: Any) -> str:
+            assert [att["url"] for att in ctx.extra["image_attachments"]] == [image]
+            ctx.history = [
+                {"id": "h1", "user_id": "u2", "sender_name": "Bob", "text": "困也得干"},
+                {"id": "h2", "user_id": "bot", "is_bot": True, "text": "真困", "reply_to_id": "h1"},
+                {"id": "h3", "user_id": "u1", "sender_name": "Alice", "text": "逗你一下"},
+            ]
+            return await generate_host_reply(host, llm, ctx)
+
+        async def send(_umo: str, _group_id: str, text: str, _metadata: dict) -> None:
+            sent.append(text)
+
+        async def no_wait(_seconds: float) -> None:
+            pass
+
+        sched, store, _ = _make_scheduler(tmp_path, reply_generator=reply)
+        sched._segment_sender, sched._sleep = send, no_wait
+        sched.decider.configure(semantic_completion_enabled=False)
+        sched.runtime_tuning["tiered_tool_routing_enabled"] = False
+        umo = "qq:GroupMessage:g1"
+        try:
+            for index, text in enumerate((
+                "安安不孝顺了（）\n[图片]", "安安不孝顺了（）\n[图片]", "你看这张图，她手里拿的是什么？\n[图片]",
+            )):
+                await sched.ingest_message(
+                    umo=umo, group_id="g1", user_id="u1", sender_name="Alice", text=text, msg_id=f"m{index}",
+                    bot_id="bot", mentioned_users=["bot"], metadata={"image_attachments": [{"url": image}]},
+                    immediate=True,
+                )
+
+            assert sent == ["怎么还给吾辈记账了", "她举着望远镜"]
+            for request in requests[:2]:
+                assert "image_urls" not in request
+                assert [tool.name for tool in request["tools"].tools] == ["steam_search_games"]
+                assert "[Current Turn] Alice: 安安不孝顺了（）" in request["prompt"]
+                assert "[图片#1]" not in request["prompt"]
+                assert "困也得干" not in request["prompt"]
+                assert "真困" not in request["prompt"]
+                assert "逗你一下" in request["prompt"]
+            assert requests[2]["image_urls"] == [image]
+            assert "困也得干" in requests[2]["prompt"]
+            assert any(row["reason"] == "unsupported_punctuation_claim" for row in store.recent_decisions(umo=umo))
+        finally:
+            await sched.close()
+            sched.handle.dispose()
+            store.close()
+
+    asyncio.run(run())
+
+
 def test_topic_scoped_lookback_includes_lead_in_and_isolates_other_text_topic(tmp_path: Path) -> None:
     async def _run() -> None:
         sched, store, img_store = _make_scheduler(tmp_path)

@@ -5,10 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import math
 import time
 import uuid
-from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -29,13 +27,12 @@ from ..defaults import (
 )
 from ..models import MediaPreference, StickerEntry, StickerSearchResult
 from ..store import VisualStore
+from .sticker_index import StickerSearchIndex, collect_recent_receipts
 from .sticker_utils import (
     build_search_document,
-    cosine_similarity,
     hamming_distance,
     inspect_image_bytes,
     normalize_labels,
-    tokenize_text,
 )
 
 
@@ -66,6 +63,7 @@ class StickerLibraryService:
         self.enable_embeddings = enable_embeddings
         self.embedding_provider_id = str(embedding_provider_id or "").strip()
         self._config_getter = config_getter
+        self.index = StickerSearchIndex(store)
 
     def _cfg(self) -> dict[str, Any]:
         val = self._config_getter() if callable(self._config_getter) else None
@@ -277,33 +275,6 @@ class StickerLibraryService:
                 path.unlink(missing_ok=True)
         return deleted
 
-    def _bm25_scores(self, query_tokens: list[str], docs: list[list[str]]) -> list[float]:
-        n = len(docs)
-        if not n or not query_tokens:
-            return [0.0] * n
-        avgdl = sum(len(d) for d in docs) / max(1, n)
-        if avgdl <= 0:
-            return [0.0] * n
-        df: Counter[str] = Counter()
-        doc_counters = [Counter(d) for d in docs]
-        for counts in doc_counters:
-            for term in counts:
-                df[term] += 1
-        k1, b = 1.5, 0.75
-        scores = [0.0] * n
-        for term in query_tokens:
-            freq_df = df.get(term, 0)
-            if not freq_df:
-                continue
-            idf = math.log((n - freq_df + 0.5) / (freq_df + 0.5) + 1.0)
-            for idx, counts in enumerate(doc_counters):
-                tf = counts.get(term, 0)
-                if tf:
-                    denom = tf + k1 * (1.0 - b + b * len(docs[idx]) / avgdl)
-                    scores[idx] += idf * (tf * (k1 + 1.0)) / denom
-        max_s = max(scores) if scores else 0.0
-        return [s / max_s for s in scores] if max_s > 0 else scores
-
     async def search_stickers(
         self,
         query: str,
@@ -316,100 +287,53 @@ class StickerLibraryService:
         use_embeddings: bool = True,
     ) -> list[StickerSearchResult]:
         """Hybrid tag/BM25 + optional semantic embedding search with repetition cooldown."""
-        entries = self.store.all_stickers(
-            scope_modes=scope_modes,
-            character=character,
-            origin_scope=scope_key if ("group" in scope_modes and scope_key) else (None if "group" not in scope_modes else ""),
-        )
-        if not entries:
+        origin_scope = scope_key if ("group" in scope_modes and scope_key) else (None if "group" not in scope_modes else "")
+        q_clean = str(query or "").strip()
+        cfg = self._cfg()
+        want_embed = bool(use_embeddings and self.enable_embeddings and q_clean and self.llm is not None)
+
+        if not want_embed:
+            def _run_lexical() -> list[StickerSearchResult]:
+                snap = self.index.get_snapshot(scope_modes=scope_modes, character=character, origin_scope=origin_scope)
+                if not snap.entries:
+                    return []
+                recent_ids, recent_phashes = collect_recent_receipts(
+                    self.store, self.get_policy, scope_key=scope_key, persona_id=persona_id, cfg=cfg
+                )
+                return self.index.score_snapshot(
+                    snap, query=q_clean, query_vec=None, cfg=cfg,
+                    recent_ids=recent_ids, recent_phashes=recent_phashes, limit=limit,
+                )
+
+            return await asyncio.to_thread(_run_lexical)
+
+        snap = self.index.peek_snapshot(scope_modes=scope_modes, character=character, origin_scope=origin_scope)
+        if snap is None:
+            snap = await asyncio.to_thread(
+                self.index.get_snapshot, scope_modes=scope_modes, character=character, origin_scope=origin_scope
+            )
+        if not snap.entries:
             return []
 
-        q_clean = str(query or "").strip()
-        q_tokens = tokenize_text(q_clean)
-        q_set = set(q_tokens)
-        docs = [tokenize_text(build_search_document(e, for_bm25=True)) for e in entries]
-        bm25_norm = self._bm25_scores(q_tokens, docs)
-
         query_vec: list[float] | None = None
-        embeddings: dict[str, list[float]] = {}
-        if use_embeddings and self.enable_embeddings and q_clean and self.llm is not None:
-            embeddings = self.store.get_embeddings([e.sticker_id for e in entries])
-            if embeddings:
-                try:
-                    vecs = await self.llm.embed([q_clean], provider_id=self.embedding_provider_id)
-                    if vecs and isinstance(vecs[0], list) and vecs[0]:
-                        query_vec = [float(v) for v in vecs[0]]
-                except Exception:
-                    query_vec = None
+        if snap.has_embeddings and self.llm is not None:
+            try:
+                vecs = await self.llm.embed([q_clean], provider_id=self.embedding_provider_id)
+                if vecs and isinstance(vecs[0], list) and vecs[0]:
+                    query_vec = [float(v) for v in vecs[0]]
+            except Exception:
+                query_vec = None
 
-        cfg = self._cfg()
-        repeat_guard = bool(cfg.get("repeat_guard_enabled", True))
-        similar_demotion = bool(cfg.get("similar_demotion_enabled", True))
-        raw_sd, raw_rw = cfg.get("similar_distance"), cfg.get("repeat_window_seconds")
-        similar_dist = 8 if raw_sd is None or raw_sd == "" else int(raw_sd)
-        repeat_win = 1800.0 if raw_rw is None or raw_rw == "" else float(raw_rw)
-        preset = str(cfg.get("sim_weight_preset", "balanced"))
-        lex_w, emb_w = {"keyword": (0.75, 0.25), "semantic": (0.35, 0.65), "strict": (0.80, 0.20)}.get(preset, (0.55, 0.45))
+        def _score_hybrid() -> list[StickerSearchResult]:
+            recent_ids, recent_phashes = collect_recent_receipts(
+                self.store, self.get_policy, scope_key=scope_key, persona_id=persona_id, cfg=cfg
+            )
+            return self.index.score_snapshot(
+                snap, query=q_clean, query_vec=query_vec, cfg=cfg,
+                recent_ids=recent_ids, recent_phashes=recent_phashes, limit=limit,
+            )
 
-        recent_ids: set[str] = set()
-        recent_phashes: list[str] = []
-        if scope_key and repeat_guard:
-            policy = self.get_policy(scope_key, persona_id)
-            window_s = max(float(policy.cooldown_seconds), repeat_win)
-            since_ts = time.time() - max(0.0, window_s)
-            for rec in self.store.recent_receipts(scope_key, since_ts=since_ts):
-                recent_ids.add(rec["sticker_id"])
-                if rec.get("phash"):
-                    recent_phashes.append(rec["phash"])
-
-        results: list[StickerSearchResult] = []
-        q_lower = q_clean.casefold()
-        for idx, entry in enumerate(entries):
-            doc_set = set(docs[idx])
-            overlap = sorted(q_set & doc_set)
-            jaccard = len(overlap) / max(1, len(q_set | doc_set)) if q_set else 0.0
-            tag_boost = 0.0
-            if q_lower:
-                if entry.overlay_text and q_lower in entry.overlay_text.casefold():
-                    tag_boost += 0.25
-                if any(q_lower in t.casefold() or t.casefold() in q_lower for t in entry.tags):
-                    tag_boost += 0.20
-                if entry.category and entry.category.casefold() in q_lower:
-                    tag_boost += 0.10
-            lexical = min(1.0, 0.55 * bm25_norm[idx] + 0.25 * jaccard + tag_boost)
-
-            emb_score = 0.0
-            if query_vec is not None and entry.sticker_id in embeddings:
-                emb_score = max(0.0, cosine_similarity(query_vec, embeddings[entry.sticker_id]))
-
-            if query_vec is not None and entry.sticker_id in embeddings:
-                score = lex_w * lexical + emb_w * emb_score
-            else:
-                score = lexical
-
-            if not q_clean:
-                score = 0.2 + (0.1 if entry.is_favorite else 0.0)
-            elif entry.is_favorite and score > 0.0:
-                score += 0.05
-
-            # Penalize recently sent stickers or visually similar ones in this scope
-            if repeat_guard and (
-                entry.sticker_id in recent_ids
-                or (
-                    similar_demotion
-                    and entry.phash
-                    and any(hamming_distance(entry.phash, rp) <= similar_dist for rp in recent_phashes)
-                )
-            ):
-                score *= 0.25
-
-            if score > 0.0:
-                results.append(StickerSearchResult(
-                    sticker=entry, score=score, lexical_score=lexical, embedding_score=emb_score, matched_terms=overlap[:6],
-                ))
-
-        results.sort(key=lambda r: (r.score, r.sticker.is_favorite, -r.sticker.use_count), reverse=True)
-        return results[: max(1, min(int(limit), 50))]
+        return await asyncio.to_thread(_score_hybrid)
 
     def find_duplicate_clusters(self, *, threshold: int = PHASH_HAMMING_THRESHOLD) -> list[list[str]]:
         """Cluster visually similar stickers using Union-Find over pHash Hamming distance."""

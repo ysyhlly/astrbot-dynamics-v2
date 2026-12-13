@@ -22,8 +22,10 @@ def test_r3_plug02_runtime_hooks_normalize_persona_aliases(tmp_path: Path) -> No
     )
     try:
         umo = "萨玛尔托利亚:GroupMessage:1001"
+        from dynamics_memory.models import EvidenceTurn
+        src = rt.store.add_evidence(EvidenceTurn(umo=umo, sender_id="u1", text="安安最喜欢在雨天喝抹茶拿铁", persona_id="wb_natsuume_anan"))
         rt.store.add_memory(
-            MemoryRecord(umo=umo, persona_id="wb_natsuume_anan", atom_type="factual", content="安安最喜欢在雨天喝抹茶拿铁"),
+            MemoryRecord(umo=umo, persona_id="wb_natsuume_anan", atom_type="factual", content="安安最喜欢在雨天喝抹茶拿铁", evidence_ids=[src.id]),
             indexed_tokens="安安 喜欢 雨天 抹茶 拿铁",
         )
         # 1. Ingest turn & reply with raw persona_id='default' -> persisted as 'wb_natsuume_anan'
@@ -38,7 +40,7 @@ def test_r3_plug02_runtime_hooks_normalize_persona_aliases(tmp_path: Path) -> No
             )
         )
         ev_rows = rt.store.fetchall("SELECT persona_id FROM evidence WHERE umo = ? ORDER BY id ASC", (umo,))
-        assert [r["persona_id"] for r in ev_rows] == ["wb_natsuume_anan", "wb_natsuume_anan"]
+        assert [r["persona_id"] for r in ev_rows] == ["wb_natsuume_anan"] * 3
 
         # 2. before_reply_context with ctx.persona_id='default' recalls wb_natsuume_anan memory
         ctx = ReplyContext(umo=umo, group_id="1001", persona_id="default", sender_id="u1", trigger_text="抹茶拿铁")

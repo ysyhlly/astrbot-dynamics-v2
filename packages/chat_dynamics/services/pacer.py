@@ -16,6 +16,7 @@ from ..defaults import (
     DEFAULT_MAX_TYPING_DELAY,
     DEFAULT_MIN_FRAGMENT_CHARS,
     DEFAULT_MIN_TYPING_DELAY,
+    DEFAULT_OPENING_FLOOR_WAIVE_ON_SLOW_GEN,
     DEFAULT_PRIVATE_DELAY_SCALE,
     LENGTH_MAX_FRAGMENTS,
 )
@@ -170,6 +171,7 @@ class BuiltinPacer:
         max_fragment_chars: int = DEFAULT_MAX_FRAGMENT_CHARS,
         private_delay_scale: float = DEFAULT_PRIVATE_DELAY_SCALE,
         min_opening_floor: float | None = None,
+        waive_floor_on_slow_gen: bool = DEFAULT_OPENING_FLOOR_WAIVE_ON_SLOW_GEN,
     ) -> None:
         self.style_shaper = style_shaper or StyleShaper()
         self.chars_per_second = max(1.0, float(chars_per_second))
@@ -183,6 +185,7 @@ class BuiltinPacer:
         self.min_opening_floor = (
             self.min_typing_delay if min_opening_floor is None else max(0.0, float(min_opening_floor))
         )
+        self.waive_floor_on_slow_gen = bool(waive_floor_on_slow_gen)
 
     def configure(
         self,
@@ -197,6 +200,7 @@ class BuiltinPacer:
         strip_markdown_in_banter: bool | None = None,
         private_delay_scale: float | None = None,
         min_opening_floor: float | None = None,
+        waive_floor_on_slow_gen: bool | None = None,
     ) -> None:
         if chars_per_second is not None:
             self.chars_per_second = max(1.0, float(chars_per_second))
@@ -220,6 +224,8 @@ class BuiltinPacer:
             self.private_delay_scale = max(0.0, min(2.0, float(private_delay_scale)))
         if min_opening_floor is not None:
             self.min_opening_floor = max(0.0, float(min_opening_floor))
+        if waive_floor_on_slow_gen is not None:
+            self.waive_floor_on_slow_gen = bool(waive_floor_on_slow_gen)
 
     @staticmethod
     def _preserve_structure(text: str) -> bool:
@@ -352,14 +358,17 @@ class BuiltinPacer:
         bounded = max(self.min_typing_delay, min(self.max_typing_delay, target * jitter))
         priv_factor = self.private_delay_scale if is_private else 1.0
         scaled_target = scale_delay(bounded * priv_factor, delay_scale)
-        # Subtract already-elapsed LLM generation latency while preserving a small natural floor.
+        elapsed = max(0.0, float(elapsed_gen_seconds))
+        if self.waive_floor_on_slow_gen and elapsed >= scaled_target:
+            return 0.0
+        # Subtract already-elapsed LLM generation latency while preserving a small natural floor on fast replies.
         floor = 0.0
         if target > 0.0 and self.base_thinking_delay > 0.0 and self.min_opening_floor > 0.0:
             floor_mult = 1.03 + (digest[1] / 255.0) * 0.62
             floor_raw = scale_delay(self.min_opening_floor * priv_factor * floor_mult, delay_scale)
             max_cap = scale_delay(self.max_typing_delay * priv_factor, delay_scale)
             floor = min(floor_raw, max_cap)
-        remaining = max(floor, scaled_target - max(0.0, float(elapsed_gen_seconds)))
+        remaining = max(floor, scaled_target - elapsed)
         return round(remaining, 3)
 
     def inter_burst_delay(

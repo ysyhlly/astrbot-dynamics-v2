@@ -11,6 +11,7 @@ from typing import Any
 
 from ..models import UtteranceFeedback
 from ..store import UnifiedMemoryStore
+from .feedback_quality import grade, visible, uncertain
 from .feedback_utils import classify_feedback_layer, is_timing_miss
 
 SUPPORTED_EXPORT_FORMATS: frozenset[str] = frozenset({"dpo", "kto", "sft", "rl_trajectory", "decision_timing"})
@@ -154,7 +155,7 @@ def _build_prompt_messages(
     if sys_parts:
         messages.append({"role": "system", "content": anon.text("\n\n".join(sys_parts))})
 
-    for row in rec.history_messages:
+    for row in (() if "[Recent Conversation]" in rec.user_prompt else rec.history_messages):
         if not isinstance(row, dict):
             continue
         is_bot = bool(row.get("is_bot")) or str(row.get("role") or "").strip().lower() == "assistant"
@@ -201,7 +202,10 @@ class FeedbackExportService:
         include_cold_room: bool = True,
         human_verified_only: bool = False,
         human_signal_only: bool = False,
-        allow_synthetic_rewrite: bool = True,
+        allow_synthetic_rewrite: bool = False,
+        reviewed_only: bool = True,
+        split: str = "all",
+        include_private: bool = False,
         anonymize: bool = True,
         dedup: bool = True,
         since_ts: float = 0.0,
@@ -233,6 +237,28 @@ class FeedbackExportService:
         seen: set[tuple[str, str]] = set()
 
         for rec in records:
+            level = grade(rec)
+            training = fmt_norm in {"dpo","sft","kto"}
+            partition = "validation" if hashlib.sha256(rec.umo.encode()).digest()[0] < 26 else "train"
+            if split not in ("all",partition):
+                continue
+            if reviewed_only and level not in ("S","A"):
+                skipped["needs_review"] = skipped.get("needs_review",0)+1
+                continue
+            reason = ""
+            if not visible(self.store,rec) or (rec.is_private and not include_private):
+                reason = "privacy_or_disabled"
+            elif training and rec.reward_breakdown.get("manual_layer") in ("timing","discard"):
+                reason = "manual_exclusion"
+            elif training and uncertain(rec):
+                reason = "insufficient_evidence"
+            elif training and "[Recent Conversation]" in rec.user_prompt and "[Current Turn]" not in rec.user_prompt:
+                reason = "missing_turn"
+            elif training and rec.reply_text.strip() in ("[SKIP]","","[图片]","[表情]"):
+                reason = "invalid_completion"
+            if reason:
+                skipped[reason]=skipped.get(reason,0)+1
+                continue
             p_prompt = snapshots.get(rec.persona_prompt_hash, "")
             s_prompt = snapshots.get(rec.system_prompt_hash, "")
             prompt_msgs = _build_prompt_messages(rec, persona_prompt=p_prompt, system_prompt=s_prompt, anon=anon)
@@ -242,6 +268,7 @@ class FeedbackExportService:
             sanitized_emoji = _sanitize_reactions(rec.emoji_reactions, anon)
             emoji_bonus = float(rec.emoji_reaction_bonus)
             meta = {
+                "grade":level, "reply_source":"postprocessed" if rec.draft_text and rec.draft_text != rec.reply_text else "sent",
                 "feedback_id": rec.id, "session": anon.umo(rec.umo), "group_id": anon.group_id(rec.group_id),
                 "persona_id": rec.persona_id, "is_private": rec.is_private, "provider_id": rec.provider_id,
                 "model_name": rec.model_name, "verdict": eff_verdict, "signal_type": rec.signal_type,
@@ -255,7 +282,7 @@ class FeedbackExportService:
                 fmt_norm, rec=rec, eff_verdict=eff_verdict, timing_miss=timing_miss, feedback_layer=feedback_layer,
                 persona_prompt=p_prompt, system_prompt=s_prompt, prompt_messages=prompt_msgs, meta=meta,
                 sanitized_emoji=sanitized_emoji, emoji_bonus=emoji_bonus,
-                allow_synthetic_rewrite=bool(allow_synthetic_rewrite), anon=anon,
+                allow_synthetic_rewrite=bool(allow_synthetic_rewrite and not reviewed_only), anon=anon,
             )
             if sample is None:
                 key_r = reason or "filtered"
@@ -267,6 +294,7 @@ class FeedbackExportService:
                     skipped["duplicate"] = skipped.get("duplicate", 0) + 1
                     continue
                 seen.add(dedup_key)
+            sample.get("meta",sample).update(split=partition, grade=level)
             lines.append(json.dumps(sample, ensure_ascii=False, separators=(",", ":")))
 
         ts = time.strftime("%Y%m%d_%H%M%S", time.localtime())
@@ -311,7 +339,7 @@ class FeedbackExportService:
                 "verdict": eff_verdict, "signal_type": rec.signal_type, "is_cold_room": rec.is_cold_room,
                 "is_timing_miss": timing_miss, "feedback_layer": feedback_layer,
                 "confidence": float(rec.confidence), "reward": float(rec.reward),
-                "reward_breakdown": dict(rec.reward_breakdown), "diagnosis": anon.text(rec.diagnosis),
+                "reward_breakdown": {k:v for k,v in rec.reward_breakdown.items() if k!="review"}, "diagnosis": anon.text(rec.diagnosis),
                 "suggested_rewrite": anon.text(rec.suggested_rewrite), "human_verdict": rec.human_verdict,
                 "human_rewrite": anon.text(rec.human_rewrite), "human_verified": rec.human_verified,
                 "injected_case_ids": list(rec.injected_case_ids), "injected_lesson_ids": list(rec.injected_lesson_ids),
@@ -322,7 +350,7 @@ class FeedbackExportService:
         if not prompt_messages:
             return None, "", "empty_prompt"
         if fmt == "dpo":
-            if eff_verdict != "negative":
+            if eff_verdict != "negative" and not (rec.human_rewrite.strip() and not rec.human_verdict):
                 return None, "", "verdict_not_negative"
             if not reply_clean:
                 return None, "", "empty_reply"
@@ -347,10 +375,10 @@ class FeedbackExportService:
             }, reply_clean, ""
         # fmt == "sft"
         completion, source = "", ""
-        if eff_verdict == "positive" and reply_clean:
-            completion, source = reply_clean, "positive_reply"
-        elif rec.human_rewrite.strip():
+        if rec.human_rewrite.strip():
             completion, source = anon.text(rec.human_rewrite.strip()), "human_rewrite"
+        elif eff_verdict == "positive" and reply_clean:
+            completion, source = reply_clean, "positive_reply"
         elif eff_verdict == "negative" and allow_synthetic_rewrite and rec.suggested_rewrite.strip():
             completion, source = anon.text(rec.suggested_rewrite.strip()), "suggested_rewrite"
         if not completion:

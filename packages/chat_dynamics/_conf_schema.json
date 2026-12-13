@@ -105,6 +105,39 @@
     "hint": "留空时遵循 AstrBot 宿主当前会话模型（Filter-First）。",
     "_special": "select_provider"
   },
+  "reply_history_messages": {
+    "description": "回复携带历史条数",
+    "type": "int",
+    "default": 30,
+    "slider": {
+      "min": 1,
+      "max": 200,
+      "step": 1
+    },
+    "hint": "生成回复时附带最近多少条群聊/私聊历史（默认 30）。调大更连贯，但提示词变长、首 token 略慢。"
+  },
+  "quote_max_chars": {
+    "description": "引用消息截断字数",
+    "type": "int",
+    "default": 800,
+    "slider": {
+      "min": 50,
+      "max": 4000,
+      "step": 50
+    },
+    "hint": "被引用消息进入回复提示词时的最大字符数（默认 800）。"
+  },
+  "host_history_messages": {
+    "description": "宿主历史兜底条数",
+    "type": "int",
+    "default": 20,
+    "slider": {
+      "min": 0,
+      "max": 100,
+      "step": 1
+    },
+    "hint": "插件内存会话为空（如刚重启）时，从 AstrBot 会话历史回填的条数（默认 20，0 关闭）。"
+  },
   "debounce_seconds": {
     "description": "碎发聚合基础等待（秒）",
     "type": "float",

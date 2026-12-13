@@ -175,7 +175,7 @@ def test_sdk_hooks_and_rest_api_contract(tmp_path: Path) -> None:
             assert "[MEME:" not in draft.text
             assert len(draft.attachments) == 1 and draft.attachments[0]["sticker_id"] == stk_id
 
-            # Auto-collect on_turn_ingested
+            # Auto-collect on_turn_ingested (async backgrounded)
             await hub.bus.emit(
                 "on_turn_ingested",
                 TurnEvent(
@@ -191,6 +191,8 @@ def test_sdk_hooks_and_rest_api_contract(tmp_path: Path) -> None:
                     },
                 ),
             )
+            assert rt.tools is not None
+            await rt.tools.wait_pending_auto_collect()
             listed = await hub.panel.dispatch("GET", "/api/dynamics/visual/stickers", query={"limit": 10})
             assert listed["total"] == 2
 

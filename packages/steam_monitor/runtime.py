@@ -257,6 +257,9 @@ class SteamMonitorRuntime:
         return ctx
 
     async def before_reply_context(self, ctx: ReplyContext) -> ReplyContext:
+        tier = str(ctx.extra.get("context_tier") or "full").strip().lower()
+        if tier == "minimal":
+            return ctx
         players = await asyncio.to_thread(self._active_players_for_group, ctx.umo, ctx.group_id)
         if not players:
             return ctx

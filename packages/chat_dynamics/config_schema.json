@@ -1610,6 +1610,47 @@
           "planned": true
         }
       ]
+    },
+    {
+      "id": "context",
+      "title": "回复上下文窗口",
+      "description": "控制回复时带给聊天模型的历史消息长度与引用截断；数值越大越能记住前文，提示词与首 token 延迟略增。",
+      "icon": "layers",
+      "items": [
+        {
+          "key": "reply_history_messages",
+          "type": "int",
+          "default": 30,
+          "label": "回复携带历史条数",
+          "hint": "生成回复时附带最近多少条群聊/私聊历史（默认 30，1–200）。调大更连贯，但提示词变长、首 token 略慢。",
+          "tier": "basic",
+          "min": 1,
+          "max": 200,
+          "step": 1
+        },
+        {
+          "key": "host_history_messages",
+          "type": "int",
+          "default": 20,
+          "label": "宿主历史兜底条数",
+          "hint": "插件内存会话为空（如刚重启）时，从 AstrBot 会话历史回填的条数（默认 20，0–100，0 关闭）。",
+          "tier": "advanced",
+          "min": 0,
+          "max": 100,
+          "step": 1
+        },
+        {
+          "key": "quote_max_chars",
+          "type": "int",
+          "default": 800,
+          "label": "引用消息截断字数",
+          "hint": "被引用消息进入回复提示词时的最大字符数（默认 800，50–4000）。",
+          "tier": "advanced",
+          "min": 50,
+          "max": 4000,
+          "step": 50
+        }
+      ]
     }
   ]
 }

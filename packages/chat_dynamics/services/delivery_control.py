@@ -72,6 +72,7 @@ class ActiveDelivery:
     target_speakers: set[str]
     is_private: bool = False
     can_barge_in_pre_send: bool = True
+    decided_to_reply: bool = False
     sent_any: bool = False
     first_sent_ts: float = 0.0
 
@@ -128,7 +129,12 @@ def cancel_active_delivery(scheduler: CoreDialogueScheduler, umo: str, user_id: 
 
 
 def trigger_user_barge_in(
-    scheduler: CoreDialogueScheduler, *, umo: str, user_id: str, is_private: bool
+    scheduler: CoreDialogueScheduler,
+    *,
+    umo: str,
+    user_id: str,
+    is_private: bool,
+    replied_out: list[bool] | None = None,
 ) -> bool:
     """Signal active deliveries for the same speaker (or private UMO) to abort or stop remaining bubbles."""
     if is_private:
@@ -147,6 +153,8 @@ def trigger_user_barge_in(
                 if (d.sent_any or d.can_barge_in_pre_send) and not d.cancel_ev.is_set():
                     d.cancel_ev.set()
                     triggered = True
+                    if replied_out is not None and (d.decided_to_reply or d.sent_any):
+                        replied_out.append(True)
             elif not d.is_set():
                 d.set()
                 triggered = True
@@ -154,14 +162,19 @@ def trigger_user_barge_in(
 
 
 async def await_cancellable(coro: Any, cancel_ev: asyncio.Event | None) -> tuple[bool, Any]:
-    """Await `coro` while aborting immediately when `cancel_ev` fires. Returns `(cancelled, result)`."""
+    """Await `coro` (coroutine or Task) while aborting immediately when `cancel_ev` fires."""
     if cancel_ev is None:
         return False, await coro
     if cancel_ev.is_set():
-        if inspect.iscoroutine(coro):
+        if isinstance(coro, asyncio.Task):
+            if not coro.done():
+                coro.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await coro
+        elif inspect.iscoroutine(coro):
             coro.close()
         return True, None
-    work = asyncio.create_task(coro)
+    work = coro if isinstance(coro, asyncio.Task) else asyncio.create_task(coro)
     wait = asyncio.create_task(cancel_ev.wait())
     try:
         done, _ = await asyncio.wait({work, wait}, return_when=asyncio.FIRST_COMPLETED)
@@ -250,6 +263,7 @@ async def deliver_paced_segments(
     resolve_quote_msg_id: Callable[[], str] | None = None,
     sent_attachments_out: list[dict[str, Any]] | None = None,
     platform_msg_ids_out: list[str] | None = None,
+    timing_out: dict[str, float] | None = None,
 ) -> tuple[list[str], bool]:
     """Deliver text segments and sticker/image attachments as separate chat bubbles."""
     trigger_msg_id = str(base_meta.get("trigger_msg_id") or "")
@@ -278,17 +292,25 @@ async def deliver_paced_segments(
             on_first_send(time.time())
 
     for idx, seg in enumerate(text_segs):
+        t_sleep0 = time.monotonic()
         if await _sleep_interruptible(scheduler, seg.delay_seconds, cancel_ev):
             break
+        if timing_out is not None and not sent_any:
+            timing_out["opening_sleep_ms"] = (time.monotonic() - t_sleep0) * 1000.0
         meta = {**base_meta, "segment_index": idx, "segment_total": total, "attachments": [], "_platform_msg_ids": []}
         _attach_quote_if_first(meta)
         res: Any = None
+        t_send0 = time.monotonic()
         try:
             if scheduler._segment_sender is not None:
                 res = await scheduler._segment_sender(umo, group_id, seg.text, meta)
         except Exception as exc:
             logger.warning("Text segment %d delivery failed for %s: %s", idx, umo, exc)
             break
+        if timing_out is not None and not sent_any:
+            done_mono = time.monotonic()
+            timing_out["first_send_ms"] = (done_mono - t_send0) * 1000.0
+            timing_out["first_send_mono"] = done_mono
         _extend_unique_ids(platform_msg_ids, meta.get("_platform_msg_ids"), res)
         _mark_first_sent()
         sent_texts.append(seg.text)
@@ -309,8 +331,11 @@ async def deliver_paced_segments(
         opening_att_delay = plan.segments[0].delay_seconds if (not text_segs and plan.segments) else 0.0
         for att_idx, att in enumerate(clean_atts):
             delay = base_att_delay if (sent_any or att_idx > 0) else opening_att_delay
+            t_sleep0 = time.monotonic()
             if await _sleep_interruptible(scheduler, delay, cancel_ev):
                 break
+            if timing_out is not None and not sent_any:
+                timing_out["opening_sleep_ms"] = (time.monotonic() - t_sleep0) * 1000.0
             meta = {
                 **base_meta,
                 "segment_index": len(text_segs) + att_idx,
@@ -321,12 +346,17 @@ async def deliver_paced_segments(
             }
             _attach_quote_if_first(meta)
             res = None
+            t_send0 = time.monotonic()
             try:
                 if scheduler._segment_sender is not None:
                     res = await scheduler._segment_sender(umo, group_id, "", meta)
             except Exception as exc:
                 logger.warning("Attachment %d delivery failed for %s: %s", att_idx, umo, exc)
                 continue
+            if timing_out is not None and not sent_any:
+                done_mono = time.monotonic()
+                timing_out["first_send_ms"] = (done_mono - t_send0) * 1000.0
+                timing_out["first_send_mono"] = done_mono
             _extend_unique_ids(platform_msg_ids, meta.get("_platform_msg_ids"), res)
             _mark_first_sent()
             sent_attachments = True
@@ -350,38 +380,18 @@ def _coerce_int_list(raw: Any) -> list[int]:
         return []
     out: list[int] = []
     for item in raw:
-        if isinstance(item, bool):
-            continue
-        try:
-            out.append(int(item))
-        except (TypeError, ValueError):
-            continue
+        if not isinstance(item, bool):
+            with contextlib.suppress(TypeError, ValueError):
+                out.append(int(item))
     return out
 
 
 def _coerce_unique_ints(*sources: Any) -> list[int]:
-    out: list[int] = []
-    seen: set[int] = set()
-    for raw in sources:
-        for val in _coerce_int_list(raw):
-            if val not in seen:
-                seen.add(val)
-                out.append(val)
-    return out
+    return list(dict.fromkeys(v for raw in sources for v in _coerce_int_list(raw)))
 
 
 def _coerce_unique_strs(*sources: Any) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in sources:
-        if not isinstance(raw, (list, tuple, set)):
-            continue
-        for item in raw:
-            val = str(item or "").strip()
-            if val and val not in seen:
-                seen.add(val)
-                out.append(val)
-    return out
+    return list(dict.fromkeys(s for raw in sources if isinstance(raw, (list, tuple, set)) for item in raw if (s := str(item or "").strip())))
 
 
 def _sanitize_rollout_history(raw_history: Any) -> list[dict[str, Any]]:
@@ -392,35 +402,21 @@ def _sanitize_rollout_history(raw_history: Any) -> list[dict[str, Any]]:
         if not isinstance(row, dict):
             continue
         is_bot = bool(row.get("is_bot"))
-        role = str(row.get("role") or ("assistant" if is_bot else "user"))
-        ts_val = row.get("timestamp", 0.0)
         try:
-            ts = float(ts_val) if ts_val is not None else 0.0
+            ts = float(row.get("timestamp")) if row.get("timestamp") is not None else 0.0
         except (TypeError, ValueError):
             ts = 0.0
         out.append({
-            "role": role,
-            "user_id": str(row.get("user_id") or ""),
-            "sender_name": str(row.get("sender_name") or ""),
-            "is_bot": is_bot,
-            "text": str(row.get("text") or "")[:400],
-            "timestamp": ts,
+            "role": str(row.get("role") or ("assistant" if is_bot else "user")),
+            "user_id": str(row.get("user_id") or ""), "sender_name": str(row.get("sender_name") or ""),
+            "is_bot": is_bot, "text": str(row.get("text") or "")[:400], "timestamp": ts,
         })
     return out
 
 
 def _build_reply_sent_metadata(
-    *,
-    sess: UMOSession,
-    bot_msg_id: str,
-    msg_id: str,
-    vibe_mode: GroupChatMode,
-    is_direct: bool,
-    is_ongoing: bool,
-    draft_text: str,
-    sent_att_records: list[dict[str, Any]],
-    reply_ctx: Any = None,
-    platform_msg_ids: list[str] | None = None,
+    *, sess: UMOSession, bot_msg_id: str, msg_id: str, vibe_mode: GroupChatMode, is_direct: bool, is_ongoing: bool,
+    draft_text: str, sent_att_records: list[dict[str, Any]], reply_ctx: Any = None, platform_msg_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     extra = getattr(reply_ctx, "extra", None)
     extra_map = extra if isinstance(extra, dict) else {}
@@ -428,29 +424,17 @@ def _build_reply_sent_metadata(
     rollout = dict(raw_rollout) if isinstance(raw_rollout, dict) else {}
     rollout["history"] = _sanitize_rollout_history(getattr(reply_ctx, "history", None))
     rollout["reply_quote"] = str(extra_map.get("reply_text") or "")[:300]
-    staged_sticker_ids = _coerce_unique_strs(
-        extra_map.get("staged_sticker_ids"),
-        [a.get("sticker_id") for a in sent_att_records if isinstance(a, dict)],
-    )
-    injected_memory_ids = _coerce_unique_ints(
-        extra_map.get("injected_memory_ids"),
-        extra_map.get("memory_injected_ids"),
-    )
+    staged_sticker_ids = _coerce_unique_strs(extra_map.get("staged_sticker_ids"), [a.get("sticker_id") for a in sent_att_records if isinstance(a, dict)])
+    injected_memory_ids = _coerce_unique_ints(extra_map.get("injected_memory_ids"), extra_map.get("memory_injected_ids"))
     return {
-        "bot_msg_id": bot_msg_id,
-        "trigger_msg_id": msg_id,
-        "platform_msg_ids": list(platform_msg_ids or ()),
-        "attachments": sent_att_records,
-        "staged_sticker_ids": staged_sticker_ids,
-        "injected_memory_ids": injected_memory_ids,
+        "bot_msg_id": bot_msg_id, "trigger_msg_id": msg_id, "platform_msg_ids": list(platform_msg_ids or ()),
+        "attachments": sent_att_records, "staged_sticker_ids": staged_sticker_ids, "injected_memory_ids": injected_memory_ids,
         "trigger_sender_id": str(getattr(reply_ctx, "sender_id", "") or ""),
         "trigger_sender_name": str(getattr(reply_ctx, "sender_name", "") or ""),
         "trigger_text": str(getattr(reply_ctx, "trigger_text", "") or "")[:1000],
-        "vibe_mode": vibe_mode.value,
-        "is_direct": bool(is_direct),
-        "is_ongoing": bool(is_ongoing),
-        "is_private": bool(sess.is_private),
+        "vibe_mode": vibe_mode.value, "is_direct": bool(is_direct), "is_ongoing": bool(is_ongoing), "is_private": bool(sess.is_private),
         "draft_text": str(draft_text or "")[:4000],
+        "followup_cue_id": extra_map.get("followup_cue_id", 0),
         "feedback_injected_case_ids": _coerce_int_list(extra_map.get("feedback_injected_case_ids")),
         "feedback_injected_lesson_ids": _coerce_int_list(extra_map.get("feedback_injected_lesson_ids")),
         "rl_rollout": rollout,
@@ -475,8 +459,9 @@ async def finalize_sent_reply(
     first_sent_ts: float,
     reply_ctx: Any = None,
     platform_msg_ids: list[str] | None = None,
-) -> None:
-    """Record delivered reply into DAG, session store, room budget, and `after_reply_sent` bus."""
+    defer_emit: bool = False,
+) -> ReplySentEvent:
+    """Record delivered reply into DAG, session store, room budget, and (unless deferred) `after_reply_sent` bus."""
     reply_ts = first_sent_ts or time.time()
     bot_msg_id = f"b_{uuid.uuid4().hex[:12]}"
     sent_joined = "\n".join(s for s in sent_segments if s)
@@ -504,10 +489,99 @@ async def finalize_sent_reply(
         is_direct=is_direct, is_ongoing=is_ongoing, draft_text=draft_text,
         sent_att_records=sent_att_records, reply_ctx=reply_ctx, platform_msg_ids=collected_ids,
     )
-    await scheduler.hub.bus.emit(
-        "after_reply_sent",
-        ReplySentEvent(
-            umo=umo, group_id=group_id, reply_text=sent_joined or draft_text, segments=sent_segments,
-            persona_id=persona_id, timestamp=reply_ts, metadata=metadata,
-        ),
+    sent_event = ReplySentEvent(
+        umo=umo, group_id=group_id, reply_text=sent_joined or draft_text, segments=sent_segments,
+        persona_id=persona_id, timestamp=reply_ts, metadata=metadata,
     )
+    if not defer_emit:
+        await scheduler.hub.bus.emit("after_reply_sent", sent_event)
+    return sent_event
+
+
+async def build_and_deliver_draft(
+    scheduler: CoreDialogueScheduler,
+    *,
+    sess: UMOSession, turn: Any, batch_plan: Any, delivery: ActiveDelivery, ctx: Any,
+    umo: str, group_id: str, msg_id: str, target_uid: str, target_text: str, persona_id: str,
+    vibe_mode: GroupChatMode, mpm: float, routing: RoutingResult, decision: Any,
+    draft_text: str, staged_atts: list[dict[str, Any]], short_close: bool,
+    allow_ambient_skip: bool, is_direct: bool, is_ongoing: bool, snapshot_id: int,
+    budget_enter: float, trace: Any, pending_sent: list[ReplySentEvent] | None,
+) -> bool:
+    """Run draft middleware, closure/skip gates, pacer, segment delivery, trace record, and finalize."""
+    from ..models import PacedPlan, PacedSegment
+    from ..sdk import ReplyDraft
+    from . import latency_trace as lt
+    from . import tuning_sync as ts
+    from .image_context import guard_private_image_reaction, has_unsupported_punctuation_claim
+    from .reply_clock import ground_clock_claim
+
+    cancel_ev = delivery.cancel_ev
+    if not short_close and allow_ambient_skip and not staged_atts and ts.is_ambient_skip_reply(draft_text):
+        scheduler.room_budget.record_ambient_skip(umo)
+        scheduler.store.record_decision(umo=umo, msg_id=msg_id, user_id=target_uid, should_reply=False, action="ignore", reason="ambient_self_skip", backend="reply_gate", confidence=1.0)
+        if snapshot_id > 0:
+            scheduler.store.update_decision_snapshot_action(snapshot_id, action="ambient_self_skip", decision_json={**decision.to_dict(), "should_reply": False, "action": "ambient_self_skip", "reason": "ambient_self_skip"})
+        return False
+    draft = ReplyDraft(umo=umo, group_id=group_id, persona_id=persona_id, text=(draft_text or "").strip(), attachments=[] if short_close else staged_atts, metadata={"decision": decision.to_dict(), "trigger_msg_id": msg_id})
+    t_draft0 = time.monotonic()
+    draft = await scheduler.hub.bus.run_middleware("after_reply_draft", draft)
+    trace.after_draft_ms = (time.monotonic() - t_draft0) * 1000.0
+    draft.text = guard_private_image_reaction(ctx, scheduler.pacer.style_shaper.clean_media_placeholders(draft.text))
+    draft.text = ground_clock_claim(ctx, draft.text)
+    if has_unsupported_punctuation_claim(ctx, draft.text):
+        scheduler.store.record_decision(
+            umo=umo, msg_id=msg_id, user_id=target_uid, should_reply=False, action="ignore",
+            reason="unsupported_punctuation_claim", backend="reply_gate", confidence=1.0,
+        )
+        return False
+    if not sess.is_private and not short_close and ts.is_ambient_skip_reply(draft.text):
+        draft.text = ""
+    if cancel_ev.is_set() or not scheduler.debounce.is_turn_current(turn) or draft.suppress or (not draft.text.strip() and not draft.attachments):
+        return False
+    if short_close:
+        if not ts.is_short_group_closure(draft.text):
+            reason = "closure_skip" if ts.is_ambient_skip_reply(draft.text) else "closure_invalid"
+            scheduler.store.record_decision(umo=umo, msg_id=msg_id, user_id=target_uid, should_reply=False, action="close", reason=reason, backend="reply_gate", confidence=1.0)
+            if snapshot_id > 0:
+                scheduler.store.update_decision_snapshot_action(snapshot_id, action="close", decision_json={**decision.to_dict(), "should_reply": False, "reason": reason})
+            return False
+        draft.attachments = []
+    if draft.text.strip():
+        plan = await scheduler._invoke_pacer(
+            text=draft.text, mode=vibe_mode, input_text=target_text, mpm=mpm,
+            elapsed_gen_seconds=time.monotonic() - budget_enter, delay_scale=decision.delay_scale,
+            jitter_seed=f"{umo}:{msg_id}", target_length="brief" if short_close else decision.length, is_private=sess.is_private,
+        )
+        if short_close and (len(plan.segments) != 1 or not ts.is_short_group_closure(plan.segments[0].text)):
+            return False
+    else:
+        plan = PacedPlan(segments=[PacedSegment(text="", delay_seconds=0.0)], mode=vibe_mode.value, backend="attachment_only")
+
+    target_msg_ids = {msg_id, *batch_plan.merged_msg_ids}
+
+    def _on_first_send(send_ts: float) -> None:
+        delivery.sent_any, delivery.first_sent_ts = True, send_ts
+        scheduler.debounce.finish_judging(turn)
+
+    sent_att_records: list[dict[str, Any]] = []
+    timing_out: dict[str, float] = {}
+    sent_segments, sent_atts = await deliver_paced_segments(
+        scheduler, umo=umo, group_id=group_id, plan=plan, attachments=draft.attachments, base_meta={"trigger_msg_id": msg_id},
+        cancel_ev=cancel_ev, is_private=sess.is_private, delay_scale=decision.delay_scale, on_first_send=_on_first_send,
+        resolve_quote_msg_id=lambda: resolve_auto_quote_msg_id(sess, msg_id=msg_id, target_msg_ids=target_msg_ids, split_multi_direct=batch_plan.split_multi_direct),
+        sent_attachments_out=sent_att_records, timing_out=timing_out,
+    )
+    if not sent_segments and not sent_atts:
+        return False
+    trace.opening_sleep_ms, trace.first_send_ms = float(timing_out.get("opening_sleep_ms", 0.0)), float(timing_out.get("first_send_ms", 0.0))
+    lt.finalize_trace_delivery(trace, first_send_mono=float(timing_out.get("first_send_mono", 0.0)), ctx_extra=ctx.extra)
+    scheduler.latency_tracker.record(trace)
+    sent_ev = await finalize_sent_reply(
+        scheduler, sess=sess, umo=umo, group_id=group_id, msg_id=msg_id, persona_id=persona_id, vibe_mode=vibe_mode,
+        routing=routing, is_direct=is_direct, is_ongoing=is_ongoing, draft_text=draft.text, sent_segments=sent_segments,
+        sent_att_records=sent_att_records, first_sent_ts=delivery.first_sent_ts, reply_ctx=ctx, defer_emit=(pending_sent is not None),
+    )
+    if pending_sent is not None:
+        pending_sent.append(sent_ev)
+    return True

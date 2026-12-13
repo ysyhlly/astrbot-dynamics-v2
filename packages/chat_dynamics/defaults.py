@@ -7,6 +7,7 @@ DEFAULT_DEBOUNCE_SECONDS = 2.0
 DEFAULT_EXTENDED_COOLDOWN = 5.0
 DEFAULT_DEBOUNCE_MAX_CAP = 10.0
 DEFAULT_DIRECT_TAIL_SECONDS = 1.2
+DEFAULT_DIRECT_COMPLETE_TAIL_SECONDS = 0.35
 DEFAULT_PENDING_INPUT_TIMEOUT = 60.0
 DEFAULT_PENDING_INPUT_SOFT_TIMEOUT = 6.0
 DEFAULT_MAX_BARGE_IN_COALESCES = 2
@@ -44,7 +45,11 @@ DEFAULT_MIN_CONFIDENCE = 0.60
 WAKE_RECIPIENT_FLOOR = 0.35
 DEFAULT_QUOTE_REPLY_THRESHOLD = 40.0
 DEFAULT_NAME_REPLY_THRESHOLD = 45.0
-DEFAULT_AMBIENT_COOLDOWN_SECONDS = 18.0
+DEFAULT_AMBIENT_COOLDOWN_SECONDS = 45.0
+DEFAULT_CALIBRATED_AMBIENT_ENABLED = True
+DEFAULT_CALIBRATED_AMBIENT_LIVELY_FLOOR = 0.23
+DEFAULT_CALIBRATED_AMBIENT_SENSIBLE_FLOOR = 0.36
+DEFAULT_CALIBRATED_AMBIENT_QUOTE_PENALTY = 0.04
 DEFAULT_PRIVATE_REPLY_PROVIDER_ID = ""
 AMBIENT_BUDGET_PER_MINUTE: dict[str, int] = {"ghost": 0, "sensible": 2, "lively": 4}
 MAX_DECISION_REQUEST_CHARS = 18000
@@ -106,13 +111,23 @@ REASON_CRITERIA: dict[str, str] = {
 }
 
 ACTION_GOALS_ZH: dict[str, str] = {
-    "reply": "给出带个人立场、具体吐槽点、新视角或自然追问的实质回复；严禁换词复读前文或只做空泛附和（如“太狠了/确实离谱/太真实了”），不要客服腔或滥用😂。",
-    "acknowledge": "简短自然地回应目标消息，不套客服模板，避免无关展开。",
+    "reply": (
+        "给出带个人立场、具体吐槽点、新视角或自然追问的实质回复；"
+        "严禁复读或起手转述对方刚说了/叫了什么（如“被你叫XX了”“你刚说…”），"
+        "严禁换词复读前文或只做空泛附和（如“太狠了/确实离谱/太真实了”），"
+        "未问起时不主动汇报自己在干什么，不要客服腔或滥用😂。"
+    ),
+    "acknowledge": "简短自然地直接回应，不要复读对方原话或称呼、不主动汇报自己在干什么、不套客服模板，避免无关展开。",
     "clarify": "只问一句中性的澄清，确认妨碍作答的关键信息。",
     "close": "简短收尾，不再抛出新问题。",
     "ignore": "本轮保持安静，继续旁听。",
     "wait": "等待对方补充后续内容。",
 }
+
+REPLY_HYGIENE_PROMPT_ZH = (
+    "直接输出自然聊天文本，不要手写「[图片]」「[表情]」「[表情包]」等媒体占位符；"
+    "严禁复读、转述或起手播报对方刚说了/叫了什么，未问起时不要每句主动汇报自己正在干什么、刚干完什么或准备干什么。"
+)
 
 COMPLETION_INSTRUCTIONS = (
     "Has the speaker finished? Missing punctuation or short casual text is still complete. "
@@ -172,6 +187,14 @@ DEFAULT_MAX_FRAGMENT_CHARS = 70
 DEFAULT_AGENT_CONCURRENCY = 2
 DEFAULT_AGENT_REPLY_RESERVE = 1
 DEFAULT_AGENT_MAX_QUEUE = 64
+DEFAULT_BG_IDLE_GRACE_SECONDS = 15.0
+DEFAULT_BG_PREEMPT_LOCAL_SAME_ORIGIN = True
+DEFAULT_REPLY_CONTEXT_TIMEOUT_SECONDS = 2.2
+DEFAULT_TIERED_TOOL_ROUTING_ENABLED = True
+DEFAULT_TIERED_CONTEXT_BUDGET_ENABLED = True
+DEFAULT_SPECULATIVE_PREFETCH_ENABLED = True
+DEFAULT_OPENING_FLOOR_WAIVE_ON_SLOW_GEN = True
+DEFAULT_PERSONA_CACHE_TTL_SECONDS = 30.0
 DEFAULT_CIRCUIT_THRESHOLD = 5
 DEFAULT_CIRCUIT_BASE_COOLDOWN = 10.0
 DEFAULT_CIRCUIT_MAX_COOLDOWN = 120.0
@@ -189,3 +212,8 @@ DEFAULT_IMAGE_CACHE_MAX_ROWS_PER_UMO = 120
 DEFAULT_IMAGE_CACHE_MAX_FILES = 200
 DEFAULT_IMAGE_CACHE_MAX_BYTES = 15 * 1024 * 1024
 DEFAULT_IMAGE_TOOL_MAX_RETURN = 4
+
+# Reply prompt context window (how much recent conversation is fed to the reply model)
+DEFAULT_REPLY_HISTORY_MESSAGES = 30
+DEFAULT_QUOTE_MAX_CHARS = 800
+DEFAULT_HOST_HISTORY_MESSAGES = 20

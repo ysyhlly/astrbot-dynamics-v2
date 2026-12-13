@@ -249,13 +249,21 @@ def test_core3_and_core4_budget_idle_grace_and_routing_preemption(tmp_path: Path
     """CORE-3 & CORE-4 (P1): capacity=2 has 0 idle grace (no starvation); capacity=1 foreground chat preempts bg."""
 
     async def _run() -> None:
-        # CORE-3: default capacity=2 does NOT apply 20s idle grace and ambient ingest does not starve bg.
+        # CORE-3 (W1 updated): capacity=2 enables default 15.0s idle grace; cold ambient ingest does not mark fg,
+        # direct ingest marks fg activity, and bg_idle_grace_seconds can be explicitly tuned to 0.0.
         _hub, scheduler, _host, store, _tstore = _make_env(tmp_path, max_concurrent_agents=2)
         try:
-            assert scheduler.budget.bg_idle_grace_seconds == 0.0
+            assert scheduler.budget.bg_idle_grace_seconds == 15.0
             await scheduler.ingest_message(
                 umo="group:g1", group_id="g1", user_id="u1", sender_name="A", text="路过", msg_id="m1", bot_id="bot"
             )
+            assert scheduler.budget.foreground_idle_remaining() == 0.0
+            await scheduler.ingest_message(
+                umo="group:g1", group_id="g1", user_id="u1", sender_name="A", text="在吗？",
+                msg_id="m2", bot_id="bot", mentioned_users=["bot"],
+            )
+            assert scheduler.budget.foreground_idle_remaining() > 0.0
+            scheduler.budget.configure(capacity=2, bg_idle_grace_seconds=0.0)
             assert scheduler.budget.foreground_idle_remaining() == 0.0
         finally:
             await scheduler.close()

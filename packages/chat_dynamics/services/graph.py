@@ -14,6 +14,7 @@ from ..defaults import (
     DEFAULT_DAG_TTL_SECONDS,
     DEFAULT_RECIPIENT_GAP_SECONDS,
     DEFAULT_RECIPIENT_LIFETIME_SECONDS,
+    DEFAULT_REPLY_HISTORY_MESSAGES,
     DEFAULT_TOPIC_WINDOW_SECONDS,
     DISCUSSION_LLM_SYSTEM_PROMPT,
     RERANK_HIGH_RULE_CONFIDENCE,
@@ -253,6 +254,7 @@ class ConversationRouter:
         rerank_timeout: float = RERANK_TIMEOUT_SECONDS,
         llm_timeout: float = ROUTING_LLM_TIMEOUT_SECONDS,
         enabled: bool = True,
+        history_messages: int = DEFAULT_REPLY_HISTORY_MESSAGES,
     ) -> None:
         self.topic_window_seconds = topic_window_seconds
         self.recipient_gap = recipient_gap
@@ -263,6 +265,7 @@ class ConversationRouter:
         self.rerank_timeout = rerank_timeout
         self.llm_timeout = llm_timeout
         self.enabled = enabled
+        self.history_messages = max(16, int(history_messages))
 
     def configure(
         self,
@@ -274,6 +277,7 @@ class ConversationRouter:
         rerank_timeout: float | None = None,
         llm_timeout: float | None = None,
         enabled: bool | None = None,
+        history_messages: int | None = None,
     ) -> None:
         if topic_window_seconds is not None:
             self.topic_window_seconds = max(30.0, float(topic_window_seconds))
@@ -289,6 +293,8 @@ class ConversationRouter:
             self.llm_timeout = max(1.0, min(30.0, float(llm_timeout)))
         if enabled is not None:
             self.enabled = bool(enabled)
+        if history_messages is not None:
+            self.history_messages = max(16, int(history_messages))
 
     def route_deterministic(
         self,
@@ -302,12 +308,12 @@ class ConversationRouter:
         """Fast deterministic pass (in-lock safe). Returns (result, topic_candidates, history)."""
         explicit_mention = bool(bot_id and bot_id in node.mentioned_users)
         vocative_mention = False
-        if not explicit_mention and bot_names:
+        if not node.mentioned_users and bot_names:
             vocative_mention = any(_matches_bot_name(node.text, name) for name in bot_names if name)
 
         quoted = dag.nodes.get(node.reply_to_id) if node.reply_to_id else None
         reply_sender_id = str(node.metadata.get("reply_sender_id") or "").strip()
-        explicit_reply_to_bot = bool(
+        explicit_reply_to_bot = (not node.mentioned_users or explicit_mention) and bool(
             (quoted is not None and (quoted.is_bot or quoted.user_id == bot_id))
             or (reply_sender_id and bot_id and reply_sender_id == bot_id)
         )
@@ -398,7 +404,7 @@ class ConversationRouter:
                 "id": n.msg_id, "user_id": n.user_id, "sender_name": n.sender_name or n.user_id,
                 "is_bot": n.is_bot, "text": n.text[:300], "mentions": list(n.mentioned_users), "quote_id": n.reply_to_id,
             }
-            for n in dag.get_recent_nodes(16)
+            for n in dag.get_recent_nodes(max(16, self.history_messages) + len(skip_ids))
             if n.msg_id not in skip_ids and (node.timestamp - n.timestamp) <= self.topic_window_seconds
         ]
         return result, candidates, history
@@ -570,7 +576,10 @@ class ConversationRouter:
             thr = self.rerank_threshold
             new_topic = topic if topic in offered and t_conf >= thr else base.topic_id
             new_t_conf = t_conf if topic in offered and t_conf >= thr else base.topic_confidence
-            if not (base.explicit_mention or base.explicit_reply_to_bot) and r_status == "MATCH" and recs:
+            explicit_recipient = base.explicit_mention or base.explicit_reply_to_bot or base.vocative_mention or (
+                base.reason in {"rule_explicit_mention", "rule_explicit_quote", "rule_bot_vocative"}
+            )
+            if not explicit_recipient and r_status == "MATCH" and recs:
                 new_addrs = tuple(dict.fromkeys(recs))
                 new_r_conf = r_conf
             else:

@@ -590,5 +590,6 @@ def build_overview_snapshot(scheduler: CoreDialogueScheduler) -> dict[str, Any]:
         "active_debounce_slots": scheduler.debounce.active_slot_count(),
         "pending_fragments": scheduler.debounce.pending_fragment_count(),
         "budget": scheduler.budget.snapshot(), "gateway": scheduler.hub.llm.stats(),
+        "latency": scheduler.latency_tracker.summary(),
         "recent_decisions": scheduler.store.recent_decisions(limit=15),
     }

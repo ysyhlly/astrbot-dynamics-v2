@@ -161,6 +161,19 @@ def test_router_switchable_rerank_and_llm_attribution() -> None:
         assert r_llm.addressee_ids == ("u1",)
         assert r_llm.backend_used == "llm"
 
+        forwarded = dag.add_message(
+            msg_id="m4", user_id="u3", sender_name="C", text="@B 把票留着", timestamp=109.0,
+            mentioned_users=["u2"],
+        )
+        explicit, candidates, history = router.route_deterministic(dag, forwarded, bot_id="bot")
+        strict = await router.attribute_out_of_lock(
+            base=explicit, text=forwarded.text, author_id="u3", bot_id="bot",
+            candidates=candidates, history=history, backend="llm", llm=gw,
+        )
+        assert strict.backend_used == "llm"
+        assert strict.addressee_ids == ("u2",)
+        assert strict.addressee_confidence == 1.0
+
     asyncio.run(run())
 
 
@@ -267,14 +280,23 @@ def test_pacer_style_shaping_segmentation_and_latency_subtraction() -> None:
     assert len(plan.segments) >= 2
     assert plan.segments[0].delay_seconds > 0
 
-    # Slow LLM call subtracts elapsed time while preserving a natural opening floor (~0.6-1.0s).
+    # Slow LLM call waives opening floor by default (0.0s), while legacy waive=False preserves ~0.6-1.0s floor.
     plan_slow = pacer(
         text="收到啦，我马上看看。",
         mode=GroupChatMode.CHILL_FADE,
         elapsed_gen_seconds=10.0,
     )
-    assert 0.6 <= plan_slow.segments[0].delay_seconds <= 1.0
+    assert plan_slow.segments[0].delay_seconds == 0.0
     assert plan_slow.segments[0].delay_seconds < plan.segments[0].delay_seconds
+
+    legacy_pacer = BuiltinPacer(waive_floor_on_slow_gen=False)
+    plan_legacy_slow = legacy_pacer(
+        text="收到啦，我马上看看。",
+        mode=GroupChatMode.CHILL_FADE,
+        elapsed_gen_seconds=10.0,
+    )
+    assert 0.6 <= plan_legacy_slow.segments[0].delay_seconds <= 1.0
+    assert plan_legacy_slow.segments[0].delay_seconds < plan.segments[0].delay_seconds
 
     zero_pacer = BuiltinPacer(base_thinking_delay=0.0, min_typing_delay=0.0)
     plan_zero = zero_pacer(text="收到啦，我马上看看。", mode=GroupChatMode.CHILL_FADE, elapsed_gen_seconds=10.0)

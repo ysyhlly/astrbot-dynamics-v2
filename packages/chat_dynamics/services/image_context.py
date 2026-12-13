@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import logging
 import mimetypes
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +30,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger("chat_dynamics.image_context")
 
 INSPECT_IMAGES_TOOL_NAME = "inspect_recent_images"
+_IMAGE_REFERENCE_RE = re.compile(
+    r"(?:图片|照片|表情包|截图|图中|图里|图上|看图|识图|读图|[这那]张图?|[这那]图"
+    r"|这(?:个)?是(?:什么|啥|谁)|这(?:个)?(?:什么意思|啥意思|怎么样)"
+    r"|什么梗|写了什么|画了什么|好看吗|可爱吗|帮我看|你看|快看|看看|看[这那下]|看一下"
+    r"|\b(?:photo|image|screenshot|picture|sticker|look at (?:this|it)|what does (?:it|this) say)\b)",
+    re.IGNORECASE,
+)
+_IMAGE_CAPTION_OPENING_RE = re.compile(
+    r"^(?:(?:[这那](?:张)?)?(?:图|照片|画面)(?:里|中|上|的|(?:吾辈|我)?看(?:了|见|起来))"
+    r"|(?:吾辈|我)?(?:看着|看起来|看见|看到)|(?:吾辈|我)(?:这会儿|现在)(?:正|在))"
+)
+_PUNCTUATION_CLAIM_RE = re.compile(
+    r"(?:这|那)(?:条|句|串)(?:话|消息|文字)?[里中]?(?:有|打了|带了|连着|连续)?"
+    r"(?:[0-9０-９一二三四五六七八九十两]+|好几|一堆)[个個]?(问号|感叹号)"
+)
 
 
 def extract_chain_images(components: Any) -> list[dict[str, Any]]:
@@ -217,6 +233,18 @@ def prepare_reply_image_context(
         if (len(cur_selected) + len(quoted_selected)) < max_images and not _mark_seen(item, seen_ids, seen_refs):
             quoted_selected.append({**item, "_origin": "quoted"})
 
+    # One speaker's words can take priority over an incidental image in the same turn.
+    is_private = bool(ctx.extra.get("is_private"))
+    spoken_text = ctx.trigger_text.replace("[图片]", "").strip()
+    refers_to_image = bool(_IMAGE_REFERENCE_RE.search(spoken_text))
+    text_takes_priority = bool(
+        cur_selected and not quoted_selected and any(char.isalnum() for char in spoken_text)
+        and not refers_to_image and not ctx.extra.get("multi_speaker_ambient")
+    )
+    use_history_images = not text_takes_priority and (
+        not is_private or (refers_to_image and not cur_selected and not quoted_selected)
+    )
+
     # Priority 3: topic-scoped history images (same topic/thread + orphan lead-in images before topic start)
     active_tid = routing.topic_id or node.topic_id
     active_thread = node.thread_id
@@ -235,7 +263,7 @@ def prepare_reply_image_context(
         ):
             other_text_topics.add(tid)
 
-    hist_rows = list(ctx.history[-lookback_msgs:])
+    hist_rows = ctx.history[-lookback_msgs:] if use_history_images else []
     hist_candidates: list[tuple[str, dict[str, Any], bool]] = []  # (msg_id, item, in_topic)
     for row in hist_rows:
         mid = str(row.get("id") or "").strip()
@@ -275,7 +303,7 @@ def prepare_reply_image_context(
     # Cold-start persisted handles (when DAG has no recent image nodes, e.g. right after restart)
     cold_selected: list[dict[str, Any]] = []
     cold_handles: list[dict[str, str]] = []
-    if not hist_candidates and store_recent:
+    if use_history_images and not hist_candidates and store_recent:
         cold_remaining = max(0, max_images - len(cur_selected) - len(quoted_selected))
         for rec in store_recent:
             age = node.timestamp - float(rec.get("timestamp") or 0.0)
@@ -337,6 +365,7 @@ def prepare_reply_image_context(
         "cold_handles": cold_handles[:6],
         "attached_count": len(final_attachments),
         "has_inspectable": bool(available_by_msg or cold_handles),
+        "text_takes_priority": text_takes_priority,
     }
 
 
@@ -378,6 +407,30 @@ def format_image_context_note(img_ctx: dict[str, Any] | None) -> str:
             f"未自动附带的历史图已标出 [图片 id=...]，若讨论涉及这些图可调用 {INSPECT_IMAGES_TOOL_NAME} 按 image_ids 或发言人查看原图。"
         )
     return f"[Images] {' '.join(notes)}" if notes else ""
+
+
+def guard_private_image_reaction(ctx: ReplyContext, text: str) -> str:
+    """Use a short conversational reaction when an uncaptioned image elicits an unsolicited caption."""
+    if (
+        ctx.extra.get("is_private")
+        and (ctx.extra.get("_image_context") or {}).get("current_anchors")
+        and not ctx.trigger_text.replace("[图片]", "").strip()
+        and _IMAGE_CAPTION_OPENING_RE.match(text.strip())
+    ):
+        return "嗯？"
+    return text
+
+
+def has_unsupported_punctuation_claim(ctx: ReplyContext, text: str) -> bool:
+    """Detect counts attributed to the current text when the punctuation is absent."""
+    if not (ctx.extra.get("_image_context") or {}).get("text_takes_priority"):
+        return False
+    punctuation = {"问号": "?？", "感叹号": "!！"}
+    for match in _PUNCTUATION_CLAIM_RE.finditer(text):
+        name = match[1]
+        if name not in ctx.trigger_text and not any(mark in ctx.trigger_text for mark in punctuation[name]):
+            return True
+    return False
 
 
 def _read_local_image_sync(ref: str) -> tuple[str, str] | None:

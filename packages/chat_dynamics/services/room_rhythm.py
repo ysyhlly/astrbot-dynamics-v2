@@ -7,6 +7,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..defaults import DEFAULT_AMBIENT_COOLDOWN_SECONDS
 from ..models import DebounceItem, DebounceResult
 
 __all__ = [
@@ -26,8 +27,8 @@ _TRIVIAL_ITEM_RE = re.compile(
     r"^(?:\[图片\]|嗯+|哦+|啊+|哈+|6+|ok|好的|行|收到|笑死|确实|对+|草+|\+1|[~～?？!！.\s]+)$",
     re.IGNORECASE,
 )
-_WORLD_SUPPRESS_CUES = ("sleeping", "sleep", "asleep", "熟睡", "入睡", "睡觉", "睡眠", "busy", "忙碌", "赶路", "勿扰")
-_WORLD_BOOL_SUPPRESS_KEYS = frozenset({"sleeping", "is_sleeping", "busy", "is_busy"})
+_WORLD_SUPPRESS_CUES = ("sleeping", "sleep", "asleep", "熟睡", "入睡", "睡觉", "睡眠", "勿扰")
+_WORLD_BOOL_SUPPRESS_KEYS = frozenset({"sleeping", "is_sleeping", "dnd", "do_not_disturb"})
 _MAX_TRACKED_ROOMS = 512
 _RECENT_REPLY_TIGHTEN_WINDOW = 45.0
 _RECENT_REPLY_JOIN_DELTA = 0.08
@@ -84,8 +85,8 @@ def _reply_sender_from_dag(item: DebounceItem, dag: Any) -> tuple[Any | None, st
 
 
 def _is_explicit_bot_item(item: DebounceItem, *, bot_id: str, dag: Any) -> bool:
-    if bot_id and bot_id in item.mentioned_users:
-        return True
+    if item.mentioned_users:
+        return bool(bot_id and bot_id in item.mentioned_users)
     quoted, reply_sender = _reply_sender_from_dag(item, dag)
     if quoted is not None and (getattr(quoted, "is_bot", False) or (bot_id and getattr(quoted, "user_id", "") == bot_id)):
         return True
@@ -293,7 +294,7 @@ class RoomBudgetTracker:
     def __init__(
         self,
         *,
-        ambient_cooldown_seconds: float = 18.0,
+        ambient_cooldown_seconds: float = DEFAULT_AMBIENT_COOLDOWN_SECONDS,
         budget_sensible: int = 2,
         budget_lively: int = 4,
         homeostatic_enabled: bool = True,
@@ -471,7 +472,10 @@ class RoomBudgetTracker:
         # Bounded, reversible adaptive feedback delta from timing_miss_rate, [SKIP], and barge-ins.
         fb_join = 0.0
         if eff_tmr is not None and eff_tmr >= 0.20:
-            fb_join += min(0.14, (eff_tmr - 0.15) * 0.25)
+            # Decay stale timing_miss_rate linearly from 1.0 at 15 min silence down to 0.0 at 30 min.
+            tmr_scale = max(0.0, 1.0 - (seconds_since - 900.0) / 900.0) if seconds_since > 900.0 else 1.0
+            if tmr_scale > 0.0:
+                fb_join += min(0.14, (eff_tmr - 0.15) * 0.25) * tmr_scale
         if skips_recent > 0:
             fb_join += min(0.09, skips_recent * 0.03)
         if barge_ins_recent >= 2:

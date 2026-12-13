@@ -13,10 +13,14 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from .embed_cache import EmbedCache
+
 logger = logging.getLogger("chat_dynamics.sdk.gateway")
 
-_CAPTURED_RAW_RESP: ContextVar[Any] = ContextVar("_dynamics_sdk_raw_resp", default=None)
-_CAPTURED_PROVIDER_ID: ContextVar[str] = ContextVar("_dynamics_sdk_provider_id", default="")
+# wait_for runs the backend in a child task. Share one capture per call.
+_CAPTURE: ContextVar[dict[str, Any] | None] = ContextVar("_dynamics_capture", default=None)
+
+
 _IN_BG_JOB: ContextVar[bool] = ContextVar("_dynamics_sdk_in_bg", default=False)
 _SECRET_PATTERNS = (
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]+=*"), r"\1[REDACTED]"),
@@ -82,15 +86,8 @@ def _read_attr_or_key(obj: Any, *names: str) -> Any:
     if obj is None:
         return None
     if isinstance(obj, dict):
-        for name in names:
-            if name in obj and obj[name] is not None:
-                return obj[name]
-        return None
-    for name in names:
-        val = getattr(obj, name, None)
-        if val is not None:
-            return val
-    return None
+        return next((obj[n] for n in names if n in obj and obj[n] is not None), None)
+    return next((v for n in names if (v := getattr(obj, n, None)) is not None), None)
 
 
 def _as_nonneg_int(value: Any) -> int:
@@ -105,12 +102,8 @@ def _as_nonneg_int(value: Any) -> int:
 def _extract_usage_counts(usage_obj: Any) -> tuple[int, int, int]:
     p = _as_nonneg_int(_read_attr_or_key(usage_obj, "prompt_tokens", "input_tokens", "prompt_token_count", "input"))
     if p == 0:
-        p = _as_nonneg_int(_read_attr_or_key(usage_obj, "input_other")) + _as_nonneg_int(
-            _read_attr_or_key(usage_obj, "input_cached")
-        )
-    c = _as_nonneg_int(
-        _read_attr_or_key(usage_obj, "completion_tokens", "output_tokens", "candidates_token_count", "output")
-    )
+        p = _as_nonneg_int(_read_attr_or_key(usage_obj, "input_other")) + _as_nonneg_int(_read_attr_or_key(usage_obj, "input_cached"))
+    c = _as_nonneg_int(_read_attr_or_key(usage_obj, "completion_tokens", "output_tokens", "candidates_token_count", "output"))
     t = _as_nonneg_int(_read_attr_or_key(usage_obj, "total_tokens", "total_token_count", "total"))
     return p, c, t
 
@@ -213,6 +206,7 @@ class LLMGateway:
         self._backends: dict[str, Callable[..., Awaitable[Any]] | None] = {"chat": None, "rerank": None, "embed": None}
         self._budget: Any = None
         self._usage_listener: Callable[[TokenUsageRecord], Any] | None = None
+        self._embed_cache = EmbedCache()
         self._stats = {"inflight": 0, "completed": 0, "errors": 0, "bg_queued": 0, "bg_dropped": 0, "tokens_total": 0}
 
     def bind_chat(self, fn: Callable[..., Awaitable[str]] | None) -> None:
@@ -229,9 +223,14 @@ class LLMGateway:
         self._budget = budget
 
     def unbind_all(self) -> None:
-        """Clear bound host backends and budget scheduler (safe on Core unload/hot-reload)."""
+        """Clear bound host backends, budget scheduler, and embed cache (safe on Core unload/hot-reload)."""
         self._backends = {"chat": None, "rerank": None, "embed": None}
         self._budget = None
+        self._embed_cache.clear()
+
+    def clear_embed_cache(self) -> None:
+        """Clear the short-TTL embedding cache and any tracked in-flight keys."""
+        self._embed_cache.clear()
 
     def configure(self, *, concurrency_limit: int | None = None, default_timeout: float | None = None) -> None:
         """Dynamically adjust gateway concurrency semaphore and default timeout."""
@@ -251,32 +250,21 @@ class LLMGateway:
     @staticmethod
     def capture_raw_response(raw_resp: Any) -> None:
         """Attach a provider's raw response inside a bound backend so real usage is extracted."""
-        _CAPTURED_RAW_RESP.set(raw_resp)
+        if (capture := _CAPTURE.get()) is not None:
+            capture["raw"] = raw_resp
 
     @staticmethod
     def capture_provider_id(provider_id: str) -> None:
         """Attach the resolved host provider ID inside a bound backend for telemetry attribution."""
         if provider_id and str(provider_id).strip():
-            _CAPTURED_PROVIDER_ID.set(str(provider_id).strip())
+            if (capture := _CAPTURE.get()) is not None:
+                capture["provider"] = str(provider_id).strip()
 
     def record_usage(
-        self,
-        *,
-        plugin_id: str = "chat_dynamics",
-        call_type: str = "chat",
-        provider_id: str = "",
-        model: str = "",
-        umo: str = "",
-        raw_resp: Any = None,
-        prompt_text: str = "",
-        output_text: str = "",
-        prompt_tokens: int | None = None,
-        completion_tokens: int | None = None,
-        total_tokens: int | None = None,
-        latency_ms: float = 0.0,
-        estimated: bool | None = None,
-        ok: bool = True,
-        error: str = "",
+        self, *, plugin_id: str = "chat_dynamics", call_type: str = "chat", provider_id: str = "", model: str = "",
+        umo: str = "", raw_resp: Any = None, prompt_text: str = "", output_text: str = "",
+        prompt_tokens: int | None = None, completion_tokens: int | None = None, total_tokens: int | None = None,
+        latency_ms: float = 0.0, estimated: bool | None = None, ok: bool = True, error: str = "",
     ) -> TokenUsageRecord:
         """Normalize and emit a ``TokenUsageRecord`` to the registered listener (fail-open)."""
         if prompt_tokens is None and completion_tokens is None and total_tokens is None:
@@ -336,9 +324,12 @@ class LLMGateway:
                 finally:
                     self._stats["inflight"] -= 1
 
+        pid = str(kwargs.get("provider_id") or "")
+        if _IN_BG_JOB.get() and self._budget is not None and callable(reg_bg := getattr(self._budget, "register_bg_provider", None)):
+            reg_bg(pid)
         in_fg = bool(getattr(self._budget, "is_in_foreground", lambda: False)())
         if self._budget is not None and callable(getattr(self._budget, "run", None)) and not _IN_BG_JOB.get() and not in_fg:
-            return await self._budget.run("routing", _exec_sem, provider_id=str(kwargs.get("provider_id") or ""), acquire_timeout=max(float(eff_timeout), 15.0))
+            return await self._budget.run("routing", _exec_sem, provider_id=pid, acquire_timeout=max(float(eff_timeout), 15.0))
         return await _exec_sem()
 
     async def _call_tracked(
@@ -347,14 +338,15 @@ class LLMGateway:
         output_from_res: bool = False, usage_type: str = "",
     ) -> Any:
         t0 = time.perf_counter()
-        tok, ptok = _CAPTURED_RAW_RESP.set(None), _CAPTURED_PROVIDER_ID.set("")
+        capture: dict[str, Any] = {}
+        tok = _CAPTURE.set(capture)
         try:
             res = await self._run(call_type, timeout, *args, **kwargs)
-            raw_resp = _CAPTURED_RAW_RESP.get()
+            raw_resp = capture.get("raw")
             if self._usage_listener is not None or (output_from_res and raw_resp is not None):
                 self.record_usage(
                     plugin_id=plugin_id or "chat_dynamics", call_type=usage_type or call_type,
-                    provider_id=provider_id or _CAPTURED_PROVIDER_ID.get(), model=model, umo=umo,
+                    provider_id=capture.get("provider") or provider_id, model=model, umo=umo,
                     raw_resp=raw_resp, prompt_text=prompt_text,
                     output_text=str(res or "") if output_from_res else "",
                     latency_ms=(time.perf_counter() - t0) * 1000.0, ok=True,
@@ -364,15 +356,14 @@ class LLMGateway:
             if self._usage_listener is not None:
                 self.record_usage(
                     plugin_id=plugin_id or "chat_dynamics", call_type=usage_type or call_type,
-                    provider_id=provider_id or _CAPTURED_PROVIDER_ID.get(), model=model, umo=umo,
+                    provider_id=capture.get("provider") or provider_id, model=model, umo=umo,
                     prompt_tokens=0, completion_tokens=0, total_tokens=0, estimated=False,
                     latency_ms=(time.perf_counter() - t0) * 1000.0, ok=False,
                     error=_format_exc(exc, timeout=self._timeout if timeout is None else timeout),
                 )
             raise
         finally:
-            _CAPTURED_RAW_RESP.reset(tok)
-            _CAPTURED_PROVIDER_ID.reset(ptok)
+            _CAPTURE.reset(tok)
 
     async def chat(
         self, prompt: str, *, system: str = "", provider_id: str = "", timeout: float | None = None,
@@ -407,10 +398,18 @@ class LLMGateway:
         self, texts: list[str], *, provider_id: str = "", timeout: float | None = None,
         plugin_id: str = "", umo: str = "", model: str = "",
     ) -> list[list[float]]:
-        return await self._call_tracked(
-            "embed", prompt_text="\n".join(texts), provider_id=provider_id, timeout=timeout,
-            plugin_id=plugin_id, umo=umo, model=model, args=(texts,), kwargs={"provider_id": provider_id},
-        )
+        if self._backends.get("embed") is None:
+            raise RuntimeError("LLMGateway 'embed' backend is not bound.")
+        if not texts:
+            return []
+
+        async def _fetch(missing: list[str]) -> list[list[float]]:
+            return await self._call_tracked(
+                "embed", prompt_text="\n".join(missing), provider_id=provider_id, timeout=timeout,
+                plugin_id=plugin_id, umo=umo, model=model, args=(missing,), kwargs={"provider_id": provider_id},
+            )
+
+        return await self._embed_cache.get_or_fetch(texts, provider_id=provider_id, fetch=_fetch)
 
     def _dec_owner(self, owner: str) -> None:
         if not owner:
@@ -422,13 +421,8 @@ class LLMGateway:
             self._bg_owner_counts[owner] = remaining
 
     def submit_background(
-        self,
-        coro_factory: Callable[[], Awaitable[Any]],
-        *,
-        name: str = "bg",
-        timeout: float | None = None,
-        plugin_id: str = "",
-        on_drop: Callable[[], None] | None = None,
+        self, coro_factory: Callable[[], Awaitable[Any]], *, name: str = "bg",
+        timeout: float | None = None, plugin_id: str = "", on_drop: Callable[[], None] | None = None,
     ) -> bool:
         loop = asyncio.get_running_loop()
         if self._bg_q is None or self._bg_loop is not loop or not any(not t.done() for t in self._bg_tasks):
@@ -554,7 +548,11 @@ class LLMGateway:
                 self._bg_q.task_done()
 
     def stats(self) -> dict[str, int]:
-        return {**self._stats, "bg_pending": self._bg_q.qsize() if self._bg_q else 0, "bg_workers": self._bg_workers, "concurrency_limit": self._limit}
+        return {
+            **self._stats, **self._embed_cache.stats(),
+            "bg_pending": self._bg_q.qsize() if self._bg_q else 0,
+            "bg_workers": self._bg_workers, "concurrency_limit": self._limit,
+        }
 
     async def shutdown(self) -> None:
         self._drop_queued(None)

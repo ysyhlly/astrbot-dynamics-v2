@@ -13,6 +13,8 @@ from typing import Any
 from ..defaults import (
     DEFAULT_DEBOUNCE_MAX_CAP,
     DEFAULT_DEBOUNCE_SECONDS,
+    DEFAULT_DIRECT_COMPLETE_TAIL_SECONDS,
+    DEFAULT_DIRECT_TAIL_SECONDS,
     DEFAULT_EXTENDED_COOLDOWN,
     DEFAULT_MAX_FRAGMENTS,
     DEFAULT_MAX_TURN_CHARS,
@@ -115,7 +117,8 @@ class DebounceBuffer:
         max_fragments: int = DEFAULT_MAX_FRAGMENTS,
         max_turn_chars: int = DEFAULT_MAX_TURN_CHARS,
         room_batch_enabled: bool = True,
-        direct_tail_seconds: float = 1.2,
+        direct_tail_seconds: float = DEFAULT_DIRECT_TAIL_SECONDS,
+        direct_complete_tail_seconds: float = DEFAULT_DIRECT_COMPLETE_TAIL_SECONDS,
         pending_input_timeout: float = DEFAULT_PENDING_INPUT_TIMEOUT,
         pending_input_soft_timeout: float = DEFAULT_PENDING_INPUT_SOFT_TIMEOUT,
         clock: Callable[[], float] = time.monotonic,
@@ -124,16 +127,14 @@ class DebounceBuffer:
         self.base_cooldown = max(0.05, float(base_cooldown))
         self.extended_cooldown = max(self.base_cooldown, float(extended_cooldown))
         self.max_cap = max(self.base_cooldown, float(max_cap))
-        self.max_fragments = max(1, int(max_fragments))
-        self.max_turn_chars = max(256, int(max_turn_chars))
+        self.max_fragments, self.max_turn_chars = max(1, int(max_fragments)), max(256, int(max_turn_chars))
         self.room_batch_enabled = bool(room_batch_enabled)
         self.direct_tail_seconds = max(0.0, min(10.0, float(direct_tail_seconds)))
+        self.direct_complete_tail_seconds = max(0.0, min(10.0, float(direct_complete_tail_seconds)))
         self._clock = clock
         self.detector = detector or IncompletenessDetector()
         self.pending = PendingInputManager(
-            pending_input_timeout=pending_input_timeout,
-            pending_input_soft_timeout=pending_input_soft_timeout,
-            clock=clock,
+            pending_input_timeout=pending_input_timeout, pending_input_soft_timeout=pending_input_soft_timeout, clock=clock
         )
         self._slots: dict[tuple[str, str], _DebounceSlot] = {}
         self._busy_umos: set[str] = set()
@@ -151,6 +152,7 @@ class DebounceBuffer:
         max_fragments: int | None = None,
         room_batch_enabled: bool | None = None,
         direct_tail_seconds: float | None = None,
+        direct_complete_tail_seconds: float | None = None,
         pending_input_timeout: float | None = None,
         pending_input_soft_timeout: float | None = None,
     ) -> None:
@@ -168,10 +170,15 @@ class DebounceBuffer:
             self.room_batch_enabled = bool(room_batch_enabled)
         if direct_tail_seconds is not None:
             self.direct_tail_seconds = max(0.0, min(10.0, float(direct_tail_seconds)))
-        self.pending.configure(
-            pending_input_timeout=pending_input_timeout,
-            pending_input_soft_timeout=pending_input_soft_timeout,
-        )
+        if direct_complete_tail_seconds is not None:
+            self.direct_complete_tail_seconds = max(0.0, min(10.0, float(direct_complete_tail_seconds)))
+        self.pending.configure(pending_input_timeout=pending_input_timeout, pending_input_soft_timeout=pending_input_soft_timeout)
+
+    def _effective_direct_tail(self, text: str) -> float:
+        clean = (text or "").strip()
+        if clean and clean != "[图片]" and (clean[-1] in "。！？?!" or len(clean) >= 10):
+            return min(self.direct_complete_tail_seconds, self.direct_tail_seconds)
+        return self.direct_tail_seconds
 
     def _spawn(self, coro: Awaitable[Any]) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
@@ -266,11 +273,10 @@ class DebounceBuffer:
                     slot.deferred_while_busy = False
                     last_uid = slot.items[-1].user_id
                     same_texts = [it.text for it in slot.items if not it.user_id or it.user_id == last_uid]
-                    slot_incomplete = self.detector.is_incomplete(self._merge_texts(same_texts, max_chars=self.max_turn_chars))
-                    target_tail = (
-                        self.extended_cooldown if slot_incomplete
-                        else (min(self.direct_tail_seconds, self.base_cooldown) if slot.has_direct_tail else self.base_cooldown)
-                    )
+                    merged_same = self._merge_texts(same_texts, max_chars=self.max_turn_chars)
+                    slot_incomplete = self.detector.is_incomplete(merged_same)
+                    eff_dir = self._effective_direct_tail(merged_same)
+                    target_tail = self.extended_cooldown if slot_incomplete else (min(eff_dir, self.base_cooldown) if slot.has_direct_tail else self.base_cooldown)
                     since_touch = max(0.0, now - slot.last_touch_time) if slot.last_touch_time > 0.0 else target_tail
                     touch_grace = max(0.0, target_tail - since_touch) if not cap_expired else 0.0
                     if cap_expired:
@@ -280,7 +286,7 @@ class DebounceBuffer:
                     else:
                         delay = max(remaining, touch_grace)
                     if slot.has_direct_tail and not slot_incomplete:
-                        delay = min(delay, max(_BUSY_RESUME_SHORT_DELAY, self.direct_tail_seconds))
+                        delay = min(delay, max(_BUSY_RESUME_SHORT_DELAY, eff_dir))
                     slot.epoch += 1
                     epoch = slot.epoch
                     if slot.timer_task and not slot.timer_task.done():
@@ -395,10 +401,11 @@ class DebounceBuffer:
             elapsed = now - slot.cap_started_at
             remaining_cap = eff_cap - elapsed
 
+            desired = eff_ext if incomplete else eff_base
+            if slot.has_direct_tail and not incomplete:
+                desired = min(self._effective_direct_tail(candidate), desired)
+
             if is_busy:
-                desired = eff_ext if incomplete else eff_base
-                if slot.has_direct_tail and not incomplete:
-                    desired = min(self.direct_tail_seconds, desired)
                 slot.epoch += 1
                 if slot.timer_task and not slot.timer_task.done():
                     slot.timer_task.cancel()
@@ -414,9 +421,6 @@ class DebounceBuffer:
                     slot.timer_task.cancel()
                 flushed = self._extract_locked(slot, now)
             else:
-                desired = eff_ext if incomplete else eff_base
-                if slot.has_direct_tail and not incomplete:
-                    desired = min(self.direct_tail_seconds, desired)
                 delay = max(0.0, min(desired, remaining_cap))
                 slot.epoch += 1
                 if slot.timer_task and not slot.timer_task.done():

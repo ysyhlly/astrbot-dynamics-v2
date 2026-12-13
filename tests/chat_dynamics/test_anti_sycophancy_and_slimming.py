@@ -50,6 +50,9 @@ def test_ambient_skip_prompt_and_parser() -> None:
     direct_goal = build_reply_goal_block(dec, allow_ambient_skip=False)
     assert "[SKIP]" in ambient_goal
     assert "[SKIP]" not in direct_goal
+    for goal_text in (ambient_goal, direct_goal):
+        assert "复读" in goal_text
+        assert "自己正在干什么" in goal_text
 
     for raw in ("[SKIP]", " [skip] ", "SKIP.", "【沉默】", "<silent>"):
         assert is_ambient_skip_reply(raw) is True
@@ -109,6 +112,82 @@ def test_scheduler_suppresses_ambient_skip_silently(tmp_path: Path) -> None:
     asyncio.run(_run())
     store.close()
     handle.dispose()
+
+
+def test_scheduler_closes_addressed_exchange_and_answers_new_requests(tmp_path: Path) -> None:
+    reset_hub()
+    hub = get_hub()
+    handle = hub.register_extension("chat_dynamics", version="2.0.0", title="core")
+    store = CoreSessionStore(tmp_path / "close.db")
+    store.init()
+    turns = [
+        ("行，我去试试，谢啦", "close", "去吧"),
+        ("好嘞那我先睡了，明早起来再改", "close", "[SKIP]"),
+        ("搞定了", "close", "试完记得回来告诉我"),
+        ("晚安", "close", "几点再来"),
+        ("晚安，顺便问下明早几点集合？", "reply", "明早九点"),
+        ("搞定了，不过第二段还请你看一下", "reply", "把第二段发来"),
+        ("今天这饭挺咸的", "reply", "[SKIP]"),
+        ("成了，东西已经拿到了，多亏你", "close", "好嘞"),
+        ("我先撤了，最后确认一下集合是九点还是十点", "reply", "九点"),
+    ]
+    sent: list[str] = []
+    seen: list[str] = []
+
+    async def fake_reply(ctx: ReplyContext, decision: ParticipationDecision) -> str:
+        _, expected_action, output = turns[len(seen)]
+        seen.append(decision.action)
+        assert decision.action == expected_action
+        _, user_prompt = build_reply_inputs(ctx)
+        assert ("1–5 字" in user_prompt) == (expected_action == "close")
+        return output
+
+    async def fake_send(umo: str, group_id: str, text: str, meta: dict[str, Any]) -> None:
+        sent.append(text)
+
+    async def fast_sleep(_seconds: float) -> None:
+        return None
+
+    sched = CoreDialogueScheduler(
+        handle=handle,
+        config=CoreConfig(enable=True, takeover_all=True),
+        store=store,
+        reply_generator=fake_reply,
+        segment_sender=fake_send,
+        sleep_fn=fast_sleep,
+    )
+    sched.decider.configure(semantic_completion_enabled=False)
+    jev_calls: list[str] = []
+
+    async def fake_close(text: str) -> bool:
+        jev_calls.append(text)
+        return text == "成了，东西已经拿到了，多亏你"
+
+    sched.decider.bind_closure_jev_evaluator(fake_close)
+
+    async def run() -> None:
+        try:
+            for index, (text, _, _) in enumerate(turns):
+                await sched.ingest_message(
+                    umo="bot:GroupMessage:99", group_id="99", user_id="u1", sender_name="Alice",
+                    text=text, msg_id=f"m{index}", mentioned_users=["bot"], immediate=True,
+                )
+            assert seen == [action for _, action, _ in turns]
+            assert sent == ["去吧", "明早九点", "把第二段发来", "好嘞", "九点"]
+            assert "成了，东西已经拿到了，多亏你" in jev_calls
+            assert "我先撤了，最后确认一下集合是九点还是十点" in jev_calls
+            assert "晚安，顺便问下明早几点集合？" not in jev_calls
+            reasons = store.fetchall("SELECT reason FROM decision_log WHERE backend = 'reply_gate'")
+            assert [row["reason"] for row in reasons].count("closure_skip") == 1
+            assert [row["reason"] for row in reasons].count("closure_invalid") == 2
+        finally:
+            await sched.close()
+
+    try:
+        asyncio.run(run())
+    finally:
+        store.close()
+        handle.dispose()
 
 
 def test_steam_monitor_context_on_demand(tmp_path: Path) -> None:

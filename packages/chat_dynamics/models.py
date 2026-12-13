@@ -12,6 +12,9 @@ from .defaults import (
     DEFAULT_DEBOUNCE_MAX_CAP,
     DEFAULT_DEBOUNCE_SECONDS,
     DEFAULT_EXTENDED_COOLDOWN,
+    DEFAULT_HOST_HISTORY_MESSAGES,
+    DEFAULT_QUOTE_MAX_CHARS,
+    DEFAULT_REPLY_HISTORY_MESSAGES,
 )
 from .sdk.config_schema import _coerce_bool
 
@@ -26,7 +29,7 @@ class GroupChatMode(str, Enum):
 
 @dataclass(slots=True)
 class CoreConfig:
-    """Validated user-facing Core configuration (15 focused keys)."""
+    """Validated user-facing Core configuration (18 focused keys)."""
 
     enable: bool = True
     takeover_all: bool = False
@@ -41,6 +44,9 @@ class CoreConfig:
     routing_backend: str = "rerank"
     rerank_provider: str = ""
     reply_provider: str = ""
+    reply_history_messages: int = DEFAULT_REPLY_HISTORY_MESSAGES
+    quote_max_chars: int = DEFAULT_QUOTE_MAX_CHARS
+    host_history_messages: int = DEFAULT_HOST_HISTORY_MESSAGES
     debounce_seconds: float = DEFAULT_DEBOUNCE_SECONDS
     max_concurrent_agents: int = DEFAULT_AGENT_CONCURRENCY
 
@@ -70,6 +76,18 @@ class CoreConfig:
             conc = max(1, min(16, int(data.get("max_concurrent_agents", DEFAULT_AGENT_CONCURRENCY))))
         except (TypeError, ValueError):
             conc = DEFAULT_AGENT_CONCURRENCY
+        try:
+            reply_history = max(1, min(200, int(data.get("reply_history_messages", DEFAULT_REPLY_HISTORY_MESSAGES))))
+        except (TypeError, ValueError):
+            reply_history = DEFAULT_REPLY_HISTORY_MESSAGES
+        try:
+            quote_chars = max(50, min(4000, int(data.get("quote_max_chars", DEFAULT_QUOTE_MAX_CHARS))))
+        except (TypeError, ValueError):
+            quote_chars = DEFAULT_QUOTE_MAX_CHARS
+        try:
+            host_history = max(0, min(100, int(data.get("host_history_messages", DEFAULT_HOST_HISTORY_MESSAGES))))
+        except (TypeError, ValueError):
+            host_history = DEFAULT_HOST_HISTORY_MESSAGES
 
         return cls(
             enable=_coerce_bool(data.get("enable", True), True),
@@ -85,6 +103,9 @@ class CoreConfig:
             routing_backend=r_backend,
             rerank_provider=str(data.get("rerank_provider") or "").strip(),
             reply_provider=str(data.get("reply_provider") or "").strip(),
+            reply_history_messages=reply_history,
+            quote_max_chars=quote_chars,
+            host_history_messages=host_history,
             debounce_seconds=debounce,
             max_concurrent_agents=conc,
         )

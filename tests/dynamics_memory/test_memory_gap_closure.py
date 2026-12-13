@@ -113,8 +113,10 @@ def test_chat_commands_and_llm_tools_end_to_end(tmp_path: Path) -> None:
     try:
         umo = "qq:GroupMessage:9201"
         ev = _FakeEvent(umo, "u1", "安安")
+        from dynamics_memory.models import EvidenceTurn
+        source = plugin.store.add_evidence(EvidenceTurn(umo=umo, sender_id="u1", text="我喜欢在雨天画水彩画"))
         rec = plugin.store.add_memory(
-            MemoryRecord(umo=umo, content="安安喜欢在雨天画水彩画", importance=0.85),
+            MemoryRecord(umo=umo, content="安安喜欢在雨天画水彩画", importance=0.85, evidence_ids=[source.id]),
             indexed_tokens=index_text("安安喜欢在雨天画水彩画"),
         )
         from datetime import datetime as _dt

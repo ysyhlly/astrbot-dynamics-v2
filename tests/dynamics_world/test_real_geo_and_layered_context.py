@@ -210,6 +210,7 @@ def test_unified_location_state_machine_and_layered_context_injection(runtime: D
     assert blocks_out[0][0] == "world_now"
     assert len(blocks_out[0][1].splitlines()) <= 2
     assert "愚园路咖啡馆" in blocks_out[0][1] and "上海" in blocks_out[0][1] and "手账本" in blocks_out[0][1]
+    assert "未问起勿提自己在干什么" in blocks_out[0][1]
 
     # 3. Layered Layer 2 (world_cues):
     # Place a keepsake and advance `now` beyond 48h so unrelated chat MUST NOT inject it

@@ -714,9 +714,10 @@ def test_core_full_schema_matrix_replay_and_peek_context(tmp_path: Path) -> None
         ext.use("before_reply_context", lambda c: (c.add_block("world", "当前时间 16:00，晴朗微风，正在书房看书。"), c)[1], priority=20)
 
         try:
-            # 1. Full 142-key grouped schema config + single-group reset
+            # 1. Full grouped schema config (9 groups incl. reply-context) + single-group reset
             st, cfg_res = await web.dispatch_http("GET", "/api/dynamics/core/config")
-            assert st == 200 and cfg_res["total_keys"] >= 140 and len(cfg_res["groups"]) == 8
+            assert st == 200 and cfg_res["total_keys"] >= 140 and len(cfg_res["groups"]) == 9
+            assert "context" in {group.get("id") for group in cfg_res["groups"]}
             assert "debounce_seconds" in cfg_res["config"] and "chars_per_second" in cfg_res["config"]
 
             st, saved = await web.dispatch_http(
@@ -1415,9 +1416,11 @@ def test_core_experience_fixes_regression_suite(tmp_path: Path) -> None:
             )
             assert rep["changed"] is True
 
-            # 8. XMOD-01 schema planned check
+            # 8. XMOD-01 schema planned check (155 keys: reply-context group adds reply_history_messages,
+            # host_history_messages and quote_max_chars on top of the previous 152)
             full_cfg = load_full_core_config(plugin.scheduler)
-            assert len(full_cfg) == 152
+            assert len(full_cfg) == 155
+            assert {"reply_history_messages", "host_history_messages", "quote_max_chars"} <= set(full_cfg)
             assert "private_reply_provider_id" in full_cfg
             planned_items = [it["key"] for g in raw_schema["groups"] for it in g["items"] if it.get("planned") is True]
             assert "daily_rhythm_enabled" in planned_items and "console_show_message_content" not in planned_items

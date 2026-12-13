@@ -19,6 +19,7 @@ from .services.command_guard import is_command_event, resolve_display_text, stop
 from .services.commands import handle_dynamics_admin, handle_dynamics_stop, handle_qunjian_command, handle_qunjian_help
 from .services.console_ops import _sync_runtime_tuning, load_full_core_config
 from .services.image_context import INSPECT_IMAGES_TOOL_NAME, execute_inspect_recent_images
+from .services.jev_adapter import load_closure_jev_evaluator
 from .store import CoreSessionStore, RecentImageStore, TokenUsageStore
 
 try:
@@ -35,13 +36,11 @@ except ImportError:
 
     class Star:  # type: ignore[no-redef]
         def __init__(self, context: Any = None, config: Any = None) -> None:
-            self.context = context
-            self.config = config or {}
+            self.context, self.config = context, config or {}
 
     class _FallbackFilter:
         class EventMessageType:
             ALL = "ALL"
-
         event_message_type = staticmethod(lambda *_a, **_kw: (lambda fn: fn))
         command = staticmethod(lambda *_a, **_kw: (lambda fn: fn))
         llm_tool = staticmethod(lambda name="": (lambda fn: (setattr(fn, "_astrbot_llm_tool_name", name or fn.__name__) or fn)))
@@ -79,23 +78,17 @@ class ChatDynamicsPlugin(Star):
             handle=self.handle, config=self.core_config, store=self.store, image_store=self.image_store,
             reply_generator=self._generate_host_reply, segment_sender=self._send_host_segment,
         )
-        ha.bind_host_llm_gateway(self.context, self.handle.llm, lambda: self.scheduler.config)
-        ha.bind_host_jev_evaluator(
-            self.context, self.scheduler.decider, lambda: self.scheduler.config, usage_recorder=self.token_store.record
-        )
+        ha.bind_host_llm_gateway(self.context, self.handle.llm, lambda: self.scheduler.config, budget=self.scheduler.budget)
+        ha.bind_host_jev_evaluator(self.context, self.scheduler.decider, lambda: self.scheduler.config, usage_recorder=self.token_store.record)
+        self.scheduler.decider.bind_closure_jev_evaluator(load_closure_jev_evaluator(base_dir, context))
         _sync_runtime_tuning(self.scheduler, load_full_core_config(self.scheduler))
-        self.web_host = CoreWebHost(
-            handle=self.handle, scheduler=self.scheduler, store=self.store, context=context, token_store=self.token_store
-        )
+        self.web_host = CoreWebHost(handle=self.handle, scheduler=self.scheduler, store=self.store, context=context, token_store=self.token_store)
         self.web_host.mount_on_astrbot(context)
-        self._idle_interval = max(0.01, float(idle_tick_interval))
-        self._idle_task: asyncio.Task[None] | None = None
+        self._idle_interval, self._idle_task = max(0.01, float(idle_tick_interval)), None
         self._start_idle_pump()
         cfg = self.scheduler.config
         if cfg.enable and not cfg.takeover_all and not cfg.takeover_groups and not cfg.private_chat_enabled:
-            astr_logger.info(
-                "群间核心已启用但当前未配置任何接管群/私聊范围；可在群内发送 /dynamics on 或在控制面板开启接管。"
-            )
+            astr_logger.info("群间核心已启用但当前未配置任何接管群/私聊范围；可在群内发送 /dynamics on 或在控制面板开启接管。")
 
     async def initialize(self) -> None:
         """AstrBot Star async startup hook: guarantees background idle heartbeat starts on boot."""
@@ -136,9 +129,13 @@ class ChatDynamicsPlugin(Star):
 
     async def _generate_host_reply(self, ctx: ReplyContext, _decision: ParticipationDecision) -> str:
         eff_pid = self.scheduler.resolve_reply_provider_id(is_private=bool(ctx.extra.get("is_private")) or not ctx.group_id)
+        cfg = self.scheduler.config
         return await ha.generate_host_reply(
             self.context, self.handle.llm, ctx, configured_provider_id=eff_pid,
             timeout=float(self.scheduler.runtime_tuning.get("reply_timeout", 60.0)),
+            history_messages=int(getattr(cfg, "reply_history_messages", 30)),
+            quote_max_chars=int(getattr(cfg, "quote_max_chars", 800)),
+            host_history_messages=int(getattr(cfg, "host_history_messages", 20)),
         )
 
     async def _send_host_segment(self, umo: str, _group_id: str, text: str, meta: dict[str, Any]) -> list[str]:
@@ -222,7 +219,7 @@ class ChatDynamicsPlugin(Star):
         umo = str(getattr(event, "unified_msg_origin", "") or (f"group:{group_id}" if group_id else f"private:{user_id}"))
         raw_name = event.get_sender_name() if callable(getattr(event, "get_sender_name", None)) else ""
         sender_name = str(raw_name or user_id).strip()
-        persona_id, _ = await ha.resolve_persona(self.context, umo)
+        persona_id, persona_prompt = await ha.resolve_persona(self.context, umo)
         meta: dict[str, Any] = {"mentioned_ids": list(fields["mentioned_users"])}
         for rkey in ("image_attachments", "reply_image_attachments", "reply_sender_id", "reply_sender_name", "reply_text", "reply_to_sender_id", "reply_to_sender_name", "reply_to_text"):
             if fields.get(rkey):
@@ -230,7 +227,7 @@ class ChatDynamicsPlugin(Star):
         await self.scheduler.ingest_message(
             umo=umo, group_id=group_id, user_id=user_id, sender_name=sender_name, text=text,
             msg_id=fields["msg_id"], reply_to_id=fields["reply_to_id"], mentioned_users=fields["mentioned_users"],
-            persona_id=persona_id, bot_id=bot_id, is_private=is_private, event=event,
+            persona_id=persona_id, persona_prompt=persona_prompt, bot_id=bot_id, is_private=is_private, event=event,
             dispatch_async=True, metadata=meta or None,
         )
 

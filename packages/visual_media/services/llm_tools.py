@@ -53,6 +53,8 @@ class VisualToolSuite:
         self.auto_collect_default = auto_collect_default
         self._config_getter = config_getter
         self.feedback_store = feedback_store
+        self._bg_collect_tasks: set[asyncio.Task[Any]] = set()
+        self._bg_collect_events: set[asyncio.Event] = set()
 
     def _cfg(self) -> dict[str, Any]:
         val = self._config_getter() if callable(self._config_getter) else None
@@ -94,6 +96,12 @@ class VisualToolSuite:
 
     async def before_reply_context(self, ctx: ReplyContext) -> ReplyContext:
         """Prefetch top candidate stickers and inject a compact prompt hint."""
+        tier = str(ctx.extra.get("context_tier") or "full").strip().lower()
+        decision = ctx.extra.get("decision")
+        decision_action = str(decision.get("action") or "").strip().lower() if isinstance(decision, dict) else ""
+        playful = any(word in ctx.trigger_text for word in ("哈哈", "笑死", "呜呜", "绷不住", "好耶", "贴贴"))
+        if decision_action == "close" or (tier == "minimal" and not playful):
+            return ctx
         cfg = self._cfg()
         if not bool(cfg.get("llm_joint_reply", True)) or not bool(cfg.get("auto_send_meme", True)):
             return ctx
@@ -105,7 +113,7 @@ class VisualToolSuite:
             blacklist=list(cfg.get("send_target_blacklist") or []),
         ):
             return ctx
-        policy = self.library.get_policy(scope_key, ctx.persona_id)
+        policy = await asyncio.to_thread(self.library.get_policy, scope_key, ctx.persona_id)
         if not policy.allow_stickers or policy.frequency == "off":
             return ctx
 
@@ -124,12 +132,15 @@ class VisualToolSuite:
         if max_cand <= 0:
             return ctx
         top_k = min(max_cand, 5 if policy.frequency == "more" else (2 if policy.frequency == "less" else 3))
+        if tier == "minimal":
+            top_k = 1
         results = await self.library.search_stickers(
             text,
             character=policy.preferred_character,
             scope_key=scope_key,
             persona_id=ctx.persona_id,
             limit=top_k,
+            use_embeddings=(tier != "minimal" and decision_action != "acknowledge"),
         )
         if not results:
             return ctx
@@ -333,8 +344,34 @@ class VisualToolSuite:
                 now=event.timestamp,
             )
 
+    async def _collect_inbound_attachments(
+        self, items: list[dict[str, Any]], *, scope_key: str, target_scope_mode: str, proxy: str, max_bytes: int
+    ) -> None:
+        for item in items:
+            try:
+                img_bytes = await self._load_attachment_bytes(item, proxy=proxy, max_bytes=max_bytes)
+                img_b64 = str(item.get("base64") or "")
+                if not img_bytes and not img_b64.strip():
+                    continue
+                await self.library.collect_sticker(
+                    image_bytes=img_bytes, image_base64="" if img_bytes else img_b64,
+                    category=str(item.get("category") or "general"), description=str(item.get("description") or ""),
+                    overlay_text=str(item.get("overlay_text") or ""), scope_mode=target_scope_mode, origin_scope=scope_key,
+                )
+            except Exception as exc:
+                logger.debug("Auto-collect sticker skipped in %s: %s", scope_key, exc)
+
+    async def wait_pending_auto_collect(self, timeout: float = 5.0) -> None:
+        """Await any in-flight background auto-collect jobs (for graceful shutdown / tests)."""
+        events = list(self._bg_collect_events)
+        if events:
+            await asyncio.wait_for(asyncio.gather(*(e.wait() for e in events), return_exceptions=True), timeout=timeout)
+        tasks = [t for t in self._bg_collect_tasks if not t.done()]
+        if tasks:
+            await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=timeout)
+
     async def on_turn_ingested(self, event: TurnEvent) -> None:
-        """Track human sticker reaction feedback and optionally collect inbound image stickers."""
+        """Track human sticker reaction feedback and asynchronously collect inbound image stickers."""
         if event.is_bot:
             return
         scope_key = event.group_id or event.umo
@@ -350,77 +387,70 @@ class VisualToolSuite:
             blacklist=list(cfg.get("steal_target_blacklist") or []),
         ):
             return
-        policy = self.library.get_policy(scope_key, event.persona_id)
-        if not (policy.auto_collect or self.auto_collect_default or bool(cfg.get("auto_collect_stickers", False))):
+        if not (self.auto_collect_default or bool(cfg.get("auto_collect_stickers", False))):
+            policy = await asyncio.to_thread(self.library.get_policy, scope_key, event.persona_id)
+            if not policy.auto_collect:
+                return
+        items = [dict(it) for it in attachments[:3] if isinstance(it, dict)]
+        if not items:
             return
         raw_audit = cfg.get("audit_required")
-        audit_req = True if raw_audit is None else bool(raw_audit)
-        target_scope_mode = "pending" if audit_req else "group"
+        target_scope_mode = "pending" if (True if raw_audit is None else bool(raw_audit)) else "group"
         proxy = str(cfg.get("proxy") or "").strip()
-        max_mb = max(1, min(64, int(cfg.get("upload_max_mb", 20) or 20)))
-        max_bytes = max_mb * 1024 * 1024
-        for item in attachments[:3]:
-            if not isinstance(item, dict):
-                continue
+        max_bytes = max(1, min(64, int(cfg.get("upload_max_mb", 20) or 20))) * 1024 * 1024
+        done_evt = asyncio.Event()
+        self._bg_collect_events.add(done_evt)
+
+        def _finish() -> None:
+            done_evt.set()
+            self._bg_collect_events.discard(done_evt)
+
+        async def _run_collect() -> None:
             try:
-                img_bytes = await self._load_attachment_bytes(item, proxy=proxy, max_bytes=max_bytes)
-                img_b64 = str(item.get("base64") or "")
-                if not img_bytes and not img_b64.strip():
-                    continue
-                await self.library.collect_sticker(
-                    image_bytes=img_bytes,
-                    image_base64="" if img_bytes else img_b64,
-                    category=str(item.get("category") or "general"),
-                    description=str(item.get("description") or ""),
-                    overlay_text=str(item.get("overlay_text") or ""),
-                    scope_mode=target_scope_mode,
-                    origin_scope=scope_key,
+                await self._collect_inbound_attachments(
+                    items, scope_key=scope_key, target_scope_mode=target_scope_mode, proxy=proxy, max_bytes=max_bytes
                 )
+            finally:
+                _finish()
+
+        submit_bg = getattr(getattr(self.handle, "llm", None), "submit_background", None)
+        if callable(submit_bg):
+            try:
+                try:
+                    accepted = bool(submit_bg(_run_collect, name=f"visual:auto_collect:{scope_key}", timeout=45.0, on_drop=_finish))
+                except TypeError:
+                    accepted = bool(submit_bg(_run_collect, name=f"visual:auto_collect:{scope_key}", timeout=45.0))
+                if not accepted:
+                    _finish()
+                return
             except Exception as exc:
-                logger.debug("Auto-collect sticker skipped in %s: %s", scope_key, exc)
-                continue
+                logger.debug("Auto-collect submit_background fallback: %s", exc)
+        if len(self._bg_collect_tasks) >= 16:
+            _finish()
+            return
+        task = asyncio.create_task(_run_collect(), name=f"visual:auto_collect:{scope_key}")
+        self._bg_collect_tasks.add(task)
+        task.add_done_callback(self._bg_collect_tasks.discard)
 
     # ── LLM Tool Wrappers ─────────────────────────────────────────────────
 
-    async def tool_search_stickers(
-        self,
-        query: str,
-        *,
-        character: str = "",
-        limit: int = 5,
-        scope_key: str = "",
-    ) -> dict[str, Any]:
+    async def tool_search_stickers(self, query: str, *, character: str = "", limit: int = 5, scope_key: str = "") -> dict[str, Any]:
         """Search sticker library using hybrid lexical + embedding matching."""
-        results = await self.library.search_stickers(
-            query,
-            character=character,
-            scope_key=scope_key,
-            limit=max(1, min(int(limit), 12)),
-        )
+        results = await self.library.search_stickers(query, character=character, scope_key=scope_key, limit=max(1, min(int(limit), 12)))
         return {
             "query": query,
             "count": len(results),
             "items": [
                 {
-                    "sticker_id": r.sticker.sticker_id,
-                    "category": r.sticker.category,
-                    "description": r.sticker.description,
-                    "overlay_text": r.sticker.overlay_text,
-                    "tags": r.sticker.tags,
-                    "character": r.sticker.character,
-                    "score": round(r.score, 4),
+                    "sticker_id": r.sticker.sticker_id, "category": r.sticker.category,
+                    "description": r.sticker.description, "overlay_text": r.sticker.overlay_text,
+                    "tags": r.sticker.tags, "character": r.sticker.character, "score": round(r.score, 4),
                 }
                 for r in results
             ],
         }
 
-    async def tool_send_sticker(
-        self,
-        sticker_id: str,
-        *,
-        scope_key: str = "",
-        persona_id: str = "",
-    ) -> dict[str, Any]:
+    async def tool_send_sticker(self, sticker_id: str, *, scope_key: str = "", persona_id: str = "") -> dict[str, Any]:
         """Resolve a sticker for sending and record a repetition-control receipt."""
         cfg = self._cfg()
         if not bool(cfg.get("auto_send_meme", True)):
@@ -445,76 +475,42 @@ class VisualToolSuite:
             return {"ok": False, "error": f"sticker_file_missing:{sticker_id}"}
         self.library.record_sent(entry.sticker_id, scope_key=scope_key)
         return {
-            "ok": True,
-            "sticker_id": entry.sticker_id,
-            "file_path": entry.file_path,
-            "category": entry.category,
-            "description": entry.description,
+            "ok": True, "sticker_id": entry.sticker_id, "file_path": entry.file_path,
+            "category": entry.category, "description": entry.description,
         }
 
     async def tool_generate_image(
-        self,
-        prompt: str,
-        *,
-        character_key: str = "",
-        template_id: str = "",
-        aspect_ratio: str = "",
-        resolution: str = "",
-        reference_ids: list[str] | None = None,
-        scope_key: str = "",
-        persona_id: str = "",
-        requester_user: str = "",
+        self, prompt: str, *, character_key: str = "", template_id: str = "", aspect_ratio: str = "",
+        resolution: str = "", reference_ids: list[str] | None = None, scope_key: str = "",
+        persona_id: str = "", requester_user: str = "",
     ) -> dict[str, Any]:
         """Generate an image via the active ``visual.image_backend`` slot."""
-        if scope_key:
-            policy = self.library.get_policy(scope_key, persona_id)
-            if not policy.allow_generation:
-                return {"ok": False, "error": "generation_disabled_by_policy"}
+        if scope_key and not self.library.get_policy(scope_key, persona_id).allow_generation:
+            return {"ok": False, "error": "generation_disabled_by_policy"}
         try:
             job = await self.generation.submit_job(
-                prompt=prompt,
-                mode="generate",
-                character_key=character_key,
-                template_id=template_id,
-                reference_ids=reference_ids,
-                aspect_ratio=aspect_ratio,
-                resolution=resolution,
-                requester_scope=scope_key,
-                requester_user=requester_user,
+                prompt=prompt, mode="generate", character_key=character_key, template_id=template_id,
+                reference_ids=reference_ids, aspect_ratio=aspect_ratio, resolution=resolution,
+                requester_scope=scope_key, requester_user=requester_user,
             )
         except (PermissionError, KeyError, ValueError) as exc:
             return {"ok": False, "error": format_deny_reason(str(exc))}
         return {"ok": job.status == "completed", "job": job.to_dict()}
 
     async def tool_edit_image(
-        self,
-        prompt: str,
-        *,
-        reference_ids: list[str] | None = None,
-        character_key: str = "",
-        aspect_ratio: str = "1:1",
-        resolution: str = "1K",
-        scope_key: str = "",
-        persona_id: str = "",
-        requester_user: str = "",
+        self, prompt: str, *, reference_ids: list[str] | None = None, character_key: str = "",
+        aspect_ratio: str = "1:1", resolution: str = "1K", scope_key: str = "",
+        persona_id: str = "", requester_user: str = "",
     ) -> dict[str, Any]:
         """Edit one or more library reference images via ``visual.image_backend``."""
         if not reference_ids and not character_key:
             return {"ok": False, "error": "edit_requires_reference_or_character"}
-        if scope_key:
-            policy = self.library.get_policy(scope_key, persona_id)
-            if not policy.allow_generation:
-                return {"ok": False, "error": "generation_disabled_by_policy"}
+        if scope_key and not self.library.get_policy(scope_key, persona_id).allow_generation:
+            return {"ok": False, "error": "generation_disabled_by_policy"}
         try:
             job = await self.generation.submit_job(
-                prompt=prompt,
-                mode="edit",
-                character_key=character_key,
-                reference_ids=reference_ids,
-                aspect_ratio=aspect_ratio,
-                resolution=resolution,
-                requester_scope=scope_key,
-                requester_user=requester_user,
+                prompt=prompt, mode="edit", character_key=character_key, reference_ids=reference_ids,
+                aspect_ratio=aspect_ratio, resolution=resolution, requester_scope=scope_key, requester_user=requester_user,
             )
         except (PermissionError, KeyError, ValueError) as exc:
             return {"ok": False, "error": format_deny_reason(str(exc))}
@@ -526,13 +522,7 @@ class VisualToolSuite:
         return {
             "count": len(chars),
             "items": [
-                {
-                    "key": c.key,
-                    "name": c.name,
-                    "appearance": c.appearance[:200],
-                    "style": c.style[:120],
-                    "reference_count": len(c.references),
-                }
+                {"key": c.key, "name": c.name, "appearance": c.appearance[:200], "style": c.style[:120], "reference_count": len(c.references)}
                 for c in chars
             ],
         }
@@ -543,13 +533,7 @@ class VisualToolSuite:
         return {
             "count": len(tpls),
             "items": [
-                {
-                    "template_id": t["template_id"],
-                    "name": t["name"],
-                    "category": t["category"],
-                    "aspect_ratio": t["aspect_ratio"],
-                    "resolution": t["resolution"],
-                }
+                {"template_id": t["template_id"], "name": t["name"], "category": t["category"], "aspect_ratio": t["aspect_ratio"], "resolution": t["resolution"]}
                 for t in tpls
             ],
         }
@@ -557,34 +541,10 @@ class VisualToolSuite:
     def tool_definitions(self) -> list[dict[str, Any]]:
         """Return compact JSON-schema metadata for AstrBot LLM tool registration."""
         return [
-            {
-                "name": "visual_search_stickers",
-                "description": "按情绪、图上文字、标签或角色检索表情包图库。",
-                "handler": self.tool_search_stickers,
-            },
-            {
-                "name": "visual_send_sticker",
-                "description": "按 visual_search_stickers 返回的 sticker_id 发送表情包。",
-                "handler": self.tool_send_sticker,
-            },
-            {
-                "name": "visual_generate_image",
-                "description": "根据提示词和可选角色参考形象或提示词模板生成图片。",
-                "handler": self.tool_generate_image,
-            },
-            {
-                "name": "visual_edit_image",
-                "description": "根据自然语言指令编辑图库参考图片。",
-                "handler": self.tool_edit_image,
-            },
-            {
-                "name": "visual_list_characters",
-                "description": "查询已保存的角色档案与参考形象列表。",
-                "handler": self.tool_list_characters,
-            },
-            {
-                "name": "visual_list_templates",
-                "description": "查询可用的图像生成提示词模板列表。",
-                "handler": self.tool_list_templates,
-            },
+            {"name": "visual_search_stickers", "description": "按情绪、图上文字、标签或角色检索表情包图库。", "handler": self.tool_search_stickers},
+            {"name": "visual_send_sticker", "description": "按 visual_search_stickers 返回的 sticker_id 发送表情包。", "handler": self.tool_send_sticker},
+            {"name": "visual_generate_image", "description": "根据提示词和可选角色参考形象或提示词模板生成图片。", "handler": self.tool_generate_image},
+            {"name": "visual_edit_image", "description": "根据自然语言指令编辑图库参考图片。", "handler": self.tool_edit_image},
+            {"name": "visual_list_characters", "description": "查询已保存的角色档案与参考形象列表。", "handler": self.tool_list_characters},
+            {"name": "visual_list_templates", "description": "查询可用的图像生成提示词模板列表。", "handler": self.tool_list_templates},
         ]

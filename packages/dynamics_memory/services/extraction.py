@@ -133,6 +133,15 @@ class UnifiedExtractionService:
         if len(turns) < threshold:
             return {"skipped": True, "reason": "below_min_turns", "pending_turns": len(turns)}
 
+        # Keep the activation threshold independent from the size of a generation.
+        # Retry only a smaller prefix after invalid JSON. The suffix stays pending.
+        route = (self.config.get("provider_settings_background_llm_provider_id")
+                 or self.config.get("learning_analysis_provider")
+                 or self.config.get("provider_settings_llm_provider_id") or "")
+        if "qwen4-35b-a3b-cyber" in str(route).lower():
+            turns = turns[:7]
+        while len(turns) > 1 and tuple(t.id for t in turns) in self._poison_counts:
+            turns = turns[:max(1, len(turns) // 2)]
         turn_ids = [t.id for t in turns]
         batch_key = tuple(turn_ids)
         if not has_substantive_signal(turns):
@@ -163,12 +172,7 @@ class UnifiedExtractionService:
         existing = await self.store.arun(_load_existing)
         prompt = self._build_batch_prompt(turns, existing)
 
-        llm_pid = str(
-            self.config.get("provider_settings_background_llm_provider_id")
-            or self.config.get("learning_analysis_provider")
-            or self.config.get("provider_settings_llm_provider_id")
-            or ""
-        ).strip()
+        llm_pid = str(route).strip()
         try:
             raw_reply = await self.handle.llm.chat(
                 prompt,
@@ -178,6 +182,9 @@ class UnifiedExtractionService:
                 umo=umo,
             )
             extracted = parse_json_object(raw_reply)
+            for key in ("memories", "traits", "events", "culture"):
+                if key in extracted and not isinstance(extracted[key], list):
+                    raise ValueError(f"Invalid extraction list: {key}")
         except Exception as exc:
             import time as _t
 
@@ -187,6 +194,8 @@ class UnifiedExtractionService:
             # Only poison-count deterministic JSON/payload parse errors; never silently drop turns on transient LLM outage.
             is_parse_err = isinstance(exc, (ValueError, json.JSONDecodeError, TypeError))
             poisoned = self._record_poison(batch_key) if is_parse_err else False
+            if poisoned and len(turn_ids) > 1:
+                poisoned = False
             if poisoned:
                 logger.warning("Marking poisoned extraction batch for %s after repeated parse failure: %s", umo, err_msg)
                 await self.store.arun(lambda: self.store.mark_evidence_extracted(turn_ids))
@@ -209,7 +218,9 @@ class UnifiedExtractionService:
             summary = {"error": str(exc)}
         finally:
             await self.store.arun(lambda: self.store.mark_evidence_extracted(turn_ids))
-            self._poison_counts.pop(batch_key, None)
+            for key in list(self._poison_counts):
+                if key and key[0] == turn_ids[0]:
+                    self._poison_counts.pop(key, None)
         summary["processed_turns"] = len(turn_ids)
         return summary
 

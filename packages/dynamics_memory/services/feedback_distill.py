@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from .feedback_quality import uncertain
 import re
 import time
 from typing import Any
@@ -189,8 +190,8 @@ class FeedbackDistillService:
 
         min_cases = max(1, _cfg_int(self.config, "feedback_distill_min_cases", 10))
         raw_cases = await self.store.arun(lambda: self.store.feedback.list_undistilled_cases(umo, persona_id=persona_id, limit=40))
-        timing_cases = [c for c in raw_cases if is_timing_miss(c)]
-        cases = [c for c in raw_cases if not is_timing_miss(c)][:30]
+        timing_cases = [c for c in raw_cases if is_timing_miss(c) or uncertain(c)]
+        cases = [c for c in raw_cases if not is_timing_miss(c) and not uncertain(c)][:30]
         if timing_cases:
             await self.store.arun(lambda: self.store.feedback.mark_cases_distilled([c.id for c in timing_cases]))
         if not cases:

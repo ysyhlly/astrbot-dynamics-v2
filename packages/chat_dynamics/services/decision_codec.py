@@ -13,6 +13,10 @@ from ..defaults import (
     ACTIONS,
     COMPLETION_CRITERIA,
     COMPLETION_INSTRUCTIONS,
+    DEFAULT_CALIBRATED_AMBIENT_ENABLED,
+    DEFAULT_CALIBRATED_AMBIENT_LIVELY_FLOOR,
+    DEFAULT_CALIBRATED_AMBIENT_QUOTE_PENALTY,
+    DEFAULT_CALIBRATED_AMBIENT_SENSIBLE_FLOOR,
     DEFAULT_DECISION_PROMPT,
     DEFAULT_JOIN_FLOOR,
     LENGTH_CRITERIA,
@@ -38,13 +42,37 @@ _SECRET_PATTERNS = (
     ),
 )
 
+_IMAGE_TAG_RE = re.compile(r"\[图片[^\]]*\]")
+_SPEAKER_PREFIX_RE = re.compile(r"(?m)^\[[^\]]{1,32}\]:\s*")
+_TRIVIAL_AMBIENT_RE = re.compile(
+    r"^(?:嗯+|哦+|啊+|哈+|6+|ok|好的|行|收到|笑死|确实|对+|草+|\+1|[~～?？!！.\s]+)$",
+    re.IGNORECASE,
+)
+
 __all__ = [
     "build_decision_questions",
     "build_decision_state",
+    "clean_ambient_text",
+    "is_substantive_ambient_text",
     "map_answers_to_decision",
     "parse_decision_answers",
     "sanitize_error_detail",
 ]
+
+
+def clean_ambient_text(text: str) -> str:
+    """Strip image tags and multi-speaker prefixes to expose substantive text."""
+    stripped = _SPEAKER_PREFIX_RE.sub("", text or "")
+    stripped = _IMAGE_TAG_RE.sub("", stripped)
+    return re.sub(r"\s+", " ", stripped).strip()
+
+
+def is_substantive_ambient_text(text: str, *, min_chars: int = 4) -> bool:
+    """Return True when cleaned ambient text is non-trivial and meets `min_chars`."""
+    clean = clean_ambient_text(text)
+    if len(clean) < max(1, int(min_chars)):
+        return False
+    return _TRIVIAL_AMBIENT_RE.match(clean) is None
 
 
 def sanitize_error_detail(exc: BaseException, *, max_len: int = 240) -> str:
@@ -138,7 +166,6 @@ def build_decision_state(inp: DecisionInput, *, decision_prompt: str = DEFAULT_D
     conv: dict[str, Any] = {
         "author": f"{inp.sender_name or inp.user_id}({inp.user_id})" if inp.sender_name and inp.sender_name != inp.user_id else inp.user_id,
         "text": inp.text[:1200],
-        "history": _compact_history(inp.recent_history, limit=8),
     }
     meta = inp.metadata if isinstance(inp.metadata, dict) else {}
     q_sid = str(meta.get("reply_to_sender_id") or meta.get("reply_sender_id") or "").strip()
@@ -148,13 +175,14 @@ def build_decision_state(inp: DecisionInput, *, decision_prompt: str = DEFAULT_D
         conv["quote"] = {k: v for k, v in (("to_id", q_sid), ("to_name", q_sname), ("text", q_text)) if v}
     if mentions := [str(m).strip() for m in (meta.get("mentioned_ids") or ()) if str(m).strip()]:
         conv["mentions"] = mentions[:8]
+    # Keep conversation & routing first so short-window (512-token) classifiers never truncate recipient/text cues.
+    conv["history"] = _compact_history(inp.recent_history, limit=8)
     state: dict[str, Any] = {
+        "conversation": conv,
+        "routing": _slim_routing(inp.routing),
         "policy": inp.presence_knob,
-        "decision_prompt": decision_prompt[:1000],
         "vibe": inp.vibe_mode.value,
         "mpm": round(float(getattr(inp.telemetrics, "mpm", 0.0) or 0.0), 1),
-        "routing": _slim_routing(inp.routing),
-        "conversation": conv,
     }
     if inp.persona_id:
         state["persona_id"] = inp.persona_id
@@ -171,6 +199,7 @@ def build_decision_state(inp: DecisionInput, *, decision_prompt: str = DEFAULT_D
                 merged_ctx[ek] = ev
     if merged_ctx:
         state["persona_context"] = _bound_persona_context(merged_ctx)
+    state["decision_prompt"] = decision_prompt[:1000]
     raw = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
     if len(raw) > MAX_DECISION_REQUEST_CHARS:
         state["conversation"]["history"] = _compact_history(inp.recent_history, limit=4)
@@ -248,6 +277,10 @@ def map_answers_to_decision(
     backend: str,
     join_floor: float | None = None,
     min_confidence: float | None = None,
+    calibrated_ambient_enabled: bool = DEFAULT_CALIBRATED_AMBIENT_ENABLED,
+    calibrated_ambient_lively_floor: float = DEFAULT_CALIBRATED_AMBIENT_LIVELY_FLOOR,
+    calibrated_ambient_sensible_floor: float = DEFAULT_CALIBRATED_AMBIENT_SENSIBLE_FLOOR,
+    calibrated_ambient_quote_penalty: float = DEFAULT_CALIBRATED_AMBIENT_QUOTE_PENALTY,
 ) -> ParticipationDecision:
     """Convert validated closed-vocabulary answers into a ParticipationDecision with policy floors."""
     thresholds = PRESENCE_THRESHOLDS.get(inp.presence_knob, PRESENCE_THRESHOLDS["sensible"])
@@ -293,9 +326,34 @@ def map_answers_to_decision(
     if reason not in REASONS:
         reason = "low_value_chatter"
 
+    raw_reason = reason
     below = action != "ignore" and not (join_prob >= eff_join and action_conf >= eff_conf)
     should_reply = action != "ignore" and not below
     if not should_reply:
+        if calibrated_ambient_enabled and _eligible_for_calibrated_ambient(inp, raw_reason=raw_reason):
+            is_other_quote = inp.routing.reason == "rule_explicit_quote" and not inp.routing.bot_is_addressee
+            base_floor = (
+                float(calibrated_ambient_lively_floor)
+                if inp.presence_knob == "lively"
+                else float(calibrated_ambient_sensible_floor)
+            )
+            j_delta = float(getattr(inp, "homeostatic_join_delta", 0.0) or 0.0)
+            eff_cal_floor = max(0.15, min(0.55, base_floor + j_delta))
+            if is_other_quote:
+                eff_cal_floor = min(0.60, eff_cal_floor + max(0.0, float(calibrated_ambient_quote_penalty)))
+            if join_prob >= eff_cal_floor:
+                return ParticipationDecision(
+                    should_reply=True,
+                    action="reply",
+                    state="casual",
+                    length="normal",
+                    reason="open_group_topic",
+                    confidence=max(action_conf, join_prob),
+                    join_probability=join_prob,
+                    target_msg_id=inp.msg_id,
+                    backend=f"{backend}:ambient_calibrated",
+                    goal=ACTION_GOALS_ZH["reply"],
+                )
         if below:
             reason = "below_threshold"
         action = "ignore"
@@ -313,3 +371,18 @@ def map_answers_to_decision(
         backend=backend,
         goal=ACTION_GOALS_ZH.get(action, ""),
     )
+
+
+def _eligible_for_calibrated_ambient(inp: DecisionInput, *, raw_reason: str) -> bool:
+    """Check strict safety guards before promoting an ambient turn via calibrated `join_prob`."""
+    if inp.is_private or inp.explicit_mention or inp.explicit_reply_to_bot:
+        return False
+    if inp.presence_knob not in {"lively", "sensible"}:
+        return False
+    if raw_reason == "boundary_or_sensitive":
+        return False
+    if inp.routing.reason == "rule_explicit_mention" and not inp.routing.bot_is_addressee:
+        return False
+    if inp.routing.reason == "rule_explicit_quote" and not inp.routing.bot_is_addressee:
+        return inp.presence_knob == "lively" and is_substantive_ambient_text(inp.text, min_chars=6)
+    return is_substantive_ambient_text(inp.text, min_chars=4)

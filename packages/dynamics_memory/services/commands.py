@@ -355,8 +355,12 @@ class MemoryCommandSuite:
         max_k = max(1, min(int(self.config.get("recall_engine_max_k", 10) or 10), 50))
         hits = await self.recall.recall(
             umo, query, persona_id=persona_id, sender_id=sender_id, sender_name=sender_name,
-            top_k=max(1, min(int(top_k), max_k)),
+            top_k=max(1, min(int(top_k), max_k)), touch=False,
         )
+        from .recall import grounded_hits
+        from .speaker_recall import is_group_umo
+        if is_group_umo(umo):
+            hits = grounded_hits(hits, query, sender_id)
 
         def _collect_impressions() -> list[dict[str, Any]]:
             out: list[dict[str, Any]] = []

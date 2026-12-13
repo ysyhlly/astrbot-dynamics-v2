@@ -132,6 +132,21 @@ def test_build_decision_state_truncates_persona_context_to_450_chars() -> None:
     assert len(full_raw) <= MAX_DECISION_REQUEST_CHARS
 
 
+def test_decision_state_serializes_recipient_clues_before_history() -> None:
+    inp = _sample_decision_input(
+        recent_history=[{"sender_name": "小林", "text": "刚才在聊周末的安排。"}],
+        metadata={"reply_to_sender_id": "u2", "reply_to_sender_name": "小林",
+                  "reply_to_text": "周末去哪儿？", "mentioned_ids": ["u2"]},
+    )
+
+    conversation = build_decision_state(inp)["conversation"]
+
+    assert list(conversation) == ["author", "text", "quote", "mentions", "history"]
+    assert conversation["quote"] == {"to_id": "u2", "to_name": "小林", "text": "周末去哪儿？"}
+    assert conversation["mentions"] == ["u2"]
+    assert conversation["history"] == [{"u": "小林", "t": "刚才在聊周末的安排。"}]
+
+
 def test_before_decision_context_timeout_and_error_fail_open_in_scheduler(tmp_path: Path) -> None:
     hub, scheduler, _host, store = _make_scheduler(tmp_path)
     slow_ext = hub.register_extension("slow_ext", "1.0.0")

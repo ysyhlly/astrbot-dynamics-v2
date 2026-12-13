@@ -213,7 +213,8 @@ def test_r2_core_03_lowered_decision_thresholds_take_effect() -> None:
             }
 
         dec = BuiltinParticipationDecider(
-            hub.llm, backend="jev", reply_probability_threshold=55.0, min_confidence=0.40, jev_evaluator=_jev
+            hub.llm, backend="jev", reply_probability_threshold=55.0, min_confidence=0.40,
+            jev_evaluator=_jev, calibrated_ambient_enabled=False,
         )
         inp = DecisionInput(
             umo="qq:GroupMessage:1", group_id="1", user_id="u1", sender_name="Alice",

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+from dataclasses import replace
 import logging
 import re
 import time
 from collections.abc import Sequence
 from typing import Any
 
-from chat_dynamics.sdk import ExtensionHandle
+from chat_dynamics.sdk import BUILTIN_PROVIDER_ID, ExtensionHandle
 
 from ..defaults import DEFAULT_CONFIG
 from ..models import DecayType, MemoryRecord, RecallHit, compute_decay_score
@@ -18,6 +20,7 @@ from .speaker_recall import (
     build_speaker_rerank_query,
     detect_speaker_recall_intent,
     extract_query_person_focus,
+    is_private_umo,
     merge_speaker_hits,
     resolve_mentioned_members,
     resolve_recall_umos,
@@ -27,12 +30,12 @@ from .text_utils import (
     assemble_balanced_hits,
     build_fts_query,
     context_excerpt,
-    cosine_similarities,
     format_memory_time_tag,
     has_negation_polarity,
     scoring_excerpt,
     tokenize,
 )
+from .vector_cache import MemoryVectorCache
 
 logger = logging.getLogger("dynamics_memory.recall")
 
@@ -152,6 +155,43 @@ def fuse_scores(
     return fused[: max(1, int(top_k))]
 
 
+def passes_group_threshold(hit: RecallHit, query: str, sender_id: str) -> bool:
+    if hit.score >= 0.40 or (hit.rerank_score or 0) >= 0.35:
+        return True
+    # Narrow rescue only when the speaker's own words overlap the question.
+    if hit.score < 0.35 or not sender_id or "我" not in query:
+        return False
+    terms = set(re.findall(r"(?=([\u4e00-\u9fff]{2}))", query)) - {"我上", "上次", "的是", "我说", "我的", "之前"}
+    return any(str(e.get("sender_id")) == str(sender_id)
+               and len([t for t in terms if t in str(e.get("text") or "")]) >= 2
+               for e in hit.evidence)
+
+
+def grounded_hits(hits: list[RecallHit], query: str, sender_id: str) -> list[RecallHit]:
+    """Only attributable evidence can enter group prompts or recall tools."""
+    personal = bool(re.search(r"我(?!们)|本人|答应过?我", query))
+    selected = []
+    for hit in hits:
+        if hit.conflicts:
+            continue
+        evidence = [e for e in hit.evidence if str(e.get("text") or "").strip()
+                    and e.get("sender_id") and e.get("role") != "assistant" and e["sender_id"] != "bot"]
+        if personal:
+            evidence = [e for e in evidence if sender_id and str(e["sender_id"]) == str(sender_id)]
+        if not evidence:
+            continue
+        # Never attribute a combined narrative to just one participant.
+        mixed = len({e.get("sender_id") for e in hit.evidence}) > 1
+        content = hit.content
+        if mixed or personal:
+            best = HybridRecallService._pick_supporting_evidence(evidence, body=hit.content, query=query)
+            content = str(best["text"])
+            evidence = [best]
+        selected.append(replace(hit, content=content, evidence=evidence,
+                                evidence_ids=[e["id"] for e in evidence if e.get("id")]))
+    return sorted(selected, key=lambda h: h.metadata.get("source") != "quoted_self_correction")
+
+
 class HybridRecallService:
     """Provides builtin `memory.retriever` and `memory.reranker` slot handlers and SDK-routed recall."""
 
@@ -170,19 +210,47 @@ class HybridRecallService:
         else:
             self.config = dict(DEFAULT_CONFIG)
         self._embed_warned = False
+        max_mb = float(self.config.get("memory_vector_cache_max_mb", 64) or 64)
+        self.vector_cache = MemoryVectorCache(max_mb=max_mb)
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+
+    def close_background_tasks(self) -> None:
+        for task in list(self._bg_tasks):
+            if not task.done():
+                task.cancel()
+        self._bg_tasks.clear()
+        self.vector_cache.clear()
+
+    def schedule_touch(self, ids: Sequence[int]) -> None:
+        """Record access without treating retrieval as confirmation."""
+        cleaned = [int(i) for i in ids if int(i) > 0]
+        self._schedule_touch(cleaned)
+
+    def _schedule_touch(self, ids: list[int]) -> None:
+        if not ids or self.handle.disposed:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _do_touch() -> None:
+            try:
+                if not self.handle.disposed:
+                    await self.store.arun(lambda: self.store.touch_memories(ids, reinforce=False))
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.debug("Background touch_memories skipped: %s", exc)
+
+        task = loop.create_task(_do_touch(), name="dynamics-memory-touch")
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def builtin_retrieve(
-        self,
-        umo: str,
-        query: str,
-        *,
-        persona_id: str = "",
-        top_k: int | None = None,
-        use_vector: bool | None = None,
-        bm25_weight: float | None = None,
-        vector_weight: float | None = None,
-        agreement_bonus: float | None = None,
-        temporal_weight: float | None = None,
+        self, umo: str, query: str, *, persona_id: str = "", top_k: int | None = None,
+        use_vector: bool | None = None, bm25_weight: float | None = None, vector_weight: float | None = None,
+        agreement_bonus: float | None = None, temporal_weight: float | None = None,
         decay_half_life_days: float | None = None,
     ) -> list[RecallHit]:
         """Builtin hybrid retriever combining FTS5/BM25, lazy-numpy Vector search, evidence & conflicts."""
@@ -194,38 +262,42 @@ class HybridRecallService:
         tokenizer = str(self.config.get("tokenizer", "builtin"))
         clean_q = str(query or "").strip()
         fts_q = build_fts_query(clean_q, tokenizer=tokenizer)
-        bm25_raw = (
-            await self.store.arun(lambda: self.store.search_memories_fts(umos, fts_q, persona_id=persona_id, limit=fetch_k))
-            if fts_q
-            else []
-        )
-        if not bm25_raw and len(clean_q) == 1 and _CJK_CHAR_RE.fullmatch(clean_q):
-            def _like_search() -> list[tuple[MemoryRecord, float]]:
-                umo_sql, umo_params = self.store._umo_clause(umos)
-                cl = [
-                    umo_sql,
-                    "status = 'active'",
-                    "content LIKE ?",
-                    "NOT EXISTS (SELECT 1 FROM json_each(memories.evidence_ids_json) je "
-                    "JOIN evidence e ON e.id = CAST(je.value AS INTEGER) WHERE e.umo = memories.umo AND e.hidden = 1)",
-                ]
-                ps: list[Any] = [*umo_params, f"%{clean_q}%"]
-                if persona_id:
-                    cl.append("(persona_id = '' OR persona_id = ?)")
-                    ps.append(persona_id)
-                ps.append(fetch_k)
-                rows = self.store.fetchall(
-                    f"SELECT * FROM memories WHERE {' AND '.join(cl)} ORDER BY last_accessed_at DESC LIMIT ?", ps
-                )
-                return [(self.store._row_to_memory(r), -1.0) for r in rows]
 
-            bm25_raw = await self.store.arun(_like_search)
-        bm25_hits = normalize_bm25_scores(bm25_raw)
+        async def _run_bm25() -> list[tuple[MemoryRecord, float]]:
+            bm25_raw = (
+                await self.store.arun(lambda: self.store.search_memories_fts(umos, fts_q, persona_id=persona_id, limit=fetch_k))
+                if fts_q
+                else []
+            )
+            if not bm25_raw and len(clean_q) == 1 and _CJK_CHAR_RE.fullmatch(clean_q):
+                def _like_search() -> list[tuple[MemoryRecord, float]]:
+                    umo_sql, umo_params = self.store._umo_clause(umos)
+                    cl = [
+                        umo_sql, "status = 'active'", "content LIKE ?",
+                        "NOT EXISTS (SELECT 1 FROM json_each(memories.evidence_ids_json) je "
+                        "JOIN evidence e ON e.id = CAST(je.value AS INTEGER) WHERE e.umo = memories.umo AND e.hidden = 1)",
+                    ]
+                    ps: list[Any] = [*umo_params, f"%{clean_q}%"]
+                    if persona_id:
+                        cl.append("(persona_id = '' OR persona_id = ?)")
+                        ps.append(persona_id)
+                    ps.append(fetch_k)
+                    rows = self.store.fetchall(
+                        f"SELECT * FROM memories WHERE {' AND '.join(cl)} ORDER BY last_accessed_at DESC LIMIT ?", ps
+                    )
+                    return [(self.store._row_to_memory(r), -1.0) for r in rows]
 
-        vec_hits: list[tuple[MemoryRecord, float]] = []
+                bm25_raw = await self.store.arun(_like_search)
+            return normalize_bm25_scores(bm25_raw)
+
         vectors_enabled = self.config.get("enable_vectors", True) if use_vector is None else bool(use_vector)
-        if vectors_enabled and clean_q:
-            vec_hits = await self._vector_search(umos, clean_q, persona_id=persona_id, limit=fetch_k)
+
+        async def _run_vec() -> list[tuple[MemoryRecord, float]]:
+            if not (vectors_enabled and clean_q):
+                return []
+            return await self._vector_search(umos, clean_q, persona_id=persona_id, limit=fetch_k)
+
+        bm25_hits, vec_hits = await asyncio.gather(_run_bm25(), _run_vec())
 
         raw_pth = self.config.get("importance_decay_protected_importance_threshold", 0.6)
         protected_th = 0.6 if raw_pth is None or raw_pth == "" else max(0.0, float(raw_pth))
@@ -269,50 +341,53 @@ class HybridRecallService:
     async def _vector_search(
         self, umo: str | Sequence[str], query: str, *, persona_id: str = "", limit: int = 24
     ) -> list[tuple[MemoryRecord, float]]:
+        self.vector_cache.configure(max_mb=self.config.get("memory_vector_cache_max_mb", 64))
         provider_id = str(self.config.get("embedding_provider_id", "")).strip()
         try:
             vectors = await self.handle.llm.embed([query], provider_id=provider_id)
         except Exception as exc:
             if not self._embed_warned:
                 self._embed_warned = True
-                logger.warning(
-                    "Vector recall unavailable (provider_id=%r): %s; falling back to BM25-only.",
-                    provider_id,
-                    exc,
-                )
+                logger.warning("Vector recall unavailable (provider_id=%r): %s; falling back to BM25-only.", provider_id, exc)
             return []
         if not vectors or not vectors[0]:
             return []
         query_vec = vectors[0]
-        rows = await self.store.arun(lambda: self.store.fetch_memories_with_vectors(umo, persona_id=persona_id))
-        if not rows:
-            return []
         raw_min_sim = self.config.get("recall_engine_min_similarity_for_retrieval", 0.05)
         min_sim = 0.05 if raw_min_sim is None or raw_min_sim == "" else float(raw_min_sim)
-        sims = cosine_similarities(query_vec, [blob for _, blob in rows])
-        scored = [(rec, max(0.0, float(sim))) for (rec, _), sim in zip(rows, sims, strict=False) if sim > min(0.95, max(0.0, min_sim))]
-        scored.sort(key=lambda pair: (-pair[1], pair[0].id))
-        return scored[:limit]
+        return await self.store.arun(
+            lambda: self.vector_cache.search(self.store, umo, query_vec, persona_id=persona_id, limit=limit, min_sim=min_sim)
+        )
 
     async def builtin_rerank(
-        self,
-        query: str,
-        hits: list[RecallHit],
-        *,
-        top_k: int | None = None,
+        self, query: str, hits: list[RecallHit], *, top_k: int | None = None,
+        fast_skip: bool = False, force_full: bool = False,
     ) -> list[RecallHit]:
-        """Builtin reranker using SDK LLMGateway.rerank with qualifier-preserving excerpts and local fallback."""
+        """Builtin reranker using SDK LLMGateway.rerank with smart fast-skip, tight timeout, and local fallback."""
         if not hits:
             return []
         limit = max(1, int(top_k or self.config["recall_top_k"]))
         if not self.config.get("enable_rerank", True):
             return hits[:limit]
         excerpt_chars = max(120, int(self.config.get("recall_engine_rerank_excerpt_max_chars", 360) or 360))
-        if len(hits) > 1:
+        has_conflicts = any(bool(h.conflicts) for h in hits)
+        fast_skip_enabled = bool(self.config.get("memory_rerank_fast_skip_enabled", True))
+        can_fast_skip = (
+            fast_skip_enabled
+            and not force_full
+            and not has_conflicts
+            and (
+                len(hits) <= 2
+                or (fast_skip and (float(hits[0].score) - float(hits[1].score)) >= 0.12)
+            )
+        )
+        if len(hits) > 1 and not can_fast_skip:
             docs = [scoring_excerpt(query, h.content, target_chars=excerpt_chars) for h in hits]
             rerank_pid = str(self.config.get("rerank_provider_id", "")).strip()
             try:
-                ranked = await self.handle.llm.rerank(query, docs, top_n=min(limit, len(hits)), provider_id=rerank_pid)
+                ranked = await self.handle.llm.rerank(
+                    query, docs, top_n=min(limit, len(hits)), provider_id=rerank_pid, timeout=1.2
+                )
                 if isinstance(ranked, list) and ranked:
                     reordered: list[RecallHit] = []
                     seen: set[int] = set()
@@ -346,22 +421,11 @@ class HybridRecallService:
         return hits[:limit]
 
     async def recall(
-        self,
-        umo: str,
-        query: str,
-        *,
-        persona_id: str = "",
-        sender_id: str = "",
-        sender_name: str = "",
-        top_k: int | None = None,
-        touch: bool = True,
-        bm25_weight: float | None = None,
-        vector_weight: float | None = None,
-        agreement_bonus: float | None = None,
-        temporal_weight: float | None = None,
-        decay_half_life_days: float | None = None,
-        use_vector: bool | None = None,
-        use_rerank: bool | None = None,
+        self, umo: str, query: str, *, persona_id: str = "", sender_id: str = "", sender_name: str = "",
+        top_k: int | None = None, touch: bool = True, bm25_weight: float | None = None,
+        vector_weight: float | None = None, agreement_bonus: float | None = None,
+        temporal_weight: float | None = None, decay_half_life_days: float | None = None,
+        use_vector: bool | None = None, use_rerank: bool | None = None, fast_skip: bool | None = None,
     ) -> list[RecallHit]:
         """Run full slot-mediated hybrid recall: `memory.retriever` -> `memory.reranker` (with speaker augmentation)."""
         limit = max(1, int(top_k or self.config["recall_top_k"]))
@@ -431,7 +495,17 @@ class HybridRecallService:
 
         if hits and (use_rerank is None or use_rerank):
             rerank_k = min(len(hits), candidate_limit)
-            reranked = await self.handle.slots.invoke("memory.reranker", rerank_query, hits, top_k=rerank_k)
+            is_private = is_private_umo(umo)
+            has_conflicts = any(bool(h.conflicts) for h in hits)
+            force_full = is_private or (intent != "none") or has_conflicts
+            eff_fast_skip = False if force_full else (
+                bool(fast_skip) if fast_skip is not None else (not focus_terms and len(str(query or "").strip()) <= 24)
+            )
+            rerank_kw: dict[str, Any] = {"top_k": rerank_k}
+            if self.handle.slots.get_active("memory.reranker") == BUILTIN_PROVIDER_ID:
+                rerank_kw["fast_skip"] = eff_fast_skip
+                rerank_kw["force_full"] = force_full
+            reranked = await self.handle.slots.invoke("memory.reranker", rerank_query, hits, **rerank_kw)
             hits = [h if isinstance(h, RecallHit) else RecallHit(**h) for h in (reranked or hits)]
             if focus_terms:
                 hits = apply_protagonist_weighting(hits, focus_terms, sender_id=focus_sender_id, strength=0.5)
@@ -439,16 +513,11 @@ class HybridRecallService:
         hits = self._assemble_final_hits(hits, query=query, limit=limit)
         if touch and hits:
             ids = [h.memory_id for h in hits[:limit] if h.memory_id > 0]
-            await self.store.arun(lambda: self.store.touch_memories(ids))
+            self._schedule_touch(ids)
         return hits[:limit]
 
     def _assemble_final_hits(
-        self,
-        hits: list[RecallHit],
-        *,
-        query: str,
-        limit: int,
-        now: float | None = None,
+        self, hits: list[RecallHit], *, query: str, limit: int, now: float | None = None
     ) -> list[RecallHit]:
         """Suppress recent short-term echoes, deduplicate near-duplicates, and enforce aged soft floor."""
         raw_win = self.config.get("recent_echo_suppress_seconds", 1800.0)
@@ -460,22 +529,29 @@ class HybridRecallService:
             return
         umos = [umo] if isinstance(umo, str) else [str(u).strip() for u in dict.fromkeys(umo) if str(u).strip()]
         all_eids = [eid for h in hits for eid in h.evidence_ids]
-        ev_rows = await self.store.arun(lambda: self.store.get_evidence_by_ids(umos, all_eids))
-        ev_map = {e.id: e for e in ev_rows}
-
-        def _fetch_conflicts() -> list[dict[str, Any]]:
+        def _fetch_ev_and_conflicts() -> tuple[list[Any], list[dict[str, Any]]]:
+            ev_rows_local = self.store.get_evidence_by_ids(umos, all_eids)
             items: list[dict[str, Any]] = []
             for u in umos:
-                items.extend(self.store.list_reviews(u, domain="memory", status="pending", limit=100)["items"])
-            return items
+                offset = 0
+                while True:
+                    page = self.store.list_reviews(u, domain="memory", status="pending", limit=100, offset=offset)
+                    items.extend(page["items"])
+                    offset += len(page["items"])
+                    if not page["items"] or offset >= page.get("total", offset):
+                        break
+            return ev_rows_local, items
 
-        pending_conflicts = await self.store.arun(_fetch_conflicts)
+        ev_rows, pending_conflicts = await self.store.arun(_fetch_ev_and_conflicts)
+        ev_map = {e.id: e for e in ev_rows}
         conflict_by_target: dict[int, list[dict[str, Any]]] = {}
         for item in pending_conflicts:
             if item["kind"] == "memory_conflict" and str(item["target_id"]).isdigit():
-                conflict_by_target.setdefault(int(item["target_id"]), []).append(
-                    {"review_id": item["id"], "title": item["title"], "reason": item["reason"]}
-                )
+                for target in (item["target_id"], (item.get("payload") or {}).get("new_memory_id")):
+                    if str(target).isdigit():
+                        conflict_by_target.setdefault(int(target), []).append(
+                            {"review_id": item["id"], "title": item["title"], "reason": item["reason"]}
+                        )
 
         # Also detect inline polarity contradictions among recalled hits sharing significant lexical overlap
         hit_tokens = [
@@ -490,6 +566,7 @@ class HybridRecallService:
                     "id": ev_map[eid].id,
                     "sender_id": ev_map[eid].sender_id,
                     "sender_name": ev_map[eid].sender_name,
+                    "role": str(ev_map[eid].role or "user"),
                     "text": ev_map[eid].text[:240],
                     "timestamp": ev_map[eid].timestamp,
                 }
@@ -512,20 +589,20 @@ class HybridRecallService:
             hit.conflicts = conflicts
 
     def format_context_block(
-        self,
-        hits: list[RecallHit],
-        *,
-        query: str = "",
-        focus_terms: Sequence[str] = (),
-        max_chars: int = 5400,
-        now: float | None = None,
+        self, hits: list[RecallHit], *, query: str = "", focus_terms: Sequence[str] = (),
+        max_chars: int = 5400, now: float | None = None, header: str = "", rendered_ids: list[int] | None = None,
     ) -> str:
-        """Render recalled memories with time labels, smart narrative excerpts, provenance & conflict warnings."""
+        """Render recalled memories with time labels, evidence grading & attribution, conflict warnings."""
         if not hits:
             return ""
         budget = max(200, int(max_chars or 5400))
         lines: list[str] = []
         used = 0
+        if header:
+            header_line = header.strip()
+            if used + len(header_line) <= budget:
+                lines.append(header_line)
+                used += len(header_line) + 1
         for h in hits:
             t_label = format_memory_time_tag(h.created_at, now=now)
             t_tag = f" {t_label}" if t_label else ""
@@ -534,13 +611,52 @@ class HybridRecallService:
                 if len(h.content) > 260
                 else h.content
             )
+            ev_quote = ""
+            if h.evidence:
+                ev = self._pick_supporting_evidence(h.evidence, body=body, query=query)
+                qtext = str(ev.get("text") or "").strip()
+                if qtext:
+                    if len(qtext) > 90:
+                        qtext = qtext[:90].rstrip() + "…"
+                    if body == str(ev.get("text") or "").strip():
+                        body = ""
+                    who = str(ev.get("sender_name") or ev.get("sender_id") or "").strip()
+                    is_bot = str(ev.get("role") or "") == "assistant" or str(ev.get("sender_id") or "") == "bot"
+                    if is_bot:
+                        ev_quote = f" 原话[机器人自身发言]:「{qtext}」"
+                    elif who:
+                        ev_quote = f" 原话[{who}]:「{qtext}」"
+                    else:
+                        ev_quote = f" 原话:「{qtext}」"
+            else:
+                body = f"{body} [摘要·无原文]"
             ev_tag = f" [ev:{','.join(str(i) for i in h.evidence_ids[:3])}]" if h.evidence_ids else ""
-            warn = " [存在待审冲突]" if h.conflicts else ""
-            line = f"- ({h.atom_type}){t_tag} {body}{ev_tag}{warn}"
+            warn = " [存在待审冲突·不确定]" if h.conflicts else ""
+            line = f"- ({h.atom_type}){t_tag} {body}{ev_quote}{ev_tag}{warn}"
             if used + len(line) > budget:
                 if not lines:
                     lines.append(line[: max(1, budget - 1)].rstrip() + "…")
                 break
             lines.append(line)
+            if rendered_ids is not None and h.memory_id > 0:
+                rendered_ids.append(h.memory_id)
             used += len(line) + 1
         return "\n".join(lines)
+
+    @staticmethod
+    def _pick_supporting_evidence(
+        evidence: list[dict[str, Any]], *, body: str, query: str = "",
+    ) -> dict[str, Any]:
+        """Pick the evidence quote that best supports the memory body (token overlap), not merely the first."""
+        if len(evidence) == 1:
+            return evidence[0]
+        ref_text = f"{body} {query}".strip()
+        ref_tokens = {t for t in tokenize(ref_text, remove_stopwords=True) if len(t) >= 2}
+        best: dict[str, Any] | None = None
+        best_score = -1
+        for ev in evidence:
+            ev_tokens = {t for t in tokenize(str(ev.get("text") or ""), remove_stopwords=True) if len(t) >= 2}
+            score = len(ref_tokens & ev_tokens)
+            if score > best_score:
+                best, best_score = ev, score
+        return best if best is not None else evidence[0]

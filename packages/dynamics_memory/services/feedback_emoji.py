@@ -420,6 +420,8 @@ class FeedbackEmojiService:
         bd["emoji_reaction_bonus"] = score_info["bonus"]
         bd["emoji_summary"] = score_info["summary"]
         new_reward = round(max(-1.0, min(1.0, base_without_emoji + score_info["bonus"])), 4)
+        if fb.human_verified:
+            new_reward = fb.reward
         bd["final"] = new_reward
 
         def _commit_evaluated() -> None:

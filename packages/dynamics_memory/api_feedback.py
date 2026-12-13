@@ -153,6 +153,9 @@ def register_feedback_api(
             before = store.feedback.get_feedback(feedback_id)
             if before is None:
                 raise KeyError(f"Feedback case {feedback_id} not found.")
+            layer = q.get("manual_layer")
+            if layer is not None and layer not in ("timing","content","discard",""):
+                raise ValueError("无效的审核类型")
             updated = store.feedback.manual_override(
                 feedback_id,
                 human_verdict=hv, human_rewrite=hr, human_note=note,
@@ -181,6 +184,14 @@ def register_feedback_api(
                         (orig_conf, restored, store.dumps_json(bd), feedback_id),
                     )
                     updated = store.feedback.get_feedback(feedback_id) or updated
+            if layer is not None:
+                bd = dict(updated.reward_breakdown, manual_layer=layer)
+                bd["review"] = {"relation":str(q.get("relation") or "")[:100],
+                                "selected":[str(x)[:600] for x in (q.get("selected") or [])[:4]],
+                                "provider":str(q.get("provider") or "")[:120]}
+                store.execute("UPDATE utterance_feedback SET reward_breakdown_json=? WHERE id=?",
+                              (store.dumps_json(bd),feedback_id))
+                updated = store.feedback.get_feedback(feedback_id)
             data = updated.to_dict()
             return {"item": data, "case": data}
 
@@ -324,7 +335,10 @@ def register_feedback_api(
                 include_cold_room=as_bool(q.get("include_cold_room"), True),
                 human_verified_only=as_bool(q.get("human_verified_only"), False),
                 human_signal_only=as_bool(q.get("human_signal_only"), False),
-                allow_synthetic_rewrite=as_bool(q.get("allow_synthetic_rewrite"), True),
+                allow_synthetic_rewrite=as_bool(q.get("allow_synthetic_rewrite"), False),
+                reviewed_only=as_bool(q.get("reviewed_only"), True),
+                split=str(q.get("split") or "all"),
+                include_private=as_bool(q.get("include_private"),False),
                 anonymize=as_bool(q.get("anonymize"), True),
                 dedup=as_bool(q.get("dedup"), True),
                 since_ts=0.0 if since_ts is None else max(0.0, since_ts),
@@ -333,7 +347,20 @@ def register_feedback_api(
             )
         )
 
+    from .services.feedback_review import queue, replay
+
+    async def review_queue(params=None, **kwargs):
+        q = extract_args(params, **kwargs)
+        return await store.arun(lambda: queue(store, str(q.get("umo") or "")))
+
+    async def review_replay(body=None, **kwargs):
+        q = extract_args(body=body, **kwargs)
+        return await replay(store, feedback_eval, _req_id(q,"feedback_id"),
+                            str(q.get("provider") or "").strip(),str(q.get("instruction") or ""))
+
     routes = (
+        ("GET", f"{API_PREFIX}/feedback/queue", review_queue, "优先审核"),
+        ("POST", f"{API_PREFIX}/feedback/replay", review_replay, "生成盲测候选"),
         ("GET", f"{API_PREFIX}/feedback/stats", get_feedback_stats, "查询发言效果反馈与 RL 可导出素材统计"),
         ("GET", f"{API_PREFIX}/feedback/cases", list_feedback_cases, "分页查询发言效果评估案例"),
         ("POST", f"{API_PREFIX}/feedback/cases/override", override_feedback_case, "人工改判发言效果、完善改进示范或调整 RL/置顶状态"),

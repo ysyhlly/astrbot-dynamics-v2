@@ -362,6 +362,7 @@ class WorldContextBuilder:
             line2_parts.append(f"穿搭：{clk.outfit}")
         if clk.mood:
             line2_parts.append(f"心情：{clk.mood}")
+        line2_parts.append("仅作背景，未问起勿提自己在干什么")
 
         now_lines = ["｜".join(line1_parts)]
         if line2_parts:
@@ -435,7 +436,7 @@ class WorldContextBuilder:
                     break
 
         if cues:
-            cues.append("以上为你的日常背景，仅在话题自然相关时随口带出，不要主动播报状态。")
+            cues.append("以上为你的日常背景，仅在被问起或话题直接相关时自然带出，不要主动播报状态或汇报自己在干什么。")
             blocks.append(("world_cues", "\n".join(cues)))
 
         return blocks

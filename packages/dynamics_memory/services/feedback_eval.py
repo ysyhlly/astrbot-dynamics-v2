@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from . import feedback_quality as quality
 import time
 from typing import Any
 
@@ -197,6 +198,7 @@ class FeedbackEvalService:
             pre = [{"role": p["role"], "sender_name": p["sender_name"] or p["sender_id"], "text": _clip(str(p["text"]), 200)} for p in cand["pre_context"][-5:]]
             fups = [
                 {
+                    "attribution": f.get("attribution","background"),
                     "dt_seconds": f["dt_seconds"], "sender_name": f["sender_name"] or f["sender_id"],
                     "is_target_speaker": bool(f["is_target_speaker"]), "reply_to_bot": bool(f["reply_to_bot"]),
                     "mentions_bot": bool(f["mentions_bot"]), "text": _clip(str(f["text"]), 240),
@@ -266,38 +268,64 @@ class FeedbackEvalService:
         if not candidates:
             return {"evaluated": 0, "failed": 0, "skipped": 0, "results": []}
 
-        prompt = self._build_eval_prompt(candidates, now)
         pid = self._select_provider_id()
-        first_umo = candidates[0]["feedback"].umo
         custom_rubric = str(self.config.get("feedback_eval_custom_rubric") or "").strip()[:1200]
         sys_prompt = (
             f"{FEEDBACK_EVAL_SYSTEM_PROMPT}\n补充严格评判准则：\n{custom_rubric}"
             if custom_rubric else FEEDBACK_EVAL_SYSTEM_PROMPT
         )
-        try:
-            raw_reply = await self.handle.llm.chat(
-                prompt, system=sys_prompt, provider_id=pid,
-                timeout=_EVAL_CHAT_TIMEOUT_S, umo=umo or first_umo,
-            )
-            parsed = parse_json_object(raw_reply)
-        except Exception as exc:
-            err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            self.last_error, self.last_error_at = err_msg[:240], time.time()
-            logger.warning("Feedback evaluation batch failed (%s): %s", umo or first_umo, err_msg)
-            if isinstance(exc, (ValueError, TypeError, json.JSONDecodeError)):
-                cids = [int(c["feedback"].id) for c in candidates]
-                await self.store.arun(lambda: [self.store.feedback.mark_eval_failed(fid, err_msg) for fid in cids])
-            return {"evaluated": 0, "failed": len(candidates), "skipped": 0, "error": err_msg, "results": []}
+        async def assess(batch, depth=0):
+            expected = {c["feedback"].id for c in batch}
+            found = {}
+            try:
+                raw_reply = await self.handle.llm.chat(
+                    self._build_eval_prompt(batch, now), system=sys_prompt + quality.RUBRIC, provider_id=pid,
+                    timeout=_EVAL_CHAT_TIMEOUT_S, umo=batch[0]["feedback"].umo,
+                )
+                obj = parse_json_object(raw_reply)
+                entries = obj.get("evaluations", [obj])
+                if isinstance(entries, list):
+                    for item in entries:
+                        if not isinstance(item,dict):
+                            continue
+                        fid = _safe_int(item.get("feedback_id"))
+                        if fid in expected and (item.get("verdict") in FEEDBACK_VERDICTS
+                                                or item.get("signal_type") in _SIGNAL_TO_VERDICT):
+                            found[fid] = item
+                error = "Missing or invalid evaluation"
+            except (ValueError,TypeError) as exc:
+                error = f"{type(exc).__name__}: {exc}"[:240]
+            except Exception as exc:
+                self.last_error, self.last_error_at = str(exc)[:200],time.time()
+                logger.warning("Evaluation unavailable, retry next cycle: %s",type(exc).__name__)
+                return []
+            missing = [c for c in batch if c["feedback"].id not in found]
+            results = list(found.values())
+            if missing and depth < 3:
+                n = max(1, len(missing)//2)
+                for i in range(0,len(missing),n):
+                    results.extend(await assess(missing[i:i+n],depth+1 if len(batch)>1 else 3))
+            elif missing:
+                self.last_error, self.last_error_at = error, time.time()
+                for case in missing:
+                    await self.store.arun(lambda i=case["feedback"].id: self.store.feedback.mark_eval_failed(i,error))
+            return results
 
         self.last_error, self.last_error_at = "", 0.0
-        raw_evals = parsed.get("evaluations")
-        if not isinstance(raw_evals, list):
-            raw_evals = [parsed] if "feedback_id" in parsed else []
+        raw_evals = []
+        batches = {}
+        for case in candidates:
+            fb = case["feedback"]
+            batches.setdefault((fb.umo,fb.persona_id),[]).append(case)
+        for batch in batches.values():
+            raw_evals.extend(await assess(batch))
+        if not raw_evals:
+            return {"evaluated":0,"failed":len(candidates),"skipped":0,"error":self.last_error,"results":[]}
 
         cand_map = {int(c["feedback"].id): c for c in candidates}
         forbidden = await self.store.arun(self._forbidden_phrases)
         tok = str(self.config.get("tokenizer", "builtin"))
-        evaluated, failed, seen_ids, results = 0, 0, set(), []
+        evaluated, failed, seen_ids, results = 0, len(candidates)-len(raw_evals), set(), []
 
         for entry in raw_evals:
             if not isinstance(entry, dict):
@@ -337,12 +365,16 @@ class FeedbackEvalService:
                     conf = min(conf, 0.45)
                     if _ZERO_FOLLOWUP_DOWNGRADE_NOTE not in diagnosis:
                         diagnosis = (diagnosis + _ZERO_FOLLOWUP_DOWNGRADE_NOTE)[:1000]
-                elif all(_is_perfunctory_followup(f) for f in followups):
+                elif all(_is_perfunctory_followup(f) for f in quality.attributed(followups)):
                     conf = min(conf, 0.48)
                     if sig == "explicit_positive":
                         sig = "continued_engagement"
             if is_cold:
                 conf = min(conf, 0.85)
+            verdict, sig, is_cold, conf, evidence_meta = quality.calibrate(
+                fb,followups,entry,verdict,sig,is_cold,conf,emoji_info)
+            if evidence_meta["insufficient"] or sig == "natural_closure":
+                rewrite = ""
             timing_miss = is_timing_miss_values(
                 verdict=verdict,
                 signal_type=sig,
@@ -361,6 +393,7 @@ class FeedbackEvalService:
                 rewrite = ""
 
             reward, breakdown = compute_reward(verdict, sig, is_cold, conf)
+            breakdown.update(evidence_meta, auto_reward=reward, auto_confidence=conf)
             breakdown["is_timing_miss"] = timing_miss
             breakdown["feedback_layer"] = (
                 "timing_miss" if timing_miss else ("content_mistake" if verdict == "negative" else verdict)
@@ -396,7 +429,7 @@ class FeedbackEvalService:
                 if saved and (f_obj.emoji_reactions or eb != 0.0):
                     saved = self.store.feedback.update_emoji_reactions(i, emoji_reactions=f_obj.emoji_reactions, emoji_reaction_bonus=eb) or saved
                 if saved and (f_obj.injected_case_ids or f_obj.injected_lesson_ids):
-                    if not tm:
+                    if not tm and not brk.get("insufficient") and s != "natural_closure":
                         self.store.feedback.apply_closed_loop_outcome(
                             f_obj.injected_case_ids, f_obj.injected_lesson_ids,
                             verdict=v, is_cold_room=cold,
@@ -410,7 +443,7 @@ class FeedbackEvalService:
             else:
                 failed += 1
 
-        return {"evaluated": evaluated, "failed": failed, "skipped": max(0, len(candidates) - len(seen_ids)), "results": results}
+        return {"evaluated": evaluated, "failed": failed, "skipped": max(0, len(candidates) - evaluated - failed), "results": results}
 
     # ---- 3. Pre-Reply Zero-LLM Recall & Injection -------------------------
 
@@ -442,11 +475,11 @@ class FeedbackEvalService:
             umo, persona_id=persona_id, sender_id=sender_id, fts_query=fts_q,
             min_confidence=min_conf, cooldown_s=cooldown_s, limit=24,
         )
-        eligible = [c for c in candidates if c.pinned or c.effectiveness_score > 0.25]
+        eligible = [c for c in candidates if not quality.uncertain(c) and (c.pinned or c.effectiveness_score > 0.25)]
         pos_cases = [c for c in eligible if c.effective_verdict == "positive"][:max_pos]
         neg_cases = [
             c for c in eligible
-            if c.effective_verdict == "negative" and (c.pinned or not is_timing_miss(c))
+            if c.effective_verdict == "negative" and not is_timing_miss(c)
         ][:max_neg]
 
         forbidden = self._forbidden_phrases()

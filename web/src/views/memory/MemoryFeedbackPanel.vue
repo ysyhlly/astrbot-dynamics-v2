@@ -7,6 +7,9 @@ import { downloadTextFile, logAudit } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import BaseModal from "@/components/BaseModal.vue";
 import BaseDrawer from "@/components/BaseDrawer.vue";
+import FeedbackReview from "./FeedbackReview.vue";
+const reviewedOnly = ref(true);
+const split = ref("all");
 
 export interface FeedbackStats {
   total?: number;
@@ -339,7 +342,7 @@ const exportForm = reactive<{
   include_cold_room: true,
   human_verified_only: false,
   human_signal_only: false,
-  allow_synthetic_rewrite: true,
+  allow_synthetic_rewrite: false,
   anonymize: true,
   dedup: true,
   limit: 1000,
@@ -974,7 +977,8 @@ async function runExport() {
       include_cold_room: exportForm.include_cold_room,
       human_verified_only: exportForm.human_verified_only,
       human_signal_only: exportForm.human_signal_only,
-      allow_synthetic_rewrite: exportForm.allow_synthetic_rewrite,
+      reviewed_only: reviewedOnly.value, split: split.value,
+      allow_synthetic_rewrite: !reviewedOnly.value && exportForm.allow_synthetic_rewrite,
       anonymize: exportForm.anonymize,
       dedup: exportForm.dedup,
       limit: Math.max(1, Math.round(Number(exportForm.limit) || 1000)),
@@ -1114,6 +1118,7 @@ defineExpose({ refresh: () => refreshAll(false) });
         </div>
       </div>
 
+      <FeedbackReview :key="props.umo" :prefix="props.apiPrefix" :umo="props.umo" @saved="loadStats(); loadCases()" />
       <!-- Sub-view Switcher -->
       <div class="row-between" style="flex-wrap: wrap">
         <div class="subtabs" role="tablist" aria-label="发言效果子视图">
@@ -2127,6 +2132,10 @@ defineExpose({ refresh: () => refreshAll(false) });
             <span>仅导出含真人信号（人工核验或真人贴表情）(human_signal_only)</span>
           </label>
           <label class="checkbox-row">
+            <input v-model="reviewedOnly" type="checkbox" /> 仅人工审核 S / A
+          </label>
+          <select v-model="split" aria-label="数据分区"><option value="all">全部会话</option><option value="train">训练集</option><option value="validation">验证集</option></select>
+          <label v-if="!reviewedOnly">
             <input v-model="exportForm.allow_synthetic_rewrite" type="checkbox" style="accent-color: var(--ds-accent)" />
             <span>允许使用模型改进示范作为 chosen / SFT 正例 (allow_synthetic_rewrite)</span>
           </label>

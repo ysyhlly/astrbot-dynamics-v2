@@ -13,6 +13,10 @@ from ..defaults import (
     ACTION_GOALS_ZH,
     DECISION_SYSTEM_PROMPT,
     DECISION_TIMEOUT_SECONDS,
+    DEFAULT_CALIBRATED_AMBIENT_ENABLED,
+    DEFAULT_CALIBRATED_AMBIENT_LIVELY_FLOOR,
+    DEFAULT_CALIBRATED_AMBIENT_QUOTE_PENALTY,
+    DEFAULT_CALIBRATED_AMBIENT_SENSIBLE_FLOOR,
     DEFAULT_DECISION_PROMPT,
     DEFAULT_JOIN_FLOOR,
     DEFAULT_MIN_CONFIDENCE,
@@ -24,6 +28,7 @@ from .debounce import IncompletenessDetector
 from .decision_codec import (
     build_decision_questions,
     build_decision_state,
+    is_substantive_ambient_text,
     map_answers_to_decision,
     parse_decision_answers,
     sanitize_error_detail,
@@ -40,6 +45,29 @@ _STOP_RE = re.compile(
 )
 _TRIVIAL_CHATTER_RE = re.compile(r"^(?:嗯+|哦+|啊+|哈+|6+|ok|好的|行|收到|草+|\+1|[~～?？!！.\s]+)$", re.IGNORECASE)
 
+_EXPLICIT_CLOSURE_RE = re.compile(
+    r"(?:(?:好嘞|行|好|好的|知道了|嗯|也是|说得也是)[，, ]*(?:那[，, ]*)?)?"
+    r"(?:我?(?:就)?(?:先)?(?:去试(?:试|一下)|按你说的(?:先)?试(?:试|一下)|试试|去睡了|睡了|下了|去忙了)"
+    r"|(?:这下|已经|终于)?(?:搞定了|解决了|弄好了|修好了)|晚安)"
+    r"(?:[，, ]*(?:明(?:天|早)(?:起来)?再(?:改|看|聊|弄)|谢了|谢谢|谢啦|晚安))*"
+    r"[。！!～~. ]*"
+)
+_CORRECTION_PREFIX = r"(?:(?:好吧|好了|行吧|算了)[，, ]*)?(?:请\s*)?"
+_CORRECTION_END = r"[了啦吧啊哦喵]*[。！!~～. ]*"
+_PRIVATE_TOPIC_CLOSE_RE = re.compile(
+    _CORRECTION_PREFIX
+    + r"(?:别|不要)(?:再)?(?:纠结|提|聊|说)(?:上面|之前|前面|刚才|这个|那个|这件事|那件事|这个话题|那个话题)?的?"
+    + _CORRECTION_END
+)
+_PRIVATE_CORRECTION_RE = re.compile(
+    _CORRECTION_PREFIX
+    + r"(?:"
+    r"(?:不用|不需要|别|不要)(?:再)?(?:描述|复述|讲解)(?:(?:这个|那个|这张|那张)?(?:图片|照片|表情包|这图|那图|图))?"
+    r"|(?:还|别|不要|不许)(?:再)?顶嘴"
+    r")"
+    + _CORRECTION_END
+)
+PRIVATE_BOUNDARY_BACKEND = "builtin:private_boundary"
 JevEvaluator = Callable[[dict[str, Any], dict[str, Any]], Awaitable[dict[str, Any] | None]]
 
 __all__ = [
@@ -54,15 +82,47 @@ __all__ = [
 
 
 def _should_check_direct_completion(text: str) -> bool:
-    """Fast smart gate: skip extra model completion check on complete sentences/questions."""
+    """Fast smart gate: trigger completion check only for bare image, incomplete cues, or tiny ambiguous fragments."""
     clean = (text or "").strip()
     if not clean or _TRIVIAL_CHATTER_RE.match(clean):
         return False
     if clean == "[图片]" or _INCOMPLETE_DETECTOR.is_incomplete(clean):
         return True
-    if clean[-1] in "。！？?!;；." or len(clean) >= 24:
+    return len(clean) <= 8 and clean[-1] not in "?？!！。;；."
+
+
+def _is_addressed_closure(inp: DecisionInput, text: str) -> bool:
+    if inp.is_private or not (
+        inp.explicit_mention or inp.explicit_reply_to_bot or inp.vocative_mention or inp.ongoing_bot_thread
+    ):
         return False
-    return True
+    for name in inp.bot_names:
+        name = name.strip()
+        if not name:
+            continue
+        text = re.sub(rf"^@?{re.escape(name)}[，,:： ]+", "", text)
+        text = re.sub(rf"(?<=谢啦|谢谢|晚安)@?{re.escape(name)}[。！!～~. ]*$", "", text)
+    return bool(_EXPLICIT_CLOSURE_RE.fullmatch(text))
+
+
+def private_topic_closed(text: str) -> bool:
+    return bool(_PRIVATE_TOPIC_CLOSE_RE.fullmatch(text.strip()))
+
+
+def private_boundary_decision(text: str, msg_id: str) -> ParticipationDecision | None:
+    """Classify explicit private-chat boundaries from the speaker's own message."""
+    text = text.strip()
+    if _STOP_RE.fullmatch(text):
+        return ParticipationDecision(
+            False, "ignore", "disengaging", "brief", "boundary_or_sensitive",
+            1.0, 0.0, msg_id, PRIVATE_BOUNDARY_BACKEND, ACTION_GOALS_ZH["ignore"],
+        )
+    if private_topic_closed(text) or _PRIVATE_CORRECTION_RE.fullmatch(text):
+        return ParticipationDecision(
+            True, "close", "disengaging", "brief", "boundary_or_sensitive",
+            1.0, 1.0, msg_id, PRIVATE_BOUNDARY_BACKEND, ACTION_GOALS_ZH["close"],
+        )
+    return None
 
 
 class BuiltinParticipationDecider:
@@ -83,6 +143,10 @@ class BuiltinParticipationDecider:
         semantic_completion_enabled: bool = True,
         decision_prompt: str = DEFAULT_DECISION_PROMPT,
         jev_evaluator: JevEvaluator | None = None,
+        calibrated_ambient_enabled: bool = DEFAULT_CALIBRATED_AMBIENT_ENABLED,
+        calibrated_ambient_lively_floor: float = DEFAULT_CALIBRATED_AMBIENT_LIVELY_FLOOR,
+        calibrated_ambient_sensible_floor: float = DEFAULT_CALIBRATED_AMBIENT_SENSIBLE_FLOOR,
+        calibrated_ambient_quote_penalty: float = DEFAULT_CALIBRATED_AMBIENT_QUOTE_PENALTY,
     ) -> None:
         self.llm = llm
         self.backend = backend
@@ -95,7 +159,12 @@ class BuiltinParticipationDecider:
         self.name_reply_threshold = max(0.0, min(100.0, float(name_reply_threshold)))
         self.semantic_completion_enabled = bool(semantic_completion_enabled)
         self.decision_prompt = decision_prompt or DEFAULT_DECISION_PROMPT
+        self.calibrated_ambient_enabled = bool(calibrated_ambient_enabled)
+        self.calibrated_ambient_lively_floor = max(0.05, min(0.95, float(calibrated_ambient_lively_floor)))
+        self.calibrated_ambient_sensible_floor = max(0.05, min(0.95, float(calibrated_ambient_sensible_floor)))
+        self.calibrated_ambient_quote_penalty = max(0.0, min(0.30, float(calibrated_ambient_quote_penalty)))
         self._jev_evaluator = jev_evaluator
+        self._closure_jev_evaluator: Callable[[str], Awaitable[bool]] | None = None
 
     def configure(
         self,
@@ -110,6 +179,10 @@ class BuiltinParticipationDecider:
         name_reply_threshold: float | None = None,
         semantic_completion_enabled: bool | None = None,
         decision_prompt: str | None = None,
+        calibrated_ambient_enabled: bool | None = None,
+        calibrated_ambient_lively_floor: float | None = None,
+        calibrated_ambient_sensible_floor: float | None = None,
+        calibrated_ambient_quote_penalty: float | None = None,
     ) -> None:
         if backend is not None:
             self.backend = backend if backend in {"jev", "llm"} else "jev"
@@ -132,9 +205,20 @@ class BuiltinParticipationDecider:
         if decision_prompt is not None:
             clean = str(decision_prompt or "").strip()
             self.decision_prompt = clean[:4000] if clean else DEFAULT_DECISION_PROMPT
+        if calibrated_ambient_enabled is not None:
+            self.calibrated_ambient_enabled = bool(calibrated_ambient_enabled)
+        if calibrated_ambient_lively_floor is not None:
+            self.calibrated_ambient_lively_floor = max(0.05, min(0.95, float(calibrated_ambient_lively_floor)))
+        if calibrated_ambient_sensible_floor is not None:
+            self.calibrated_ambient_sensible_floor = max(0.05, min(0.95, float(calibrated_ambient_sensible_floor)))
+        if calibrated_ambient_quote_penalty is not None:
+            self.calibrated_ambient_quote_penalty = max(0.0, min(0.30, float(calibrated_ambient_quote_penalty)))
 
     def bind_jev_evaluator(self, fn: JevEvaluator | None) -> None:
         self._jev_evaluator = fn
+
+    def bind_closure_jev_evaluator(self, fn: Callable[[str], Awaitable[bool]] | None) -> None:
+        self._closure_jev_evaluator = fn
 
     async def __call__(self, inp: DecisionInput) -> ParticipationDecision:
         return await self.decide(inp)
@@ -148,6 +232,24 @@ class BuiltinParticipationDecider:
             return ParticipationDecision(
                 False, "ignore", "disengaging", "brief", "boundary_or_sensitive",
                 0.95, 0.05, inp.msg_id, "builtin:rule", ACTION_GOALS_ZH["ignore"],
+            )
+
+        if _is_addressed_closure(inp, text):
+            return ParticipationDecision(
+                True, "close", "disengaging", "brief", "social_signal",
+                1.0, 1.0, inp.msg_id, "builtin:closure", ACTION_GOALS_ZH["close"],
+            )
+
+        if (
+            self._closure_jev_evaluator is not None and not inp.is_private
+            and (inp.explicit_mention or inp.explicit_reply_to_bot or inp.vocative_mention or inp.ongoing_bot_thread)
+            and (inp.routing.bot_is_addressee or inp.explicit_mention or inp.explicit_reply_to_bot)
+            and "?" not in text and "？" not in text
+            and await self._closure_jev_evaluator(text)
+        ):
+            return ParticipationDecision(
+                True, "close", "disengaging", "brief", "social_signal",
+                1.0, 1.0, inp.msg_id, "builtin:jev_closure", ACTION_GOALS_ZH["close"],
             )
 
         if inp.is_private or inp.explicit_mention:
@@ -178,10 +280,16 @@ class BuiltinParticipationDecider:
             )
 
         if inp.routing.addressee_ids and not inp.routing.bot_is_addressee and inp.routing.addressee_confidence >= 0.85:
-            return ParticipationDecision(
-                False, "ignore", "observing", "brief", "other_recipient",
-                inp.routing.addressee_confidence, 0.10, inp.msg_id, "builtin:rule", ACTION_GOALS_ZH["ignore"],
+            allow_lively_quote = (
+                inp.routing.reason == "rule_explicit_quote"
+                and inp.presence_knob == "lively"
+                and is_substantive_ambient_text(text, min_chars=6)
             )
+            if not allow_lively_quote:
+                return ParticipationDecision(
+                    False, "ignore", "observing", "brief", "other_recipient",
+                    inp.routing.addressee_confidence, 0.10, inp.msg_id, "builtin:rule", ACTION_GOALS_ZH["ignore"],
+                )
 
         questions = build_decision_questions(
             include_completion=self.semantic_completion_enabled and not getattr(inp, "force_complete", False)
@@ -279,7 +387,11 @@ class BuiltinParticipationDecider:
             validated = parse_decision_answers(json.dumps({"answers": raw_answers}, ensure_ascii=False), questions)
             eff_prob, eff_conf = self._effective_floors(inp)
             return map_answers_to_decision(
-                validated, inp, backend="builtin:jev", join_floor=eff_prob, min_confidence=eff_conf
+                validated, inp, backend="builtin:jev", join_floor=eff_prob, min_confidence=eff_conf,
+                calibrated_ambient_enabled=self.calibrated_ambient_enabled,
+                calibrated_ambient_lively_floor=self.calibrated_ambient_lively_floor,
+                calibrated_ambient_sensible_floor=self.calibrated_ambient_sensible_floor,
+                calibrated_ambient_quote_penalty=self.calibrated_ambient_quote_penalty,
             )
         except asyncio.CancelledError:
             raise
@@ -301,7 +413,11 @@ class BuiltinParticipationDecider:
             validated = parse_decision_answers(raw, questions)
             eff_prob, eff_conf = self._effective_floors(inp)
             return map_answers_to_decision(
-                validated, inp, backend="builtin:llm", join_floor=eff_prob, min_confidence=eff_conf
+                validated, inp, backend="builtin:llm", join_floor=eff_prob, min_confidence=eff_conf,
+                calibrated_ambient_enabled=self.calibrated_ambient_enabled,
+                calibrated_ambient_lively_floor=self.calibrated_ambient_lively_floor,
+                calibrated_ambient_sensible_floor=self.calibrated_ambient_sensible_floor,
+                calibrated_ambient_quote_penalty=self.calibrated_ambient_quote_penalty,
             )
         except asyncio.CancelledError:
             raise

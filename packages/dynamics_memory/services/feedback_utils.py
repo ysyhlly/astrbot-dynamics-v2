@@ -331,6 +331,10 @@ def is_timing_miss_values(
 
 def is_timing_miss(fb: UtteranceFeedback) -> bool:
     """Classify whether an UtteranceFeedback record is a decision-layer timing miss."""
+    if fb.reward_breakdown.get("manual_layer") == "timing":
+        return True
+    if fb.human_rewrite.strip() or fb.reward_breakdown.get("manual_layer") == "content":
+        return False
     return is_timing_miss_values(
         verdict=fb.effective_verdict,
         signal_type=fb.signal_type,

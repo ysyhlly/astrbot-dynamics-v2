@@ -183,16 +183,25 @@ def test_pacer_human_typing_rhythm_private_scale_opening_floor_and_length_caps()
     assert d_priv_short < d_group_short
     assert d_priv_med < d_group_med
 
-    # Opening delay floor survives slow LLM generation (elapsed=15s), while elapsed=0 > elapsed=15 >= floor.
+    # Default waive_floor_on_slow_gen=True returns 0.0s after slow LLM generation; waive=False preserves floor.
     fast_open = pacer.opening_delay(
         first_fragment=medium_frag, input_text="帮我看下这个怎么处理", mode=GroupChatMode.CHILL_FADE,
         elapsed_gen_seconds=0.0, jitter_seed="o1", is_private=False,
     )
-    slow_open_group = pacer.opening_delay(
+    assert pacer.opening_delay(
+        first_fragment=medium_frag, input_text="帮我看下这个怎么处理", mode=GroupChatMode.CHILL_FADE,
+        elapsed_gen_seconds=15.0, jitter_seed="o1", is_private=False,
+    ) == 0.0
+    assert pacer.opening_delay(
+        first_fragment=medium_frag, input_text="帮我看下这个怎么处理", mode=GroupChatMode.CHILL_FADE,
+        elapsed_gen_seconds=15.0, jitter_seed="o1", is_private=True,
+    ) == 0.0
+    legacy_pacer = BuiltinPacer(waive_floor_on_slow_gen=False)
+    slow_open_group = legacy_pacer.opening_delay(
         first_fragment=medium_frag, input_text="帮我看下这个怎么处理", mode=GroupChatMode.CHILL_FADE,
         elapsed_gen_seconds=15.0, jitter_seed="o1", is_private=False,
     )
-    slow_open_priv = pacer.opening_delay(
+    slow_open_priv = legacy_pacer.opening_delay(
         first_fragment=medium_frag, input_text="帮我看下这个怎么处理", mode=GroupChatMode.CHILL_FADE,
         elapsed_gen_seconds=15.0, jitter_seed="o1", is_private=True,
     )
@@ -464,11 +473,17 @@ def test_batch_planner_direct_anchor_and_multi_speaker_ambient_prompt(tmp_path: 
 
 
 def test_ambient_cooldown_and_per_minute_budget_exempt_direct_and_ongoing(tmp_path: Path) -> None:
-    assert DEFAULT_AMBIENT_COOLDOWN_SECONDS == 18.0
+    assert DEFAULT_AMBIENT_COOLDOWN_SECONDS == 45.0
     assert AMBIENT_BUDGET_PER_MINUTE == {"ghost": 0, "sensible": 2, "lively": 4}
 
-    tracker = RoomBudgetTracker()
     t0 = 1000.0
+    # Default 45s cooldown blocks at +30s and allows at +46s.
+    default_tracker = RoomBudgetTracker()
+    default_tracker.record_bot_reply("qq:g0", now=t0, is_ambient=True)
+    assert default_tracker.check_ambient_allowed("qq:g0", presence_knob="sensible", now=t0 + 30.0) == (False, "ambient_cooldown")
+    assert default_tracker.check_ambient_allowed("qq:g0", presence_knob="sensible", now=t0 + 46.0) == (True, "")
+
+    tracker = RoomBudgetTracker(ambient_cooldown_seconds=18.0)
     assert tracker.check_ambient_allowed("qq:g1", presence_knob="sensible", now=t0) == (True, "")
 
     # 1st ambient reply recorded -> within 18s blocked by ambient_cooldown.
@@ -602,6 +617,15 @@ def test_graph_cross_interruption_ongoing_thread_and_explicit_other_cancellation
     assert r4.bot_is_addressee is False
     assert r4.addressee_ids == ("u_b",)
 
+    forwarded = dag.add_message(
+        msg_id="m4_forwarded", user_id="u_a", sender_name="Alice", text="@Bob 安安这条你看下",
+        timestamp=171.0, reply_to_id="b1", mentioned_users=["u_b"],
+    )
+    forwarded_route, _, _ = router.route_deterministic(dag, forwarded, bot_id="bot", bot_names=("安安",))
+    assert forwarded_route.bot_is_addressee is False
+    assert forwarded_route.explicit_reply_to_bot is False
+    assert forwarded_route.addressee_ids == ("u_b",)
+
     # Scenario C: After A explicitly @-mentioned Bob in between (m4), a subsequent plain message by A does NOT revive bot thread!
     m5 = dag.add_message(msg_id="m5", user_id="u_a", sender_name="Alice", text="我大概八点到", timestamp=175.0)
     r5, _, _ = router.route_deterministic(dag, m5, bot_id="bot")
@@ -713,27 +737,34 @@ def test_homeostatic_smoothing_tightens_recent_relaxes_silence_and_guards_sleep_
     assert -0.08 <= c_relax < 0.0
     assert ctx_relax["turns_since_bot_reply"] == 15
 
-    # 3. NEVER relaxes when world_state indicates sleeping or busy!
+    # 3. NEVER relaxes when world_state indicates sleeping or do-not-disturb, while walking/busy no longer deadlocks relax!
     for ws in (
         {"state": "sleep", "busy_hint": "深夜熟睡中"},
-        {"activity": "正在忙碌赶路"},
         {"is_sleeping": True},
-        {"busy": True},
+        {"dnd": True},
+        {"activity": "勿扰模式"},
         "sleeping",
     ):
         j_ws, c_ws, _ = tracker.compute_homeostatic_adjustment(
             "qq:g_homeo", presence_knob="sensible", world_state=ws, now=t0 + 900.0
         )
         assert (j_ws, c_ws) == (0.0, 0.0), f"world_state={ws!r} must suppress silence relaxation"
+    for ws_ok in ({"activity": "正在忙碌赶路"}, {"busy": True}):
+        j_ok, c_ok, _ = tracker.compute_homeostatic_adjustment(
+            "qq:g_homeo", presence_knob="sensible", world_state=ws_ok, now=t0 + 900.0
+        )
+        assert j_ok < 0.0 and c_ok < 0.0, f"world_state={ws_ok!r} should allow silence relaxation"
 
-    # 4. Verify homeostatic deltas actually move BuiltinParticipationDecider floors!
+    # 4. Verify homeostatic deltas actually move BuiltinParticipationDecider floors (both strict & calibrated)!
     async def run_decider() -> None:
         gw = LLMGateway()
 
         async def borderline_jev(_s: dict[str, Any], _q: dict[str, Any]) -> dict[str, Any]:
             return _jev_answers(join=0.63, action="reply", confidence=0.56, reason="open_group_topic")
 
-        decider = BuiltinParticipationDecider(gw, backend="jev", jev_evaluator=borderline_jev)
+        decider = BuiltinParticipationDecider(
+            gw, backend="jev", jev_evaluator=borderline_jev, calibrated_ambient_enabled=False
+        )
         base_inp = DecisionInput(
             umo="qq:g_homeo", group_id="g_homeo", user_id="u1", sender_name="Alice",
             text="大家周末打算去看电影吗？", msg_id="h1", persona_id="p1",
@@ -746,6 +777,21 @@ def test_homeostatic_smoothing_tightens_recent_relaxes_silence_and_guards_sleep_
         base_inp.homeostatic_join_delta = -0.10
         base_inp.homeostatic_conf_delta = -0.06
         assert (await decider.decide(base_inp)).should_reply is True
+
+        # With calibrated ambient enabled (default): 0.33 < 0.36 blocked without relaxation, passes with -0.10!
+        async def cal_jev(_s: dict[str, Any], _q: dict[str, Any]) -> dict[str, Any]:
+            return _jev_answers(join=0.33, action="ignore", confidence=0.80, reason="other_recipient")
+
+        cal_decider = BuiltinParticipationDecider(gw, backend="jev", jev_evaluator=cal_jev)
+        cal_inp = DecisionInput(
+            umo="qq:g_homeo", group_id="g_homeo", user_id="u1", sender_name="Alice",
+            text="大家周末打算去看电影吗？", msg_id="h2", persona_id="p1",
+            vibe_mode=GroupChatMode.CHILL_FADE, telemetrics=RoomTelemetrics(mpm=5.0),
+            routing=RoutingResult(), presence_knob="sensible",
+        )
+        assert (await cal_decider.decide(cal_inp)).should_reply is False
+        cal_inp.homeostatic_join_delta = -0.10
+        assert (await cal_decider.decide(cal_inp)).should_reply is True
 
     asyncio.run(run_decider())
 

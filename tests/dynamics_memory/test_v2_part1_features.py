@@ -136,7 +136,7 @@ def test_user_prompt_compaction_preserves_current_turn_and_recent_history(tmp_pa
             reward=0.85, reward_breakdown={}, tags=["接梗自然"], diagnosis="互动好", suggested_rewrite="",
             eval_model="test", followup_count=2, reaction_summary="好评", reaction_window=[], evidence_ids=[], window_closed_at=time.time(),
         )
-        kto = plugin.runtime.feedback_export.export_dataset(fmt="kto", umo=umo, anonymize=False)
+        kto = plugin.runtime.feedback_export.export_dataset(reviewed_only=False, allow_synthetic_rewrite=True, fmt="kto", umo=umo, anonymize=False)
         assert kto["count"] == 1
         row = json.loads(kto["jsonl"])
         assert any("[Current Turn] 阿明: 我说的是杀戮尖塔二代" in m["content"] for m in row["prompt"])
@@ -197,24 +197,26 @@ def test_timing_miss_split_from_distillation_and_reply_rl_exports(tmp_path: Path
 
         # Distill with content cases -> ONLY content cases sent to LLM!
         d_res = asyncio.run(plugin.runtime.feedback_distill.distill_lessons(umo, persona_id="p1", force=True))
-        assert d_res["distilled_cases"] == 3 and d_res["group_lessons"] == 1
+        assert d_res["distilled_cases"] == 1 and d_res["group_lessons"] == 1
         sent_ids = {c["id"] for c in distill_inputs[0]["cases"]}
-        assert sent_ids == {c_corr.id, c_ai.id, c_emoji.id}
+        assert sent_ids == {c_corr.id}
         assert sent_ids.isdisjoint({tm1.id, tm2.id, tm3.id})
 
         # Reply-side DPO / KTO MUST exclude all 3 timing_miss cases!
-        dpo = plugin.runtime.feedback_export.export_dataset(fmt="dpo", umo=umo, anonymize=False)
-        assert dpo["count"] == 3
-        assert dpo["stats"]["skipped_by_reason"].get("timing_miss") == 3
+        dpo = plugin.runtime.feedback_export.export_dataset(reviewed_only=False, allow_synthetic_rewrite=True, fmt="dpo", umo=umo, anonymize=False)
+        assert dpo["count"] == 1
+        assert dpo["stats"]["skipped_by_reason"].get("insufficient_evidence") == 4
+        assert dpo["stats"]["skipped_by_reason"].get("timing_miss") == 1
         dpo_fids = {json.loads(line)["meta"]["feedback_id"] for line in dpo["jsonl"].splitlines()}
-        assert dpo_fids == {c_corr.id, c_ai.id, c_emoji.id}
+        assert dpo_fids == {c_corr.id}
 
-        kto = plugin.runtime.feedback_export.export_dataset(fmt="kto", umo=umo, anonymize=False)
-        assert kto["count"] == 3
-        assert kto["stats"]["skipped_by_reason"].get("timing_miss") == 3
+        kto = plugin.runtime.feedback_export.export_dataset(reviewed_only=False, allow_synthetic_rewrite=True, fmt="kto", umo=umo, anonymize=False)
+        assert kto["count"] == 1
+        assert kto["stats"]["skipped_by_reason"].get("insufficient_evidence") == 4
+        assert kto["stats"]["skipped_by_reason"].get("timing_miss") == 1
 
         # Decision-layer export exposes timing_miss cases cleanly!
-        dec_exp = plugin.runtime.feedback_export.export_dataset(fmt="decision_timing", umo=umo, anonymize=False)
+        dec_exp = plugin.runtime.feedback_export.export_dataset(reviewed_only=False, allow_synthetic_rewrite=True, fmt="decision_timing", umo=umo, anonymize=False)
         assert dec_exp["count"] == 3
         dec_fids = {json.loads(line)["feedback_id"] for line in dec_exp["jsonl"].splitlines()}
         assert dec_fids == {tm1.id, tm2.id, tm3.id}
@@ -349,10 +351,10 @@ def test_quoted_reply_self_correction_and_third_party_hearsay_split(tmp_path: Pa
     plugin = DynamicsMemoryPlugin(hub=hub, data_dir=tmp_path, config={"enable_vectors": False, "enable_rerank": False})
     try:
         # Seed members & old memories
-        plugin.store.add_evidence(EvidenceTurn(umo=umo, group_id="3001", sender_id="u_aming", sender_name="阿明", text="聊聊游戏"))
+        aming_ev = plugin.store.add_evidence(EvidenceTurn(umo=umo, group_id="3001", sender_id="u_aming", sender_name="阿明", text="我上次玩的是尖塔一"))
         plugin.store.add_evidence(EvidenceTurn(umo=umo, group_id="3001", sender_id="u_lin", sender_name="小林", text="我在玩尖塔"))
         m_aming = plugin.store.add_memory(
-            MemoryRecord(umo=umo, persona_id="p1", atom_type="episodic", content="阿明上次玩的是杀戮尖塔一代（尖塔一）", entities=["阿明", "杀戮尖塔一代"], importance=0.75),
+            MemoryRecord(umo=umo, persona_id="p1", atom_type="episodic", content="阿明上次玩的是杀戮尖塔一代（尖塔一）", evidence_ids=[aming_ev.id], entities=["阿明", "杀戮尖塔一代"], importance=0.75),
             indexed_tokens=index_text("阿明上次玩的是杀戮尖塔一代（尖塔一）"),
         )
         m_lin = plugin.store.add_memory(

@@ -83,11 +83,11 @@ def test_umo_isolation_hybrid_recall_evidence_and_conflicts(tmp_path: Path) -> N
         # Polarity conflict detected between positive & negated抹茶 facts
         assert any(h.conflicts for h in hits)
 
-        # Middleware injects [memory] block cleanly
+        # Conflicting hits stay available for review but are excluded from replies
         ctx = ReplyContext(umo=umo_a, group_id="1001", persona_id="", trigger_text="抹茶", sender_id="u1")
         out = asyncio.run(hub.bus.run_middleware("before_reply_context", ctx))
-        assert any(b.startswith("[memory]\n") for b in out.system_blocks)
-        assert len(out.extra["memory_hits"]) == 2
+        assert not any(b.startswith("[memory]\n") for b in out.system_blocks)
+        assert out.extra["memory_hits"] == []
     finally:
         plugin.dispose()
 

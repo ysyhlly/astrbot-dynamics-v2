@@ -413,46 +413,117 @@ class DynamicsWorldRuntime:
         )
         return dec_input
 
+    def _build_compact_world_now(self, persona_id: str) -> tuple[str, bool]:
+        """Build a <=120-char `world_now` summary for minimal context tier without cues/worldbook/horizons."""
+        clk = self.clock.get_state(persona_id)
+        scene = self.scenes.get_scene(persona_id)
+        weather, wx_stale = self.geo_weather.get_weather_cached(persona_id)
+        state_cn = {"awake": "清醒", "busy": "忙碌", "idle": "空闲", "sleep": "熟睡中"}.get(clk.state, clk.state or "清醒")
+        loc_mode = str(scene.get("location_mode") or "home").strip().lower()
+        if loc_mode == "outing":
+            loc = str(scene.get("active_place_name") or clk.location or "外出中").strip()
+            parts = [f"现在状态：{state_cn}（外出·{loc[:18]}）"]
+        else:
+            cur_room = str(scene.get("current_room") or "").strip()
+            rooms = scene.get("rooms") if isinstance(scene.get("rooms"), dict) else {}
+            room_name = str(rooms.get(cur_room, {}).get("name") or "").strip() if cur_room and isinstance(rooms.get(cur_room), dict) else ""
+            loc = room_name or (clk.location if clk.location and clk.location not in {"小屋", "home"} else "家里")
+            parts = [f"现在状态：{state_cn}（居家·{loc[:18]}）"]
+        if act := str(clk.summary or clk.activity_label or "").strip()[:32]:
+            parts.append(f"正在：{act}")
+        if w_lbl := str((weather.get("current") or {}).get("label") or "").strip()[:16]:
+            parts.append(f"天气：{w_lbl}")
+        suffix = "｜未问起勿提自己在干什么"
+        body = "｜".join(parts)
+        if len(body) + len(suffix) > 120:
+            body = body[: 120 - len(suffix)]
+        return body + suffix, wx_stale
+
+    def _build_reply_context_sync(
+        self,
+        *,
+        persona_id: str,
+        group_id: str,
+        umo: str,
+        sender_name: str,
+        trigger_text: str,
+        history: list[dict[str, Any]],
+        scenario: str,
+        tier: str,
+        wb_mode: str,
+    ) -> tuple[list[tuple[str, str]], bool]:
+        blocks: list[tuple[str, str]] = []
+        if card := self.worldbook.get_card_by_persona(persona_id):
+            if tier == "minimal" and group_id and wb_mode == "extra":
+                # Keep group voice and boundaries without replaying the full scenario.
+                voice = str(getattr(card, "group_addendum", "") or "").strip()
+                if voice:
+                    blocks.append(("world_card", voice[:320]))
+            if tier != "minimal" or wb_mode in {"both", "system"}:
+                blocks.append(("world_card", self.worldbook.build_card_prompt(card, is_group=bool(group_id))))
+
+        if tier == "minimal":
+            now_text, wx_stale = self._build_compact_world_now(persona_id)
+            blocks.append(("world_now", now_text))
+            return blocks, wx_stale
+
+        blocks.extend(
+            self.context_builder.build_reply_context_blocks(
+                persona_id,
+                sender_name=sender_name,
+                trigger_text=trigger_text,
+                history=history,
+            )
+        )
+        _, wx_stale = self.geo_weather.get_weather_cached(persona_id)
+
+        if self.worldbook.enabled:
+            scan_text = self.worldbook.build_scan_text(trigger_text, history)
+            wb_match = self.worldbook.match(
+                scan_text,
+                active_scenario=scenario,
+                book_ids=self.worldbook.resolve_persona_book_ids(persona_id),
+            )
+            if wb_text := self.worldbook.format_injection(wb_match):
+                blocks.append(("worldbook", wb_text))
+
+        if self.horizons.is_session_allowed(umo) and not self.commands.is_opted_out(umo or group_id):
+            muted = self.commands.muted_topics(umo or group_id)
+            if horizons_text := self.horizons.build_context_block(
+                persona_id, group_id=group_id, muted_topics=muted, query=trigger_text, history=history
+            ):
+                blocks.append(("world_horizons", horizons_text))
+        return blocks, wx_stale
+
     async def before_reply_context(self, ctx: ReplyContext) -> ReplyContext:
-        """Strictly local/non-blocking layered context injection (safe inside 5s EventBus middleware budget)."""
+        """Strictly local/non-blocking layered context injection (offloaded via `store.arun`)."""
         if not self._is_enabled():
             return ctx
+        tier = str(ctx.extra.get("context_tier") or "full").strip().lower()
         persona_id = self._resolve_event_persona(ctx.persona_id)
         wb_mode = self.worldbook.inject_mode
         ctx.extra["worldbook_inject_mode"] = wb_mode
         ctx.extra["world_card_placement"] = "system" if wb_mode in {"both", "system"} else "extra"
         ctx.extra["worldbook_placement"] = "system" if wb_mode == "system" else "extra"
-        if card := self.worldbook.store.get_card_by_persona(persona_id):
-            ctx.add_block("world_card", self.worldbook.build_card_prompt(card, is_group=bool(ctx.group_id)))
-
-        for tag, content in self.context_builder.build_reply_context_blocks(
-            persona_id,
-            sender_name=ctx.sender_name,
-            trigger_text=ctx.trigger_text,
-            history=ctx.history,
-        ):
+        scenario = str(ctx.extra.get("scenario") or "")
+        history_copy = list(ctx.history) if ctx.history else []
+        blocks, wx_stale = await self.store.arun(
+            lambda: self._build_reply_context_sync(
+                persona_id=persona_id,
+                group_id=ctx.group_id,
+                umo=ctx.umo,
+                sender_name=ctx.sender_name,
+                trigger_text=ctx.trigger_text,
+                history=history_copy,
+                scenario=scenario,
+                tier=tier,
+                wb_mode=wb_mode,
+            )
+        )
+        for tag, content in blocks:
             ctx.add_block(tag, content)
-
-        _, wx_stale = self.geo_weather.get_weather_cached(persona_id)
         if wx_stale:
             self._schedule_weather_refresh(persona_id)
-
-        if self.worldbook.enabled:
-            scan_text = self.worldbook.build_scan_text(ctx.trigger_text, ctx.history)
-            wb_match = self.worldbook.match(
-                scan_text,
-                active_scenario=str(ctx.extra.get("scenario") or ""),
-                book_ids=self.worldbook.resolve_persona_book_ids(persona_id),
-            )
-            if wb_text := self.worldbook.format_injection(wb_match):
-                ctx.add_block("worldbook", wb_text)
-
-        if self.horizons.is_session_allowed(ctx.umo) and not self.commands.is_opted_out(ctx.umo or ctx.group_id):
-            muted = self.commands.muted_topics(ctx.umo or ctx.group_id)
-            if horizons_text := self.horizons.build_context_block(
-                persona_id, group_id=ctx.group_id, muted_topics=muted, query=ctx.trigger_text, history=ctx.history
-            ):
-                ctx.add_block("world_horizons", horizons_text)
         return ctx
 
     def dispose(self) -> None:

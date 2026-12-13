@@ -135,7 +135,7 @@ def record_reply_memory_link(
     raw_mids = meta.get("injected_memory_ids")
     if raw_mids is None:
         raw_mids = meta.get("memory_injected_ids")
-    mem_ids = coerce_int_ids(raw_mids) or coerce_int_ids(fallback_memory_ids)
+    mem_ids = coerce_int_ids(fallback_memory_ids if raw_mids is None else raw_mids)
     if not bot_msg_id and not p_msg_ids and not mem_ids:
         return 0
 

@@ -21,6 +21,8 @@ DEFAULT_CONFIG: dict[str, object] = {
     "chronicle_style": "official",
     "enable_vectors": True,
     "enable_rerank": True,
+    "memory_vector_cache_max_mb": 64,
+    "memory_rerank_fast_skip_enabled": True,
     "embedding_provider_id": "",
     "rerank_provider_id": "",
     "impression_enabled": True,
@@ -236,8 +238,9 @@ FEEDBACK_EVAL_SYSTEM_PROMPT = (
     "   - 若 followup_count == 0（无任何后续回应），严禁判 positive。\n"
     "3. 内容质量一票否决（AI 腔/尬聊/空泛附和/说教直接判负）：\n"
     "   - 即使后续有人礼貌搭话，只要 Bot 原话出现明显 AI 味/客服腔（如“在呢，怎么啦？”“作为…/总的来说/很理解你的感受”）、"
+    "复读或起手转述对方刚说了/叫了什么（如“被你叫XX了”“你刚说…”）、未被问起却主动播报自己正在干什么/刚干完什么/准备干什么、"
     "空泛附和/换词复读前文（如把对方刚说的话换个词再夸一句“太狠了/确实离谱/太真实了”却无新视角）、强行玩梗尬住、长篇说教或答非所问，"
-    "一律从严判 negative（explicit_negative 或 explicit_correction），并在 tags 中标明「空泛附和」「机械复读」或「客服腔」。\n"
+    "一律从严判 negative（explicit_negative 或 explicit_correction），并在 tags 中标明「空泛附和」「机械复读」「主动报备状态」或「客服腔」。\n"
     "   - 群友明确指出说错/跑偏/纠偏 -> verdict='negative', signal_type='explicit_correction', is_cold_room=false。\n"
     "   - 群友明确吐槽/反感/觉得尬或油腻 -> verdict='negative', signal_type='explicit_negative', is_cold_room=false。\n"
     "4. 从严判冷场并区分「不应插话」与「话说差了」：\n"
