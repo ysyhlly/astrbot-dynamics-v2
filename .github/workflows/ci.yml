@@ -17,8 +17,16 @@ jobs:
           python -m pip install .
           python -m pip check
           python -I tools/check_installed_resources.py
-      - name: Install test dependencies
-        run: python -m pip install ".[dev]"
+      - name: Install Chinese fonts for Steam card rendering
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+      - name: Prepare source and split-plugin tests
+        run: |
+          python -m pip install ".[dev]"
+          # Keep dependencies, but don't let the verified wheel shadow the SDK inside split plugins.
+          python -m pip uninstall -y astrbot-dynamics-v2
+          python -I -c "import importlib.util; assert importlib.util.find_spec('chat_dynamics') is None"
       - name: Architecture guardrails
         run: python tools/check_guardrails.py
       - name: Pytest
