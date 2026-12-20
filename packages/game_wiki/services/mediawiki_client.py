@@ -30,6 +30,12 @@ class DomainRateLimiter:
         self._locks: dict[str, asyncio.Lock] = {}
         self._last_req: dict[str, float] = {}
         self._last_parse: dict[str, float] = {}
+        self._cooldown_until: dict[str, float] = {}
+
+    def defer(self, api_url: str, wait_sec: float) -> None:
+        """Remember a server-requested pause across search, OpenSearch and parse calls."""
+        host = urlparse(api_url).netloc.lower() or api_url
+        self._cooldown_until[host] = max(self._cooldown_until.get(host, 0.0), time.monotonic() + wait_sec)
 
     def _lock_for(self, key: str) -> asyncio.Lock:
         lock = self._locks.get(key)
@@ -50,6 +56,9 @@ class DomainRateLimiter:
         host = urlparse(api_url).netloc.lower() or api_url
         async with self._lock_for(host):
             now = time.monotonic()
+            cooldown = self._cooldown_until.get(host, 0.0) - now
+            if cooldown > 0:
+                raise WikiRateLimitDeferred(host, cooldown)
             wait_sec = 0.0
             if min_interval > 0:
                 wait_sec = max(wait_sec, (self._last_req.get(host, 0.0) + min_interval) - now)
@@ -60,6 +69,9 @@ class DomainRateLimiter:
             if wait_sec > 0:
                 await asyncio.sleep(wait_sec)
             ts = time.monotonic()
+            cooldown = self._cooldown_until.get(host, 0.0) - ts
+            if cooldown > 0:
+                raise WikiRateLimitDeferred(host, cooldown)
             self._last_req[host] = ts
             if is_parse:
                 self._last_parse[host] = ts
@@ -130,7 +142,16 @@ class MediaWikiClient:
         client = await self._ensure_client()
         full_params = {"format": "json", "formatversion": "2", **params}
         resp = await client.get(safe_url, params=full_params)
-        resp.raise_for_status()
+        host = urlparse(safe_url).netloc.lower()
+        retry_after = resp.headers.get("Retry-After", "")
+        if resp.status_code == 429 or (resp.status_code == 567 and host == "wiki.biligame.com") or (
+            resp.status_code == 503 and retry_after
+        ):
+            delay = int(retry_after) if retry_after.isdecimal() and len(retry_after) < 9 else 60
+            self._limiter.defer(safe_url, max(1, delay))
+            raise WikiRateLimitDeferred(host, max(1, delay))
+        if resp.is_error:
+            raise ValueError(f"MediaWiki HTTP {resp.status_code}")
         data = resp.json()
         if not isinstance(data, (dict, list)):
             raise ValueError("MediaWiki API returned non-JSON container payload.")
@@ -160,7 +181,12 @@ class MediaWikiClient:
                 "srprop": "snippet|titlesnippet|size|timestamp",
             },
         )
-        raw_list = (data.get("query") or {}).get("search") or [] if isinstance(data, dict) else []
+        result = data.get("query") if isinstance(data, dict) else None
+        if not isinstance(result, dict) or not isinstance(result.get("search"), list):
+            error = data.get("error") if isinstance(data, dict) else None
+            code = error.get("code") if isinstance(error, dict) else "invalid_response"
+            raise ValueError(f"MediaWiki 检索失败（{code}）")
+        raw_list = result["search"]
         for item in raw_list:
             if not isinstance(item, dict) or not item.get("title"):
                 continue
@@ -207,6 +233,9 @@ class MediaWikiClient:
                             }
                         )
                     hits = [*prefix_hits, *hits]
+            except WikiRateLimitDeferred:
+                if not hits:
+                    raise
             except Exception:
                 pass
 
@@ -221,8 +250,13 @@ class MediaWikiClient:
             is_parse=True,
         )
         if "error" in data:
-            raise KeyError(str((data["error"] or {}).get("info") or "Page not found"))
-        parsed = data.get("parse") or {}
+            error = data["error"] or {}
+            if error.get("code") == "missingtitle":
+                raise KeyError(str(error.get("info") or "Page not found"))
+            raise ValueError(f"MediaWiki 目录读取失败（{error.get('code', 'unknown')}）")
+        parsed = data.get("parse")
+        if not isinstance(parsed, dict):
+            raise ValueError("MediaWiki 目录响应缺少 parse 字段。")
         canonical = str(parsed.get("title") or title)
         toc = format_toc(parsed.get("sections") or [])
         return canonical, toc
@@ -242,7 +276,10 @@ class MediaWikiClient:
             if sec_req.isdigit():
                 sec_index = sec_req
             else:
-                _, toc_preloaded = await self.get_sections(source, title)
+                try:
+                    _, toc_preloaded = await self.get_sections(source, title)
+                except KeyError as exc:
+                    return {"ok": False, "error": str(exc), "not_found": True}
                 low = sec_req.lower()
                 for entry in toc_preloaded:
                     if low == entry["title"].lower() or low in entry["title"].lower():
@@ -268,15 +305,19 @@ class MediaWikiClient:
 
         data = await self._request_json(source, params, is_parse=True)
         if "error" in data:
-            err_info = str((data["error"] or {}).get("info") or "页面不存在")
-            return {"ok": False, "error": err_info, "not_found": True}
+            error = data["error"] or {}
+            if error.get("code") not in ("missingtitle", "nosuchsection", "invalidtitle"):
+                raise ValueError(f"MediaWiki 正文读取失败（{error.get('code', 'unknown')}）")
+            return {"ok": False, "error": str(error.get("info") or "页面不存在"), "not_found": True}
 
-        parsed = data.get("parse") or {}
+        parsed = data.get("parse")
+        if not isinstance(parsed, dict) or "text" not in parsed:
+            raise ValueError("MediaWiki 正文响应缺少 parse.text 字段。")
         canonical = str(parsed.get("title") or title)
         raw_html = parsed.get("text")
         if isinstance(raw_html, dict):
             raw_html = raw_html.get("*") or ""
-        content_md, truncated = html_to_markdown(str(raw_html or ""), max_chars=max_chars)
+        content_md, truncated = html_to_markdown(str(raw_html or ""), max_chars=max_chars, source_id=source.source_id)
         toc = toc_preloaded or format_toc(parsed.get("sections") or [])
         cats = [
             str(c.get("category") or c.get("*") or "").replace("_", " ")

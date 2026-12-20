@@ -11,11 +11,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from .. import scope
 from ..defaults import DEFAULT_DEBOUNCE_SECONDS
 from ..models import CoreConfig, DecisionInput, GroupChatMode, RoomTelemetrics, RoutingResult
 from ..sdk.config_schema import _coerce_bool
 from .host_adapter import collect_host_providers
+from .platform_send import receipt_health
+from .recipient_route import recipient_summary
 from .scheduler import CoreDialogueScheduler
+from .threadlm_route import status as threadlm_status
 
 _SCHEMA_PATH = Path(__file__).resolve().parent.parent / "_conf_schema.json"
 _ALLOWED_OUTREACH_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"})
@@ -78,14 +82,6 @@ def apply_preset(scheduler: CoreDialogueScheduler, preset_id: str) -> dict[str, 
     merged = {**scheduler.config.to_dict(), **preset["config"]}
     updated = scheduler.apply_config(CoreConfig.from_mapping(merged), persist=True)
     return {"preset_id": pid, "title": preset["title"], "config": updated.to_dict()}
-
-
-def _is_private_scope_id(scheduler: CoreDialogueScheduler, group_id: str) -> bool:
-    low = group_id.lower()
-    if low.startswith("private:") or ":friendmessage:" in low or ":private:" in low:
-        return True
-    sess = scheduler._sessions.get(group_id)
-    return bool(sess is not None and sess.is_private)
 
 
 def _allowed_outreach_roots(scheduler: CoreDialogueScheduler) -> list[Path]:
@@ -168,17 +164,15 @@ def _is_within_root(target: Path, root: Path) -> bool:
         return False
 
 
-def toggle_group_scope(scheduler: CoreDialogueScheduler, group_id: str, enabled: bool) -> dict[str, Any]:
-    gid = str(group_id or "").strip()
-    if not gid:
-        raise ValueError("'group_id' 不能为空。")
-    if _is_private_scope_id(scheduler, gid):
-        raise ValueError("私聊会话不支持按群开关，请在配置中调整 private_chat_enabled。")
+def toggle_group_scope(scheduler: CoreDialogueScheduler, group_id: str, enabled: bool, *, umo: str = "") -> dict[str, Any]:
+    gid = scope.write_key(scheduler, group_id, umo)
     cfg = scheduler.config.to_dict()
     takeover = [g for g in cfg["takeover_groups"] if g != gid]
     exclude = [g for g in cfg["exclude_groups"] if g != gid]
     if enabled:
-        if not cfg["takeover_all"]:
+        if scope.matches(exclude, gid, ""):
+            return {"group_id": gid, "enabled": False, "config": cfg}
+        if not cfg["takeover_all"] and not scope.matches(takeover, gid, ""):
             takeover.append(gid)
     else:
         exclude.append(gid)
@@ -209,17 +203,13 @@ def save_group_profile(
     scheduler: CoreDialogueScheduler,
     group_id: str,
     *,
-    presence_knob: str | None = None,
+    umo: str = "", presence_knob: str | None = None,
     debounce_seconds: float | None = None,
     shadow_mode: bool | None = None,
     clear: bool = False,
     clear_keys: list[str] | None = None,
 ) -> dict[str, Any]:
-    gid = str(group_id or "").strip()
-    if not gid:
-        raise ValueError("'group_id' 不能为空。")
-    if _is_private_scope_id(scheduler, gid):
-        raise ValueError("私聊会话不支持单群调度画像。")
+    gid = scope.write_key(scheduler, group_id, umo)
     profiles = load_group_profiles(scheduler)
     if clear:
         profiles.pop(gid, None)
@@ -230,7 +220,7 @@ def save_group_profile(
     if clear_keys:
         for k in clear_keys:
             entry.pop(k, None)
-        if not any(k != "updated_at" for k in entry):
+        if not any(k != "updated_at" for k in entry) and all(v is None for v in (presence_knob, debounce_seconds, shadow_mode)):
             profiles.pop(gid, None)
             _save_group_profiles(scheduler, profiles)
             return {"group_id": gid, "profile": None, "profiles": profiles}
@@ -269,6 +259,8 @@ def copy_group_profile(
     if not targets:
         raise ValueError("请至少提供一个不同的目标群号。")
     profiles = load_group_profiles(scheduler)
+    for key in [src, *targets]:
+        scope.write_key(scheduler, key)
     source_profile = profiles.get(src)
     if not isinstance(source_profile, dict):
         raise KeyError(f"来源群 '{src}' 没有可复制的调度画像。")
@@ -324,6 +316,7 @@ def import_core_config(scheduler: CoreDialogueScheduler, payload: dict[str, Any]
             clean_gid = str(gid or "").strip()
             if not clean_gid or not isinstance(prof, dict):
                 continue
+            scope.write_key(scheduler, clean_gid)
             entry: dict[str, Any] = {}
             if "presence_knob" in prof and prof["presence_knob"] is not None:
                 val = str(prof["presence_knob"]).strip().lower()
@@ -420,6 +413,7 @@ def build_session_graph(scheduler: CoreDialogueScheduler, umo: str) -> dict[str,
         node_rows.append(
             {
                 **summary,
+                **recipient_summary(sess, n),
                 "parent_ids": sorted(n.parent_ids & node_ids),
                 "child_ids": sorted(n.child_ids & node_ids),
             }
@@ -432,6 +426,7 @@ def build_session_graph(scheduler: CoreDialogueScheduler, umo: str) -> dict[str,
             **t.to_dict(),
             "label": t.label if show_text else f"话题 #{t.topic_id[:6]}",
             "message_ids": [m for m in t.message_ids if m in node_ids],
+            "state": sess.dag.threads.state_for(t.topic_id, time.time()),
         }
         for t in sorted(sess.dag.topics.values(), key=lambda x: x.updated_at, reverse=True)
     ]
@@ -529,23 +524,21 @@ def build_health_snapshot(scheduler: CoreDialogueScheduler) -> dict[str, Any]:
         },
         "plugins": caps["plugins"],
         "open_slot_circuits": open_slot_circuits,
-        "warnings": compute_config_warnings(scheduler.config),
+        "warnings": compute_config_warnings(scheduler.config) + getattr(scheduler, "launch_warnings", lambda: [])(),
     }
 
 
 def build_session_summary(scheduler: CoreDialogueScheduler, sess: Any) -> dict[str, Any]:
     now = time.time()
     tm = scheduler.vibe.get_telemetrics(sess.umo, now=now)
-    g_prof = scheduler.get_group_profiles().get(sess.group_id) if sess.group_id else None
     return {
         "umo": sess.umo, "group_id": sess.group_id, "is_private": sess.is_private,
         "persona_id": sess.persona_id, "vibe_mode": scheduler.vibe.get_mode(sess.umo, now=now).value,
         "mpm": tm.mpm, "unique_speakers": tm.unique_speakers,
         "cooldown_remaining": round(max(0.0, sess.cooldown_until - now), 1),
-        "takeover_enabled": scheduler.config.is_scope_enabled(sess.group_id, is_private=sess.is_private),
+        **scope.describe(scheduler, sess.group_id, sess.umo, sess.is_private),
         "pending_debounce": scheduler.debounce.pending_fragment_count(sess.umo),
         "rate_series": scheduler.vibe.get_rate_series(sess.umo, buckets=12, now=now),
-        "profile_override": g_prof,
         "turn_count": sess.turn_count, "reply_count": sess.reply_count,
         "active_topics": len(sess.dag.topics), "node_count": len(sess.dag.nodes),
         "last_activity": sess.last_activity,
@@ -583,13 +576,13 @@ def build_overview_snapshot(scheduler: CoreDialogueScheduler) -> dict[str, Any]:
         "presence_knob": scheduler.config.presence_knob,
         "participation_backend": scheduler.config.participation_backend,
         "routing_backend": scheduler.config.routing_backend,
+        "recipient_routing": recipient_summary(scheduler), "threadlm": threadlm_status(scheduler),
         "debounce_seconds": scheduler.config.debounce_seconds,
         "uptime_seconds": round(max(0.0, now - scheduler._started_at), 1),
-        "active_sessions": len(scheduler._sessions),
-        "cooling_sessions": cooling,
+        "active_sessions": len(scheduler._sessions), "cooling_sessions": cooling,
         "active_debounce_slots": scheduler.debounce.active_slot_count(),
         "pending_fragments": scheduler.debounce.pending_fragment_count(),
         "budget": scheduler.budget.snapshot(), "gateway": scheduler.hub.llm.stats(),
-        "latency": scheduler.latency_tracker.summary(),
+        "latency": scheduler.latency_tracker.summary(), "qq_receipts": receipt_health(),
         "recent_decisions": scheduler.store.recent_decisions(limit=15),
     }

@@ -29,6 +29,7 @@ let toastSeq = 1;
 
 export function pushToast(message: string, kind: ToastItem["kind"] = "info") {
   const id = toastSeq++;
+  toasts.value = toasts.value.filter(t => t.kind !== kind || t.message !== message).slice(-2);
   toasts.value.push({ id, kind, message });
   window.setTimeout(() => {
     toasts.value = toasts.value.filter((t) => t.id !== id);

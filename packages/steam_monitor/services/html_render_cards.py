@@ -313,6 +313,7 @@ def prepare_player_list(data: dict[str, Any]) -> tuple[dict[str, Any], str]:
     ingame_players: list[dict[str, Any]] = []
     online_players: list[dict[str, Any]] = []
     offline_players: list[dict[str, Any]] = []
+    unknown_players: list[dict[str, Any]] = []
 
     for item in raw_players:
         if not isinstance(item, dict):
@@ -339,6 +340,8 @@ def prepare_player_list(data: dict[str, Any]) -> tuple[dict[str, Any], str]:
                 "looking_to_trade": "想交易",
                 "looking_to_play": "想玩游戏",
             }.get(raw_status, "在线")
+        elif raw_status == "unknown":
+            bucket, dot_class, default_status_text = "unknown", "offline", "状态未知"
         elif raw_status == "offline":
             bucket, dot_class, default_status_text = "offline", "offline", "离线"
         elif pstate is not None and pstate > 0:
@@ -381,10 +384,12 @@ def prepare_player_list(data: dict[str, Any]) -> tuple[dict[str, Any], str]:
             ingame_players.append(norm)
         elif bucket == "online":
             online_players.append(norm)
+        elif bucket == "unknown":
+            unknown_players.append(norm)
         else:
             offline_players.append(norm)
 
-    all_players = ingame_players + online_players + offline_players
+    all_players = ingame_players + online_players + offline_players + unknown_players
     raw_total = _to_int(data.get("total_count"))
     total_count = max(len(all_players), raw_total) if raw_total is not None else len(all_players)
     truncated = bool(data.get("truncated")) or total_count > len(all_players)
@@ -405,6 +410,7 @@ def prepare_player_list(data: dict[str, Any]) -> tuple[dict[str, Any], str]:
         "ingame_players": ingame_players,
         "online_players": online_players,
         "offline_players": offline_players,
+        "unknown_players": unknown_players,
         "all_players": all_players,
         "total_count": total_count,
         "truncated": truncated,
@@ -425,6 +431,8 @@ def prepare_player_list(data: dict[str, Any]) -> tuple[dict[str, Any], str]:
             for p in online_players:
                 grp = f" [{p['group_label']}]" if p["group_label"] else ""
                 lines.append(f"  • {p['player_name']}{grp} ({p['status_text']})")
+        if unknown_players:
+            lines.append("状态未知：" + "、".join(p["player_name"] for p in unknown_players))
         if offline_players:
             lines.append(f"⚪ 离线 ({len(offline_players)})：")
             for p in offline_players:

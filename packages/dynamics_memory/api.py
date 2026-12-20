@@ -8,15 +8,12 @@ from typing import Any
 
 from chat_dynamics.sdk import ConfigSchemaManager, ExtensionHandle
 
+from .api_autonomy import register_autonomy_candidates_api
+from .api_configuration import config_handlers
 from .api_extra import register_learning_chronicle_api
 from .api_feedback import register_feedback_api, resolve_feedback_services
-from .defaults import (
-    API_PREFIX,
-    DIFF_VERSION,
-    DIFF_VERSION_KEY,
-    migrate_memory_overrides,
-    normalize_memory_overrides,
-)
+from .api_growth import register_persona_growth_api
+from .defaults import API_PREFIX
 from .models import MemoryRecord, compute_ttl
 from .services import (
     ChronicleService,
@@ -26,7 +23,8 @@ from .services import (
     estimate_tokens,
     index_text,
 )
-from .store import ChronicleStore, UnifiedMemoryStore
+from .services.scoped_opinions import check_sources_before_approval
+from .store import ChronicleStore, UnifiedMemoryStore, culture_reviews, review_board
 
 _SCHEMA_PATH = Path(__file__).resolve().parent / "_conf_schema.json"
 _GROUPED_SCHEMA_PATH = Path(__file__).resolve().parent / "config_schema.json"
@@ -120,6 +118,7 @@ def register_memory_api(
     feedback_eval: Any = None,
     feedback_distill: Any = None,
     feedback_export: Any = None,
+    growth_access: Any = None,
 ) -> None:
     """Register the official 'memory' SPA tab and all `/api/dynamics/memory/*` routes."""
     _base_cfg = dict(base_config) if isinstance(base_config, dict) else dict(recall.config)
@@ -174,6 +173,7 @@ def register_memory_api(
                 "by_status": {str(r["status"]): int(r["cnt"]) for r in by_status_rows},
                 "active_retriever": handle.slots.get_active("memory.retriever"),
                 "active_reranker": handle.slots.get_active("memory.reranker"),
+                "extraction_batches_since_start": extraction.batch_stats.summary() if not umo else {},
                 "last_extraction_error": extraction.last_error,
                 "last_extraction_error_at": extraction.last_error_at,
             }
@@ -400,14 +400,27 @@ def register_memory_api(
         q = _args(params, **kwargs)
 
         def _query() -> dict[str, Any]:
+            scope = str(q.get("umo", "")).strip()
+            if q.get("review_id"):
+                return review_board.inspect(store, scope, int(q["review_id"]))
+            if _as_bool(q.get("quarantined"), False):
+                where = ("kind='chronicle_culture' AND status='pending' AND EXISTS "
+                         "(SELECT 1 FROM chronicle_culture_guard g JOIN chronicle_culture c ON c.id=g.culture_id "
+                         "WHERE g.quarantined=1 AND g.culture_id=review_queue.target_id AND c.umo=review_queue.umo)")
+                page = store.paginate("review_queue", where=where + (" AND umo=?" if scope else ""),
+                    params=(scope,) if scope else (), order_by="id DESC", limit=_as_int(q.get("limit"), 50),
+                    offset=_as_int(q.get("offset"), 0))
+                page["items"] = [store._row_to_review(r).to_dict() for r in page["items"]]
+                culture_reviews.annotate(chronicle_store, page)
+                return page
             page = store.list_reviews(
-                umo=str(q.get("umo", "")).strip(),
-                domain=str(q.get("domain", "")).strip(),
+                umo=scope, domain=str(q.get("domain", "")).strip(),
                 status=str(q.get("status", "pending")).strip(),
-                limit=_as_int(q.get("limit"), 50),
-                offset=_as_int(q.get("offset"), 0),
+                limit=_as_int(q.get("limit"), 50), offset=_as_int(q.get("offset"), 0),
             )
+            culture_reviews.annotate(chronicle_store, page)
             for item in page["items"]:
+                item["manual_only"] = review_board.manual_only(store, store.get_review(item["id"]))
                 if item.get("kind") == "memory_conflict":
                     old_id = _as_int((item.get("payload") or {}).get("old_memory_id"), 0)
                     old_mem = store.get_memory(old_id) if old_id > 0 else None
@@ -422,78 +435,24 @@ def register_memory_api(
         review_id = _as_int(q.get("review_id"), 0)
         action = str(q.get("action", "")).strip().lower()
         actor = str(q.get("actor", "admin")).strip() or "admin"
+        if review_id > 0 and action == "repropose":
+            return await store.arun(lambda: culture_reviews.repropose(
+                chronicle_store, review_id, str(q.get("umo") or "").strip(), actor))
         if review_id <= 0 or action not in {"approve", "reject", "rollback"}:
             raise ValueError("review_id (>0) and action ('approve'|'reject'|'rollback') are required.")
         if action == "approve":
+            await check_sources_before_approval(handle, store, review_id, growth_access)
             return await store.arun(lambda: extraction.approve_review(review_id, actor=actor))
         if action == "reject":
             return await store.arun(lambda: extraction.reject_review(review_id, actor=actor))
         return await store.arun(lambda: extraction.rollback_review(review_id, actor=actor))
 
-    async def get_config(params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
-        _ = _args(params, **kwargs)
-        mgr = get_config_manager()
-        saved = await store.arun(lambda: store.get_setting("plugin_config", {}) or {})
-        migrated, was_migrated = migrate_memory_overrides(mgr, _base_cfg, saved)
-        if was_migrated:
-            await store.arun(lambda: store.set_setting("plugin_config", migrated))
-        current = normalize_memory_overrides(mgr, _base_cfg, migrated)
-        return {**mgr.to_api_payload(current), "schema": _load_conf_schema()}
-
-    async def update_config(body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
-        q = _args(body=body, **kwargs)
-        mgr = get_config_manager()
-        saved = await store.arun(lambda: store.get_setting("plugin_config", {}) or {})
-        saved_overrides, _ = migrate_memory_overrides(mgr, _base_cfg, saved)
-        current = normalize_memory_overrides(mgr, _base_cfg, saved_overrides)
-        defs = mgr.defaults()
-        if _as_bool(q.get("reset"), False):
-            gid = str(q.get("group_id") or "").strip() or None
-            new_cfg = mgr.reset_group(current, gid)
-            if not gid:
-                new_overrides: dict[str, Any] = {DIFF_VERSION_KEY: DIFF_VERSION}
-                for k in mgr.items_by_key:
-                    if new_cfg.get(k) != _base_cfg.get(k, defs.get(k)):
-                        new_overrides[k] = new_cfg[k]
-            else:
-                grp_keys = {it["key"] for g in mgr.groups if g["id"] == gid for it in g["items"]}
-                new_overrides = {k: v for k, v in saved_overrides.items() if k not in grp_keys}
-                new_overrides[DIFF_VERSION_KEY] = DIFF_VERSION
-                for k in grp_keys:
-                    if new_cfg.get(k) != _base_cfg.get(k, defs.get(k)):
-                        new_overrides[k] = new_cfg[k]
-        else:
-            raw_updates = dict(q.get("config") if isinstance(q.get("config"), dict) else q)
-            clear_keys: set[str] = set()
-            for k in list(raw_updates.keys()):
-                if k.endswith("__clear"):
-                    if _as_bool(raw_updates.pop(k), False):
-                        clear_keys.add(k[:-7])
-            _validate_select_options(raw_updates, mgr)
-            new_cfg = mgr.merge_patch(current, raw_updates)
-            for ck in clear_keys:
-                if ck in mgr.items_by_key:
-                    new_cfg[ck] = ""
-            # Persist only explicitly modified diff keys against AstrBot base_config
-            new_overrides = dict(saved_overrides)
-            new_overrides[DIFF_VERSION_KEY] = DIFF_VERSION
-            for k in (*raw_updates.keys(), *clear_keys):
-                if k not in mgr.items_by_key:
-                    continue
-                if new_cfg[k] == _base_cfg.get(k, defs.get(k)):
-                    new_overrides.pop(k, None)
-                else:
-                    new_overrides[k] = new_cfg[k]
-        await store.arun(lambda: store.set_setting("plugin_config", new_overrides))
-        if runtime_config is not None:
-            runtime_config.update(new_cfg)
-        recall.config.update(new_cfg)
-        extraction.config.update(new_cfg)
-        chronicle.config.update(new_cfg)
-        for svc in (fb_eval, fb_distill):
-            if svc is not None and isinstance(getattr(svc, "config", None), dict):
-                svc.config.update(new_cfg)
-        return {**mgr.to_api_payload(new_cfg), "schema": _load_conf_schema()}
+    get_config, update_config = config_handlers(
+        handle, store, _base_cfg,
+        [recall.config, runtime_config, extraction.config, chronicle.config,
+         getattr(fb_eval, "config", None), getattr(fb_distill, "config", None)],
+        _args, _as_bool, get_config_manager, _load_conf_schema, _validate_select_options,
+    )
 
     async def batch_review_action(body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = _args(body=body, **kwargs)
@@ -506,11 +465,22 @@ def register_memory_api(
         if not clean_ids:
             raise ValueError("review_ids must contain positive integers.")
 
+        invalid: dict[int, str] = {}
+        if action == "approve":
+            for rid in dict.fromkeys(clean_ids):
+                try:
+                    await check_sources_before_approval(handle, store, rid, growth_access)
+                except Exception as exc:
+                    invalid[rid] = str(exc)
+
         def _run() -> dict[str, Any]:
             processed: list[dict[str, Any]] = []
             failed: list[dict[str, Any]] = []
             for rid in dict.fromkeys(clean_ids):
                 try:
+                    review_board.require_batch(store, rid)
+                    if rid in invalid:
+                        raise ValueError(invalid[rid])
                     res = (
                         extraction.approve_review(rid, actor=actor)
                         if action == "approve"
@@ -548,6 +518,8 @@ def register_memory_api(
     )
     for method, path, fn, summary in routes:
         handle.register_api(method, path, fn, summary=summary)
+    register_autonomy_candidates_api(handle, store, args=_args, as_int=_as_int, allowed=growth_access, config=runtime_config)
+    register_persona_growth_api(handle, store, args=_args, allowed=growth_access)
 
     register_learning_chronicle_api(
         handle, store, chronicle_store, learning, chronicle,

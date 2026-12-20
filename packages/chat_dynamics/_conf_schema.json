@@ -18,7 +18,7 @@
       "type": "string"
     },
     "default": [],
-    "hint": "填写需要接管的群号；列表为空且未启用全部群时，不接管任何群。",
+    "hint": "每行一个群号、实例:GroupMessage:群号或实例:GroupMessage:*。裸群号匹配所有实例。留空且未选全部时不接管群聊。",
     "condition": {
       "takeover_all": false
     }
@@ -30,7 +30,7 @@
       "type": "string"
     },
     "default": [],
-    "hint": "这些群永远不由群间接管，优先于全部群与指定群设置。"
+    "hint": "优先于所有允许项。支持完整会话、实例:GroupMessage:群号、实例:GroupMessage:* 和裸群号。"
   },
   "private_chat_enabled": {
     "description": "接管私聊",
@@ -78,7 +78,7 @@
     "description": "参与决策模型 ID",
     "type": "string",
     "default": "",
-    "hint": "留空时自动沿用回复模型或当前会话默认模型。",
+    "hint": "选择 AstrBot 的原生抉择模型。未选且宿主没有抉择模型时按保守规则判断，可在接入向导切换普通聊天模型。",
     "_special": "select_provider"
   },
   "routing_backend": {
@@ -141,10 +141,10 @@
   "debounce_seconds": {
     "description": "碎发聚合基础等待（秒）",
     "type": "float",
-    "default": 2.0,
+    "default": 2,
     "slider": {
       "min": 0.2,
-      "max": 15.0,
+      "max": 15,
       "step": 0.1
     },
     "hint": "同一成员连续碎发的基础防抖窗口，检测到未说完语句会自动延长。"
@@ -159,5 +159,189 @@
       "step": 1
     },
     "hint": "限制并发回复与路由任务数，2G RAM 机器建议保持 2。"
+  },
+  "autonomy_mode": {
+    "description": "自主模式",
+    "type": "string",
+    "default": "off",
+    "hint": "off=关闭；shadow=只记录决定/候选文案、不发送；live=允许主动发言（仍需白名单与配额）。",
+    "options": [
+      "off",
+      "shadow",
+      "live"
+    ]
+  },
+  "autonomy_groups": {
+    "description": "自主群白名单",
+    "type": "list",
+    "default": [],
+    "hint": "留空时沿用接管范围。指定会话、实例:GroupMessage:群号、实例:GroupMessage:* 或裸群号时仅限同时满足接管范围的群。"
+  },
+  "autonomy_daily_limit_per_group": {
+    "description": "单群每日主动上限",
+    "type": "int",
+    "default": 3,
+    "hint": "每群每天最多主动开场/冒泡次数。0 表示禁止发送；允许全天不发。"
+  },
+  "autonomy_min_gap_minutes": {
+    "description": "同群最小间隔（分钟）",
+    "type": "int",
+    "default": 120,
+    "hint": "同一个群两次主动发言至少间隔多久。"
+  },
+  "autonomy_interval_min_minutes": {
+    "description": "自主考虑最短间隔（分钟）",
+    "type": "int",
+    "default": 20,
+    "hint": "同一个人格两次「自主考虑」的最小间隔（随机 jitter）。"
+  },
+  "autonomy_interval_max_minutes": {
+    "description": "自主考虑最长间隔（分钟）",
+    "type": "int",
+    "default": 60,
+    "hint": "同一个人格两次「自主考虑」的最大间隔（随机 jitter）。"
+  },
+  "autonomy_ignore_streak_limit": {
+    "description": "连续冷场上限",
+    "type": "int",
+    "default": 2,
+    "hint": "连续多少次主动发言无人回应后，当天不再主动开场。"
+  },
+  "autonomy_allow_low_info": {
+    "description": "允许无明确话题的冒泡",
+    "type": "bool",
+    "default": true,
+    "hint": "允许「困」「突然想吃薯条了」这类低信息量短句；仍受全部配额与门槛限制。"
+  },
+  "autonomy_shadow_generate_text": {
+    "description": "影子模式生成候选文案",
+    "type": "bool",
+    "default": true,
+    "hint": "shadow 模式下是否也调用文案模型生成候选文本，以便盲评；从不发送。"
+  },
+  "autonomy_provider_id": {
+    "description": "自主决策 Provider ID",
+    "type": "string",
+    "default": "",
+    "hint": "留空则回退到现有决策/回复 provider 链。"
+  },
+  "autonomy_quiet_hours_follow_world": {
+    "description": "安静时段跟随世界时钟",
+    "type": "bool",
+    "default": true,
+    "hint": "跟随角色时区与 quiet_hours；关闭后仅在角色 state=sleep 时不发言。"
+  },
+  "autonomy_journal_retention_days": {
+    "description": "自主日志保留天数",
+    "type": "int",
+    "default": 30,
+    "hint": "autonomy_cycles 的滚动保留天数。"
+  },
+  "autonomy_actions_enabled": {
+    "description": "允许自主行动",
+    "type": "bool",
+    "default": true,
+    "hint": "允许 act：从行动注册表里选一件非聊天的事（只读类默认允许）。"
+  },
+  "autonomy_actions_write_enabled": {
+    "description": "允许内部写入类行动",
+    "type": "bool",
+    "default": false,
+    "hint": "如随手拍会写世界存档；默认关闭。"
+  },
+  "autonomy_growth_writes_only": {
+    "description": "仅允许成长相关写入",
+    "type": "bool",
+    "default": false,
+    "hint": "限制自主写入范围，禁止随手拍、改日程和续写既有其他项目。"
+  },
+  "autonomy_growth_life_writes_only": {
+    "description": "仅允许成长与生活写入",
+    "type": "bool",
+    "default": false,
+    "hint": "继续禁止自主随手拍、独立反思、自由改写明日日程和自由续写。仅允许已开启的成长和生活行动。若同时勾选仅允许成长相关写入，仍以仅成长为准。"
+  },
+  "autonomy_life_enabled": {
+    "description": "自主生活",
+    "type": "bool",
+    "default": false,
+    "hint": "按日程、体力和世界状态决定是否行动。正式执行需允许内部写入并关闭仅允许成长相关写入。影子模式只预演。"
+  },
+  "autonomy_life_daily_limit": {
+    "description": "生活行动次数上限",
+    "type": "int",
+    "default": 6,
+    "hint": "每个角色滚动 24 小时独立计数，范围 0 到 20。设为 0 停止生活行动。原行动总开关和 0 次限制仍生效。"
+  },
+  "autonomy_life_min_gap_minutes": {
+    "description": "生活行动最短间隔（分钟）",
+    "type": "int",
+    "default": 90,
+    "hint": "范围 15 到 1440 分钟。只限制已成功的生活行动，不改变发言间隔。"
+  },
+  "autonomy_life_sharing_enabled": {
+    "description": "允许聊起生活经历",
+    "type": "bool",
+    "default": false,
+    "hint": "允许相关回复引用已完成的公开经历，并生成限时发言候选。仍需独立发言决策。作品正文、邀约对象和群聊原文不会进入候选。"
+  },
+  "autonomy_growth_enabled": {
+    "description": "自主目标与成长",
+    "type": "bool",
+    "default": false,
+    "hint": "角色自己形成目标、创作和学习。影子模式只预演，正式写入还需开启内部写入。"
+  },
+  "autonomy_agency_enabled": {
+    "description": "自主注意力与日常成长",
+    "type": "bool",
+    "default": false,
+    "hint": "使用目标提醒、群内反馈、临时偏好、共同经历和自选行动。关闭后恢复基础成长。"
+  },
+  "autonomy_agency_steps": {
+    "description": "一次探索最多几步",
+    "type": "int",
+    "default": 2,
+    "hint": "每一步消耗原有行动额度，1 为单步，最多 3 步。每步都可以停止，不自动发送。"
+  },
+  "autonomy_agency_reserve": {
+    "description": "为自主成长预留行动次数",
+    "type": "int",
+    "default": 1,
+    "hint": "滚动 24 小时内为首次成长保留的次数。不会提高总额度，设为 0 不预留。"
+  },
+  "autonomy_growth_interval_hours": {
+    "description": "自主目标思考间隔（小时）",
+    "type": "int",
+    "default": 4,
+    "hint": "每人格一次最多两轮模型调用，共用现有行动预算，优先处理群聊回复。"
+  },
+  "autonomy_actions_daily_limit": {
+    "description": "每日行动次数上限",
+    "type": "int",
+    "default": 3,
+    "hint": "每人格过去 24 小时最多 act 次数；0=关闭。"
+  },
+  "media_input_mode": {
+    "description": "跨媒体资料",
+    "type": "string",
+    "default": "off",
+    "options": [
+      "off",
+      "local",
+      "host"
+    ],
+    "hint": "关闭时沿用原有文字和图片流程。本地处理受信附件、视频、转发和卡片。宿主模式还会使用当前会话的语音转写服务，可能向外部服务发送音频。需已允许媒体理解并关闭严格保护。"
+  },
+  "media_video_vision": {
+    "description": "本地视频帧描述",
+    "type": "bool",
+    "default": false,
+    "hint": "仅在跨媒体资料开启且本地视觉模型验证通过后描述帧画面。"
+  },
+  "core_local_text": {
+    "description": "核心群聊文本仅限本机",
+    "type": "bool",
+    "default": false,
+    "hint": "限制核心群聊文字生成、普通模型决策和讨论判断，不向远端兜底。记忆、视觉、第三方工具和主动任务另行配置。"
   }
 }

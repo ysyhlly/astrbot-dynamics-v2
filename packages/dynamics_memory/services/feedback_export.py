@@ -11,7 +11,8 @@ from typing import Any
 
 from ..models import UtteranceFeedback
 from ..store import UnifiedMemoryStore
-from .feedback_quality import grade, visible, uncertain
+from .feedback_lineage import FeedbackLineage, is_group_umo
+from .feedback_quality import grade, uncertain
 from .feedback_utils import classify_feedback_layer, is_timing_miss
 
 SUPPORTED_EXPORT_FORMATS: frozenset[str] = frozenset({"dpo", "kto", "sft", "rl_trajectory", "decision_timing"})
@@ -227,6 +228,9 @@ class FeedbackExportService:
             until_ts=max(0.0, float(until_ts or 0.0)),
             limit=max(1, min(int(limit), 20000)),
         )
+        scanned = len(records)
+        lineage = FeedbackLineage(self.store)
+        records = [r for r in records if (include_private or is_group_umo(r.umo)) and lineage.case(r)]
         hashes = [h for r in records for h in (r.persona_prompt_hash, r.system_prompt_hash) if h]
         snapshots = self.store.feedback.get_prompt_snapshots(hashes) if hashes else {}
         anon = _Anonymizer(enabled=bool(anonymize))
@@ -234,6 +238,8 @@ class FeedbackExportService:
 
         lines: list[str] = []
         skipped: dict[str, int] = {}
+        if scanned > len(records):
+            skipped["privacy_or_disabled"] = scanned - len(records)
         seen: set[tuple[str, str]] = set()
 
         for rec in records:
@@ -246,9 +252,7 @@ class FeedbackExportService:
                 skipped["needs_review"] = skipped.get("needs_review",0)+1
                 continue
             reason = ""
-            if not visible(self.store,rec) or (rec.is_private and not include_private):
-                reason = "privacy_or_disabled"
-            elif training and rec.reward_breakdown.get("manual_layer") in ("timing","discard"):
+            if training and rec.reward_breakdown.get("manual_layer") in ("timing","discard"):
                 reason = "manual_exclusion"
             elif training and uncertain(rec):
                 reason = "insufficient_evidence"
@@ -303,7 +307,7 @@ class FeedbackExportService:
             "count": len(lines),
             "filename": f"dynamics_rl_{fmt_norm}_{ts}.jsonl",
             "jsonl": "\n".join(lines),
-            "stats": {"scanned": len(records), "exported": len(lines), "skipped_by_reason": skipped},
+            "stats": {"scanned": scanned, "exported": len(lines), "skipped_by_reason": skipped},
         }
 
     def _build_sample(

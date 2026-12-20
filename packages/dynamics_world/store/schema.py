@@ -277,3 +277,132 @@ CREATE TABLE IF NOT EXISTS world_avatar_selection (
     updated_at REAL NOT NULL
 );
 """
+
+
+SCHEMA_V6_SQL = """
+CREATE TABLE IF NOT EXISTS autonomy_state (
+    persona_id TEXT PRIMARY KEY,
+    state_json TEXT NOT NULL DEFAULT '{}',
+    updated_at REAL NOT NULL
+);
+"""
+
+SCHEMA_V7_SQL = """
+CREATE TABLE IF NOT EXISTS life_threads (
+    thread_id TEXT PRIMARY KEY,
+    persona_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'curiosity',
+    status TEXT NOT NULL DEFAULT 'active',
+    progress_json TEXT NOT NULL DEFAULT '{"entries": []}',
+    note TEXT NOT NULL DEFAULT '',
+    source_refs_json TEXT NOT NULL DEFAULT '[]',
+    origin TEXT NOT NULL DEFAULT '',
+    heat REAL NOT NULL DEFAULT 1.0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    last_advanced_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_life_threads_persona ON life_threads(persona_id, status, updated_at DESC);
+"""
+
+SCHEMA_V8_SQL = """
+CREATE TABLE IF NOT EXISTS autonomy_goals (
+    thread_id TEXT PRIMARY KEY REFERENCES life_threads(thread_id) ON DELETE CASCADE,
+    persona_id TEXT NOT NULL,
+    umo TEXT NOT NULL DEFAULT '',
+    motive TEXT NOT NULL,
+    perspective TEXT NOT NULL DEFAULT '',
+    next_step TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL DEFAULT 1,
+    revisit_at REAL NOT NULL DEFAULT 0,
+    merged_into TEXT NOT NULL DEFAULT '',
+    work_title TEXT NOT NULL DEFAULT '',
+    work_text TEXT NOT NULL DEFAULT '',
+    visibility TEXT NOT NULL DEFAULT 'private',
+    work_revision INTEGER NOT NULL DEFAULT 0,
+    shared_revision INTEGER NOT NULL DEFAULT 0,
+    share_blocked INTEGER NOT NULL DEFAULT 0,
+    project_id TEXT NOT NULL DEFAULT '',
+    refs_json TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_goal_scope ON autonomy_goals(persona_id,umo,revisit_at);
+CREATE TABLE IF NOT EXISTS autonomy_events (
+    event_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL REFERENCES autonomy_goals(thread_id) ON DELETE CASCADE,
+    persona_id TEXT NOT NULL,
+    umo TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    result TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    work_revision INTEGER NOT NULL DEFAULT 0,
+    method_id TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_goal_events ON autonomy_events(thread_id,created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_event_scope ON autonomy_events(persona_id,umo,created_at DESC);
+CREATE TABLE IF NOT EXISTS autonomy_practices (
+    practice_id TEXT PRIMARY KEY,
+    persona_id TEXT NOT NULL,
+    umo TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    guidance TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    refs_json TEXT NOT NULL,
+    supports_json TEXT NOT NULL,
+    uses INTEGER NOT NULL DEFAULT 0,
+    setbacks INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_practice_scope ON autonomy_practices(persona_id,umo,kind,status,updated_at DESC);
+"""
+
+SCHEMA_V9_SQL = """
+CREATE TABLE IF NOT EXISTS autonomy_attention (
+    thread_id TEXT PRIMARY KEY REFERENCES autonomy_goals(thread_id) ON DELETE CASCADE,
+    pull INTEGER NOT NULL DEFAULT 1,
+    question TEXT NOT NULL DEFAULT '',
+    cues_json TEXT NOT NULL DEFAULT '[]',
+    pause_reason TEXT NOT NULL DEFAULT '',
+    plan_json TEXT NOT NULL DEFAULT '[]',
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS autonomy_responses (
+    persona_id TEXT NOT NULL, umo TEXT NOT NULL,
+    thread_id TEXT NOT NULL REFERENCES autonomy_goals(thread_id) ON DELETE CASCADE,
+    work_revision INTEGER NOT NULL, intent_id TEXT NOT NULL, ref TEXT NOT NULL, created_at REAL NOT NULL,
+    PRIMARY KEY (persona_id,umo,intent_id,ref)
+);
+CREATE INDEX IF NOT EXISTS idx_responses_lane ON autonomy_responses(persona_id,umo,created_at DESC);
+CREATE TABLE IF NOT EXISTS autonomy_facets (
+    facet_id TEXT PRIMARY KEY, persona_id TEXT NOT NULL, umo TEXT NOT NULL, kind TEXT NOT NULL,
+    thread_id TEXT REFERENCES autonomy_goals(thread_id) ON DELETE CASCADE,
+    topic TEXT NOT NULL, content TEXT NOT NULL, disposition TEXT NOT NULL,
+    cues_json TEXT NOT NULL, refs_json TEXT NOT NULL, supports_json TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'active',
+    created_at REAL NOT NULL, updated_at REAL NOT NULL, expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_facets_scope ON autonomy_facets(persona_id,umo,status,updated_at DESC);
+CREATE TABLE IF NOT EXISTS autonomy_objects (
+    object_id TEXT PRIMARY KEY, persona_id TEXT NOT NULL, umo TEXT NOT NULL,
+    thread_id TEXT NOT NULL REFERENCES autonomy_goals(thread_id) ON DELETE CASCADE,
+    name TEXT NOT NULL, description TEXT NOT NULL, position TEXT NOT NULL, refs_json TEXT NOT NULL,
+    revision INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_object_scope ON autonomy_objects(persona_id,umo,archived,updated_at DESC);
+"""
+
+# Kept separate from the pruned clock timeline. A receipt is also the rolling
+# budget entry. Newer copies of a project must never overwrite the old draft here.
+SCHEMA_V10_SQL = """
+CREATE TABLE IF NOT EXISTS autonomy_life (
+    cycle_id TEXT PRIMARY KEY, persona_id TEXT NOT NULL, operation TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, event_id TEXT UNIQUE NOT NULL, summary TEXT NOT NULL,
+    public_fact TEXT NOT NULL DEFAULT '', detail_json TEXT NOT NULL DEFAULT '{}',
+    intent_id TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_life_persona_time ON autonomy_life(persona_id,created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_life_operation_time ON autonomy_life(persona_id,operation,created_at DESC);
+"""

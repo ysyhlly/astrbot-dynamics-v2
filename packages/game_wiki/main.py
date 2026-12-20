@@ -39,13 +39,11 @@ except ImportError:  # pragma: no cover - standalone / unit test runtime
     register = lambda *_a, **_kw: (lambda cls: cls)  # type: ignore[no-redef]  # noqa: E731
 
 
-def _suppress_and_stop(event: Any) -> None:
+def _suppress_llm(event: Any) -> None:
     if callable(fn := getattr(event, "should_call_llm", None)):
         fn(True)
     elif hasattr(event, "call_llm"):
         event.call_llm = True
-    if callable(stop := getattr(event, "stop_event", None)):
-        stop()
 
 
 def _plain(event: Any, text: str) -> Any:
@@ -55,7 +53,7 @@ def _plain(event: Any, text: str) -> Any:
 @register(
     "astrbot_plugin_game_wiki",
     "ysyhlly",
-    "群间游戏百科 v2：实时查询吉星派对、三角洲行动、无畏契约、CS2、我的世界、明日方舟、终末地、杀戮尖塔1/2、泰拉瑞亚 Wiki。",
+    "群间游戏百科 v2，按游戏名、别名或 Steam AppID 查询已接入的 Wiki。",
     PLUGIN_VERSION,
 )
 class GameWikiPlugin(Star):
@@ -76,34 +74,39 @@ class GameWikiPlugin(Star):
     @filter.command("wiki")
     async def cmd_wiki(self, event: AstrMessageEvent, args: str = ""):
         """手动查询游戏 Wiki：/wiki <游戏> <关键词> 或 /wiki 列表"""
-        _suppress_and_stop(event)
+        _suppress_llm(event)
+        try:
+            yield await self._wiki_result(event, args)
+        finally:
+            if callable(stop := getattr(event, "stop_event", None)):
+                stop()
+
+    async def _wiki_result(self, event: AstrMessageEvent, args: str) -> Any:
         raw = str(getattr(event, "message_str", "") or "").strip()
         parts = raw.split(None, 1) if raw else []
         arg_str = parts[1].strip() if len(parts) > 1 else str(args or "").strip()
-        tokens = arg_str.split(None, 1)
-        if not tokens or tokens[0].lower() in {"list", "列表", "帮助", "help"}:
+        game, query = self.runtime.service.split_command(arg_str)
+        if not game or game.lower() in {"list", "列表", "帮助", "help"}:
             lines = ["📚 群间游戏百科支持以下游戏（用法：/wiki <游戏> <关键词>）："]
             for g in self.runtime.service.all_games():
                 lines.append(f"• {g.name}（别名：{' / '.join(g.aliases[:4])}）")
-            yield _plain(event, "\n".join(lines))
-            return
-        if len(tokens) < 2:
-            yield _plain(event, "用法：/wiki <游戏名或别名> <条目关键词>，例如：/wiki 终末地 管理员 或 /wiki 尖塔2 亡灵契约师")
-            return
-        res = await self.runtime.service.search(tokens[0], tokens[1], limit=5)
+            return _plain(event, "\n".join(lines))
+        if not query:
+            return _plain(event, "用法：/wiki <游戏名或别名> <条目关键词>，例如 /wiki 鸭科夫 地窖钥匙 或 /wiki 终末地 管理员")
+        res = await self.runtime.service.search(game, query, limit=5)
         if not res.get("ok"):
-            yield _plain(event, str(res.get("error") or "查询失败"))
-            return
+            return _plain(event, str(res.get("error") or "查询失败"))
         hits = res.get("hits") or []
         if not hits:
-            yield _plain(event, f"未在「{res.get('game_name')}」找到与「{tokens[1]}」相关的条目。")
-            return
-        lines = [f"📖 [{res.get('game_name')}]「{tokens[1]}」检索结果："]
+            return _plain(event, f"未在「{res.get('game_name')}」找到与「{query}」相关的条目，可以试试物品名或任务名。")
+        lines = [f"📖 [{res.get('game_name')}]「{res.get('matched_query') or query}」检索结果："]
+        if res.get("stale"):
+            lines.append("部分结果来自过期缓存，请核对最新信息。")
         for idx, h in enumerate(hits, start=1):
             label = h.get("display_name") or h.get("title")
             snip = f" — {h['snippet'][:90]}" if h.get("snippet") else ""
             lines.append(f"{idx}. {label}{snip}\n   {h.get('url', '')}")
-        yield _plain(event, "\n".join(lines))
+        return _plain(event, "\n".join(lines))
 
     @filter.llm_tool(name="wiki_list_sources")
     async def wiki_list_sources(self, event: AstrMessageEvent) -> dict[str, Any]:
@@ -125,8 +128,8 @@ class GameWikiPlugin(Star):
         """在指定游戏的官方/社区 Wiki 搜索条目，自动优先中文主源并在不足时回退英文或 Liquipedia 电竞源。
 
         Args:
-            game (str): 游戏名或简称，支持：吉星派对/星引擎、三角洲行动/三角洲、无畏契约/瓦、cs/cs2、我的世界/mc、明日方舟/方舟、终末地、杀戮尖塔1/sts、杀戮尖塔2/sts2、泰拉瑞亚/tr。
-            query (str): 搜索关键词（支持中英文角色名、干员、特工、武器、卡牌、遗物、合成、怪物、战队选手等）。
+            game (str): 游戏名、别名或 Steam AppID，可调用 wiki_list_sources 查看已接入的游戏。
+            query (str): 搜索关键词（支持中英文角色名、干员、特工、武器、卡牌、遗物、合成、怪物、战队选手等）。优先传条目名，如“J-Lab一级凭证”“任务/信号塔”。查询数值、位置或获取方式时用 wiki_get_page 读取命中条目。
             limit (int): 返回条数上限（1-20，默认 8）。
             lang (str): 语言偏好：auto（默认，中文优先并自动回退英文）、zh、en。
             include_esports (bool): 查 CS/无畏契约职业赛事、战队、选手时设为 true 以优先查 Liquipedia。
@@ -159,7 +162,7 @@ class GameWikiPlugin(Star):
         Args:
             game (str): 游戏名或简称（同 wiki_search）。
             title (str): 条目精确标题（建议来自 wiki_search 返回的 title，如“红石粉”、“能天使”、“cards:ONE_FOR_ALL”；也支持自动模糊解析）。
-            source_id (str): 可选指定数据源 ID（如 wiki_search 返回的 source_id），留空自动按优先级匹配。
+            source_id (str): 默认留空以便自动选择可用来源。仅需指定站点时传 wiki_search 返回的 source_id。
             section (str): 可选章节编号或章节标题关键词（例如“技能”、“合成”、“3”），用于精读长页面的特定章节。
             max_chars (int): 可选正文最大字符数（0 表示使用默认 6000，最高 20000）。
             include_esports (bool): 读取 CS/无畏契约职业选手或赛事页面时可设为 true。

@@ -8,7 +8,7 @@ from typing import Any
 
 from ..defaults import IMPRESSION_TRAIT_KEY
 from ..store import UnifiedMemoryStore
-from .feedback_utils import is_timing_miss
+from .feedback_utils import is_timing_miss_values
 
 logger = logging.getLogger("dynamics_memory.decision_context")
 
@@ -108,7 +108,8 @@ def compute_recent_timing_stats(
     params.append(max(1, min(int(limit), 50)))
     rows = store.fetchall(
         f"""
-        SELECT * FROM utterance_feedback
+        SELECT is_cold_room,human_verdict,verdict,signal_type,human_rewrite,reward_breakdown_json,
+               tags_json,emoji_reactions_json,emoji_reaction_bonus FROM utterance_feedback
         WHERE umo = ? AND window_status = 'evaluated' AND status = 'active' AND replied_at >= ?{p_sql}
         ORDER BY replied_at DESC, id DESC
         LIMIT ?
@@ -118,10 +119,22 @@ def compute_recent_timing_stats(
     if not rows:
         return {"evaluated_count": 0, "timing_miss_count": 0, "cold_room_count": 0, "timing_miss_rate": 0.0, "cold_room_rate": 0.0}
 
-    fb_items = [store.feedback._row_to_feedback(r) for r in rows]
-    ev_cnt = len(fb_items)
-    tm_cnt = sum(1 for fb in fb_items if is_timing_miss(fb))
-    cold_cnt = sum(1 for fb in fb_items if fb.is_cold_room)
+    ev_cnt = len(rows)
+    cold_cnt = sum(bool(r["is_cold_room"]) for r in rows)
+    tm_cnt = 0
+    for r in rows:
+        info = store.loads_json(r["reward_breakdown_json"], {})
+        manual = info.get("manual_layer") if isinstance(info, dict) else None
+        if manual == "timing":
+            tm_cnt += 1
+        elif not (manual == "content" or str(r["human_rewrite"] or "").strip()):
+            verdict = r["human_verdict"] or r["verdict"]
+            if str(verdict).strip().lower() == "negative":
+                tm_cnt += is_timing_miss_values(
+                    verdict=verdict, signal_type=r["signal_type"], is_cold_room=bool(r["is_cold_room"]),
+                    tags=store.loads_json(r["tags_json"], []), emoji_reactions=store.loads_json(r["emoji_reactions_json"], []),
+                    emoji_reaction_bonus=r["emoji_reaction_bonus"],
+                )
     return {
         "evaluated_count": ev_cnt,
         "timing_miss_count": tm_cnt,

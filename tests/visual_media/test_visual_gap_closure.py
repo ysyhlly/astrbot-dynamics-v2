@@ -170,7 +170,7 @@ def test_chat_commands_extra_tools_and_runtime_config_wiring(tmp_path: Path) -> 
                 ("cmd_char_gen", "角色生图"),
                 ("cmd_list_chars", "视觉角色"),
             ):
-                assert getattr(getattr(VisualMediaPlugin, cmd_attr), "_astrbot_command_name", None) == cmd_name
+                assert _registered_command(getattr(VisualMediaPlugin, cmd_attr), cmd_name)
 
             for tool_attr in (
                 "visual_search_stickers",
@@ -180,7 +180,7 @@ def test_chat_commands_extra_tools_and_runtime_config_wiring(tmp_path: Path) -> 
                 "visual_list_characters",
                 "visual_list_templates",
             ):
-                assert getattr(getattr(VisualMediaPlugin, tool_attr), "_astrbot_llm_tool_name", None) == tool_attr
+                assert _registered_tool(getattr(VisualMediaPlugin, tool_attr), tool_attr)
 
             # Commands catalog REST API
             cmds_api = await hub.panel.dispatch("GET", "/api/dynamics/visual/commands")
@@ -226,3 +226,20 @@ def test_chat_commands_extra_tools_and_runtime_config_wiring(tmp_path: Path) -> 
             await plugin.terminate()
 
     asyncio.run(_run())
+
+def _registered_command(method, expected):
+    from visual_media.main import MessageChain
+    if MessageChain is None:
+        return getattr(method, "_astrbot_command_name", None) == expected
+    from astrbot.core.star.star_handler import star_handlers_registry
+    return any(
+        md.handler is method and any(getattr(f, "command_name", "") == expected for f in md.event_filters)
+        for md in star_handlers_registry
+    )
+
+def _registered_tool(method, expected):
+    from visual_media.main import MessageChain
+    if MessageChain is None:
+        return getattr(method, "_astrbot_llm_tool_name", None) == expected
+    from astrbot.core.provider.register import llm_tools
+    return any(t.name == expected and t.handler is method for t in llm_tools.func_list)

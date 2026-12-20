@@ -147,8 +147,8 @@ def record_reply_memory_link(
     all_msg_ids = list(dict.fromkeys([m for m in (*p_msg_ids, bot_msg_id) if m]))
 
     with store.transaction() as conn:
-        conn.execute("DELETE FROM bot_reply_link_msg_ids WHERE expires_at < ?", (ts,))
-        conn.execute("DELETE FROM bot_reply_memory_links WHERE expires_at < ?", (ts,))
+        conn.execute("DELETE FROM bot_reply_link_msg_ids WHERE expires_at <= ?", (ts,))
+        conn.execute("DELETE FROM bot_reply_memory_links WHERE expires_at <= ?", (ts,))
         cur = conn.execute(
             """
             INSERT INTO bot_reply_memory_links(
@@ -189,22 +189,21 @@ def find_reply_link(
             """
             SELECT l.* FROM bot_reply_link_msg_ids m
             JOIN bot_reply_memory_links l ON l.id = m.link_id
-            WHERE m.umo = ? AND m.msg_id = ? AND l.expires_at >= ?
+            WHERE m.umo = ? AND m.msg_id = ? AND l.expires_at > ?
             LIMIT 1
             """,
             (umo, rid, ref_now),
         )
         if row is None:
             row = store.fetchone(
-                "SELECT * FROM bot_reply_memory_links WHERE umo = ? AND bot_msg_id = ? AND expires_at >= ? ORDER BY id DESC LIMIT 1",
+                "SELECT * FROM bot_reply_memory_links WHERE umo = ? AND bot_msg_id = ? AND expires_at > ? ORDER BY id DESC LIMIT 1",
                 (umo, rid, ref_now),
             )
-        if row is not None:
-            return row_to_link(store, row)
+        return row_to_link(store, row) if row is not None else None
     needle = str(reply_to_text or "").strip()
     if len(needle) >= 4:
         rows = store.fetchall(
-            "SELECT * FROM bot_reply_memory_links WHERE umo = ? AND expires_at >= ? ORDER BY created_at DESC, id DESC LIMIT 30",
+            "SELECT * FROM bot_reply_memory_links WHERE umo = ? AND expires_at > ? ORDER BY created_at DESC, id DESC LIMIT 30",
             (umo, ref_now),
         )
         for r in rows:
@@ -217,6 +216,6 @@ def find_reply_link(
 def purge_expired_links(store: UnifiedMemoryStore, now: float | None = None) -> int:
     ref_now = time.time() if now is None else float(now)
     with store.transaction() as conn:
-        conn.execute("DELETE FROM bot_reply_link_msg_ids WHERE expires_at < ?", (ref_now,))
-        cur = conn.execute("DELETE FROM bot_reply_memory_links WHERE expires_at < ?", (ref_now,))
+        conn.execute("DELETE FROM bot_reply_link_msg_ids WHERE expires_at <= ?", (ref_now,))
+        cur = conn.execute("DELETE FROM bot_reply_memory_links WHERE expires_at <= ?", (ref_now,))
         return int(cur.rowcount or 0)

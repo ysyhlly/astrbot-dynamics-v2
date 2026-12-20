@@ -75,6 +75,12 @@ def format_clock_context(ctx: ReplyContext) -> str:
 
 def direct_clock_reply(ctx: ReplyContext) -> str | None:
     text = ctx.trigger_text.strip()
+    image = ctx.extra.get("_image_context") or {}
+    if image.get("local_vision"):
+        text = text.replace("[图片]", "").strip()
+    if image.get("local_vision") and image.get("explicit_image_reference") and image.get("attached_count") and not image.get("text_takes_priority"):
+        if not re.search(rf"现在|此刻|{_PLACE}", text):
+            return None
     if _ASK_TIME_RE.fullmatch(text):
         return _clock_reading(ctx, text) + "。"
     if _CORRECT_TIME_RE.search(text) and (_CLOCK_RE.search(text) or _JAPAN_RE.search(text) or "时间" in text):

@@ -9,10 +9,13 @@ from pathlib import Path
 from typing import Any
 
 from .bus import EventBus
+from .games import DEFAULT_CATALOG, GameCatalog
 from .gateway import LLMGateway, _ScopedLLMGateway
 from .io_runner import IORunner
+from .model_routes import ModelRoutes
 from .panel import PanelRouter
 from .slots import SlotRegistry
+from .tool_capabilities import ToolCapabilities, ToolCapability
 from .turn_context import TurnStagingRegistry
 from .types import SDK_API_VERSION, ApiRoute, CapabilityInfo, SlotCandidate, TabSpec
 
@@ -81,6 +84,10 @@ class ExtensionHandle:
         self._alive()
         return self._hub.bus.use(stage, self.plugin_id, handler, priority=priority)
 
+    def register_tool(self, spec: ToolCapability) -> Callable[[], None]:
+        self._alive()
+        return self._hub.tool_capabilities.register(self.plugin_id, spec)
+
     def register_slot(
         self,
         slot_id: str,
@@ -124,10 +131,25 @@ class ExtensionHandle:
         self._alive()
         return self._hub.panel.register_static_mount(self.plugin_id, mount_name, directory)
 
+    def publish_game_catalog(self, catalog: GameCatalog) -> None:
+        """Replace the optional Wiki extension's in-memory directory atomically."""
+        self._alive()
+        if self.plugin_id != "game_wiki":
+            raise ValueError("Only game_wiki may publish game identities")
+        self._hub.game_catalog = catalog
+
     def dispose(self) -> None:
         if self._disposed:
             return
         self._disposed = True
+        self._hub.model_routes.remove(self)
+        # Bindings retain stores and callbacks. Only the current owner may
+        # release them, since a replacement can bind before the old unload.
+        for name in ("_member_controls", "_chronicle_controls", "_model_profiles"):
+            binding = getattr(self._hub, name, None)
+            if binding is not None and binding[0] is self:
+                delattr(self._hub, name)
+        self._hub.tool_capabilities.remove_plugin(self.plugin_id)
         self._hub.bus.remove_plugin(self.plugin_id)
         self._hub.slots.remove_plugin(self.plugin_id)
         self._hub.panel.remove_plugin(self.plugin_id)
@@ -135,6 +157,8 @@ class ExtensionHandle:
         self._hub.io.cancel_plugin(self.plugin_id)
         if self._hub._extensions.get(self.plugin_id) is self:
             self._hub._extensions.pop(self.plugin_id, None)
+            if self.plugin_id == "game_wiki":
+                self._hub.game_catalog = DEFAULT_CATALOG
 
 
 class DynamicsHub:
@@ -144,7 +168,10 @@ class DynamicsHub:
         self.bus, self.slots, self.panel, self.llm = EventBus(), SlotRegistry(), PanelRouter(), LLMGateway()
         self.io = IORunner()
         self._turn_staging = TurnStagingRegistry()
+        self.game_catalog = DEFAULT_CATALOG
         self._extensions: dict[str, ExtensionHandle] = {}
+        self.tool_capabilities = ToolCapabilities()
+        self.model_routes = ModelRoutes()
 
     def submit_io(
         self,
@@ -201,7 +228,10 @@ class DynamicsHub:
         self.bus, self.slots, self.panel, self.llm = EventBus(), SlotRegistry(), PanelRouter(), LLMGateway()
         self.io = IORunner()
         self._turn_staging = TurnStagingRegistry()
+        self.game_catalog = DEFAULT_CATALOG
         self._extensions.clear()
+        self.tool_capabilities = ToolCapabilities()
+        self.model_routes = ModelRoutes()
 
 
 _STATE_MOD = "_dynamics_sdk_v2_state"
@@ -212,6 +242,8 @@ if _state is None:
 if not hasattr(_state, "default_hub"):
     _state.default_hub = DynamicsHub()  # type: ignore[attr-defined]
 _DEFAULT_HUB: DynamicsHub = _state.default_hub  # type: ignore[attr-defined]
+if not hasattr(_DEFAULT_HUB, "tool_capabilities"):
+    _DEFAULT_HUB.tool_capabilities = ToolCapabilities()
 
 
 def get_hub() -> DynamicsHub:

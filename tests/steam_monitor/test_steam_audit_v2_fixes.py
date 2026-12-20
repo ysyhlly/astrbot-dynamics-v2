@@ -142,10 +142,10 @@ def test_steam2_query_steam_playing_admin_gate_and_redaction(tmp_path: Path) -> 
     rt.store.upsert_binding(sid2, qq_id="200222", nickname="鲍勃", group_id="bot1:2002")
     now_ts = time.time()
     rt.store.upsert_active_session(
-        ActiveSession(steam_id=sid1, game_id="730", game_name="CS2", started_at=now_ts - 600)
+        ActiveSession(steam_id=sid1, game_id="730", game_name="CS2", started_at=now_ts - 600, last_seen_at=now_ts)
     )
     rt.store.upsert_active_session(
-        ActiveSession(steam_id=sid2, game_id="570", game_name="Dota 2", started_at=now_ts - 900)
+        ActiveSession(steam_id=sid2, game_id="570", game_name="Dota 2", started_at=now_ts - 900, last_seen_at=now_ts)
     )
     rt.store.record_play_session(
         steam_id=sid1, game_id="730", game_name="CS2", started_at=now_ts - 3600, ended_at=now_ts - 1800

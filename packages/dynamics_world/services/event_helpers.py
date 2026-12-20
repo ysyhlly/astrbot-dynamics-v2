@@ -7,6 +7,41 @@ import inspect
 from pathlib import Path
 from typing import Any
 
+from chat_dynamics.sdk import IdleTickEvent
+
+
+class PersonaHeartbeats:
+    """Collect one Core heartbeat. Keep the most recently active session per resolved persona."""
+
+    def __init__(self) -> None:
+        self.at: float | None = None
+        self.pending: dict[str, IdleTickEvent] = {}
+        self.done: set[str] = set()
+
+    def collect(self, runtime: Any, event: IdleTickEvent) -> dict[str, IdleTickEvent]:
+        if event.now != self.at:
+            self.at = event.now
+            self.pending.clear()
+            self.done.clear()
+        pid = runtime._resolve_event_persona(event.persona_id)
+        prev = self.pending.get(pid)
+        if prev is None or (event.umo and (not prev.umo or event.idle_seconds < prev.idle_seconds)):
+            self.pending[pid] = event
+        if event.metadata.get("idle_batch_end") is False:
+            return {}
+        ticks, self.pending = self.pending, {}
+        # A session never supplies a room, last activity or reading target to another persona.
+        # Unbound personas still settle from their own saved interaction time.
+        if not event.umo or "idle_batch_end" in event.metadata:
+            known = runtime._target_personas(event.persona_id)
+            if "default" not in known and "default" in ticks and not ticks["default"].umo:
+                ticks.pop("default")
+            for other in known:
+                ticks.setdefault(other, IdleTickEvent(persona_id=other, now=event.now))
+        fresh = {p: t for p, t in ticks.items() if p not in self.done}
+        self.done.update(fresh)
+        return fresh
+
 
 async def _maybe_await(val: Any) -> Any:
     return await val if inspect.isawaitable(val) else val

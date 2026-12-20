@@ -14,8 +14,9 @@ from chat_dynamics.sdk import SQLiteStore
 from ..defaults import SCHEMA_VERSION
 from ..models import EvidenceTurn, LearningTrait, MemoryRecord, ReviewItem, compute_ttl
 from .feedback_store import FeedbackStore
+from .memory_conflicts import snapshot_review
 from .relation_store import RelationStore
-from .schema import apply_unified_schema
+from .schema import apply_memory_extensions, apply_unified_schema
 from .trait_store import TraitStore
 
 
@@ -45,6 +46,23 @@ class UnifiedMemoryStore(SQLiteStore):
         self.relations = RelationStore(self)
         self.feedback = FeedbackStore(self)
 
+    def init(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                return
+            super().init()
+            try:
+                with self.transaction() as conn:
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                    apply_memory_extensions(conn)
+                    from . import feedback_retry, review_board
+                    feedback_retry.install(conn)
+                    review_board.install(conn)
+            except BaseException:
+                self.close()
+                raise
+
     @property
     def vector_version(self) -> int:
         return self._vector_version
@@ -70,8 +88,6 @@ class UnifiedMemoryStore(SQLiteStore):
     def _apply_schema(self, conn: sqlite3.Connection, current_version: int) -> None:
         _ = current_version
         apply_unified_schema(conn)
-
-    # ---- Evidence Store (UMO-isolated) ------------------------------------
 
     def add_evidence(self, turn: EvidenceTurn, *, indexed_tokens: str = "") -> EvidenceTurn:
         with self.transaction() as conn:
@@ -465,13 +481,15 @@ class UnifiedMemoryStore(SQLiteStore):
         rows = self.fetchall(f"SELECT * FROM memories {where_sql}", params)
         return [(self._row_to_memory(r), bytes(r["embedding"])) for r in rows if r["embedding"]]
 
-    # ---- Unified Review & Rollback Queue ----------------------------------
-
     def enqueue_review(self, item: ReviewItem) -> ReviewItem:
         now = time.time()
         item.created_at = item.created_at or now
         item.updated_at = now
         with self.transaction() as conn:
+            if item.kind in {"memory_conflict", "memory_self_correction"}:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                snapshot_review(self, item)
             cur = conn.execute(
                 """
                 INSERT INTO review_queue(

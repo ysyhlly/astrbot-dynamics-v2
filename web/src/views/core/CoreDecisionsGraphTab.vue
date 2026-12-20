@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
 import { apiGet, apiPost } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { downloadTextFile } from "@/composables/useSafety";
@@ -16,6 +16,9 @@ import {
   type DecisionSnapshot,
 } from "@/composables/decisionSnapshots";
 import AppIcon from "@/components/AppIcon.vue";
+import GraphReview from "./GraphReview.vue";
+import ThreadTopology from "./ThreadTopology.vue";
+import { groupScope, summary, threadInfo, type GraphPayload, type ThreadRuntime } from "./threadGraph";
 
 interface DecisionRow {
   id?: number;
@@ -48,31 +51,8 @@ interface SnapshotsListResponse {
   items?: DecisionSnapshot[];
   total?: number;
   label_counts?: Record<string, number>;
+  participation_archive?: { total?: number };
   allowed_labels?: string[];
-}
-
-interface GraphNode {
-  msg_id: string;
-  sender_name?: string;
-  text?: string;
-  topic_id?: string;
-  reply_to_id?: string;
-  is_bot?: boolean;
-}
-
-interface GraphResponse {
-  umo?: string;
-  vibe_mode?: string;
-  telemetrics?: Record<string, number>;
-  rate_series?: number[];
-  nodes?: GraphNode[];
-  edges?: Array<{ source: string; target: string; kind: string }>;
-  topics?: Array<{
-    topic_id: string;
-    label?: string;
-    message_count?: number;
-    participants?: string[];
-  }>;
 }
 
 interface ReplaySide {
@@ -97,6 +77,7 @@ const props = defineProps<{
   apiPrefix: string;
   umos: string[];
   initialUmo?: string;
+  runtime?: ThreadRuntime;
 }>();
 
 const selectedUmo = ref(props.initialUmo || props.umos[0] || "");
@@ -108,8 +89,18 @@ const exporting = ref(false);
 const decisions = ref<DecisionsResponse>({});
 const snapshots = ref<DecisionSnapshot[]>([]);
 const snapshotsTotal = ref(0);
-const graph = ref<GraphResponse | null>(null);
-const selectedNodeId = ref<string>("");
+const archiveTotal = ref(0);
+let snapshotListRequest = 0;
+const graph = ref<GraphPayload | null>(null);
+const graphBusy = ref(false);
+const graphError = ref(false);
+const snapshotError = ref(false);
+const graphRecords = ref<DecisionSnapshot[]>([]);
+const graphRecordsError = ref(false);
+const replayPanel = ref<HTMLElement>();
+let graphRequest = 0;
+let decisionsRequest = 0;
+const filtered = computed(() => Boolean(actionFilter.value || labelFilter.value));
 
 // Selected snapshot hydration & labeling
 const activeSnapshot = ref<DecisionSnapshot | null>(null);
@@ -134,7 +125,6 @@ const replayForm = reactive({
 const counterfactual = reactive<CounterfactualDraft>(createDefaultCounterfactual(null));
 const replayResult = ref<ReplayResponse | null>(null);
 
-const CLUSTER_COLORS = ["#246246", "#2d6a87", "#9a5d1f", "#6b5ca5", "#b5423f", "#3d8b7d"];
 const VIBE_LABELS: Record<string, string> = {
   fast_banter: "快速碎梗 (fast_banter)",
   serious_inquiry: "严肃探讨 (serious_inquiry)",
@@ -147,71 +137,16 @@ const activePluginBlocks = computed(() =>
 );
 const labeledSnapshotCount = computed(() => snapshots.value.filter((s) => Boolean(s.label)).length);
 
-const topicColorMap = computed(() => {
-  const map: Record<string, string> = {};
-  const topicIds = new Set<string>();
-  for (const t of graph.value?.topics || []) topicIds.add(t.topic_id);
-  for (const n of graph.value?.nodes || []) if (n.topic_id) topicIds.add(n.topic_id);
-  let idx = 0;
-  for (const tid of topicIds) {
-    map[tid] = CLUSTER_COLORS[idx % CLUSTER_COLORS.length];
-    idx++;
+async function inspectGraphSnapshot(row: DecisionSnapshot) {
+  if (!selectedUmo.value || row.umo !== selectedUmo.value) return;
+  listMode.value = "snapshots";
+  const result = selectSnapshot(row);
+  await nextTick();
+  if (activeSnapshot.value?.decision_id === row.decision_id && selectedUmo.value === row.umo) {
+    replayPanel.value?.scrollIntoView({ block: "start" });
   }
-  return map;
-});
-
-// Deterministic horizontal-layered SVG layout grouped by topic lanes
-const svgLayout = computed(() => {
-  const rawNodes = (graph.value?.nodes || []).slice(-18);
-  if (!rawNodes.length) return { nodes: [], edges: [], width: 640, height: 220 };
-  const lanes = Array.from(new Set(rawNodes.map((n) => n.topic_id || "default")));
-  const laneCount = Math.max(1, lanes.length);
-  const width = Math.max(620, rawNodes.length * 52 + 60);
-  const height = Math.max(190, laneCount * 68 + 54);
-  const padX = 44;
-  const stepX = rawNodes.length > 1 ? (width - padX * 2) / (rawNodes.length - 1) : 0;
-
-  const positioned = rawNodes.map((n, i) => {
-    const laneIdx = Math.max(0, lanes.indexOf(n.topic_id || "default"));
-    const x = Math.round(padX + i * stepX);
-    const y = Math.round(38 + laneIdx * 64 + (i % 2 === 0 ? -8 : 8));
-    return {
-      ...n,
-      x,
-      y,
-      color: topicColorMap.value[n.topic_id || ""] || "#246246",
-    };
-  });
-
-  const byId = new Map(positioned.map((p) => [p.msg_id, p]));
-  const edges: Array<{ key: string; path: string; color: string }> = [];
-
-  for (const e of graph.value?.edges || []) {
-    const a = byId.get(e.source);
-    const b = byId.get(e.target);
-    if (a && b) {
-      const mx = Math.round((a.x + b.x) / 2);
-      const cy = Math.min(a.y, b.y) - 24;
-      edges.push({ key: `${a.msg_id}-${b.msg_id}`, path: `M ${a.x} ${a.y} Q ${mx} ${cy} ${b.x} ${b.y}`, color: b.color });
-    }
-  }
-  if (!edges.length) {
-    for (const p of positioned) {
-      if (p.reply_to_id && byId.has(p.reply_to_id)) {
-        const target = byId.get(p.reply_to_id)!;
-        const mx = Math.round((target.x + p.x) / 2);
-        const cy = Math.min(target.y, p.y) - 26;
-        edges.push({ key: `r-${p.msg_id}`, path: `M ${target.x} ${target.y} Q ${mx} ${cy} ${p.x} ${p.y}`, color: p.color });
-      }
-    }
-  }
-
-  return { nodes: positioned, edges, width, height };
-});
-
-const selectedNode = computed(() =>
-  svgLayout.value.nodes.find((n) => n.msg_id === selectedNodeId.value) ?? svgLayout.value.nodes[svgLayout.value.nodes.length - 1] ?? null,
-);
+  await result;
+}
 
 function formatTs(ts?: number | null): string {
   if (!ts) return "";
@@ -253,7 +188,9 @@ function syncCounterfactualFromSnapshot(snap: DecisionSnapshot | null) {
   labelNoteDraft.value = snap?.label_note || "";
 }
 
+let snapshotRequest = 0;
 async function selectSnapshot(snap: DecisionSnapshot) {
+  const current = ++snapshotRequest;
   activeSnapshot.value = snap;
   syncCounterfactualFromSnapshot(snap);
   replayResult.value = null;
@@ -269,7 +206,7 @@ async function selectSnapshot(snap: DecisionSnapshot) {
         : res && typeof res === "object" && ("decision_id" in res || "trigger_text" in res)
           ? res
           : null;
-    if (detailRaw) {
+    if (detailRaw && current===snapshotRequest && Number(detailRaw.decision_id ?? detailRaw.id)===snap.decision_id && detailRaw.umo===snap.umo) {
       const hydrated = normalizeSnapshot(detailRaw);
       activeSnapshot.value = hydrated;
       syncCounterfactualFromSnapshot(hydrated);
@@ -277,11 +214,13 @@ async function selectSnapshot(snap: DecisionSnapshot) {
   } catch {
     // Keep list-level snapshot hydrated if detail route is unavailable
   } finally {
-    snapshotDetailBusy.value = false;
+    if(current===snapshotRequest) snapshotDetailBusy.value = false;
   }
 }
 
 function clearActiveSnapshot() {
+  snapshotRequest++;
+  snapshotDetailBusy.value = false;
   activeSnapshot.value = null;
   syncCounterfactualFromSnapshot(null);
   replayResult.value = null;
@@ -309,6 +248,14 @@ function applyQuickReplyTarget(mode: "bot" | "other" | "none") {
   }
 }
 
+function syncGraphReview(id:number,review:DecisionSnapshot["graph_review"],revision:number) {
+  if(activeSnapshot.value?.decision_id===id) {
+    activeSnapshot.value={...activeSnapshot.value,graph_review:review,graph_review_revision:revision};
+  }
+  const row=snapshots.value.find(s=>s.decision_id===id);
+  if(row) {row.graph_review=review;row.graph_review_revision=revision;}
+}
+
 async function saveSnapshotLabel(nextLabel: DecisionLabelValue) {
   const snap = activeSnapshot.value;
   if (!snap) return;
@@ -330,11 +277,12 @@ async function saveSnapshotLabel(nextLabel: DecisionLabelValue) {
       label_note: labelNoteDraft.value.trim(),
       labeled_at: nextLabel ? labeledAt : null,
     };
-    activeSnapshot.value = updated;
+    if (activeSnapshot.value?.decision_id === snap.decision_id) activeSnapshot.value = { ...updated, graph_review: activeSnapshot.value.graph_review, graph_review_revision: activeSnapshot.value.graph_review_revision };
     const idx = snapshots.value.findIndex((s) => s.decision_id === snap.decision_id);
     if (idx >= 0) {
       snapshots.value[idx] = { ...snapshots.value[idx], ...updated };
     }
+    if (selectedUmo.value === snap.umo) await loadSnapshots();
     const labelText = nextLabel ? (DECISION_LABEL_MAP[nextLabel]?.label ?? nextLabel) : "已清除标注";
     pushToast(`决策快照 #${snap.decision_id} 标注已保存：${labelText}`, "success");
   } catch (err) {
@@ -366,15 +314,48 @@ async function exportSnapshots() {
   }
 }
 
+async function exportAnonymous() {
+  const scope = selectedUmo.value;
+  if (!scope || exporting.value) return;
+  exporting.value = true;
+  try {
+    const result = await apiGet<{ format?: string; items?: unknown[]; total?: number }>(
+      props.apiPrefix + "/decision-snapshots/export",
+      { umo: scope, anonymous_only: true, action: actionFilter.value || undefined, limit: 2000 },
+    );
+    if (scope !== selectedUmo.value) return;
+    if (result?.format !== "participation-v1" || !Array.isArray(result.items)) {
+      throw new Error("当前后端不支持匿名标注导出");
+    }
+    downloadTextFile("participation-" + new Date().toISOString().slice(0,10) + ".json",
+      JSON.stringify(result, null, 2), "application/json;charset=utf-8");
+    pushToast("已导出 " + result.items.length + " 条匿名标注", "success");
+  } catch (err) {
+    pushToast(err instanceof Error ? err.message : "匿名导出失败", "error");
+  } finally {
+    exporting.value = false;
+  }
+}
+
 async function loadSnapshots() {
+  const request = ++snapshotListRequest;
+  const room = selectedUmo.value;
   try {
     const res = await apiGet<SnapshotsListResponse>(`${props.apiPrefix}/decision-snapshots`, {
       umo: selectedUmo.value || undefined,
       action: actionFilter.value || undefined,
       label: labelFilter.value || undefined,
-      limit: 60,
+      limit: 80,
     });
-    const list = (res?.items ?? []).map((item) => normalizeSnapshot(item as unknown as Record<string, unknown>));
+    if (request !== snapshotListRequest || room !== selectedUmo.value) return;
+    archiveTotal.value = Number(res?.participation_archive?.total || 0);
+    const list = (res?.items ?? []).map((item) => normalizeSnapshot(item as unknown as Record<string, unknown>))
+      .filter(item => !room || item.umo === room);
+    snapshotError.value = false;
+    if (!filtered.value && groupScope(room)) {
+      graphRecords.value = list;
+      graphRecordsError.value = false;
+    }
     snapshots.value = list;
     snapshotsTotal.value = res?.total ?? list.length;
     if (activeSnapshot.value) {
@@ -384,12 +365,18 @@ async function loadSnapshots() {
       }
     }
   } catch {
+    if (request !== snapshotListRequest || room !== selectedUmo.value) return;
+    archiveTotal.value = 0;
+    snapshotError.value = true;
+    if (!filtered.value) { graphRecords.value = []; graphRecordsError.value = true; }
     snapshots.value = [];
     snapshotsTotal.value = 0;
   }
 }
 
 async function loadDecisions() {
+  const request = ++decisionsRequest;
+  const room = selectedUmo.value;
   loading.value = true;
   try {
     const [decRes] = await Promise.all([
@@ -400,25 +387,48 @@ async function loadDecisions() {
       }),
       loadSnapshots(),
     ]);
-    decisions.value = decRes ?? {};
+    if (request === decisionsRequest && room === selectedUmo.value) decisions.value = decRes ?? {};
   } catch (err) {
+    if (request !== decisionsRequest || room !== selectedUmo.value) return;
     pushToast(`加载决策日志失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    loading.value = false;
+    if (request === decisionsRequest) loading.value = false;
   }
 }
 
 async function loadGraph() {
-  if (!selectedUmo.value) {
+  const request = ++graphRequest;
+  const room = selectedUmo.value;
+  graphError.value = false;
+  graphBusy.value = !!room;
+  if (!room) {
     graph.value = null;
     return;
   }
+  // Filters belong to the replay list. They must never erase a live message's evidence.
+  if (filtered.value && groupScope(room)) {
+    const guard = () => request === graphRequest && room === selectedUmo.value && filtered.value;
+    void apiGet<SnapshotsListResponse>(props.apiPrefix + "/decision-snapshots", { umo: room, limit: 80 })
+      .then(res => {
+        if (!guard()) return;
+        graphRecords.value = (res?.items ?? []).filter(s => s.umo === room);
+        graphRecordsError.value = false;
+      })
+      .catch(() => {
+        if (guard()) { graphRecords.value = []; graphRecordsError.value = true; }
+      });
+  }
   try {
-    graph.value = await apiGet<GraphResponse>(`${props.apiPrefix}/graph`, {
-      umo: selectedUmo.value,
-    });
+    const data = await apiGet<GraphPayload>(props.apiPrefix + "/graph", { umo: room });
+    if (request !== graphRequest || room !== selectedUmo.value) return;
+    if (data?.umo !== room) throw new Error("会话已切换");
+    graph.value = data;
   } catch {
+    if (request !== graphRequest || room !== selectedUmo.value) return;
     graph.value = null;
+    graphError.value = true;
+  } finally {
+    if (request === graphRequest) graphBusy.value = false;
   }
 }
 
@@ -473,16 +483,23 @@ async function reloadAll() {
   await Promise.all([loadDecisions(), loadGraph()]);
 }
 
-watch(
-  () => props.initialUmo,
-  (val) => {
-    if (val) {
-      selectedUmo.value = val;
-      void reloadAll();
-    }
-  },
-);
-
+watch(() => props.initialUmo, val => {
+  if (val && val !== selectedUmo.value) selectedUmo.value = val;
+});
+watch(() => props.umos[0], (next, prev) => {
+  if (!prev && next && !selectedUmo.value) selectedUmo.value = next;
+});
+watch(selectedUmo, () => {
+  clearActiveSnapshot();
+  archiveTotal.value = 0;
+  snapshots.value = [];
+  graphRecords.value = [];
+  graphRecordsError.value = snapshotError.value = false;
+  graph.value = null;
+  decisions.value = {};
+  snapshotsTotal.value = 0;
+  void reloadAll();
+},{flush:"sync"});
 onMounted(reloadAll);
 </script>
 
@@ -491,7 +508,7 @@ onMounted(reloadAll);
     <!-- Filter Bar -->
     <div class="card row-between" style="padding: 12px 16px; flex-wrap: wrap; gap: 8px">
       <div class="row" style="flex-wrap: wrap; gap: 8px">
-        <select v-model="selectedUmo" class="select" style="width: 220px" @change="reloadAll">
+        <select v-model="selectedUmo" class="select" style="width: 220px; max-width: 100%" aria-label="选择会话">
           <option value="">全部会话</option>
           <option v-for="u in umos" :key="u" :value="u">{{ u }}</option>
         </select>
@@ -517,109 +534,27 @@ onMounted(reloadAll);
           }}）
         </span>
         <span v-if="snapshots.length" class="badge badge-info">
-          快照 {{ snapshotsTotal }} · 已标注 {{ labeledSnapshotCount }}
+          本页快照 {{ snapshotsTotal }} · 已标注 {{ labeledSnapshotCount }}
         </span>
-        <button class="btn btn-sm" :disabled="exporting" title="导出已采集的决策快照与标注数据集" @click="exportSnapshots">
+        <button v-if="archiveTotal && selectedUmo" class="btn btn-sm" :disabled="exporting"
+          title="仅含所选群和动作的人工标签及匿名特征，含已轮换的快照，最多 2000 条" @click="exportAnonymous">
+          导出匿名标注 · {{ archiveTotal }}
+        </button>
+        <button class="btn btn-sm" :disabled="exporting" title="包含聊天原文与标注，请妥善保管" @click="exportSnapshots">
           <AppIcon name="download" :size="13" /> {{ exporting ? "导出中..." : "导出快照" }}
         </button>
-        <button class="btn btn-sm" :disabled="loading" @click="reloadAll">
+        <button class="btn btn-sm" :disabled="loading || graphBusy" @click="reloadAll">
           <AppIcon name="refresh" :size="13" /> 刷新
         </button>
       </div>
     </div>
 
-    <!-- True Interactive SVG Conversation Topic Graph -->
-    <section class="card stack">
-      <div class="row-between">
-        <div>
-          <div class="eyebrow">INTERACTIVE CONVERSATION DAG</div>
-          <h3 class="card-title" style="margin-top: 2px">对话话题拓扑图谱</h3>
-          <p class="card-desc">不同泳道与色彩代表活跃话题簇，弧线表示回复引用关系，点击任意节点查看详情。</p>
-        </div>
-        <div class="row" style="flex-wrap: wrap">
-          <span
-            v-for="(color, tid) in topicColorMap"
-            :key="tid"
-            class="badge"
-            style="font-size: 11px"
-          >
-            <span class="dot" :style="{ color }" /> {{ tid }}
-          </span>
-        </div>
-      </div>
-
-      <template v-if="svgLayout.nodes.length">
-        <div class="topic-graph-box" style="overflow-x: auto">
-          <svg
-            :viewBox="`0 0 ${svgLayout.width} ${svgLayout.height}`"
-            :style="{ width: '100%', minWidth: `${Math.min(svgLayout.width, 620)}px`, height: `${svgLayout.height}px`, display: 'block' }"
-          >
-            <path
-              v-for="edge in svgLayout.edges"
-              :key="edge.key"
-              :d="edge.path"
-              fill="none"
-              :stroke="edge.color"
-              stroke-width="1.8"
-              stroke-dasharray="4 3"
-              opacity="0.65"
-            />
-            <g
-              v-for="node in svgLayout.nodes"
-              :key="node.msg_id"
-              style="cursor: pointer"
-              @click="selectedNodeId = node.msg_id"
-            >
-              <circle
-                v-if="selectedNode?.msg_id === node.msg_id || node.is_bot"
-                :cx="node.x"
-                :cy="node.y"
-                :r="selectedNode?.msg_id === node.msg_id ? 17 : 14"
-                fill="none"
-                :stroke="node.color"
-                stroke-width="2"
-                opacity="0.45"
-              />
-              <circle
-                :cx="node.x"
-                :cy="node.y"
-                r="10"
-                :fill="node.is_bot ? 'var(--ds-accent)' : 'var(--ds-surface)'"
-                :stroke="node.color"
-                stroke-width="2.5"
-              />
-              <text
-                :x="node.x"
-                :y="node.y + 23"
-                text-anchor="middle"
-                fill="var(--ds-muted)"
-                style="font-size: 10px; font-weight: 600"
-              >
-                {{ (node.sender_name || (node.is_bot ? "Bot" : "群友")).slice(0, 5) }}
-              </text>
-            </g>
-          </svg>
-        </div>
-
-        <div v-if="selectedNode" class="card-subtle row-between" style="flex-wrap: wrap; gap: 8px">
-          <div style="min-width: 0; flex: 1">
-            <div class="row" style="gap: 6px">
-              <span class="badge" :class="selectedNode.is_bot ? 'badge-accent' : 'badge-info'">
-                {{ selectedNode.sender_name || (selectedNode.is_bot ? "机器人" : "群成员") }}
-              </span>
-              <span v-if="selectedNode.topic_id" class="badge mono">{{ selectedNode.topic_id }}</span>
-              <span v-if="selectedNode.reply_to_id" class="badge mono muted">回复 ↳ {{ selectedNode.reply_to_id }}</span>
-            </div>
-            <p style="margin: 6px 0 0; font-size: 13px">{{ selectedNode.text || "（无文本）" }}</p>
-          </div>
-          <span class="mono muted" style="font-size: 11px">节点 #{{ selectedNode.msg_id }}</span>
-        </div>
-      </template>
-      <div v-else class="empty-state">
-        <AppIcon name="activity" :size="24" />
-        <span>{{ selectedUmo ? "该会话暂未记录足够的对话节点。" : "请在上方选择一个具体 UMO 会话渲染交互式 SVG 对话图谱。" }}</span>
-      </div>
-    </section>
+    <ThreadTopology
+      :scope="selectedUmo" :graph="graph" :runtime="runtime" :busy="graphBusy || loading"
+      :records="graphRecords" :replay-records="snapshots" :snapshot-text-visible="listMode==='snapshots'" :active="activeSnapshot"
+      :graph-error="graphError" :snapshot-error="graphRecordsError" :replay-error="snapshotError"
+      @refresh="reloadAll" @inspect="inspectGraphSnapshot"
+    />
 
     <!-- Decision Snapshots Stream + Counterfactual Replay Workbench -->
     <div class="grid-2" style="align-items: start">
@@ -671,6 +606,7 @@ onMounted(reloadAll);
                   <span v-if="snap.label" class="badge" :class="labelBadgeClass(snap.label)">
                     {{ DECISION_LABEL_MAP[snap.label]?.label ?? snap.label }}
                   </span>
+                  <span v-if="threadInfo(snap)" class="badge badge-info">ThreadLM · {{ summary(threadInfo(snap)) }}</span>
                   <span v-if="snap.explicit_reply_to_bot" class="badge badge-info" style="font-size: 10.5px">引用Bot</span>
                   <span v-if="snap.explicit_mention" class="badge badge-info" style="font-size: 10.5px">@Bot</span>
                 </div>
@@ -729,7 +665,7 @@ onMounted(reloadAll);
       </section>
 
       <!-- RIGHT: Reproducible Snapshot Inspector, Labeling & Counterfactual Replay Workbench -->
-      <section class="card stack">
+      <section ref="replayPanel" class="card stack" style="scroll-margin-top: 92px">
         <div class="row-between" style="flex-wrap: wrap; gap: 8px">
           <div>
             <div class="eyebrow">
@@ -741,7 +677,7 @@ onMounted(reloadAll);
             <p class="card-desc">
               {{
                 activeSnapshot
-                  ? "已完整加载当时对话窗口、引用目标与插件信号；可单变量覆写并排验证，或一键标注样本。"
+                  ? "显示本轮可用的历史、引用和归属依据。旧快照缺少的字段不会自动补造。"
                   : "从左侧点击任意快照即可进入历史复现，或直接在下方输入消息进行自由沙箱推演。"
               }}
             </p>
@@ -828,12 +764,19 @@ onMounted(reloadAll);
                   <span class="badge" :class="msg.is_bot ? 'badge-accent' : ''" style="font-size: 10px; flex: none">
                     {{ msg.sender_name || msg.user_id || (msg.is_bot ? "Bot" : "群友") }}
                   </span>
-                  <span style="min-width: 0; word-break: break-word">{{ msg.text || "（空）" }}</span>
+                  <span style="min-width: 0; word-break: break-word">{{ msg.text || "（空）" }}
+                    <small v-if="msg.timestamp || msg.reply_to_id || msg.topic_id" class="muted" style="display:block">
+                      {{ msg.timestamp ? formatTs(msg.timestamp) : "" }}
+                      <span v-if="msg.reply_to_id"> · 引用 {{ msg.reply_to_id }}</span>
+                      <span v-if="msg.topic_id"> · 话题 {{ msg.topic_id }}</span>
+                    </small>
+                  </span>
                 </div>
               </div>
             </div>
           </div>
 
+          <GraphReview @stored="syncGraphReview" :key="activeSnapshot.decision_id" :snapshot="activeSnapshot" :api-prefix="apiPrefix" :busy="snapshotDetailBusy" />
           <!-- One-Click Silence / Reply Labeling Bar -->
           <div class="card-subtle stack" style="gap: 8px">
             <div class="row-between" style="gap: 6px; flex-wrap: wrap">

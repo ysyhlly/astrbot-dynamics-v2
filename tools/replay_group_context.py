@@ -1,8 +1,8 @@
 """Run inside /AstrBot using docker exec -i astrbot python -B - . No raw text leaves the process."""
 import json
+import runpy
 import sqlite3
 import time
-import runpy
 from collections import Counter
 from pathlib import Path
 

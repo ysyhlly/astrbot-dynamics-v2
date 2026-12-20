@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
 from chat_dynamics.sdk import ExtensionHandle
+from chat_dynamics.sdk.model_profiles import supports as supports_local
 
 from ..defaults import DEFAULT_CONFIG, DEFAULT_STOPWORDS, IMPRESSION_SYSTEM_PROMPT, IMPRESSION_TRAIT_KEY
 from ..models import LearningTrait
@@ -22,6 +23,7 @@ from .learning import (
     format_impression_compact,
     validate_persona_redlines,
 )
+from .member_exchanges import filter_memories, member_turns
 from .speaker_recall import detect_speaker_recall_intent, resolve_recall_umos, resolve_speaker_identities
 from .text_utils import build_fts_query, has_substantive_signal, jargon_matches, parse_json_object, scoring_excerpt
 
@@ -225,24 +227,14 @@ class ImpressionService:
             ev_sql = f"{base_where} AND EXISTS (SELECT 1 FROM json_each(memories.evidence_ids_json) je WHERE CAST(je.value AS INTEGER) IN ({ph})) ORDER BY created_at DESC LIMIT ?"
             for r in self.store.fetchall(ev_sql, (*base_p, *ev_sample, max(30, limit // 2))):
                 _add_row(r)
-        return list(by_id.values())
+        return filter_memories(self.store, umo, persona_id, list(by_id.values()))
 
     def _count_member_interactions(self, umo: str, member_id: str, member_name: str, *, persona_id: str = "") -> int:
         idents = resolve_speaker_identities(self.store, [umo], sender_id=member_id, sender_name=member_name, config=self.config, max_identities=6)
-        u_rows = self.store.fetchall(
-            "SELECT id, text, timestamp FROM evidence WHERE umo = ? AND sender_id = ? AND role = 'user' AND hidden = 0 ORDER BY timestamp DESC LIMIT 80",
-            (umo, member_id),
-        )
-        ev_ids = {int(r["id"]) for r in u_rows}
+        rows = member_turns(self.store, umo, member_id, persona_id, _collect_bot_stop_names(self.store, [umo], persona_id))
+        ev_ids = {int(r["id"]) for r in rows[:80]}
         mem_hits = len(self._fetch_member_candidate_memories(umo, idents, ev_ids, persona_id=persona_id, limit=30))
-        bot_stops = _collect_bot_stop_names(self.store, [umo], persona_id)
-        a_ts = [float(r["timestamp"]) for r in self.store.fetchall("SELECT timestamp FROM evidence WHERE umo = ? AND role = 'assistant' AND hidden = 0 ORDER BY timestamp DESC LIMIT 120", (umo,))]
-        bot_hits = sum(
-            1 for ur in u_rows[:40]
-            if any(b and len(b) >= 2 and b in str(ur["text"] or "").casefold() for b in bot_stops)
-            or any(abs(at - float(ur["timestamp"])) <= 180.0 for at in a_ts)
-        )
-        return mem_hits + bot_hits
+        return mem_hits + sum(row["interaction"] for row in rows[:40])
 
     def check_member_eligibility(
         self, umo: str, member_id: str, *, persona_id: str = "", min_messages: int | None = None,
@@ -342,23 +334,16 @@ class ImpressionService:
         name_idents = [x for x in identities if x != mid and len(x) >= 2] or ([eff_name] if eff_name else [])
         ident_cf_set = {x.casefold() for x in identities if x}
 
-        u_turns = self.store.fetchall(
-            "SELECT id, text, timestamp FROM evidence WHERE umo = ? AND sender_id = ? AND role = 'user' AND hidden = 0 ORDER BY timestamp DESC LIMIT 120",
-            (umo, mid),
-        )
+        persona_id = persona_id or (existing.persona_id if existing else "")
+        u_turns = member_turns(self.store, umo, mid, persona_id, _collect_bot_stop_names(self.store, [umo], persona_id))
         member_ev_ids = {int(r["id"]) for r in u_turns}
-        a_turns = self.store.fetchall(
-            "SELECT text, timestamp FROM evidence WHERE umo = ? AND role = 'assistant' AND hidden = 0 ORDER BY timestamp DESC LIMIT 200", (umo,)
-        )
-        bot_stops = _collect_bot_stop_names(self.store, [umo], persona_id)
         interactions, utterances, sample_ev_ids, seen_utt = [], [], [], set()
         for ur in u_turns:
             txt = _clip(str(ur["text"] or ""), 110)
             if not txt or len(txt) < 2 or not has_substantive_signal([{"text": txt, "sender_id": mid}]):
                 continue
-            eid, ts = int(ur["id"]), float(ur["timestamp"])
-            reply_bot = next((str(a["text"]) for a in a_turns if 0.0 <= float(a["timestamp"]) - ts <= 180.0), "")
-            if (reply_bot or any(b and len(b) >= 2 and b in txt.casefold() for b in bot_stops)) and len(interactions) < 8:
+            eid, reply_bot = int(ur["id"]), ur["answer"]
+            if ur["interaction"] and len(interactions) < 8:
                 interactions.append(f"群友: {txt}" + (f" -> Bot回复: {_clip(reply_bot, 90)}" if reply_bot else ""))
                 sample_ev_ids.append(eid)
             elif len(utterances) < 12 and txt.casefold() not in seen_utt:
@@ -454,7 +439,8 @@ class ImpressionService:
         if self.handle is None:
             raise RuntimeError("No ExtensionHandle or llm_chat callback configured for ImpressionService.")
         llm_pid = str(self.config.get("provider_settings_background_llm_provider_id") or self.config.get("learning_analysis_provider") or self.config.get("provider_settings_llm_provider_id") or "").strip()
-        return str(await self.handle.llm.chat(user_prompt, system=system_prompt, provider_id=llm_pid, timeout=_IMPRESSION_CHAT_TIMEOUT_S, umo=umo) or "")
+        opts = {"group_sampling": "member_impression", "call_type": "member_impression"} if supports_local(llm_pid, "structured") else {}
+        return str(await self.handle.llm.chat(user_prompt, system=system_prompt, provider_id=llm_pid, timeout=_IMPRESSION_CHAT_TIMEOUT_S, umo=umo, **opts) or "")
 
     async def refresh_member_impression(
         self, umo: str, member_id: str, *, persona_id: str = "", member_name: str = "",
@@ -463,6 +449,15 @@ class ImpressionService:
     ) -> dict[str, Any]:
         """Build or incrementally evolve a member's core impression card."""
         mid = str(member_id or "").strip()
+        if not persona_id:
+            old = await self.store.arun(lambda: self._find_impression_in_umo(umo, mid))
+            if old:
+                persona_id = old.persona_id
+            else:
+                latest = await self.store.afetchone(
+                    "SELECT persona_id FROM evidence WHERE umo=? AND sender_id=? AND hidden=0 AND role='user' "
+                    "AND persona_id!='' ORDER BY timestamp DESC,id DESC LIMIT 1", (umo,mid))
+                persona_id = latest["persona_id"] if latest else ""
         elig = await self.store.arun(lambda: self.check_member_eligibility(umo, mid, persona_id=persona_id))
         if elig["hidden"]:
             return _refresh_result(False, "skipped", "hidden", umo, mid, elig["member_name"])

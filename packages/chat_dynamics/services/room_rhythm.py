@@ -9,6 +9,7 @@ from typing import Any
 
 from ..defaults import DEFAULT_AMBIENT_COOLDOWN_SECONDS
 from ..models import DebounceItem, DebounceResult
+from .graph_identity import match_bot_call, quote_author
 
 __all__ = [
     "BatchPlan",
@@ -57,13 +58,7 @@ class BatchPlan:
 
 
 def _matches_bot_name(text: str, name: str) -> bool:
-    """Match bot nickname safely (ASCII word-boundary safe, CJK substring safe)."""
-    clean = (name or "").strip()
-    if not clean or not text:
-        return False
-    if clean.isascii() and any(ch.isalnum() for ch in clean):
-        return re.search(rf"(?<![A-Za-z0-9_]){re.escape(clean)}(?![A-Za-z0-9_])", text, re.IGNORECASE) is not None
-    return clean.lower() in text.lower()
+    return bool(match_bot_call(text, (name,)))
 
 
 def _is_trivial_item(item: DebounceItem) -> bool:
@@ -80,7 +75,9 @@ def _reply_sender_from_dag(item: DebounceItem, dag: Any) -> tuple[Any | None, st
     if item.msg_id and (node := nodes.get(item.msg_id)) is not None:
         meta = getattr(node, "metadata", None)
         if isinstance(meta, dict):
-            reply_sender = str(meta.get("reply_sender_id") or "").strip()
+            reply_sender = quote_author(meta)
+        if item.reply_to_id and getattr(node, "reply_to_id", "") == item.reply_to_id and callable(getattr(dag,"quoted",None)):
+            quoted = dag.quoted(node)
     return quoted, reply_sender
 
 
@@ -194,7 +191,7 @@ def plan_batch_turns(
         it
         for it in items
         if id(it) in explicit_ids
-        or (not _addresses_other_human(it, bot_id=bot_id, dag=dag) and _is_vocative_item(it, bot_names=bot_names))
+        or (not it.reply_to_id and not _addresses_other_human(it, bot_id=bot_id, dag=dag) and _is_vocative_item(it, bot_names=bot_names))
     ]
 
     if anchors:

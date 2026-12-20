@@ -10,6 +10,7 @@ from chat_dynamics.sdk import ExtensionHandle
 from .api_horizons import HorizonsAPIHandlers
 from .api_spaces import WorldSpacesAPIHandlers, as_float, as_int, merge_inputs
 from .api_subsystems import WorldSubsystemsAPIHandlers
+from .autonomy_api import WorldAutonomyAPI
 from .defaults import API_PREFIX, HORIZON_SLOT_ID
 from .services import (
     GeographyWeatherService,
@@ -93,6 +94,8 @@ class WorldAPI:
             resolve_persona_id=self._resolve_persona_id,
             build_snapshot=self.build_snapshot,
         )
+        self.autonomy_api = WorldAutonomyAPI(handle, clock, horizons, subsystems=self.subsystems,
+                                            config_service=self.config_service)
         self.static_mounts: dict[str, str] = {}
 
     def register(self) -> dict[str, str]:
@@ -120,6 +123,7 @@ class WorldAPI:
         self.spaces_api.register()
         self.horizons_api.register()
         self.subsystems_api.register()
+        self.autonomy_api.register()
         return self.static_mounts
 
     async def build_snapshot(self, persona_id: str) -> dict[str, Any]:
@@ -316,6 +320,12 @@ class WorldAPI:
         q, b = _merge_inputs(params, body, kwargs)
         pid = self._resolve_persona_id(q, b)
         action = str(b.get("action") or "start")
+        if action != "start":
+            current = self.clock.store.get_project(str(b.get("project_id") or ""))
+            if current is None or current.persona_id != pid:
+                raise ValueError("Unknown project for persona")
+            if b.get("expected_revision") is not None and current.revision != b["expected_revision"]:
+                raise ValueError("Project has changed")
         if action == "delete":
             return {"ok": True, "data": {"deleted": self.clock.store.delete_project(str(b.get("project_id") or ""))}}
         if action == "start":

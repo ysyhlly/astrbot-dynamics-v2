@@ -87,7 +87,7 @@ def test_vis01_multiword_commands_and_split_registration(tmp_path: Path) -> None
         plugin.runtime = VisualMediaRuntime(tmp_path, config={"image_provider": "mock", "enable_embedding_search": False})
         await plugin.initialize()
         try:
-            assert getattr(VisualMediaPlugin.cmd_split, "_astrbot_command_name", None) == "切图"
+            assert _registered_command(VisualMediaPlugin.cmd_split, "切图")
 
             class _CmdEvent:
                 def __init__(self, msg: str) -> None:
@@ -357,3 +357,13 @@ def test_vis04_vis05_vis08_vis10_vis11_quotas_isolation_and_splitter(tmp_path: P
             rt.stop()
 
     asyncio.run(_run())
+
+def _registered_command(method, expected):
+    from visual_media.main import MessageChain
+    if MessageChain is None:
+        return getattr(method, "_astrbot_command_name", None) == expected
+    from astrbot.core.star.star_handler import star_handlers_registry
+    return any(
+        md.handler is method and any(getattr(f, "command_name", "") == expected for f in md.event_filters)
+        for md in star_handlers_registry
+    )

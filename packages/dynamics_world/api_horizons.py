@@ -12,6 +12,7 @@ from chat_dynamics.sdk import ExtensionHandle
 from .defaults import API_PREFIX, BOOK_STATUSES, HORIZON_SLOT_ID
 from .models import DiscussionTopic, StagedInterest
 from .services import HORIZON_SOURCE_TEMPLATES, HorizonsService
+from .services.autonomy_reading import read_for_autonomy
 
 
 def _merge(params: dict[str, Any] | None, body: dict[str, Any] | None, kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -270,6 +271,8 @@ class HorizonsAPIHandlers:
             if self.horizons.store.get_note(pid, nid) is None:
                 return {"ok": True, "data": {"deleted": False}}
             return {"ok": True, "data": {"deleted": self.horizons.store.delete_note(nid)}}
+        if b.get("autonomous") or b.get("thread_id"):
+            return {"ok": True, "data": await read_for_autonomy(self.horizons, pid, b)}
         result = await self.horizons.run_idle_reading_cycle(pid, group_id=str(b.get("group_id") or ""), force=bool(b.get("force", True)))
         return {"ok": True, "data": result}
 
@@ -319,6 +322,14 @@ class HorizonsAPIHandlers:
         topic = str(b.get("topic") or "").strip()[:30]
         if not topic:
             raise ValueError("兴趣话题不能为空")
+        if b.get("origin_umo"):
+            # A repeated chat fragment can reinforce an independently reviewed topic.
+            # It must never create a persona-wide quote or replace the approved summary.
+            match = next((i for i in self.horizons.list_interests(pid) if i["topic"] == topic), None)
+            if not match:
+                return {"ok": False, "error": "no_independent_interest"}
+            boosted = self.horizons.store.boost_interest(match["interest_id"], delta=0.4)
+            return {"ok": bool(boosted), "data": boosted}
         item = self.horizons.store.upsert_interest(StagedInterest(
             persona_id=pid, topic=topic, summary=str(b.get("summary") or "").strip()[:140],
             heat_score=max(0.1, min(5.0, _as_float(b.get("heat_score"), 1.2))),

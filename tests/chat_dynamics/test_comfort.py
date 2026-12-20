@@ -1,11 +1,13 @@
-from types import SimpleNamespace
 import time
+from types import SimpleNamespace
+
 import pytest
-from chat_dynamics.sdk import ReplyContext, ReplySentEvent
-from chat_dynamics.services.social_voice import SocialVoice
-from chat_dynamics.services.comfort import finish, TOUCH
+
 from chat_dynamics.models import ParticipationDecision
+from chat_dynamics.sdk import ReplyContext, ReplySentEvent
+from chat_dynamics.services.comfort import TOUCH, finish
 from chat_dynamics.services.host_adapter import build_reply_inputs
+from chat_dynamics.services.social_voice import SocialVoice
 
 
 @pytest.fixture
@@ -64,7 +66,7 @@ def test_no_repeat(voice):
         outputs.append(reply)
     assert outputs[0]=="抱抱" and not TOUCH.search(outputs[1])
     assert len(set(outputs))>=6
-    assert all(x!=y for x,y in zip(outputs,outputs[1:]))
+    assert all(x!=y for x,y in zip(outputs,outputs[1:], strict=False))
     assert finish(plan(voice),"[SKIP]")=="[SKIP]"
 
 
@@ -99,7 +101,8 @@ def test_scoped_history(tmp_path):
 
 def test_comfort_scheduler(tmp_path):
     import asyncio
-    from test_rhythm_pacing_and_batch import _make_scheduler, _jev_answers
+
+    from test_rhythm_pacing_and_batch import _jev_answers, _make_scheduler
 
     async def run():
         sent=[]

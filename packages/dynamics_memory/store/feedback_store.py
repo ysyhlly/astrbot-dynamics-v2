@@ -6,71 +6,29 @@ import hashlib
 import sqlite3
 import time
 from collections.abc import Sequence
-from dataclasses import fields
 from typing import TYPE_CHECKING, Any
 
 from ..models import ExpressionLesson, UtteranceFeedback
+from . import feedback_codec as codec
+from .feedback_codec import _build_where, _clean_ids, _decode, _effectiveness, _fts_text
 
 if TYPE_CHECKING:
     from .memory_store import UnifiedMemoryStore
 
-_HUMAN_REWARD = {"positive": 1.0, "neutral": 0.0, "negative": -1.0}
-_JSON_DEFAULTS: dict[str, Any] = {
-    "sent_segments": [], "platform_msg_ids": [], "reaction_window": [], "emoji_reactions": [],
-    "evidence_ids": [], "reward_breakdown": {}, "tags": [], "injected_case_ids": [],
-    "injected_lesson_ids": [], "history_messages": [], "examples": [], "source_feedback_ids": [],
-}
-_INT_LISTS = frozenset({"evidence_ids", "injected_case_ids", "injected_lesson_ids", "source_feedback_ids"})
-_BOOLS = frozenset({"is_private", "is_direct", "is_ongoing", "is_cold_room", "human_verified", "pinned", "rl_excluded", "distilled"})
-_INTS = frozenset({"id", "bot_evidence_id", "followup_count", "revision", "hit_count", "outcome_pos", "outcome_neu", "outcome_neg", "outcome_cold"})
-_FLOATS = frozenset({"replied_at", "window_closed_at", "emoji_reaction_bonus", "confidence", "reward", "effectiveness_score", "last_injected_at", "created_at", "updated_at"})
-_UF_FIELDS = tuple(f.name for f in fields(UtteranceFeedback) if f.name != "id")
-_UF_COLS_SQL = ",".join(f"{n}_json" if n in _JSON_DEFAULTS else n for n in _UF_FIELDS)
-_UF_PH_SQL = ",".join("?" for _ in _UF_FIELDS)
+_WINDOW_FILTER = """umo=? AND hidden=0 AND (persona_id='' OR persona_id=?)
+    AND NOT EXISTS (SELECT 1 FROM privacy_hides h WHERE h.umo=evidence.umo
+                    AND h.target_type='member' AND h.target_id=evidence.sender_id)"""
 
-
-def _clean_ids(ids: Sequence[int]) -> list[int]:
-    return [int(i) for i in dict.fromkeys(ids) if int(i) > 0]
-
-
-def _effectiveness(pos: int, neu: int, neg: int, cold: int) -> float:
-    total = max(0, pos) + max(0, neu) + max(0, neg)
-    raw = (max(0, pos) + 0.5 * max(0, neu) + 2.0 - 0.25 * max(0, cold)) / (total + 4.0)
-    return round(max(0.05, min(0.98, raw)), 4)
-
-
-def _fts_text(*parts: Any) -> str:
-    return " ".join(s.strip() for p in parts for s in ([" ".join(str(x) for x in p)] if isinstance(p, (list, tuple)) else [str(p or "")]) if s.strip())
-
-
-def _build_where(base: list[str], filters: Sequence[tuple[bool, str, Any]]) -> tuple[str, list[Any]]:
-    clauses, params = list(base), []
-    for cond, sql, val in filters:
-        if cond:
-            clauses.append(sql)
-            params.extend(val) if isinstance(val, tuple) else (params.append(val) if val is not None else None)
-    return " AND ".join(clauses), params
-
-
-def _decode(cls: type[Any], row: dict[str, Any], loads: Any) -> Any:
-    kw: dict[str, Any] = {}
-    for f in fields(cls):
-        n = f.name
-        if n in _JSON_DEFAULTS:
-            v = loads(row.get(f"{n}_json"), _JSON_DEFAULTS[n])
-            kw[n] = [int(i) for i in v] if n in _INT_LISTS else (list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else _JSON_DEFAULTS[n])
-        else:
-            kw[n] = bool(row.get(n)) if n in _BOOLS else int(row.get(n) or 0) if n in _INTS else float(row.get(n) or 0.0) if n in _FLOATS else str(row.get(n) or "")
-    return cls(**kw)
-
+def install_feedback_indexes(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_review_target ON review_queue(kind, target_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_next_reply ON utterance_feedback(umo, replied_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_trigger ON evidence(umo, message_id, id)")
 
 class FeedbackStore:
     """Manages utterance_feedback, expression_lessons, revisions, and rl_prompt_snapshots."""
 
     def __init__(self, store: UnifiedMemoryStore) -> None:
         self.store = store
-
-    # ---- RL Prompt Snapshots (Content-Addressed Dedup) --------------------
 
     def put_prompt_snapshot(self, kind: str, content: str) -> str:
         text = str(content or "")
@@ -91,8 +49,6 @@ class FeedbackStore:
                 out[str(r["prompt_hash"])] = str(r["content"])
         return out
 
-    # ---- Internal Helpers -------------------------------------------------
-
     def _refresh_fts(self, conn: sqlite3.Connection, feedback_id: int, text: str) -> None:
         conn.execute("DELETE FROM utterance_feedback_fts WHERE feedback_id = ?", (int(feedback_id),))
         if text.strip():
@@ -110,13 +66,11 @@ class FeedbackStore:
     def _encode_uf(self, item: UtteranceFeedback) -> list[Any]:
         dm = self.store.dumps_json
         return [
-            dm(_clean_ids(getattr(item, n)) if n in _INT_LISTS else getattr(item, n)) if n in _JSON_DEFAULTS
-            else int(bool(getattr(item, n))) if n in _BOOLS else int(getattr(item, n)) if n in _INTS
-            else float(getattr(item, n)) if n in _FLOATS else str(getattr(item, n) or "")
-            for n in _UF_FIELDS
+            dm(_clean_ids(getattr(item, n)) if n in codec._INT_LISTS else getattr(item, n)) if n in codec._JSON_DEFAULTS
+            else int(bool(getattr(item, n))) if n in codec._BOOLS else int(getattr(item, n)) if n in codec._INTS
+            else float(getattr(item, n)) if n in codec._FLOATS else str(getattr(item, n) or "")
+            for n in codec._UF_FIELDS
         ]
-
-    # ---- Utterance Feedback Lifecycle -------------------------------------
 
     def create_pending_utterance(self, item: UtteranceFeedback, *, indexed_tokens: str = "") -> UtteranceFeedback:
         now = time.time()
@@ -124,7 +78,7 @@ class FeedbackStore:
         item.window_status, item.status = item.window_status or "pending", item.status or "active"
         item.platform_msg_ids = [str(m).strip() for m in dict.fromkeys(item.platform_msg_ids) if str(m or "").strip()]
         with self.store.transaction() as conn:
-            cur = conn.execute(f"INSERT INTO utterance_feedback({_UF_COLS_SQL}) VALUES ({_UF_PH_SQL})", self._encode_uf(item))
+            cur = conn.execute(f"INSERT INTO utterance_feedback({codec._UF_COLS_SQL}) VALUES ({codec._UF_PH_SQL})", self._encode_uf(item))
             item.id = int(cur.lastrowid or 0)
             for pmid in item.platform_msg_ids:
                 conn.execute("INSERT OR REPLACE INTO feedback_platform_msgs(umo,platform_msg_id,feedback_id,created_at) VALUES (?,?,?,?)", (item.umo, pmid, item.id, now))
@@ -197,33 +151,47 @@ class FeedbackStore:
                 (fb.umo, fb.replied_at, end),
             )
             f_rows = self.store.fetchall(
-                "SELECT * FROM evidence WHERE umo=? AND hidden=0 AND role='user' AND timestamp<=? AND (timestamp>? OR (?>0 AND timestamp=? AND id>?)) ORDER BY timestamp ASC, id ASC LIMIT ?",
-                (fb.umo, end, fb.replied_at, fb.bot_evidence_id, fb.replied_at, fb.bot_evidence_id, max(fcap,128)),
+                f"SELECT * FROM evidence WHERE {_WINDOW_FILTER} AND role='user' AND timestamp<=? AND (timestamp>? OR (?>0 AND timestamp=? AND id>?)) ORDER BY timestamp ASC, id ASC LIMIT ?",
+                (fb.umo, fb.persona_id, end, fb.replied_at, fb.bot_evidence_id, fb.replied_at, fb.bot_evidence_id, max(fcap,128)),
             )
             elapsed = ref_now - fb.replied_at
             if not force_all and elapsed < max_w and not (elapsed >= min_w and len(f_rows) >= trig_n):
                 continue
             p_rows = self.store.fetchall(
-                "SELECT * FROM evidence WHERE umo=? AND hidden=0 AND (timestamp<? OR (?>0 AND timestamp=? AND id<?) OR (?=0 AND timestamp=?)) ORDER BY timestamp DESC, id DESC LIMIT 5",
-                (fb.umo, fb.replied_at, fb.bot_evidence_id, fb.replied_at, fb.bot_evidence_id, fb.bot_evidence_id, fb.replied_at),
+                f"SELECT * FROM evidence WHERE {_WINDOW_FILTER} AND (timestamp<? OR (?>0 AND timestamp=? AND id<?) OR (?=0 AND timestamp=?)) ORDER BY timestamp DESC, id DESC LIMIT 5",
+                (fb.umo, fb.persona_id, fb.replied_at, fb.bot_evidence_id, fb.replied_at, fb.bot_evidence_id, fb.bot_evidence_id, fb.replied_at),
             )
             pre = [{"evidence_id": int(r["id"]), "role": str(r["role"]), "sender_id": str(r["sender_id"]), "sender_name": str(r["sender_name"]), "text": str(r["text"]), "timestamp": float(r["timestamp"])} for r in reversed(p_rows)]
             followups = []
             targets = {str(x) for x in [fb.bot_msg_id,*fb.platform_msg_ids] if x}
             for r in f_rows:
-                if fb.persona_id and r["persona_id"] and r["persona_id"] != fb.persona_id:
-                    continue
                 m = self.store.loads_json(r["metadata_json"], {})
                 meta = m if isinstance(m, dict) else {}
                 ref = str(meta.get("reply_to_id") or meta.get("reply_to_msg_id") or "").strip()
-                exact = bool(ref and ref in targets)
-                if ref and not exact:
+                shared = meta.get("feedback_target")
+                if "feedback_target" in meta and (not isinstance(shared, dict) or r["persona_id"] != fb.persona_id):
                     continue
+                if isinstance(shared, dict):
+                    attribution = shared.get("kind")
+                    anchor = str(shared.get("message_id") or "")
+                    if attribution not in ("exact", "direct", "target", "background"):
+                        continue
+                    if attribution != "background" and anchor not in targets:
+                        continue
+                    if (attribution == "exact" and ref != anchor) or (ref and attribution != "exact"):
+                        continue
+                    if attribution == "target" and str(r["sender_id"]) != fb.target_member_id:
+                        continue
+                else:
+                    # Evidence retained from pre-integration versions.
+                    if ref and ref not in targets:
+                        continue
+                    direct = bool(meta.get("mentions_bot") or meta.get("is_at_bot") or meta.get("is_direct") or meta.get("reply_to_bot"))
+                    owner = str(r["sender_id"]) == fb.target_member_id and bool(fb.target_member_id)
+                    attribution = "exact" if ref else "direct" if direct else "target" if owner else "background"
+                exact = attribution == "exact"
                 if not exact and next_bot and next_bot["ts"] and r["timestamp"] >= next_bot["ts"]:
                     continue
-                direct = bool(meta.get("mentions_bot") or meta.get("is_at_bot") or meta.get("is_direct") or meta.get("reply_to_bot"))
-                owner = str(r["sender_id"]) == fb.target_member_id and bool(fb.target_member_id)
-                attribution = "exact" if exact else "direct" if direct else "target" if owner else "background"
                 followups.append({
                     "attribution": attribution,
                     "dt_seconds": round(max(0.0, float(r["timestamp"]) - fb.replied_at), 1),
@@ -232,6 +200,8 @@ class FeedbackStore:
                     "mentions_bot": bool(meta.get("mentions_bot") or meta.get("is_at_bot") or meta.get("is_direct")),
                     "is_target_speaker": bool(fb.target_member_id and str(r["sender_id"]) == fb.target_member_id),
                 })
+            if not force_all and elapsed < max_w and not any(f["attribution"] != "background" for f in followups):
+                continue
             ranked = sorted(followups, key=lambda f: ("exact","direct","target","background").index(f["attribution"]))
             followups = sorted(ranked[:8], key=lambda f: f["dt_seconds"])
             matured.append({"feedback": fb, "pre_context": pre, "followups": followups})
@@ -255,7 +225,7 @@ class FeedbackStore:
                 "reaction_window_json=?,evidence_ids_json=?,verdict=?,signal_type=?,is_cold_room=?,confidence=?,reward=?,"
                 "reward_breakdown_json=?,tags_json=?,diagnosis=?,suggested_rewrite=?,eval_model=?,eval_error='',updated_at=? WHERE id=?",
                 (float(window_closed_at), int(followup_count), str(reaction_summary or "")[:1000], dm(reaction_window),
-                 dm(_clean_ids(evidence_ids)), str(verdict or "").strip(), str(signal_type or "").strip(), int(bool(is_cold_room)),
+                 dm(_clean_ids([*self.store.loads_json(row["evidence_ids_json"], []), *evidence_ids])), str(verdict or "").strip(), str(signal_type or "").strip(), int(bool(is_cold_room)),
                  max(0.0, min(1.0, float(confidence))), max(-1.0, min(1.0, float(reward))), dm(reward_breakdown or {}),
                  dm(list(tags or [])[:12]), str(diagnosis or "")[:1000], str(suggested_rewrite or "")[:2000], str(eval_model or "")[:120], now, fid),
             )
@@ -302,7 +272,7 @@ class FeedbackStore:
             for table, ids in (("utterance_feedback", c_ids), ("expression_lessons", l_ids)):
                 if ids:
                     ph = ",".join("?" for _ in ids)
-                    conn.execute(f"UPDATE {table} SET hit_count=hit_count+1,last_injected_at=? WHERE id IN ({ph})", (ts, *ids))
+                    conn.execute(f"UPDATE {table} SET hit_count=hit_count+1,last_injected_at=max(last_injected_at,?) WHERE id IN ({ph})", (ts, *ids))
 
     def search_relevant_cases(
         self, umo: str, *, persona_id: str = "", sender_id: str = "", fts_query: str = "",
@@ -370,14 +340,14 @@ class FeedbackStore:
                 hv = str(human_verdict).strip().lower()
                 sets.append("human_verdict=?")
                 params.append(hv)
-                if hv in _HUMAN_REWARD:
+                if hv in codec._HUMAN_REWARD:
                     bd = dict(cur.reward_breakdown)
                     if "auto_confidence" not in bd and not cur.human_verdict:
                         bd["auto_confidence"] = float(cur.confidence)
                         sets.append("reward_breakdown_json=?")
                         params.append(self.store.dumps_json(bd))
                     sets.extend(["human_verified=1", "confidence=1.0", "reward=?"])
-                    params.append(_HUMAN_REWARD[hv])
+                    params.append(codec._HUMAN_REWARD[hv])
                     if hv in ("positive", "neutral"):
                         sets.append("is_cold_room=0")
                     if cur.window_status != "evaluated":
@@ -421,10 +391,11 @@ class FeedbackStore:
             ph = ",".join("?" for _ in clean)
             self.store.execute(f"UPDATE utterance_feedback SET distilled=1,updated_at=? WHERE id IN ({ph})", (time.time(), *clean))
 
-    # ---- Expression Lessons & Versioned Revisions -------------------------
-
-    def upsert_lesson(self, lesson: ExpressionLesson, *, reason: str = "", actor: str = "system") -> tuple[ExpressionLesson, dict[str, Any]]:
+    def upsert_lesson(self, lesson: ExpressionLesson, *, reason: str = "", actor: str | None = None) -> tuple[ExpressionLesson, dict[str, Any]]:
         now, dm = time.time(), self.store.dumps_json
+        if actor is None and not reason and not lesson.source_feedback_ids:
+            reason = "seed"
+        actor = actor or "system"
         scope = "persona_global" if lesson.scope_type == "persona_global" else "group"
         umo, mid = ("", "") if scope == "persona_global" else (str(lesson.umo or ""), str(lesson.member_id or ""))
         status, conf, ex_j = str(lesson.status or "active").strip() or "active", max(0.0, min(1.0, float(lesson.confidence))), dm(lesson.examples)
@@ -434,12 +405,12 @@ class FeedbackStore:
             if existing is not None:
                 prev = self._row_to_lesson(dict(existing))
                 before, new_rev = prev.to_dict(), prev.revision + 1
-                src_ids = _clean_ids([*prev.source_feedback_ids, *lesson.source_feedback_ids])[:50]
+                src_ids = _clean_ids([*prev.source_feedback_ids, *lesson.source_feedback_ids])
                 src_j = dm(src_ids)
                 conn.execute("UPDATE expression_lessons SET kind=?,situation=?,guidance=?,examples_json=?,source_feedback_ids_json=?,confidence=?,revision=?,status=?,updated_at=? WHERE id=?", (lesson.kind, lesson.situation, lesson.guidance, ex_j, src_j, conf, new_rev, status, now, prev.id))
                 lesson.id, lesson.revision, lesson.created_at = prev.id, new_rev, prev.created_at
             else:
-                src_ids = _clean_ids(lesson.source_feedback_ids)[:50]
+                src_ids = _clean_ids(lesson.source_feedback_ids)
                 src_j = dm(src_ids)
                 cur = conn.execute("INSERT INTO expression_lessons(scope_type,umo,persona_id,member_id,lesson_key,kind,situation,guidance,examples_json,source_feedback_ids_json,confidence,revision,status,effectiveness_score,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?)", (scope, umo, lesson.persona_id, mid, lesson.lesson_key, lesson.kind, lesson.situation, lesson.guidance, ex_j, src_j, conf, status, float(lesson.effectiveness_score or 0.5), now, now))
                 lesson.id, lesson.revision, lesson.created_at = int(cur.lastrowid or 0), 1, now
@@ -451,7 +422,18 @@ class FeedbackStore:
         row = self.store.fetchone("SELECT * FROM expression_lessons WHERE id = ?", (int(lesson_id),))
         return self._row_to_lesson(row) if row else None
 
-    def list_active_lessons(self, umo: str, *, persona_id: str = "", include_global: bool = True, member_id: str = "") -> list[ExpressionLesson]:
+    def _eligible(self, rows, umo, lineage=None, *, persona_id="", take=None, accept=None):
+        from ..services.feedback_lineage import FeedbackLineage
+        lineage = lineage or FeedbackLineage(self.store)
+        selected = []
+        for row in rows:
+            if take is not None and len(selected) >= take:
+                break
+            if (accept is None or accept(self._row_to_lesson(row))) and lineage.lesson(row, umo, persona_id=persona_id):
+                selected.append(row)
+        return selected
+
+    def list_active_lessons(self, umo: str, *, persona_id: str = "", include_global: bool = True, member_id: str = "", lineage=None, take=None, accept=None) -> list[ExpressionLesson]:
         grp_w, params = _build_where(
             ["scope_type='group'", "(member_id='' OR NOT EXISTS (SELECT 1 FROM privacy_hides ph WHERE ph.umo=expression_lessons.umo AND ph.target_type='member' AND ph.target_id=expression_lessons.member_id))"],
             ((True, "umo=?", umo), (bool(persona_id), "(persona_id='' OR persona_id=?)", persona_id), (bool(member_id), "(member_id='' OR member_id=?)", member_id)),
@@ -464,7 +446,8 @@ class FeedbackStore:
             else:
                 branch = f"({branch} OR (scope_type='persona_global' AND umo=''))"
         rows = self.store.fetchall(f"SELECT * FROM expression_lessons WHERE status='active' AND {branch} ORDER BY CASE WHEN scope_type='group' THEN 0 ELSE 1 END, CASE WHEN member_id!='' THEN 0 ELSE 1 END, effectiveness_score DESC, confidence DESC, updated_at DESC", params)
-        return [self._row_to_lesson(r) for r in rows]
+        return [self._row_to_lesson(row) for row in self._eligible(
+            rows, umo, lineage, persona_id=persona_id, take=take, accept=accept)]
 
     def paginate_lessons(
         self, umo: str = "", *, persona_id: str = "", scope_type: str = "all", status: str = "all",
@@ -501,6 +484,10 @@ class FeedbackStore:
                 if not nu:
                     raise ValueError("Changing scope_type to 'group' requires a non-empty 'umo'.")
                 nm = cur.member_id
+            if (ns, nu) != (cur.scope_type, cur.umo):
+                from ..services.feedback_lineage import check_move
+
+                check_move(self.store, cur, nu)
             conflict = conn.execute(
                 "SELECT id FROM expression_lessons WHERE scope_type=? AND umo=? AND persona_id=? AND member_id=? AND lesson_key=? AND id!=?",
                 (ns, nu, cur.persona_id, nm, cur.lesson_key, cur.id),
@@ -551,16 +538,15 @@ class FeedbackStore:
         with self.store.transaction() as conn:
             for sc, sc_umo in ([("group", umo), ("persona_global", "")] if umo else [("persona_global", "")]):
                 rows = conn.execute("SELECT id FROM expression_lessons WHERE status='active' AND kind='avoid' AND scope_type=? AND umo=? AND persona_id=? ORDER BY effectiveness_score DESC, confidence DESC, updated_at DESC, id DESC", (sc, sc_umo, persona_id)).fetchall()
-                if excess := [int(r["id"]) for r in rows[cap:]]:
+                if excess := [int(r["id"]) for r in self._eligible(rows, sc_umo)[cap:]]:
                     archived += int(conn.execute(f"UPDATE expression_lessons SET status='archived',updated_at=? WHERE id IN ({','.join('?' for _ in excess)})", (now, *excess)).rowcount or 0)
         return archived
 
     def delete_lesson(self, lesson_id: int) -> bool:
         return bool(self.store.execute("DELETE FROM expression_lessons WHERE id = ?", (int(lesson_id),)).rowcount)
 
-    # ---- Stats & RL Export Queries ----------------------------------------
-
     def get_stats(self, umo: str = "", *, persona_id: str = "") -> dict[str, Any]:
+        from .quote_links import late_count
         fb_w, fb_p = _build_where([], ((bool(umo), "umo=?", umo), (bool(persona_id), "(persona_id='' OR persona_id=?)", persona_id)))
         eff = "CASE WHEN human_verdict!='' THEN human_verdict ELSE verdict END"
         tm = (
@@ -589,7 +575,7 @@ class FeedbackStore:
         return {
             "total": int(row.get("total") or 0), "pending": int(row.get("pending") or 0), "evaluated": ev, "failed": int(row.get("failed") or 0),
             "positive": pos, "neutral": int(row.get("neutral") or 0), "negative": int(row.get("negative") or 0), "cold_room": cold,
-            "timing_miss": tm_cnt, "timing_miss_rate": round(tm_cnt / ev, 4) if ev else 0.0,
+            "late_quotes": late_count(self.store, umo, persona_id), "timing_miss": tm_cnt, "timing_miss_rate": round(tm_cnt / ev, 4) if ev else 0.0,
             "human_verified": int(row.get("human_verified") or 0), "with_emoji": int(row.get("with_emoji") or 0),
             "positive_rate": round(pos / ev, 4) if ev else 0.0, "cold_room_rate": round(cold / ev, 4) if ev else 0.0,
             "lessons_active": lg + lgl, "lessons_group": lg, "lessons_global": lgl,

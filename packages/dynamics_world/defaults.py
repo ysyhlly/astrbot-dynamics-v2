@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 PLUGIN_ID = "dynamics_world"
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "2.5.0"
 API_PREFIX = "/api/dynamics/world"
 
 # Persona Clock states (Single Unified Narrative State Machine)
@@ -21,7 +21,7 @@ ACTIVITIES: dict[str, str] = {
     "idle": "发呆放空",
     "unknown": "未知",
 }
-OUTREACH_STATUSES = ("pending", "claimed", "sent", "cancelled", "expired")
+OUTREACH_STATUSES = ("pending", "claimed", "sent", "cancelled", "expired", "deferred", "dropped")
 PROJECT_STAGES = ("outline", "draft", "revision", "ready", "completed")
 PROJECT_STATUSES = ("active", "paused", "completed")
 

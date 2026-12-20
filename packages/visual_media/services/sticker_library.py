@@ -27,6 +27,7 @@ from ..defaults import (
 )
 from ..models import MediaPreference, StickerEntry, StickerSearchResult
 from ..store import VisualStore
+from .pending_pool import PendingPool
 from .sticker_index import StickerSearchIndex, collect_recent_receipts
 from .sticker_utils import (
     build_search_document,
@@ -64,6 +65,7 @@ class StickerLibraryService:
         self.embedding_provider_id = str(embedding_provider_id or "").strip()
         self._config_getter = config_getter
         self.index = StickerSearchIndex(store)
+        self.pending = PendingPool(store, self._cfg)
 
     def _cfg(self) -> dict[str, Any]:
         val = self._config_getter() if callable(self._config_getter) else None
@@ -126,11 +128,14 @@ class StickerLibraryService:
         origin_scope: str = "",
         allow_visual_dup: bool = False,
         phash_threshold: int | None = None,
+        automatic_pending: bool = False,
     ) -> tuple[StickerEntry, bool]:
         """Ingest a sticker with SHA-256 and pHash deduplication.
 
         Returns ``(entry, created)`` where ``created=False`` indicates an existing duplicate.
         """
+        if automatic_pending and scope_mode != "pending":
+            raise ValueError("Automatic review cannot change visibility.")
         data, ext_hint = await asyncio.to_thread(
             self._decode_input,
             image_bytes=image_bytes,
@@ -139,12 +144,14 @@ class StickerLibraryService:
         )
         scope = scope_mode if scope_mode in VALID_SCOPE_MODES else "public"
         sha256 = hashlib.sha256(data).hexdigest()
-        existing = self.store.get_sticker_by_sha256(sha256)
+        existing = None if automatic_pending else self.store.get_sticker_by_sha256(sha256)
         if existing is not None:
-            if scope == "public" and existing.scope_mode in {"group", "pending"}:
+            if scope == "public" and existing.scope_mode in {"group", "pending"} and not existing.sticker_id.startswith("pick_"):
                 existing.scope_mode = "public"
                 existing.updated_at = time.time()
                 self.store.upsert_sticker(existing)
+                self.pending.invalidate()
+                await self.refresh_embedding(existing)
             return existing, False
 
         width, height, fmt, phash = await asyncio.to_thread(inspect_image_bytes, data)
@@ -153,7 +160,7 @@ class StickerLibraryService:
             if phash_threshold is None
             else int(phash_threshold)
         )
-        if phash and not allow_visual_dup:
+        if phash and not allow_visual_dup and not automatic_pending:
             for item in self.store.all_stickers():
                 if not item.phash or hamming_distance(phash, item.phash) > eff_threshold:
                     continue
@@ -172,7 +179,6 @@ class StickerLibraryService:
             ext = "jpg"
         sticker_id = f"stk_{uuid.uuid4().hex[:12]}"
         dest = self.stickers_dir / f"{sticker_id}.{ext}"
-        await asyncio.to_thread(dest.write_bytes, data)
 
         now = time.time()
         entry = StickerEntry(
@@ -188,9 +194,13 @@ class StickerLibraryService:
             width=width, height=height, img_format=fmt or ext, byte_size=len(data),
             created_at=now, updated_at=now,
         )
+        if automatic_pending:
+            return await self.pending.add(entry, data, None if allow_visual_dup else eff_threshold)
+        await asyncio.to_thread(dest.write_bytes, data)
         self.store.upsert_sticker(entry)
         await self.refresh_embedding(entry)
-        await asyncio.to_thread(self._enforce_storage_limits, entry.sticker_id, scope in {"group", "pending"})
+        if scope in {"public", "group"}:
+            await asyncio.to_thread(self._enforce_storage_limits, entry.sticker_id, scope == "group")
         return entry, True
 
     def _enforce_storage_limits(self, keep_id: str = "", enforce_count: bool = False) -> None:
@@ -212,7 +222,10 @@ class StickerLibraryService:
         candidates.sort(
             key=lambda e: w_use * (e.use_count / max_u) + (1.0 - w_use) / (1.0 + max(0.0, (now - (e.last_used_at or e.created_at)) / 86400.0))
         )
-        total_bytes = sum(e.byte_size for e in self.store.all_stickers())
+        usage = self.store.fetchone(
+            "SELECT coalesce(sum(byte_size),0) AS n FROM stickers WHERE scope_mode IN ('public','group')"
+        )
+        total_bytes = int(usage["n"]) if usage else 0
         max_bytes, count = (max_disk_mb * 1024 * 1024 if max_disk_mb > 0 else 0), len(candidates)
         for item in candidates:
             if not ((max_bytes > 0 and total_bytes > max_bytes) or (max_reg > 0 and count > max_reg)):
@@ -221,7 +234,8 @@ class StickerLibraryService:
                 total_bytes, count = max(0, total_bytes - item.byte_size), count - 1
 
     async def refresh_embedding(self, entry: StickerEntry) -> bool:
-        if not self.enable_embeddings or self.llm is None:
+        if (entry.scope_mode == "pending" or entry.sticker_id.startswith("pick_")
+                or not self.enable_embeddings or self.llm is None):
             return False
         doc = build_search_document(entry, for_bm25=False)
         if not doc:
@@ -259,6 +273,8 @@ class StickerLibraryService:
             entry.is_favorite = bool(changes["is_favorite"])
         entry.updated_at = time.time()
         self.store.upsert_sticker(entry)
+        if "scope_mode" in changes:
+            self.pending.invalidate()
         await self.refresh_embedding(entry)
         return entry
 
@@ -268,6 +284,7 @@ class StickerLibraryService:
             return False
         deleted = self.store.delete_sticker(sticker_id)
         if deleted:
+            self.pending.invalidate()
             self.store.remove_sticker_from_characters(sticker_id)
         if deleted and remove_file and entry.file_path:
             path = Path(entry.file_path)
@@ -454,9 +471,14 @@ class StickerLibraryService:
 
     async def reindex_embeddings(self, *, force: bool = False, limit: int = 200) -> dict[str, Any]:
         """Compute or refresh semantic embeddings for stickers in the library."""
-        entries = self.store.all_stickers()
-        existing = set() if force else set(self.store.get_embeddings().keys())
-        targets = [e for e in entries if e.sticker_id not in existing][: max(1, min(int(limit), 1000))]
+        entries = self.store.all_stickers(scope_modes=("public", "group", "reference"))
+        existing = set() if force else {
+            row["sticker_id"] for row in self.store.fetchall(
+                "SELECT e.sticker_id FROM sticker_embeddings e JOIN stickers s USING(sticker_id) "
+                "WHERE s.scope_mode != 'pending'"
+            )
+        }
+        targets = [e for e in entries if e.sticker_id not in existing and not e.sticker_id.startswith("pick_")][: max(1, min(int(limit), 1000))]
         indexed = 0
         failed = 0
         for entry in targets:

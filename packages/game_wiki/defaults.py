@@ -1,4 +1,4 @@
-"""Constants, 10-game Wiki registry, and config helpers for game_wiki (Dynamics v2)."""
+"""Constants, built-in Wiki registry, and config helpers for game_wiki (Dynamics v2)."""
 
 from __future__ import annotations
 
@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from chat_dynamics.sdk.games import BY_ID, appid, game_fields
+
 PLUGIN_ID = "game_wiki"
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "2.5.0"
 API_PREFIX = "/api/dynamics/wiki"
 CONFIG_ALIAS_PREFIX = "/api/dynamics/game_wiki"
 TAB_ID = "game_wiki"
@@ -30,6 +32,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "enable_english_fallback": True,
     "proxy_url": "",
     "custom_wikis_json": "[]",
+    "max_query_variants": 3,
 }
 
 
@@ -52,13 +55,12 @@ class GameWikiSpec:
     name: str
     aliases: tuple[str, ...]
     sources: tuple[WikiSourceSpec, ...] = field(default_factory=tuple)
+    steam_appid: str = ""
 
 
 DEFAULT_GAMES: tuple[GameWikiSpec, ...] = (
     GameWikiSpec(
-        game_id="astral_party",
-        name="吉星派对 (Astral Party)",
-        aliases=("astral_party", "astral party", "astralparty", "吉星派对", "吉星", "星引擎", "星引擎party", "星引擎派对", "ap"),
+        **game_fields("astral_party"),
         sources=(
             WikiSourceSpec(
                 source_id="astral_party:bwiki",
@@ -77,9 +79,7 @@ DEFAULT_GAMES: tuple[GameWikiSpec, ...] = (
         ),
     ),
     GameWikiSpec(
-        game_id="delta_force",
-        name="三角洲行动 (Delta Force)",
-        aliases=("delta_force", "delta force", "deltaforce", "三角洲行动", "三角洲", "鼠鼠", "烽火地带", "全面战场", "df"),
+        **game_fields("delta_force"),
         sources=(
             WikiSourceSpec(
                 source_id="delta_force:bwiki",
@@ -91,9 +91,27 @@ DEFAULT_GAMES: tuple[GameWikiSpec, ...] = (
         ),
     ),
     GameWikiSpec(
-        game_id="valorant",
-        name="无畏契约 (VALORANT)",
-        aliases=("valorant", "val", "vct", "无畏契约", "瓦", "瓦罗兰特", "瓦学弟"),
+        **game_fields("duckov"),
+        sources=(
+            WikiSourceSpec(
+                source_id="duckov:bwiki",
+                label="逃离鸭科夫 BWIKI (中文)",
+                lang="zh",
+                api_url="https://wiki.biligame.com/duckov/api.php",
+                page_base="https://wiki.biligame.com/duckov/",
+                min_interval_sec=1.2,
+            ),
+            WikiSourceSpec(
+                source_id="duckov:fandom",
+                label="Escape From Duckov Wiki (Fandom EN)",
+                lang="en",
+                api_url="https://escape-from-duckov.fandom.com/api.php",
+                page_base="https://escape-from-duckov.fandom.com/wiki/",
+            ),
+        ),
+    ),
+    GameWikiSpec(
+        **game_fields("valorant"),
         sources=(
             WikiSourceSpec(
                 source_id="valorant:bwiki",
@@ -129,9 +147,7 @@ DEFAULT_GAMES: tuple[GameWikiSpec, ...] = (
         ),
     ),
     GameWikiSpec(
-        game_id="cs",
-        name="CS / CS2 (Counter-Strike)",
-        aliases=("cs", "cs2", "csgo", "cs:go", "counter-strike", "counter strike", "反恐精英"),
+        **game_fields("cs"),
         sources=(
             WikiSourceSpec(
                 source_id="cs:fandom",
@@ -153,9 +169,7 @@ DEFAULT_GAMES: tuple[GameWikiSpec, ...] = (
         ),
     ),
     GameWikiSpec(
-        game_id="minecraft",
-        name="我的世界 (Minecraft)",
-        aliases=("minecraft", "mc", "我的世界", "麦块"),
+        **game_fields("minecraft"),
         sources=(
             WikiSourceSpec(
                 source_id="minecraft:zh",
@@ -174,9 +188,7 @@ DEFAULT_GAMES: tuple[GameWikiSpec, ...] = (
         ),
     ),
     GameWikiSpec(
-        game_id="arknights",
-        name="明日方舟 (Arknights)",
-        aliases=("arknights", "ak", "prts", "明日方舟", "方舟", "舟", "舟游"),
+        **game_fields("arknights"),
         sources=(
             WikiSourceSpec(
                 source_id="arknights:prts",
@@ -195,9 +207,7 @@ DEFAULT_GAMES: tuple[GameWikiSpec, ...] = (
         ),
     ),
     GameWikiSpec(
-        game_id="endfield",
-        name="明日方舟：终末地 (Arknights: Endfield)",
-        aliases=("endfield", "zmd", "arknights endfield", "明日方舟终末地", "明日方舟：终末地", "终末地"),
+        **game_fields("endfield"),
         sources=(
             WikiSourceSpec(
                 source_id="endfield:bwiki",
@@ -216,9 +226,7 @@ DEFAULT_GAMES: tuple[GameWikiSpec, ...] = (
         ),
     ),
     GameWikiSpec(
-        game_id="slay_the_spire",
-        name="杀戮尖塔 (Slay the Spire)",
-        aliases=("slay_the_spire", "slay the spire", "sts", "sts1", "杀戮尖塔", "杀戮尖塔1", "尖塔", "尖塔1", "爬塔"),
+        **game_fields("slay_the_spire"),
         sources=(
             WikiSourceSpec(
                 source_id="slay_the_spire:wikigg",
@@ -237,9 +245,7 @@ DEFAULT_GAMES: tuple[GameWikiSpec, ...] = (
         ),
     ),
     GameWikiSpec(
-        game_id="slay_the_spire_2",
-        name="杀戮尖塔 2 (Slay the Spire 2)",
-        aliases=("slay_the_spire_2", "slay the spire 2", "slay the spire ii", "sts2", "杀戮尖塔2", "尖塔2", "爬塔2"),
+        **game_fields("slay_the_spire_2"),
         sources=(
             WikiSourceSpec(
                 source_id="slay_the_spire_2:spire_codex",
@@ -252,9 +258,7 @@ DEFAULT_GAMES: tuple[GameWikiSpec, ...] = (
         ),
     ),
     GameWikiSpec(
-        game_id="terraria",
-        name="泰拉瑞亚 (Terraria)",
-        aliases=("terraria", "tr", "泰拉瑞亚", "泰拉"),
+        **game_fields("terraria"),
         sources=(
             WikiSourceSpec(
                 source_id="terraria:zh",
@@ -304,6 +308,93 @@ ESPORTS_KEYWORDS: tuple[str, ...] = (
     "联赛",
     "大师赛",
 )
+
+# Chinese -> English term glossary for games whose wiki sources are English-only.
+# Used by the query rewriter when the original Chinese term returns no hit.
+TERM_GLOSSARY: dict[str, dict[str, str]] = {
+    "slay_the_spire": {
+        "铁甲战士": "Ironclad",
+        "静默猎手": "The Silent",
+        "故障机器人": "Defect",
+        "观者": "Watcher",
+        "壁垒": "Barricade",
+        "愤怒": "Anger",
+        "撕裂": "Rupture",
+        "燃烧": "Combust",
+        "恶魔形态": "Demon Form",
+        "旋风斩": "Whirlwind",
+        "死亡收割": "Reaper",
+        "重锤": "Heavy Blade",
+        "完美": "Perfected Strike",
+        "腐化": "Corruption",
+        "灵动": "Finesse",
+        "刀刃之舞": "Blade Dance",
+        "催化剂": "Catalyst",
+        "电击": "Zap",
+        "偏差认知": "Biased Cognition",
+        "集中": "Focus",
+        "发泄": "Vent Steam",
+        "神化": "Devotion",
+        "暴怒": "Wrath",
+        "心灵堡垒": "Mental Fortress",
+        "易经": "I Ching",
+    },
+    "slay_the_spire_2": {
+        "亡灵契约师": "Necrobinder",
+        "储君": "Regent",
+        "铁甲战士": "Ironclad",
+        "静默猎手": "The Silent",
+        "故障机器人": "Defect",
+    },
+    "cs": {
+        "沙鹰": "Desert Eagle",
+        "沙漠之鹰": "Desert Eagle",
+        "大狙": "AWP",
+        "鸟狙": "SSG 08",
+        "小手枪": "USP-S",
+        "燃烧瓶": "Molotov",
+        "闪光弹": "Flashbang",
+        "烟雾弹": "Smoke grenade",
+        "高爆手雷": "HE grenade",
+        "诱饵弹": "Decoy grenade",
+        "护甲": "Kevlar",
+        "头盔": "Helmet",
+        "拆弹器": "Defuse kit",
+        "钳子": "Defuse kit",
+        "沙二": "Dust II",
+        "荒漠迷城": "Mirage",
+        "炼狱小镇": "Inferno",
+        "核子危机": "Nuke",
+        "死亡游乐园": "Overpass",
+        "殒命大厦": "Vertigo",
+        "远古遗迹": "Ancient",
+        "阿努比斯": "Anubis",
+        "炙热沙城": "Dust II",
+    },
+    "valorant": {
+        "捷风": "Jett",
+        "猎枭": "Sova",
+        "幽影": "Omen",
+        "不死鸟": "Phoenix",
+        "奇乐": "Killjoy",
+        "零": "Cypher",
+        "贤者": "Sage",
+        "炼狱": "Brimstone",
+        "雷兹": "Raze",
+        "夜露": "Yoru",
+        "星礈": "Astra",
+        "霓虹": "Neon",
+        "尚勃勒": "Chamber",
+        "钢锁": "KAY/O",
+        "黑梦": "Fade",
+        "盖可": "Gekko",
+        "暮蝶": "Clove",
+        "壹决": "Iso",
+        "暮尚": "Vyse",
+        "钛狐": "Tejo",
+        "幻棱": "Waylay",
+    },
+}
 
 
 def get_config_manager() -> Any:
@@ -451,6 +542,7 @@ def parse_custom_games(raw_json: str) -> list[GameWikiSpec]:
     if not isinstance(items, list):
         return []
     out: list[GameWikiSpec] = []
+    reserved = {g.steam_appid for g in DEFAULT_GAMES if g.steam_appid}
     for entry in items:
         if not isinstance(entry, dict):
             continue
@@ -458,13 +550,19 @@ def parse_custom_games(raw_json: str) -> list[GameWikiSpec]:
         name = str(entry.get("name") or gid).strip()
         if not gid or not name:
             continue
-        aliases = tuple(
-            dict.fromkeys(
-                [gid, name.lower(), *(str(a).strip().lower() for a in (entry.get("aliases") or []) if str(a).strip())]
-            )
-        )
+        base = BY_ID.get(gid)
+        extras = entry.get("aliases")
+        extras = extras if isinstance(extras, list) else []
+        aliases = tuple(dict.fromkeys([gid, name.lower(), *((base.name, base.label, *base.aliases) if base else ()),
+                                      *(v.strip().lower() for v in extras if isinstance(v, str) and v.strip())]))
+        steam_id = appid(entry.get("steam_appid") or entry.get("appid"))
+        if steam_id in reserved:
+            steam_id = ""
+        if base and base.steam_appid:
+            steam_id = base.steam_appid
         srcs: list[WikiSourceSpec] = []
-        for idx, s in enumerate(entry.get("sources") or []):
+        sources = entry.get("sources")
+        for idx, s in enumerate(sources if isinstance(sources, list) else []):
             if not isinstance(s, dict):
                 continue
             api_url = str(s.get("api_url") or "").strip()
@@ -486,5 +584,6 @@ def parse_custom_games(raw_json: str) -> list[GameWikiSpec]:
                 )
             )
         if srcs:
-            out.append(GameWikiSpec(game_id=gid, name=name, aliases=aliases, sources=tuple(srcs)))
+            reserved.add(steam_id)
+            out.append(GameWikiSpec(gid, name, aliases, tuple(srcs), steam_id))
     return out

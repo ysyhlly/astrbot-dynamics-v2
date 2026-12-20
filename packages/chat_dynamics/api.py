@@ -6,10 +6,12 @@ import inspect
 import logging
 import math
 import mimetypes
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .api_autonomy import register_autonomy_routes
 from .api_mount import (
     ASTRBOT_PLUGIN_NAME,
     astrbot_plugin_page_url,
@@ -41,6 +43,7 @@ from .services.admin_ops import (
     toggle_group_scope,
     validate_outreach_attachments,
 )
+from .services.autonomy_service import AutonomyService
 from .services.commands import build_commands_catalog
 from .services.console_ops import (
     build_group_matrix,
@@ -57,7 +60,10 @@ from .services.decision_replay import (
     label_decision_snapshot_op,
     query_decision_snapshots,
 )
+from .services.graph_review import bind_graph_review, group_scope
+from .services.release_info import runtime_build
 from .store import CoreSessionStore, TokenUsageStore
+from .store.participation_archive import read_archive
 
 logger = logging.getLogger("chat_dynamics.api")
 
@@ -88,9 +94,14 @@ class CoreWebHost:
         self.web_dist = Path(web_dist) if web_dist is not None else WEB_DIST_DIR
         self._mounted_astrbot_keys: set[tuple[str, str]] = set()
         self._unsub_route_listener: Callable[[], None] | None = None
+        self.autonomy = AutonomyService(self.scheduler, handle=self.handle)
+        self.scheduler.autonomy_service = self.autonomy
         self._register_routes()
 
     def _register_routes(self) -> None:
+        from .services.operations_api import bind_operations
+        bind_graph_review(self)
+        bind_operations(self)
         self.handle.register_official_tab(
             "core", "群间核心", icon="activity", order=10, api_prefix="/api/dynamics/core"
         )
@@ -134,6 +145,7 @@ class CoreWebHost:
         self.handle.register_api("POST", "/api/dynamics/core/config/reset", self.post_config_reset, summary="重置群间核心配置为默认值")
         self.handle.register_api("GET", "/api/dynamics/core/config/export", self.get_config_export, summary="导出群间核心配置与群画像备份")
         self.handle.register_api("POST", "/api/dynamics/core/config/import", self.post_config_import, summary="导入并恢复群间核心配置备份")
+        register_autonomy_routes(self)
 
     # ---- SDK Unified Endpoints ----
 
@@ -161,7 +173,7 @@ class CoreWebHost:
     # ---- Core Endpoints ----
 
     def get_overview(self, **_kwargs: Any) -> dict[str, Any]:
-        return {**self.scheduler.overview_snapshot(), **self.token_store.today_summary()}
+        return {**self.scheduler.overview_snapshot(), **self.token_store.today_summary(), "build": runtime_build()}
 
     def get_sessions(self, **_kwargs: Any) -> dict[str, Any]:
         items = self.scheduler.list_sessions()
@@ -207,7 +219,7 @@ class CoreWebHost:
     def post_session_toggle(self, body: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
         payload = body if isinstance(body, dict) else {}
         enabled = _coerce_bool(payload.get("enabled", True), True)
-        res = toggle_group_scope(self.scheduler, str(payload.get("group_id") or ""), enabled)
+        res = toggle_group_scope(self.scheduler, str(payload.get("group_id") or ""), enabled, umo=str(payload.get("umo") or ""))
         self.record_audit("admin", "core", "toggle_group", {"group_id": res["group_id"], "enabled": res["enabled"]})
         return res
 
@@ -223,7 +235,7 @@ class CoreWebHost:
         res = save_group_profile(
             self.scheduler,
             str(payload.get("group_id") or ""),
-            presence_knob=payload.get("presence_knob"),
+            umo=str(payload.get("umo") or ""), presence_knob=payload.get("presence_knob"),
             debounce_seconds=payload.get("debounce_seconds"),
             shadow_mode=payload.get("shadow_mode"),
             clear=clear,
@@ -301,6 +313,10 @@ class CoreWebHost:
             limit = int(q.get("limit", 500))
         except (TypeError, ValueError):
             limit = 500
+        if _coerce_bool(q.get("anonymous_only", False), False):
+            scope, = group_scope(str(q.get("umo") or "").strip())
+            return read_archive(self.store, scope, action=str(q.get("action") or "").strip(),
+                                label=str(q.get("label") or "").strip(), limit=max(1, min(limit, 2000)))
         return export_decision_snapshots(
             self.scheduler,
             umo=str(q.get("umo") or "").strip(),
@@ -372,12 +388,28 @@ class CoreWebHost:
     def get_commands(self, **_kwargs: Any) -> dict[str, Any]:
         return build_commands_catalog(self.hub, self.context)
 
-    async def post_outreach_dispatch(self, body: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
+    async def post_outreach_dispatch(self, body: dict[str, Any] | None = None, *, before_segment: Any = None,
+                                     **_kwargs: Any) -> dict[str, Any]:
         payload = body if isinstance(body, dict) else {}
         umo = str(payload.get("umo") or "").strip()
         if not umo:
             raise ValueError("'umo' 不能为空。")
         attachments = validate_outreach_attachments(self.scheduler, payload.get("attachments"))
+        # Only an in-process SDK call can supply this callback. Never take it from the wire.
+        guard: dict[str, Any] = {}
+        if callable(before_segment):
+            async def still_current() -> bool:
+                if not await before_segment():
+                    return False
+                session = self.scheduler._sessions.get(umo)
+                if (not session or not session.is_private or session.group_id or self.scheduler._segment_sender is None
+                        or session.cooldown_until > time.time()):
+                    return False
+                if session.persona_id != (payload.get("persona_id") or ""):
+                    return False
+                return self.scheduler.config.is_scope_enabled("", is_private=True) and not self.scheduler.is_shadow_mode_for("")
+
+            guard["before_segment"] = still_current
         res = await self.scheduler.send_proactive_outreach(
             umo=umo,
             text=str(payload.get("text") or ""),
@@ -385,6 +417,7 @@ class CoreWebHost:
             persona_id=str(payload.get("persona_id") or ""),
             reason=str(payload.get("reason") or "manual_outreach"),
             attachments=attachments,
+            **guard,
         )
         self.record_audit("admin", "core", "outreach_dispatch", {"umo": umo, "sent": res["sent"], "reason": res["reason"]})
         return res
@@ -425,6 +458,8 @@ class CoreWebHost:
 
     def post_config_import(self, body: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
         payload = body if isinstance(body, dict) else {}
+        if isinstance(payload.get("config"), dict):
+            self.model_center.protect(payload["config"])
         res = import_core_config(self.scheduler, payload)
         mgr = get_config_schema_manager()
         if isinstance(payload.get("config"), dict):

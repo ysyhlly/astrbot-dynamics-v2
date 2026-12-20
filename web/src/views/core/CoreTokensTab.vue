@@ -5,6 +5,8 @@ import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
 import { logAudit } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
+import UsagePanel from "./UsagePanel.vue";
+import { lane, money, place } from "./usagePolicy";
 
 interface TokenSummary {
   total_tokens: number;
@@ -54,6 +56,11 @@ interface TrendBucket {
 }
 
 interface RecentCall {
+  usage_source?: "reported" | "estimated" | "unknown" | "legacy";
+  estimated_cost?: number | null;
+  cached_tokens?: number | null;
+  locality?: keyof typeof place;
+  background?: boolean | null;
   id?: number;
   plugin_id: string;
   call_type: string;
@@ -87,6 +94,7 @@ const range = ref<"24h" | "7d" | "30d" | "all">("24h");
 const pluginFilter = ref("");
 const loading = ref(false);
 const resetting = ref(false);
+const resetVersion = ref(0);
 const hoveredIdx = ref<number | null>(null);
 const data = ref<TokensPayload | null>(null);
 
@@ -253,7 +261,7 @@ async function resetTokens() {
     title: "清空全部 Token 用量统计记录",
     target: `当前累计 ${summary.value.total_calls} 次调用 / ${fmtNum(summary.value.total_tokens)} tokens`,
     message: "确定永久清空 SQLite 中的 token_usage_log 历史记录吗？此操作仅清除统计数据，不影响记忆或配置。",
-    warning: "清空后无法恢复历史用量趋势与明细。",
+    warning: "所有会话的历史、入口消息计数和预算冷却将清空，今日后台限额重新计算。预算设置保留，历史无法恢复。",
     confirmLabel: "确认清空统计",
     danger: true,
     highDanger: true,
@@ -262,6 +270,7 @@ async function resetTokens() {
   resetting.value = true;
   try {
     await apiPost(`${props.apiPrefix}/tokens/reset`, {});
+    resetVersion.value++;
     void logAudit("core", "reset_tokens", { previous_calls: summary.value.total_calls });
     pushToast("已清空全部 Token 用量统计记录", "success");
     await loadTokens();
@@ -278,7 +287,8 @@ onMounted(loadTokens);
 
 <template>
   <div class="stack">
-    <!-- Top Filter & Action Bar -->
+    <UsagePanel :api-prefix="apiPrefix" :reset-version="resetVersion" :rooms="byUmo.map(row => row.umo)" />
+    <h3 class="card-title">历史用量 · 全部会话</h3>
     <div class="card row-between" style="padding: 12px 16px; flex-wrap: wrap; gap: 10px">
       <div class="row" style="flex-wrap: wrap; gap: 10px">
         <div class="subtabs" style="padding: 3px">
@@ -297,7 +307,7 @@ onMounted(loadTokens);
             {{ opt.label }}
           </button>
         </div>
-        <select v-model="pluginFilter" class="select" style="width: 210px" @change="loadTokens">
+        <select v-model="pluginFilter" aria-label="历史用量插件" class="select" style="width: min(210px, 100%)" @change="loadTokens">
           <option value="">全部插件模块</option>
           <option v-for="p in pluginOptions" :key="p.id" :value="p.id">{{ p.label }}</option>
         </select>
@@ -310,7 +320,7 @@ onMounted(loadTokens);
         </button>
         <button type="button" class="btn btn-sm btn-danger" :disabled="resetting" @click="resetTokens">
           <AppIcon name="trash" :size="13" />
-          <span>清空统计</span>
+          <span>清空全部统计</span>
         </button>
       </div>
     </div>
@@ -323,7 +333,7 @@ onMounted(loadTokens);
           <AppIcon name="zap" :size="14" />
         </div>
         <div class="kpi-cell-value">{{ fmtNum(summary.total_tokens) }}</div>
-        <div class="kpi-cell-sub mono">精确 {{ summary.total_tokens.toLocaleString("zh-CN") }} tok</div>
+        <div class="kpi-cell-sub mono">累计 {{ summary.total_tokens.toLocaleString("zh-CN") }} tok</div>
       </div>
 
       <div class="kpi-cell">
@@ -389,6 +399,13 @@ onMounted(loadTokens);
           :viewBox="`0 0 ${chartGeom.width} ${chartGeom.height}`"
           style="width: 100%; min-width: 540px; height: 210px; display: block"
           @mouseleave="hoveredIdx = null"
+          tabindex="0"
+          role="group"
+          aria-label="消耗趋势，使用左右方向键查看各时段"
+          @focus="hoveredIdx = 0"
+          @blur="hoveredIdx = null"
+          @keydown.left.prevent="hoveredIdx = Math.max(0, (hoveredIdx ?? 0) - 1)"
+          @keydown.right.prevent="hoveredIdx = Math.min(series.length - 1, (hoveredIdx ?? -1) + 1)"
         >
           <!-- Horizontal Hairline Grid -->
           <g stroke="var(--ds-border)" stroke-width="1">
@@ -613,8 +630,9 @@ onMounted(loadTokens);
                 </span>
                 <span class="badge badge-info">{{ pluginLabel(r.plugin_id) }}</span>
                 <span class="badge mono">{{ r.call_type }}</span>
-                <span class="badge" :class="r.estimated ? 'badge-warn' : 'badge-accent'">
-                  {{ r.estimated ? "估算" : "实测" }}
+                <span class="badge" :class="r.usage_source === 'reported' ? 'badge-accent' : 'badge-warn'">
+                  {{ r.usage_source === "legacy" ? "历史" : r.usage_source === "unknown" ? "用量未知" :
+                    r.usage_source === "estimated" || r.estimated ? "估算" : r.usage_source === "reported" ? "上报" : "来源未知" }}
                 </span>
               </div>
               <span class="muted mono" style="font-size: 10.5px">{{ formatTs(r.created_at) }}</span>
@@ -626,6 +644,9 @@ onMounted(loadTokens);
                 ({{ fmtNum(r.prompt_tokens) }}/{{ fmtNum(r.completion_tokens) }})
                 <template v-if="r.latency_ms != null"> · {{ Math.round(r.latency_ms) }}ms</template>
               </span>
+            </div>
+            <div class="muted">
+              {{ lane(r.background) }} · {{ place[r.locality ?? "unknown"] }} · 缓存 {{ r.cached_tokens ?? "未知" }} · 估费 {{ money(r.estimated_cost) }}
             </div>
             <div v-if="r.error" style="color: var(--ds-danger); font-size: 11px">{{ r.error }}</div>
           </article>

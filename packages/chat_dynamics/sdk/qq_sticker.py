@@ -176,6 +176,19 @@ def build_qq_sticker_segments(
     return segments
 
 
+def sticker_receipt_ids(result: Any) -> list[str]:
+    """Only explicit successful per-call IDs. A True/async handoff isn't a receipt."""
+    if not isinstance(result, dict):
+        return []
+    if (result.get("retcode") not in (None, 0, "0") or result.get("success") is False
+            or str(result.get("status") or "").lower() not in ("", "ok", "sent", "success")):
+        return []
+    val = result.get("message_id", result.get("msg_id"))
+    if type(val) in (str, int) and str(val).strip() not in ("", "0"):
+        return [str(val).strip()]
+    return sticker_receipt_ids(result.get("data")) if isinstance(result.get("data"), dict) else []
+
+
 def _extract_event_self_id(event: Any) -> Any:
     msg_obj = getattr(event, "message_obj", None)
     raw = getattr(msg_obj, "raw_message", None)
@@ -259,6 +272,7 @@ async def try_send_qq_sticker_for_event(
     context: Any = None,
     reply_to_msg_id: str = "",
     summary: str = STICKER_SUMMARY,
+    receipts: list[str] | None = None,
 ) -> bool:
     """Send a sticker via OneBot v11 (``sub_type=1``) for an AstrBot event; sets ``event._has_send_oper = True``."""
     umo = str(getattr(event, "unified_msg_origin", "") or "").strip()
@@ -301,9 +315,11 @@ async def try_send_qq_sticker_for_event(
     is_group, target_id = target
     try:
         if is_group:
-            await bot.call_action("send_group_msg", group_id=target_id, message=segments, **routing)
+            result = await bot.call_action("send_group_msg", group_id=target_id, message=segments, **routing)
         else:
-            await bot.call_action("send_private_msg", user_id=target_id, message=segments, **routing)
+            result = await bot.call_action("send_private_msg", user_id=target_id, message=segments, **routing)
+        if receipts is not None:
+            receipts.extend(sticker_receipt_ids(result))
     except asyncio.CancelledError:
         raise
     except Exception as exc:

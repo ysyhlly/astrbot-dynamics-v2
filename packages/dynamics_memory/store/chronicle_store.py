@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from ..models import BiographyResult, ChronicleEvent, ChronicleVolume, CultureEntry
+from . import culture_reviews
 from .memory_store import UnifiedMemoryStore
 
 
@@ -14,6 +15,33 @@ class ChronicleStore:
 
     def __init__(self, store: UnifiedMemoryStore) -> None:
         self.store = store
+        with store.transaction() as conn:
+            culture_reviews.initialize_guard(conn)
+            conn.execute("""CREATE TABLE IF NOT EXISTS chronicle_exclusions(
+                umo TEXT NOT NULL, member TEXT NOT NULL, PRIMARY KEY(umo,member))""")
+
+    def excluded(self, umo: str) -> set[str]:
+        return {r["member"] for r in self.store.fetchall("SELECT member FROM chronicle_exclusions WHERE umo=?", (umo,))}
+
+    def withheld(self, umo: str, authors: list[Any], evidence: list[int], exclusions: dict) -> bool:
+        if umo not in exclusions:
+            exclusions[umo] = self.excluded(umo)
+        hidden = exclusions[umo]
+        if not hidden:
+            return False
+        if hidden.intersection(str(uid) for uid in authors):
+            return True
+        from ..services.preference_access import contributors
+        rows = self.store.fetchall(
+            """SELECT e.sender_id,e.metadata_json FROM json_each(?) j JOIN evidence e ON e.id=j.value
+               WHERE e.umo=?""", (self.store.dumps_json(evidence), umo),
+        )
+        return any(hidden & contributors(row["sender_id"], self.store.loads_json(row["metadata_json"], {}))
+                   for row in rows)
+
+    def biography_visible(self, umo, member, revision):
+        return (revision == self.privacy_revision(umo) and member not in self.excluded(umo)
+                and not self.is_hidden(umo, "member", member))
 
     # ---- Instant Privacy Hiding -------------------------------------------
 
@@ -95,7 +123,7 @@ class ChronicleStore:
             elif target_type == "event":
                 conn.execute("UPDATE chronicle_events SET status = 'hidden' WHERE umo = ? AND id = ?", (umo, int(tid)))
             elif target_type == "culture":
-                conn.execute("UPDATE chronicle_culture SET status = 'hidden' WHERE umo = ? AND id = ?", (umo, int(tid)))
+                culture_reviews.set_privacy(self, conn, umo, int(tid), hidden=True)
             # Bump privacy revision and invalidate cached volumes/biographies immediately
             row = conn.execute("SELECT revision FROM privacy_meta WHERE umo = ?", (umo,)).fetchone()
             new_rev = (int(row["revision"]) if row else 0) + 1
@@ -111,7 +139,7 @@ class ChronicleStore:
         now = time.time()
         tid = str(target_id)
         with self.store.transaction() as conn:
-            conn.execute(
+            removed = conn.execute(
                 "DELETE FROM privacy_hides WHERE umo = ? AND target_type = ? AND target_id = ?",
                 (umo, target_type, tid),
             )
@@ -138,8 +166,8 @@ class ChronicleStore:
                 )
             elif target_type == "event":
                 conn.execute("UPDATE chronicle_events SET status = 'admitted' WHERE umo = ? AND id = ? AND status = 'hidden'", (umo, int(tid)))
-            elif target_type == "culture":
-                conn.execute("UPDATE chronicle_culture SET status = 'approved' WHERE umo = ? AND id = ? AND status = 'hidden'", (umo, int(tid)))
+            elif target_type == "culture" and removed.rowcount:
+                culture_reviews.set_privacy(self, conn, umo, int(tid), hidden=False)
             row = conn.execute("SELECT revision FROM privacy_meta WHERE umo = ?", (umo,)).fetchone()
             new_rev = (int(row["revision"]) if row else 0) + 1
             conn.execute(
@@ -238,104 +266,36 @@ class ChronicleStore:
             clauses.append("event_at >= ?")
             params.append(float(since))
         where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
-        params.append(max(1, int(limit)))
-        rows = self.store.fetchall(
-            f"SELECT * FROM chronicle_events {where}ORDER BY event_at DESC, id DESC LIMIT ?",
-            params,
-        )
+        cap = max(1, int(limit))
+        excluded: dict = {}
         out: list[ChronicleEvent] = []
-        for r in rows:
-            ev = self._row_to_event(r)
-            if (ev.umo, str(ev.id)) in hidden_events:
-                continue
-            raw_parts = [p for p in ev.participants if isinstance(p, dict)]
-            had_participants = bool(raw_parts)
-            ev.participants = [p for p in raw_parts if (ev.umo, str(p.get("uid", ""))) not in hidden_members]
-            if had_participants and not ev.participants:
-                continue
-            if member_id and not any(str(p.get("uid", "")) == member_id for p in ev.participants):
-                continue
-            out.append(ev)
+        sql = f"SELECT * FROM chronicle_events {where}ORDER BY event_at DESC, id DESC"
+        with self.store.transaction() as db:
+            for r in db.execute(sql, params):
+                ev = self._row_to_event(r)
+                if (ev.umo, str(ev.id)) in hidden_events:
+                    continue
+                raw_parts = [p for p in ev.participants if isinstance(p, dict)]
+                if self.withheld(ev.umo, [p.get("uid") for p in raw_parts], ev.evidence_ids, excluded):
+                    continue
+                had_participants = bool(raw_parts)
+                ev.participants = [p for p in raw_parts if (ev.umo, str(p.get("uid", ""))) not in hidden_members]
+                if had_participants and not ev.participants:
+                    continue
+                if member_id and not any(str(p.get("uid", "")) == member_id for p in ev.participants):
+                    continue
+                out.append(ev)
+                if len(out) >= cap:
+                    break
         return out
 
     # ---- Group Culture / Memes --------------------------------------------
 
     def upsert_culture(self, entry: CultureEntry) -> CultureEntry:
-        now = time.time()
-        entry.updated_at = now
-        with self.store.transaction() as conn:
-            existing = conn.execute(
-                "SELECT * FROM chronicle_culture WHERE umo = ? AND name = ?",
-                (entry.umo, entry.name),
-            ).fetchone()
-            if existing is not None:
-                old = self._row_to_culture(dict(existing))
-                merged_aliases = list(dict.fromkeys([*old.aliases, *entry.aliases]))
-                merged_subjects = list(dict.fromkeys([*old.subjects, *entry.subjects]))
-                merged_eids = list(dict.fromkeys([*old.evidence_ids, *entry.evidence_ids]))
-                merged_timeline = [*old.timeline, *entry.timeline][-20:]
-                indep = max(old.independent_count, entry.independent_count)
-                status = old.status if old.status in {"hidden", "rejected", "approved"} else entry.status
-                conn.execute(
-                    """
-                    UPDATE chronicle_culture
-                    SET kind = ?, meaning = ?, usage = ?, aliases_json = ?, origin_json = ?,
-                        timeline_json = ?, subjects_json = ?, evidence_ids_json = ?,
-                        independent_count = ?, risk = ?, status = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        entry.kind,
-                        entry.meaning,
-                        entry.usage or old.usage,
-                        self.store.dumps_json(merged_aliases),
-                        self.store.dumps_json(entry.origin) if entry.origin is not None else existing["origin_json"],
-                        self.store.dumps_json(merged_timeline),
-                        self.store.dumps_json(merged_subjects),
-                        self.store.dumps_json(merged_eids),
-                        indep,
-                        1 if (old.risk or entry.risk) else 0,
-                        status,
-                        now,
-                        old.id,
-                    ),
-                )
-                entry.id, entry.aliases, entry.subjects, entry.evidence_ids, entry.status = (
-                    old.id, merged_aliases, merged_subjects, merged_eids, status,
-                )
-            else:
-                cur = conn.execute(
-                    """
-                    INSERT INTO chronicle_culture(
-                        umo, name, kind, meaning, usage, aliases_json, origin_json, timeline_json,
-                        subjects_json, evidence_ids_json, independent_count, risk, status, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        entry.umo,
-                        entry.name,
-                        entry.kind,
-                        entry.meaning,
-                        entry.usage,
-                        self.store.dumps_json(entry.aliases),
-                        self.store.dumps_json(entry.origin) if entry.origin is not None else None,
-                        self.store.dumps_json(entry.timeline),
-                        self.store.dumps_json(entry.subjects),
-                        self.store.dumps_json([int(i) for i in entry.evidence_ids]),
-                        int(entry.independent_count),
-                        1 if entry.risk else 0,
-                        entry.status,
-                        now,
-                    ),
-                )
-                entry.id = int(cur.lastrowid or 0)
-        return entry
+        return culture_reviews.upsert(self, entry)
 
     def set_culture_status(self, culture_id: int, status: str) -> None:
-        self.store.execute(
-            "UPDATE chronicle_culture SET status = ?, updated_at = ? WHERE id = ?",
-            (status, time.time(), int(culture_id)),
-        )
+        self.update_culture(culture_id, status=status)
 
     def get_culture(self, culture_id: int) -> CultureEntry | None:
         row = self.store.fetchone("SELECT * FROM chronicle_culture WHERE id = ?", (int(culture_id),))
@@ -366,44 +326,73 @@ class ChronicleStore:
             sets.append("risk = ?")
             params.append(risk_int)
         params.append(int(culture_id))
-        self.store.execute(f"UPDATE chronicle_culture SET {', '.join(sets)} WHERE id = ?", params)
-        return self.get_culture(culture_id)
+        with self.store.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            current = self.get_culture(culture_id)
+            if current is None:
+                return None
+            if current.status == "hidden" or self.is_hidden(current.umo, "culture", str(current.id)):
+                raise ValueError("Culture target hidden.")
+            if fields.get("status") is not None and str(fields["status"]).strip() == "approved":
+                if current.status != "approved" and conn.execute(
+                    "SELECT 1 FROM review_queue WHERE kind='chronicle_culture' AND umo=? AND target_id=? "
+                    "AND status='pending' LIMIT 1", (current.umo, str(current.id)),
+                ).fetchone():
+                    raise ValueError("Approve a specific culture review snapshot.")
+                culture_reviews.check_sources(self, current)
+            conn.execute(f"UPDATE chronicle_culture SET {', '.join(sets)} WHERE id = ?", params)
+            return self.get_culture(culture_id)
 
     def delete_culture(self, culture_id: int) -> bool:
         return bool(self.store.execute("DELETE FROM chronicle_culture WHERE id = ?", (int(culture_id),)).rowcount)
 
-    def list_culture(self, umo: str = "", *, status: str = "approved", kind: str = "", limit: int = 100) -> list[CultureEntry]:
-        hidden_culture = self.hidden_pairs(umo, "culture")
-        hidden_members = self.hidden_pairs(umo, "member")
-        clauses: list[str] = []
+    def list_culture(
+        self, umo: str = "", *, status: str = "approved", kind: str = "", limit: int = 100, query: str = ""
+    ) -> list[CultureEntry]:
+        needle = str(query or "").strip().casefold()
+        clauses = [
+            "c.status != 'hidden'",
+            "NOT EXISTS (SELECT 1 FROM privacy_hides h WHERE h.umo=c.umo AND h.target_type='culture' "
+            "AND h.target_id=CAST(c.id AS TEXT))",
+            f"(c.status != 'approved' OR c.id NOT IN ({culture_reviews.LEGACY_IDS}))",
+        ]
         params: list[Any] = []
         if umo:
-            clauses.append("umo = ?")
+            clauses.append("c.umo = ?")
             params.append(umo)
         if status and str(status).strip().lower() != "all":
-            clauses.append("status = ?")
+            clauses.append("c.status = ?")
             params.append(str(status).strip())
         if kind:
-            clauses.append("kind = ?")
+            clauses.append("c.kind = ?")
             params.append(kind)
-        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
-        params.append(max(1, int(limit)))
-        rows = self.store.fetchall(
-            f"SELECT * FROM chronicle_culture {where}ORDER BY updated_at DESC, id DESC LIMIT ?",
-            params,
-        )
+        sql = f"SELECT c.* FROM chronicle_culture c WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC, id DESC"
+        excluded: dict = {}
         out: list[CultureEntry] = []
-        for r in rows:
-            item = self._row_to_culture(r)
-            if (item.umo, str(item.id)) in hidden_culture:
-                continue
-            item.subjects = [s for s in item.subjects if (item.umo, str(s)) not in hidden_members]
-            out.append(item)
+        cap = max(1, int(limit))
+        with self.store.transaction() as conn:
+            hidden_members = self.hidden_pairs(umo, "member")
+            for row in conn.execute(sql, params):
+                aliases = self.store.loads_json(row["aliases_json"], [])
+                aliases = [a for a in aliases if isinstance(a, str)] if isinstance(aliases, list) else []
+                if needle and not any(needle in field.casefold() for field in (row["name"], row["meaning"], *aliases)):
+                    continue
+                item = self._row_to_culture(dict(row))
+                if self.withheld(item.umo, item.subjects, item.evidence_ids, excluded):
+                    continue
+                item.aliases = aliases
+                item.subjects = [s for s in item.subjects if (item.umo, str(s)) not in hidden_members]
+                out.append(item)
+                if len(out) >= cap:
+                    break
         return out
 
     # ---- Biographies & Volumes --------------------------------------------
 
     def save_biography(self, bio: BiographyResult) -> None:
+        if not self.biography_visible(bio.umo, bio.member_id, bio.privacy_revision):
+            raise ValueError("成员可见性已变更，请重新生成。")
         self.store.execute(
             """
             INSERT INTO chronicle_biographies(
@@ -424,6 +413,8 @@ class ChronicleStore:
         )
 
     def get_cached_biography(self, umo: str, member_id: str, style: str, privacy_rev: int) -> BiographyResult | None:
+        if not self.biography_visible(umo, member_id, privacy_rev):
+            return None
         row = self.store.fetchone(
             "SELECT * FROM chronicle_biographies WHERE umo = ? AND member_id = ? AND style = ? AND privacy_revision = ?",
             (umo, member_id, style, int(privacy_rev)),
@@ -445,19 +436,20 @@ class ChronicleStore:
         )
 
     def list_biographies(self, umo: str = "") -> list[dict[str, Any]]:
-        hidden_members = self.hidden_pairs(umo, "member")
-        if umo:
-            rev = self.privacy_revision(umo)
-            rows = self.store.fetchall(
-                "SELECT * FROM chronicle_biographies WHERE umo = ? AND privacy_revision = ? ORDER BY points DESC, updated_at DESC",
-                (umo, rev),
-            )
-            return [r for r in rows if (str(r["umo"]), str(r["member_id"])) not in hidden_members]
-        rows = self.store.fetchall("SELECT * FROM chronicle_biographies ORDER BY points DESC, updated_at DESC LIMIT 100")
-        return [r for r in rows if (str(r["umo"]), str(r["member_id"])) not in hidden_members]
+        return self.store.fetchall(
+            """SELECT b.* FROM chronicle_biographies b LEFT JOIN privacy_meta p ON p.umo=b.umo
+               WHERE b.privacy_revision=COALESCE(p.revision,0)
+               AND NOT EXISTS (SELECT 1 FROM chronicle_exclusions x WHERE x.umo=b.umo AND x.member=b.member_id)
+               AND NOT EXISTS (SELECT 1 FROM privacy_hides h WHERE h.umo=b.umo
+                               AND h.target_type='member' AND h.target_id=b.member_id) """
+            + ("AND b.umo=? ORDER BY points DESC,b.updated_at DESC" if umo else "ORDER BY b.updated_at DESC LIMIT 100"),
+            (umo,) if umo else (),
+        )
 
     def save_volume(self, vol: ChronicleVolume) -> ChronicleVolume:
         with self.store.transaction() as conn:
+            if vol.privacy_revision != self.privacy_revision(vol.umo):
+                raise ValueError("群史可见性已变更，请重新生成。")
             if vol.volume_no <= 0:
                 row = conn.execute("SELECT COALESCE(MAX(volume_no), 0) AS mx FROM chronicle_volumes WHERE umo = ?", (vol.umo,)).fetchone()
                 vol.volume_no = int(row["mx"]) + 1
@@ -479,7 +471,7 @@ class ChronicleStore:
 
     def get_volume(self, volume_id: int) -> ChronicleVolume | None:
         row = self.store.fetchone("SELECT * FROM chronicle_volumes WHERE id = ?", (int(volume_id),))
-        return self._row_to_volume(row) if row else None
+        return self._row_to_volume(row) if row and row["privacy_revision"] == self.privacy_revision(row["umo"]) else None
 
     def update_volume(
         self, volume_id: int, *, title: str | None = None, content: str | None = None, style: str | None = None
@@ -506,12 +498,13 @@ class ChronicleStore:
     def list_volumes(self, umo: str = "", *, limit: int = 20) -> list[ChronicleVolume]:
         if umo:
             rows = self.store.fetchall(
-                "SELECT * FROM chronicle_volumes WHERE umo = ? ORDER BY volume_no DESC LIMIT ?",
-                (umo, max(1, int(limit))),
+                "SELECT * FROM chronicle_volumes WHERE umo = ? AND privacy_revision = ? ORDER BY volume_no DESC LIMIT ?",
+                (umo, self.privacy_revision(umo), max(1, int(limit))),
             )
         else:
             rows = self.store.fetchall(
-                "SELECT * FROM chronicle_volumes ORDER BY created_at DESC, volume_no DESC LIMIT ?",
+                "SELECT v.* FROM chronicle_volumes v LEFT JOIN privacy_meta p ON p.umo=v.umo "
+                "WHERE v.privacy_revision=COALESCE(p.revision,0) ORDER BY v.created_at DESC, volume_no DESC LIMIT ?",
                 (max(1, int(limit)),),
             )
         return [self._row_to_volume(r) for r in rows]

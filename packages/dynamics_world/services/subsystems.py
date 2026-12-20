@@ -222,7 +222,7 @@ class WorldSubsystemsService:
         self.record_activity(persona_id, kind="admin.resident", summary=f"移除亲友：{resident_id}", payload={"resident_id": resident_id})
         return self.get_residents_bundle(persona_id)
 
-    def create_invitation(self, persona_id: str, data: dict[str, Any]) -> dict[str, Any]:
+    def create_invitation(self, persona_id: str, data: dict[str, Any], *, autonomous: bool = False) -> dict[str, Any]:
         host, guest = str(data.get("host") or persona_id).strip()[:80], str(data.get("guest") or "").strip()[:80]
         if not guest:
             raise ValueError("请指定受邀对象")
@@ -235,12 +235,13 @@ class WorldSubsystemsService:
             "place_id": str(data.get("place_id") or "").strip()[:80],
             "scheduled_at": scheduled_at,
             "status": "pending", "reason": str(data.get("reason") or "约着碰个面聊聊").strip()[:240],
-            "started_at": 0.0, "ends_at": 0.0, "updated_at": now,
+            "started_at": 0.0, "ends_at": 0.0, "updated_at": now, "metadata": {"autonomous": autonomous},
         })
         self.record_activity(persona_id, kind="invitation.proposed", summary=f"约见亲友：{guest}", payload={"invitation_id": iid, "guest": guest})
         return self.get_residents_bundle(persona_id)
 
-    def respond_invitation(self, persona_id: str, invitation_id: str, *, status: str, reason: str = "") -> dict[str, Any]:
+    def respond_invitation(self, persona_id: str, invitation_id: str, *, status: str, reason: str = "",
+                           autonomous: bool = False) -> dict[str, Any]:
         if status not in INVITATION_STATUSES:
             raise ValueError(f"不支持的邀请状态：{status}")
         inv = self.repo.get_invitation(invitation_id)
@@ -250,18 +251,21 @@ class WorldSubsystemsService:
         inv["status"] = status
         if reason:
             inv["reason"] = str(reason).strip()[:240]
-        if status == "accepted" and not inv.get("started_at"):
+        if autonomous:
+            inv["metadata"]["autonomous"] = True
+        if status == "completed" and not inv.get("started_at"):
             inv["started_at"] = now
         if status in {"completed", "declined", "cancelled"} and not inv.get("ends_at"):
             inv["ends_at"] = now
         inv["updated_at"] = now
         self.repo.save_invitation(inv)
-        if status in {"accepted", "completed"}:
-            guest_ref = str(inv.get("guest") or "")
+        if status == "completed":
+            guest_ref = str(inv["host"] if inv["guest"] == persona_id else inv["guest"])
             for r in self.repo.list_residents(persona_id):
                 if r["resident_id"] == guest_ref or r["name"] == guest_ref:
                     st = dict(r.get("state") or {})
                     st["last_met_at"] = now
+                    st["last_met_autonomous"] = bool(inv["metadata"].get("autonomous"))
                     self.repo.save_resident({**r, "state": st, "updated_at": now})
                     break
         self.record_activity(persona_id, kind="invitation.responded", summary=f"约见状态更新为 {status}：{inv.get('guest', invitation_id)}", payload={"invitation_id": invitation_id, "status": status})
@@ -285,9 +289,12 @@ class WorldSubsystemsService:
         out: list[str] = []
         seen: set[str] = set()
         for inv in self.repo.list_invitations(persona_id, limit=20):
+            if inv["metadata"].get("autonomous"):
+                continue  # Never expose private visitor identities through the generic reply hooks.
             if float(inv.get("updated_at") or inv.get("scheduled_at") or 0.0) < cutoff or inv.get("status") in {"declined", "cancelled"}:
                 continue
-            gid = str(inv.get("guest") or "")
+            incoming = inv.get("guest") == persona_id
+            gid = str(inv.get("host") if incoming else inv.get("guest") or "")
             gname, rel = name_map.get(gid, gid), rel_map.get(gid, "")
             label = f"{rel}{gname}" if rel and rel not in gname else gname
             reason = str(inv.get("reason") or "").strip()
@@ -296,12 +303,16 @@ class WorldSubsystemsService:
                 line = f"前阵子和{label}碰了面{suffix}"
             elif inv.get("status") == "accepted":
                 line = f"和{label}约好了见面{suffix}"
+            elif incoming:
+                line = f"收到{label}的见面邀约，还没有答复{suffix}"
             else:
                 line = f"刚给{label}发了见面邀约{suffix}"
             if line not in seen:
                 seen.add(line)
                 out.append(line)
         for r in residents:
+            if r["state"].get("last_met_autonomous"):
+                continue
             if r.get("enabled") and float(r.get("last_met_at") or 0.0) >= cutoff and not any(r["name"] in ex for ex in out):
                 line = f"最近和{r['relation']}「{r['name']}」见了一面"
                 if line not in seen:
@@ -311,13 +322,14 @@ class WorldSubsystemsService:
 
     # ---- Optional Hobby Ecology (Garden / Cooking) ----
 
-    def get_ecology(self, persona_id: str) -> dict[str, Any]:
+    def get_ecology(self, persona_id: str, *, initialize: bool = True) -> dict[str, Any]:
         row = self.repo.get_ecology(persona_id)
         if row is None:
             state = _default_ecology(enabled=self.default_ecology_enabled)
             now = time.time()
-            self.repo.save_ecology(persona_id, 1, state, updated_at=now)
-            rev, updated = 1, now
+            if initialize:
+                self.repo.save_ecology(persona_id, 1, state, updated_at=now)
+            rev, updated = (1, now) if initialize else (0, 0.0)
         else:
             rev, state, updated = row
         meals = sorted(list(state.get("recent_meals") or []), key=lambda m: float(m.get("at") or 0.0), reverse=True)
@@ -329,15 +341,22 @@ class WorldSubsystemsService:
             "pantry": dict(state.get("pantry") or {}), "recent_meals": meals[:20],
         }
 
+    def _save_ecology(self, pid: str, eco: dict, now: float) -> None:
+        # Imported worlds also have settlement, prepared and consumed history.
+        previous = self.repo.get_ecology(pid)
+        state = dict(previous[1]) if previous else {}
+        for key in ("enabled", "flowerbed", "veg_patch", "pantry", "recent_meals"):
+            state[key] = eco[key]
+        self.repo.save_ecology(pid, int(eco["revision"]) + 1, state, updated_at=now)
+
     def set_ecology_enabled(self, persona_id: str, enabled: bool) -> dict[str, Any]:
         eco = self.get_ecology(persona_id)
         now = time.time()
-        state = {"enabled": bool(enabled), "flowerbed": eco["flowerbed"], "veg_patch": eco["veg_patch"], "pantry": eco["pantry"], "recent_meals": eco["recent_meals"]}
-        self.repo.save_ecology(persona_id, int(eco["revision"]) + 1, state, updated_at=now)
+        self._save_ecology(persona_id, {**eco, "enabled": bool(enabled)}, now)
         self.record_activity(persona_id, kind="ecology.toggle", summary=f"{'启用' if enabled else '关闭'}园艺与料理爱好模块", payload={"enabled": bool(enabled)})
         return self.get_ecology(persona_id)
 
-    def water_garden(self, persona_id: str, *, actor: str = "自己") -> dict[str, Any]:
+    def water_garden(self, persona_id: str, *, actor: str = "自己", autonomous: bool = False) -> dict[str, Any]:
         eco = self.get_ecology(persona_id)
         now = time.time()
         fb, vp, pantry = eco["flowerbed"], eco["veg_patch"], eco["pantry"]
@@ -356,21 +375,27 @@ class WorldSubsystemsService:
             notes.append("菜畦成熟并采收蔬菜")
         fb["progress"], fb["stage"], fb["watered_at"] = fb_prog, _stage_for_progress(fb_prog), now
         vp["progress"], vp["stage"], vp["watered_at"] = vp_prog, _stage_for_progress(vp_prog), now
-        self.repo.save_ecology(persona_id, int(eco["revision"]) + 1, {"enabled": eco["enabled"], "flowerbed": fb, "veg_patch": vp, "pantry": pantry, "recent_meals": eco["recent_meals"]}, updated_at=now)
+        fb["watered_autonomously"] = vp["watered_autonomously"] = autonomous
+        self._save_ecology(persona_id, eco, now)
         self.record_activity(persona_id, kind="garden.watered", summary=f"{actor}照料了花草与菜畦" + (f"（{'；'.join(notes)}）" if notes else ""), payload={"actor": actor, "notes": notes})
         return self.get_ecology(persona_id)
 
-    def cook_meal(self, persona_id: str, *, title: str = "", kind: str = "meal") -> dict[str, Any]:
+    def cook_meal(self, persona_id: str, *, title: str = "", kind: str = "meal", autonomous: bool = False,
+                  ingredients: list[str] | None = None) -> dict[str, Any]:
         eco = self.get_ecology(persona_id)
         pantry = eco["pantry"]
-        used = [k for k, v in pantry.items() if int(v or 0) > 0][:2]
+        used = [k for k, v in pantry.items() if int(v or 0) > 0][:2] if ingredients is None else list(ingredients)
+        if len(set(used)) != len(used) or any(int(pantry.get(k) or 0) < 1 for k in used):
+            raise ValueError("pantry_changed")
         for k in used:
             pantry[k] = max(0, int(pantry.get(k) or 0) - 1)
         now = time.time()
         meal_title = str(title or "").strip()[:60] or (f"{'花茶' if kind == 'tea' else '家常料理'}（{'、'.join(used)}）" if used else "清甜热茶")
         meal = {"id": new_uid("food_"), "title": meal_title, "kind": "tea" if kind == "tea" else "meal", "ingredients": used, "at": now, "status": "prepared"}
+        if autonomous:
+            meal["autonomous"] = True
         meals = [meal, *eco["recent_meals"]][:20]
-        self.repo.save_ecology(persona_id, int(eco["revision"]) + 1, {"enabled": eco["enabled"], "flowerbed": eco["flowerbed"], "veg_patch": eco["veg_patch"], "pantry": pantry, "recent_meals": meals}, updated_at=now)
+        self._save_ecology(persona_id, {**eco, "recent_meals": meals}, now)
         self.record_activity(persona_id, kind="ecology.cooked", summary=f"在厨房制作了「{meal_title}」", payload=meal)
         return self.get_ecology(persona_id)
 
@@ -380,11 +405,12 @@ class WorldSubsystemsService:
         if not eco.get("enabled"):
             return []
         cutoff = (time.time() if now is None else float(now)) - max(1.0, float(within_hours)) * 3600.0
-        highlights = [f"刚在厨房做了「{m['title']}」" for m in (eco.get("recent_meals") or []) if float(m.get("at") or 0.0) >= cutoff and str(m.get("title") or "").strip()][:2]
+        highlights = [f"刚在厨房做了「{m['title']}」" for m in (eco.get("recent_meals") or [])
+                      if not m.get("autonomous") and float(m.get("at") or 0.0) >= cutoff and str(m.get("title") or "").strip()][:2]
         fb, vp = eco.get("flowerbed") or {}, eco.get("veg_patch") or {}
-        if float(fb.get("watered_at") or 0.0) >= cutoff:
+        if not fb.get("watered_autonomously") and float(fb.get("watered_at") or 0.0) >= cutoff:
             highlights.append(f"阳台的{'、'.join((fb.get('species') or ['花草'])[:2])}刚浇过水（{fb.get('stage') or 'growing'}）")
-        if float(vp.get("watered_at") or 0.0) >= cutoff and len(highlights) < 3:
+        if not vp.get("watered_autonomously") and float(vp.get("watered_at") or 0.0) >= cutoff and len(highlights) < 3:
             highlights.append(f"刚打理过{'、'.join((vp.get('crops') or ['绿植'])[:2])}")
         return highlights[:3]
 

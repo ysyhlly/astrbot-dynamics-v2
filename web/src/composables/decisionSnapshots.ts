@@ -56,6 +56,8 @@ export const DECISION_LABEL_MAP: Record<string, DecisionLabelSpec> = Object.from
 );
 
 export interface SnapshotHistoryItem {
+  topic_id?: string;
+  thread_id?: string;
   id?: string;
   msg_id?: string;
   user_id?: string;
@@ -67,6 +69,8 @@ export interface SnapshotHistoryItem {
 }
 
 export interface DecisionSnapshot {
+  graph_review_revision?: number;
+  graph_review?: {topic: string; recipient: string; expected_ref: string; revision: number} | null;
   decision_id: number;
   id?: number;
   umo: string;

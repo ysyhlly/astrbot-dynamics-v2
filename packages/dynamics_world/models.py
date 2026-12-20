@@ -139,6 +139,24 @@ class OutreachIntent:
     source_event_id: str = ""
     created_at: float = field(default_factory=time.time)
     expires_at: float = 0.0
+    kind: str = "discussion"
+    source: str = "manual"
+    source_ref: str = ""
+    audience_scope: str = ""
+    target_umos: list[str] = field(default_factory=list)
+    payload: dict[str, Any] = field(default_factory=dict)
+    heat: float = 0.5
+    dedupe_key: str = ""
+    updated_at: float = 0.0
+    defer_count: int = 0
+    next_consider_after: float = 0.0
+    last_considered_at: float = 0.0
+    drop_reason: str = ""
+    claimed_at: float = 0.0
+    claimed_by: str = ""
+    sent_at: float = 0.0
+    sent_umo: str = ""
+    fail_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

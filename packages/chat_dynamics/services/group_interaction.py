@@ -4,6 +4,9 @@ from __future__ import annotations
 import copy
 import re
 
+from ..sdk import model_profiles as profiles
+from ..sdk.expression import SOFT_BOUNDARY
+
 # Store only fixed, public expressions, never free-form quotes, personal facts or names.
 BITS = ("反向上分", "保底人", "非酋", "欧皇", "再来亿把", "下次一定", "电子榨菜",
         "玄学抽卡", "奶茶续命", "真香", "逃课流", "摸鱼大师", "人体闹钟", "一发入魂")
@@ -29,6 +32,9 @@ SCENE_RULES = {
     "light": "本轮例外，只输出2～7字的随口短反应。说自己的反应或问一句是否继续即可，不用逗号。禁止给建议、猜原因、猜次数、替人说心情或拿对方开涮。",
 }
 SAMPLING = {
+    "autonomy_choice": (0.4, 0.86),
+    "life_story": (0.7, 0.9),
+    "growth_want": (0.68, 0.90), "growth_how": (0.74, 0.91), "growth_review": (0.52, 0.87),
     "comfort": (0.74, 0.89),
     "listen": (0.62, 0.86), "curious": (0.68, 0.87), "light": (0.66, 0.86),
     "reaction": (0.80, 0.90), "brief": (0.82, 0.90), "casual": (0.85, 0.92),
@@ -37,28 +43,72 @@ SAMPLING = {
 }
 
 
+# A short social question can have `answer` expression mode even when no
+# reasoning is needed. Match the entire utterance. Preserve all other sampling.
+_SOCIAL_PING = re.compile(
+    r"(?:在吗|在嘛|在不在|你在吗|你在嘛|还在吗|人呢|醒了吗|睡了吗|睡了没|早呀|早安|你好呀?|晚上好|午安|晚安|好久不见)"
+    r"[呀啊呢啦～~。！!？? ]*"
+)
+
+
 def sampling_mode(ctx):
     if not ctx.group_id or ctx.extra.get("is_private") or ctx.extra.get("tool_profile") != "lean":
         return ""
     mode = ctx.extra.get("expression_mode", "")
     if mode and (ctx.extra.get("memory_injected_ids") or re.search(r"记得|上次|先前|答应|昨天|前几天",ctx.trigger_text)):
         return "recall"
-    return mode if mode in SAMPLING else ""
+    standalone_ping = bool(_SOCIAL_PING.fullmatch(ctx.trigger_text.strip())) and not any(
+        ctx.extra.get(key) for key in ("reply_text", "reply_to_id", "image_attachments", "reply_image_attachments", "comfort_kind")
+    )
+    simple_answer = mode == "answer" and (
+        standalone_ping or PLAY.search(ctx.trigger_text) or re.search(r"你还在写|你最近在写|写到哪", ctx.trigger_text)
+    )
+    if (ctx.extra.get("natural_group") and ctx.extra.get("context_tier") == "minimal"
+            and not ctx.extra.get("multi_speaker_ambient") and not SERIOUS.search(ctx.trigger_text)
+            and not ASK.search(ctx.trigger_text)
+            and (mode in {"reaction", "brief", "casual", "banter", "stance"} or simple_answer)):
+        return "dialogue_" + mode
+    return mode if mode in SAMPLING else ''
 
 
-async def generate(context, gen, kwargs, mode, trace=None):
+async def generate(context, gen, kwargs, mode, trace=None, *, choice=None):
     # The host OpenAI implementation drops free-form generation kwargs.
     # Isolate a per-request config while keeping host credentials, retries and transport.
     pid = kwargs["chat_provider_id"]
-    if mode in SAMPLING and pid == "localhost/qwen4-35b-a3b-cyber" and not kwargs.get("image_urls"):
+    dialogue = mode in {'dialogue_reaction', 'dialogue_brief', 'dialogue_casual', 'dialogue_banter', 'dialogue_answer', 'dialogue_stance'}
+    if (mode in SAMPLING or dialogue) and profiles.supports(pid, "text") and not kwargs.get("image_urls"):
         getter = getattr(context, "get_provider_by_id", None)
         provider = getter(pid) if callable(getter) else None
         cfg = getattr(provider, "provider_config", None)
+        if (pid != profiles.DEFAULT_ID or not isinstance(cfg, dict) or set(cfg) - {"custom_extra_body", "model"}
+                or cfg.get("model", profiles.GEMMA_MODEL) not in profiles.LOCAL_MODELS
+                or getattr(provider, "proxy", None) or getattr(provider, "endpoint", None)
+                or getattr(provider, "client", None) or getattr(provider, "base_url", None)
+                or getattr(provider, "api_base", None)):
+            from .local_tasks import local_endpoint
+            local_endpoint(provider, provider_id=pid)
         if isinstance(cfg, dict) and callable(getattr(provider, "text_chat", None)):
-            temperature, top_p = SAMPLING[mode]
+            temperature, top_p = SAMPLING[mode.removeprefix('dialogue_')]
             local = copy.copy(provider)
+            cap = {"autonomy_choice": 320, "life_story": 650, "growth_want": 420, "growth_how": 650, "growth_review": 360}.get(mode)
+            scoped = {"reasoning_effort": "none", "max_tokens": cap} if cap else {}
+            if dialogue:
+                scoped = {"reasoning_effort": "none"}
+            if mode in {"autonomy_choice", "growth_want", "growth_how", "life_story"} and choice:
+                scoped["response_format"] = choice
+            elif mode == "growth_review":
+                from .growth_review import response_format
+                scoped["response_format"] = response_format()
+            elif mode in {"growth_want", "growth_how"}:
+                scoped["response_format"] = {"type": "json_object"}
+            if (isinstance(trace, dict) and trace.get("public_group_zh") in {"chinese", "one", "two"}
+                    and (dialogue or mode in {"casual","stance","brief","reaction","answer","banter"})
+                    and profiles.backend(pid, cfg.get("model"), "text") == "llama.cpp"
+                    and not any(k in (cfg.get("custom_extra_body") or {}) for k in ("grammar", "json_schema", "response_format", "guided_json"))):
+                from . import local_voice
+                scoped["grammar"] = local_voice.grammar(trace["public_group_zh"])
             local.provider_config = dict(cfg, custom_extra_body={
-                **(cfg.get("custom_extra_body") or {}), "temperature": temperature, "top_p": top_p,
+                **(cfg.get("custom_extra_body") or {}), "temperature": temperature, "top_p": top_p, **scoped,
             })
             if isinstance(trace, dict):
                 trace["sampling"] = mode
@@ -101,9 +151,11 @@ def learn_member(state, who, trigger, reply, now):
     old["time"] = now
     if STOP.search(trigger):
         old.update(quiet=True, habits=[], bits={})
+    elif SOFT_BOUNDARY.search(trigger):
+        old["pause_until"] = now + 900
     elif "可以继续开玩笑" in trigger:
-        old["quiet"] = False
-    if not old.get("quiet"):
+        old.update(quiet=False, pause_until=0)
+    if not old.get("quiet") and old.get("pause_until", 0) <= now:
         style = "play" if PLAY.search(trigger) else "short" if len(trigger) <= 8 else "detail" if len(trigger) >= 36 else "other"
         old["habits"] = (old.get("habits", []) + [style])[-12:]
         for bit in BITS:
@@ -122,7 +174,7 @@ def learn_member(state, who, trigger, reply, now):
 
 def member_hint(state, who, text, now):
     member = state.get("members", {}).get(who, {})
-    if STOP.search(text) or member.get("quiet"):
+    if STOP.search(text) or SOFT_BOUNDARY.search(text) or member.get("quiet") or member.get("pause_until", 0) > now:
         return "尊重这位的边界，不打趣，不翻旧梗。"
     if not 0 <= now - member.get("time", 0) <= 30*86400:
         return ""
@@ -146,7 +198,7 @@ def skip_unmotivated(decision, reason):
 
 def motive(text, routing, dag, now):
     """Explain a public interjection without bypassing participation or delivery gates."""
-    if STOP.search(text):
+    if STOP.search(text) or SOFT_BOUNDARY.search(text):
         return ""
     if QUESTION.search(text):
         return "群里有个公开问题，知道才答。"

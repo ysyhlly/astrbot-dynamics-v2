@@ -281,7 +281,7 @@ class SteamCommandService:
         if not bindings:
             scope_label = "全局" if global_scope else "当前群聊"
             return {"ok": True, "text": f"{scope_label}尚未绑定任何 Steam 账号，使用 /steam 绑定 <SteamID> 添加。"}
-        active = {s.steam_id: s for s in await asyncio.to_thread(self.store.list_active_sessions)}
+        active = await asyncio.to_thread(self.poller.current_sessions)
         total_count = len(bindings)
         display_limit = 30
         truncated = total_count > display_limit
@@ -291,7 +291,7 @@ class SteamCommandService:
         for b in bindings[:display_limit]:
             sid, name = b["steam_id"], b["display_name"]
             sess = active.get(sid)
-            st = self.poller.last_statuses.get(sid)
+            st = self.poller.status_for(sid)
             avatar_url = (sess.avatar_url if sess and sess.avatar_url else "") or b.get("last_avatar_url") or (st.avatar_url if st else "")
             grp_lbl = ""
             if global_scope and b.get("groups"):
@@ -308,6 +308,9 @@ class SteamCommandService:
                 lbl = PERSONA_STATE_LABELS.get(st.personastate, "在线")
                 lines.append(f"🔵 {name} — {lbl}")
                 rows.append({"player_name": name, "steam_id": sid, "avatar_url": avatar_url, "personastate": st.personastate, "status_text": lbl, "group_label": grp_lbl})
+            elif st is None:
+                lines.append(f"⚪ {name} — 状态未知")
+                rows.append({"player_name": name, "steam_id": sid, "avatar_url": avatar_url, "status": "unknown", "group_label": grp_lbl})
             else:
                 lines.append(f"⚪ {name} — 离线")
                 rows.append({"player_name": name, "steam_id": sid, "avatar_url": avatar_url, "personastate": 0, "last_logoff": st.last_logoff if st else None, "group_label": grp_lbl})
@@ -342,11 +345,11 @@ class SteamCommandService:
             return {"ok": False, "text": "未找到目标玩家的 Steam 绑定，请先 /steam 绑定 <SteamID> 或指定 @群友/SteamID。"}
 
         statuses, _ = await self.client.get_player_summaries([target_sid])
-        ps = statuses.get(target_sid) or self.poller.last_statuses.get(target_sid)
+        ps = statuses.get(target_sid)
         binding = await asyncio.to_thread(self.store.get_binding, target_sid)
         name = (binding.display_name if binding else "") or (ps.persona_name if ps else target_sid)
         if ps is None:
-            hint = self.client.last_api_error or "请检查 Steam Web API Key 或网络连接"
+            hint = "请检查 Steam Web API Key 或网络连接"
             return {"ok": False, "text": f"暂无法获取 {name}（{target_sid}）的实时 Steam 状态（{hint}）。"}
 
         avatar_url = ps.avatar_url or (binding.last_avatar_url if binding else "")
@@ -354,7 +357,7 @@ class SteamCommandService:
         subtitle = ""
         if ps.game_id:
             gname = await self.client.get_game_name(ps.game_id, fallback=ps.game_name or ps.game_id)
-            sess = await asyncio.to_thread(self.store.get_active_session, target_sid)
+            sess = (await asyncio.to_thread(self.poller.current_sessions, now_ts)).get(target_sid)
             dur_sec = max(0.0, now_ts - sess.started_at) if sess and sess.game_id == ps.game_id else None
             dur = f"（已玩 {format_duration(dur_sec)}）" if dur_sec is not None else ""
             text = f"🎮 {name} 正在游玩《{gname}》{dur}。"
@@ -392,6 +395,9 @@ class SteamCommandService:
         if not gid:
             return {"ok": False, "text": "请在群聊中使用 /steam 游玩，或使用 /steam 状态 [SteamID] 查询指定玩家。"}
         players = await asyncio.to_thread(self.poller.get_active_players_view, group_id=gid)
+        unknown = await asyncio.to_thread(self.poller.unknown_count, gid)
+        if not players and unknown:
+            return {"ok": True, "text": f"本群有 {unknown} 位玩家的 Steam 状态暂时未知，暂无已确认的游玩记录。"}
         if not players:
             return {"ok": True, "text": "本群目前没有正在游玩 Steam 游戏的监控玩家。"}
         lines = [f"🎮 本群当前正在游玩（{len(players)} 人）："]
@@ -577,6 +583,8 @@ class SteamCommandService:
             "ok": True,
             "scope_group": "global" if effective_all else scoped,
             "playing_count": len(safe_playing),
+            "unknown_count": await asyncio.to_thread(self.poller.unknown_count, scoped),
+            "status_note": "只列已确认的玩家，未知不代表离线。",
             "playing": safe_playing,
             "recent_sessions": safe_recent,
             "last_poll_at": self.poller.last_poll_at,

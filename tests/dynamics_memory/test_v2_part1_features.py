@@ -126,7 +126,11 @@ def test_user_prompt_compaction_preserves_current_turn_and_recent_history(tmp_pa
                 "rl_rollout": {"user_prompt": raw_prompt, "system_prompt": "你是活泼群友。"},
             },
         )
-        rec = plugin.runtime.feedback_eval.record_bot_reply(ev, bot_evidence_id=1)
+        # The export requires the actual delivery evidence, not a dangling synthetic ID.
+        reply = plugin.store.add_evidence(EvidenceTurn(
+            umo=umo, sender_id="bot", role="assistant", text=ev.reply_text, persona_id=ev.persona_id,
+        ))
+        rec = plugin.runtime.feedback_eval.record_bot_reply(ev, bot_evidence_id=reply.id)
         assert rec is not None
         assert len(rec.user_prompt) <= 4000
         assert "[Current Turn] 阿明: 我说的是杀戮尖塔二代" in rec.user_prompt
@@ -626,7 +630,8 @@ def test_followup_queue_group_reactive_only_and_private_proactive_guards(tmp_pat
         ctx = ReplyContext(umo=group_umo, group_id="5001", persona_id="p1", trigger_text="刚考完好累啊", sender_id="u_alice", sender_name="爱丽丝")
         # Override due_at so real time.time() inside _before_reply_context falls in [due_at, expires_at]
         now_real = time.time()
-        plugin.store.execute("UPDATE followup_cues SET due_at = ?, expires_at = ? WHERE id = ?", (now_real - 3600.0, now_real + 36000.0, c1))
+        plugin.store.execute("UPDATE followup_cues SET due_at = ?, expires_at = ?, created_at = ? WHERE id = ?",
+                             (now_real - 3600.0, now_real + 36000.0, now_real - 13 * 3600, c1))
         ctx = asyncio.run(hub.bus.run_middleware("before_reply_context", ctx))
         assert ctx.extra.get("followup_cue_id") == c1
         assert any("[followup_cue]" in b and "期末考试" in b for b in ctx.system_blocks)

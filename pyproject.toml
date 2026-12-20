@@ -4,18 +4,37 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "astrbot-dynamics-v2"
-version = "2.0.0"
-description = "AstrBot Dynamics v2 Monorepo: Star-topology Core + Memory + World + Visual extensions"
+version = "2.5.0"
+description = "AstrBot Dynamics v2: Core, Memory, World, Visual, Steam Monitor and Game Wiki"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = []
+dependencies = [
+  "tzdata>=2024.1",
+  "aiohttp>=3.9",
+  "httpx>=0.27",
+  "beautifulsoup4>=4.12",
+  "lxml>=5.0",
+  "Jinja2>=3.1",
+  "Pillow>=10.0",
+]
 
 [project.optional-dependencies]
 dev = [
   "pytest>=8.0",
   "ruff>=0.6",
   "pyyaml>=6.0",
+  "openai>=1.0",
 ]
+
+[tool.setuptools.packages.find]
+where = ["packages"]
+namespaces = false
+
+[tool.setuptools.package-data]
+"*" = ["config_schema.json", "_conf_schema.json", "metadata.yaml", "requirements.txt"]
+chat_dynamics = ["web_dist/index.html", "web_dist/assets/*.css", "web_dist/assets/*.js"]
+"chat_dynamics._threadlm_rc4" = ["*.json", "concepts.txt"]
+steam_monitor = ["templates/*.html"]
 
 [tool.pytest.ini_options]
 pythonpath = ["packages"]

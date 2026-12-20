@@ -44,7 +44,7 @@
           "type": "list",
           "default": [],
           "label": "指定群聊",
-          "hint": "填写群号；列表为空且未启用全部群时，不处理任何群。",
+          "hint": "每行一个群号、实例:GroupMessage:群号或实例:GroupMessage:*。裸群号匹配所有实例。留空且未选全部时不接管群聊。",
           "tier": "basic"
         },
         {
@@ -52,7 +52,7 @@
           "type": "list",
           "default": [],
           "label": "排除群聊",
-          "hint": "这些群不由群间接管，优先于全部群和指定群设置。",
+          "hint": "优先于所有允许项。支持完整会话、实例:GroupMessage:群号、实例:GroupMessage:* 和裸群号。",
           "tier": "basic"
         },
         {
@@ -221,7 +221,7 @@
         {
           "key": "ambient_cooldown_seconds",
           "type": "float",
-          "default": 18.0,
+          "default": 18,
           "label": "群级主动发言冷却 (秒)",
           "hint": "同一群两次非点名公开主动发言之间的最短间隔（默认 18 秒）；@机器人、引用、私聊与自然续聊不受此冷却限制。",
           "tier": "advanced",
@@ -262,7 +262,7 @@
         {
           "key": "ongoing_thread_window_seconds",
           "type": "float",
-          "default": 120.0,
+          "default": 120,
           "label": "跨插队续聊追踪窗口 (秒)",
           "hint": "机器人回复某位群友后，即使中间有路人插话，在该窗口内该群友继续发言仍可识别为自然续聊（默认 120 秒）。",
           "tier": "advanced",
@@ -273,7 +273,7 @@
         {
           "key": "jev_timeout",
           "type": "float",
-          "default": 6.0,
+          "default": 6,
           "label": "Jev 决策请求超时秒数",
           "hint": "范围 1–30 秒，仍受决策总时限（decision_timeout）约束。普通参与判断超时后继续旁听；成员屏蔽和停止策略仍生效。",
           "tier": "advanced",
@@ -284,7 +284,7 @@
         {
           "key": "decision_llm_timeout",
           "type": "float",
-          "default": 6.0,
+          "default": 6,
           "label": "LLM 决策请求超时（秒）",
           "hint": "范围 1–30 秒，仍受决策总时限约束。模型失败或输出无效时保守处理，不补调 Jev；真实 @ 的快速回复、成员停止及发送校验保持生效。",
           "tier": "advanced",
@@ -295,7 +295,7 @@
         {
           "key": "decision_timeout",
           "type": "float",
-          "default": 8.0,
+          "default": 8,
           "label": "决策超时秒数",
           "hint": "范围 1~30 秒，作为 Jev / LLM 决策请求的总超时上限；不重试。开启语义未说完智能等待（semantic_completion_enabled）时，短引子或纯图片的私聊/@机器人也会先经轻判确认是否说完；决策超时继续旁听。",
           "tier": "advanced",
@@ -420,17 +420,17 @@
           "label": "直接点名/私聊短尾窗 (秒)",
           "hint": "收到 @机器人、引用机器人或私聊时的短暂合并尾窗（默认 1.2 秒），可合并紧跟其后的补发文字或图片而不拖慢响应。",
           "tier": "advanced",
-          "min": 0.0,
-          "max": 5.0,
+          "min": 0,
+          "max": 5,
           "step": 0.1
         },
         {
           "key": "debounce_seconds",
           "tier": "basic",
           "type": "float",
-          "default": 2.0,
+          "default": 2,
           "min": 0.2,
-          "max": 15.0,
+          "max": 15,
           "step": 0.1,
           "label": "碎发聚合基础等待（秒）",
           "hint": "同一成员连续碎发的基础防抖窗口，检测到未说完语句会自动延长。"
@@ -450,7 +450,7 @@
         {
           "key": "debounce_extended_cooldown",
           "type": "float",
-          "default": 5.0,
+          "default": 5,
           "label": "补充消息等待间隔（秒）",
           "hint": "所选决策模型判断未说完时继续等待；收到补充后合并重判。",
           "tier": "advanced",
@@ -461,7 +461,7 @@
         {
           "key": "debounce_max_cap",
           "type": "float",
-          "default": 10.0,
+          "default": 10,
           "label": "快速碎发合并上限 (秒)",
           "hint": "限制一批连续消息的最大合并等待时间（默认 10 秒）；超时即强制结算。",
           "tier": "advanced",
@@ -480,7 +480,7 @@
         {
           "key": "pending_input_timeout",
           "type": "float",
-          "default": 60.0,
+          "default": 60,
           "label": "补充输入等待超时 (秒)",
           "hint": "抉择模型判断未说完后保留原文，收到新消息合并重判；从首条输入计时，默认 60 秒。停止、重置或卸载会清理等待。",
           "tier": "advanced",
@@ -491,7 +491,7 @@
         {
           "key": "pending_input_soft_timeout",
           "type": "float",
-          "default": 6.0,
+          "default": 6,
           "label": "显式呼唤等待软超时 (秒)",
           "hint": "对私聊、@、引用、昵称或续聊判定“未说完”后的延长等待上限（默认 6 秒，设为 0 关闭）。超时后自动放行进入回复，避免长时间静默。",
           "tier": "advanced",
@@ -511,7 +511,7 @@
         {
           "key": "slow_turn_ack_seconds",
           "type": "float",
-          "default": 8.0,
+          "default": 8,
           "label": "长耗时回合轻态感知阈值 (秒)",
           "hint": "真实 @ / 引用 / 私聊进入回复生成后超过该秒数仍未出首句，则触发一次输入态或极短微确认（默认 8 秒，设为 0 关闭）。",
           "tier": "advanced",
@@ -538,7 +538,7 @@
             "llm"
           ],
           "label": "多人讨论归属方式",
-          "hint": "rerank：使用 Rerank 模型归属讨论；llm：使用聊天模型联合判定说话对象与讨论。",
+          "hint": "rerank 模式分别判断话题和接话对象，可复用一次重排并按需复判。llm 模式保留聊天模型联合判断。",
           "labels": {
             "rerank": "Rerank 重排归属",
             "llm": "LLM 联合归属"
@@ -550,6 +550,30 @@
           "default": true,
           "label": "识别对话对象与话题",
           "hint": "判断在回复谁、属于哪个讨论；与是否开口的决策独立。",
+          "tier": "advanced"
+        },
+        {
+          "key": "recipient_routing_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "群聊接话对象判断",
+          "hint": "在 rerank 模式中，优先使用引用、@ 和明确称呼。常规查看最近 12 条记录，必要时补查到 32 条，最多追溯 15 分钟。关闭后沿用原有规则。",
+          "tier": "advanced"
+        },
+        {
+          "key": "threadlm_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "ThreadLM 本机接话补判",
+          "hint": "仅在群聊 Rerank 对象判断中启用。用本机 RC4 复核未确定的群友接话，也可找回本人补充。最多查看 32 条、15 分钟内的可见文字。不会因此唤醒机器人或改写平台引用。",
+          "tier": "advanced"
+        },
+        {
+          "key": "recipient_review_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "歧义时复判接话对象",
+          "hint": "有多个合理对象时，将最多 3 位候选和精简对话交给已指定的归属判断 LLM。前台忙碌、未配置模型或复判失败时保留本地判断。",
           "tier": "advanced"
         },
         {
@@ -586,18 +610,18 @@
         {
           "key": "discussion_llm_timeout",
           "type": "float",
-          "default": 4.0,
+          "default": 4,
           "label": "LLM 归属判断超时（秒）",
-          "hint": "范围 0.1–30。普通消息先判断再决定是否回应，会增加等待；每轮合并对象和讨论判断，失败或不确定时保留规则结果，不串行补调其他归属模型。",
+          "hint": "范围 0.1–30 秒。多人归属复判最多调用一次，超时后按本地证据决定或保留未知。",
           "tier": "advanced",
           "min": 0.1,
-          "max": 30.0,
+          "max": 30,
           "step": 0.1
         },
         {
           "key": "topic_reranker_timeout",
           "type": "float",
-          "default": 6.0,
+          "default": 6,
           "label": "重排序请求超时（秒）",
           "hint": "原生重排序或旧版话题复判的等待上限，0.1–30 秒。",
           "tier": "advanced",
@@ -612,8 +636,8 @@
           "label": "讨论匹配分数阈值",
           "hint": "两种模式共用的 0–1 分数门槛；LLM 对象也需达到此值。模型分数不是实测概率，切换模型后需回放校准。",
           "tier": "advanced",
-          "min": 0.0,
-          "max": 1.0,
+          "min": 0,
+          "max": 1,
           "step": 0.05
         },
         {
@@ -623,14 +647,14 @@
           "label": "讨论候选最小分差",
           "hint": "候选接近时保留歧义，不因共享参与者而合并。",
           "tier": "advanced",
-          "min": 0.0,
-          "max": 1.0,
+          "min": 0,
+          "max": 1,
           "step": 0.02
         },
         {
           "key": "topic_title_timeout",
           "type": "float",
-          "default": 10.0,
+          "default": 10,
           "label": "话题小标题归纳超时（秒）",
           "hint": "普通模型生成新话题标签的超时，不阻塞回复。观察模式也可以生成标签。",
           "tier": "advanced",
@@ -642,7 +666,7 @@
         {
           "key": "topic_batch_interval",
           "type": "float",
-          "default": 30.0,
+          "default": 30,
           "label": "讨论处理累计间隔（秒）",
           "hint": "默认按群累计 30 秒后处理尚未确定归属的消息；无待处理消息时不调用。后台归属不阻塞回复。旧模式下用于累计生成标签。",
           "tier": "advanced",
@@ -654,13 +678,13 @@
         {
           "key": "topic_window_seconds",
           "type": "float",
-          "default": 900.0,
+          "default": 900,
           "label": "活跃话题保留时间（秒）",
           "hint": "会话话题活跃窗口。超时无新消息的话题会被自动清理，避免历史话题错误复用。",
           "tier": "advanced",
-          "min": 60.0,
-          "max": 1800.0,
-          "step": 30.0
+          "min": 60,
+          "max": 1800,
+          "step": 30
         },
         {
           "key": "replay_message_limit",
@@ -689,7 +713,7 @@
         {
           "key": "topic_commit_threshold",
           "type": "float",
-          "default": 0.0,
+          "default": 0,
           "label": "话题确定归属阈值",
           "hint": "0 表示沿用兼容设置的旧映射；手动设置范围 0.30～0.95。匹配得分达到此值且满足领先间隔，才确定归入已有话题。",
           "tier": "advanced",
@@ -698,7 +722,7 @@
         {
           "key": "topic_ambiguity_threshold",
           "type": "float",
-          "default": 0.0,
+          "default": 0,
           "label": "话题歧义候选阈值",
           "hint": "0 表示沿用话题阈值兼容设置；手动设置范围 0.30～0.95。控制需要保留并进一步判别的候选话题，不直接决定归属。",
           "tier": "advanced",
@@ -711,7 +735,7 @@
           "label": "话题确定归属领先间隔",
           "hint": "最佳候选相对第二候选的最低得分差。与确定归属阈值同时满足，才接受话题归属。",
           "tier": "advanced",
-          "min": 0.0,
+          "min": 0,
           "max": 0.5,
           "step": 0.01,
           "planned": true
@@ -719,13 +743,13 @@
         {
           "key": "parent_window_seconds",
           "type": "float",
-          "default": 180.0,
+          "default": 180,
           "label": "候选父消息检索窗口（秒）",
           "hint": "在当前话题内向前寻找最可能被回复/提问的父消息的时间跨度。",
           "tier": "advanced",
-          "min": 30.0,
-          "max": 600.0,
-          "step": 15.0,
+          "min": 30,
+          "max": 600,
+          "step": 15,
           "planned": true
         },
         {
@@ -839,6 +863,14 @@
           "planned": true
         },
         {
+          "key": "natural_dialogue_personas",
+          "type": "list",
+          "default": [],
+          "label": "自然群聊人设 ID",
+          "hint": "填入启用自然接话的 AstrBot 人设 ID，留空即关闭。仅在已接管的群内生效，保留私聊和发言权限。短对话按同群同成员的可见互动延续，遇到澄清就改口。",
+          "tier": "advanced"
+        },
+        {
           "key": "reply_prompt",
           "type": "string",
           "default": "像熟人群友一样随口聊天，想到哪说到哪，有话直说、话说完就自然停住；\n实在只剩客套附和时直接保持沉默，不必为了捧场凑字数。",
@@ -910,7 +942,7 @@
         {
           "key": "rhythm_distract_min_seconds",
           "type": "float",
-          "default": 60.0,
+          "default": 60,
           "label": "短暂分心最小时长（秒）",
           "hint": "自然收尾后偶发“没看手机”的最短时长（默认 60 秒）。",
           "tier": "advanced",
@@ -919,7 +951,7 @@
         {
           "key": "rhythm_distract_max_seconds",
           "type": "float",
-          "default": 300.0,
+          "default": 300,
           "label": "短暂分心最大时长（秒）",
           "hint": "自然收尾后偶发“没看手机”的最长时长（默认 300 秒）。",
           "tier": "advanced",
@@ -952,7 +984,7 @@
         {
           "key": "rhythm_afterthought_min_seconds",
           "type": "float",
-          "default": 60.0,
+          "default": 60,
           "label": "延迟补话最短安静等待（秒）",
           "hint": "从最后一段成功发出起算的最短安静时间（默认 60 秒）。",
           "tier": "advanced",
@@ -961,7 +993,7 @@
         {
           "key": "rhythm_afterthought_max_seconds",
           "type": "float",
-          "default": 240.0,
+          "default": 240,
           "label": "延迟补话最长安静等待（秒）",
           "hint": "从最后一段成功发出起算的最长安静时间（默认 240 秒）。",
           "tier": "advanced",
@@ -970,7 +1002,7 @@
         {
           "key": "rhythm_afterthought_cooldown_seconds",
           "type": "float",
-          "default": 1500.0,
+          "default": 1500,
           "label": "延迟补话会话冷却（秒）",
           "hint": "同一会话两次延迟补话之间的最短间隔（默认 1500 秒 / 25 分钟）。",
           "tier": "advanced",
@@ -991,7 +1023,7 @@
         {
           "key": "chars_per_second",
           "type": "float",
-          "default": 10.0,
+          "default": 10,
           "label": "模拟打字速率 (字/秒)",
           "hint": "用于计算拟人化打字节奏的速度（默认 10.0 字/秒，更贴近真人打字节奏）。",
           "tier": "advanced",
@@ -1035,12 +1067,12 @@
         {
           "key": "inter_burst_interval",
           "type": "float",
-          "default": 2.0,
+          "default": 2,
           "label": "碎发基础间隔 (秒)",
           "hint": "群聊段间基础间隔（默认 2.0 秒，按字数自然浮动在约 2.0~4.5 秒）。设为 0 可取消段间等待。",
           "tier": "advanced",
-          "min": 0.0,
-          "max": 5.0,
+          "min": 0,
+          "max": 5,
           "step": 0.1
         },
         {
@@ -1156,18 +1188,16 @@
           "type": "bool",
           "default": false,
           "label": "允许理解接话（默认关）",
-          "hint": "L2：未 @ 时，仅「看/听这个」等强相关才把图/语音交主 Agent。@ 或引用 bot 时始终交模型识图/听语音（隐私档除外）。宿主无多模态时安静降级。",
-          "tier": "advanced",
-          "planned": true
+          "hint": "在本地识图开启后，按当前发言和引用选择图片。闲聊中无关的配图不自动读取。",
+          "tier": "advanced"
         },
         {
           "key": "media_privacy_strict",
           "type": "bool",
           "default": true,
           "label": "媒体隐私严格档",
-          "hint": "证件/私密感图片不描述细节；未强点名时优先沉默。",
-          "tier": "advanced",
-          "planned": true
+          "hint": "开启时不读取图片和历史原图。关闭时仍会跳过明确要求不读的图片或涉及敏感证件的请求。",
+          "tier": "advanced"
         },
         {
           "key": "daily_rhythm_enabled",
@@ -1277,7 +1307,7 @@
         {
           "key": "deep_cooling_minutes",
           "type": "float",
-          "default": 15.0,
+          "default": 15,
           "label": "深度冷却周期 (分钟)",
           "hint": "触发话题壁垒或冷场后，机器人保持静默观察的分钟数（默认 15.0 分钟）。",
           "tier": "advanced",
@@ -1288,7 +1318,7 @@
         {
           "key": "telemetrics_window_seconds",
           "type": "float",
-          "default": 60.0,
+          "default": 60,
           "label": "遥测滑动窗口 (秒)",
           "hint": "计算 MPM、平均字符数和场景标签时使用的时间窗口（默认 60 秒）。",
           "tier": "advanced",
@@ -1299,7 +1329,7 @@
         {
           "key": "fast_banter_enter_mpm",
           "type": "float",
-          "default": 12.0,
+          "default": 12,
           "label": "进入快速碎梗的 MPM",
           "hint": "消息速率达到该阈值时，氛围状态机更倾向进入 fast_banter。",
           "tier": "advanced",
@@ -1310,7 +1340,7 @@
         {
           "key": "chill_fade_enter_mpm",
           "type": "float",
-          "default": 3.0,
+          "default": 3,
           "label": "进入能量衰退的 MPM",
           "hint": "消息速率低于该阈值时，氛围状态机更倾向进入 chill_fade。",
           "tier": "advanced",
@@ -1340,18 +1370,18 @@
         {
           "key": "reply_timeout",
           "type": "float",
-          "default": 60.0,
+          "default": 60,
           "label": "回复模型总超时秒数",
           "hint": "回复生成总时限，与决策时限独立。真实 @ 生成失败时可反馈简短状态；已停止、失效或受屏蔽的回合不补发。",
           "tier": "advanced",
-          "min": 5.0,
-          "max": 300.0,
-          "step": 5.0
+          "min": 5,
+          "max": 300,
+          "step": 5
         },
         {
           "key": "tool_agent_timeout",
           "type": "float",
-          "default": 120.0,
+          "default": 120,
           "label": "原生 Agent 总超时秒数",
           "hint": "范围 5～600 秒，包含媒体准备、请求钩子、Provider 查找和工具执行。与决策超时独立，超时取消当前 Agent。",
           "tier": "advanced",
@@ -1379,13 +1409,13 @@
         {
           "key": "peer_bot_reset_seconds",
           "type": "float",
-          "default": 1800.0,
+          "default": 1800,
           "label": "Bot 互聊计数重置间隔（秒）",
           "hint": "范围 60–86400 秒。双方停止互动达到该时长后重置；对方在被限流后继续发言仍延长计时。其他成员发言不会清零。",
           "tier": "advanced",
-          "min": 60.0,
-          "max": 86400.0,
-          "step": 60.0
+          "min": 60,
+          "max": 86400,
+          "step": 60
         },
         {
           "key": "stream_safe_strip_tools",
@@ -1503,7 +1533,7 @@
           "type": "string",
           "default": "",
           "label": "Jev／原生抉择模型 ID",
-          "hint": "填写 AstrBot 抉择模型 ID，支持 Jev、System One 和 OpenAI Decisions。",
+          "hint": "选择 AstrBot 的原生抉择模型。未选且宿主没有抉择模型时按保守规则判断，可在接入向导切换普通聊天模型。",
           "tier": "basic"
         },
         {
@@ -1561,7 +1591,7 @@
           "type": "string",
           "default": "",
           "label": "归属判断 LLM",
-          "hint": "选择普通聊天模型。留空沿用回复模型，再留空使用当前会话模型。",
+          "hint": "在 rerank 模式中，只有明确选择的模型可复判接话对象，留空关闭复判。llm 联合归属模式留空沿用回复模型。",
           "tier": "advanced"
         },
         {
@@ -1605,9 +1635,42 @@
           "type": "string",
           "default": "",
           "label": "系列共享视觉多模态模型（可选）",
-          "hint": "供群间视觉、见闻等伴生插件在视觉模型留空时继承的共享多模态模型。",
+          "hint": "选择已验证的本机视觉服务。能力与实际地址均须符合本地档案，异常时不转发原图。",
+          "tier": "advanced"
+        },
+        {
+          "key": "media_input_mode",
+          "type": "string",
+          "default": "off",
+          "label": "跨媒体资料",
+          "hint": "关闭时沿用原有文字和图片流程。本地处理受信附件、视频、转发和卡片。宿主模式还会使用当前会话的语音转写服务，可能向外部服务发送音频。需已允许媒体理解并关闭严格保护。",
           "tier": "advanced",
-          "planned": true
+          "options": [
+            "off",
+            "local",
+            "host"
+          ],
+          "labels": {
+            "off": "关闭",
+            "local": "仅本地处理",
+            "host": "允许宿主语音转写"
+          }
+        },
+        {
+          "key": "media_video_vision",
+          "type": "bool",
+          "default": false,
+          "label": "本地视频帧描述",
+          "hint": "仅在跨媒体资料开启且本地视觉模型验证通过后描述帧画面。",
+          "tier": "advanced"
+        },
+        {
+          "key": "core_local_text",
+          "type": "bool",
+          "default": false,
+          "label": "核心群聊文本仅限本机",
+          "hint": "限制核心群聊文字生成、普通模型决策和讨论判断，不向远端兜底。记忆、视觉、第三方工具和主动任务另行配置。",
+          "tier": "advanced"
         }
       ]
     },
@@ -1649,6 +1712,252 @@
           "min": 50,
           "max": 4000,
           "step": 50
+        }
+      ]
+    },
+    {
+      "id": "autonomy",
+      "title": "群间自主",
+      "description": "角色在没有收到消息时如何产生意愿、观察、主动发言以及克制。默认关闭，先 shadow 观察。",
+      "icon": "activity",
+      "items": [
+        {
+          "key": "autonomy_mode",
+          "type": "string",
+          "default": "off",
+          "options": [
+            "off",
+            "shadow",
+            "live"
+          ],
+          "label": "自主模式",
+          "hint": "off=关闭；shadow=只记录决定/候选文案、不发送；live=允许主动发言（仍需白名单与配额）。",
+          "tier": "basic",
+          "min": 0
+        },
+        {
+          "key": "autonomy_groups",
+          "type": "list",
+          "default": [],
+          "label": "自主群白名单",
+          "hint": "留空时沿用接管范围。指定会话、实例:GroupMessage:群号、实例:GroupMessage:* 或裸群号时仅限同时满足接管范围的群。",
+          "tier": "basic"
+        },
+        {
+          "key": "autonomy_daily_limit_per_group",
+          "type": "int",
+          "default": 3,
+          "min": 0,
+          "max": 10,
+          "label": "单群每日主动上限",
+          "hint": "每群每天最多主动开场/冒泡次数。0 表示禁止发送；允许全天不发。",
+          "tier": "basic"
+        },
+        {
+          "key": "autonomy_min_gap_minutes",
+          "type": "int",
+          "default": 120,
+          "min": 15,
+          "max": 1440,
+          "label": "同群最小间隔（分钟）",
+          "hint": "同一个群两次主动发言至少间隔多久。",
+          "tier": "basic"
+        },
+        {
+          "key": "autonomy_interval_min_minutes",
+          "type": "int",
+          "default": 20,
+          "min": 5,
+          "max": 240,
+          "label": "自主考虑最短间隔（分钟）",
+          "hint": "同一个人格两次「自主考虑」的最小间隔（随机 jitter）。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_interval_max_minutes",
+          "type": "int",
+          "default": 60,
+          "min": 10,
+          "max": 360,
+          "label": "自主考虑最长间隔（分钟）",
+          "hint": "同一个人格两次「自主考虑」的最大间隔（随机 jitter）。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_ignore_streak_limit",
+          "type": "int",
+          "default": 2,
+          "min": 1,
+          "max": 5,
+          "label": "连续冷场上限",
+          "hint": "连续多少次主动发言无人回应后，当天不再主动开场。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_allow_low_info",
+          "type": "bool",
+          "default": true,
+          "label": "允许无明确话题的冒泡",
+          "hint": "允许「困」「突然想吃薯条了」这类低信息量短句；仍受全部配额与门槛限制。",
+          "tier": "basic"
+        },
+        {
+          "key": "autonomy_shadow_generate_text",
+          "type": "bool",
+          "default": true,
+          "label": "影子模式生成候选文案",
+          "hint": "shadow 模式下是否也调用文案模型生成候选文本，以便盲评；从不发送。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_provider_id",
+          "type": "string",
+          "default": "",
+          "label": "自主决策 Provider ID",
+          "hint": "留空则回退到现有决策/回复 provider 链。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_quiet_hours_follow_world",
+          "type": "bool",
+          "default": true,
+          "label": "安静时段跟随世界时钟",
+          "hint": "跟随角色时区与 quiet_hours；关闭后仅在角色 state=sleep 时不发言。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_journal_retention_days",
+          "type": "int",
+          "default": 30,
+          "min": 1,
+          "max": 365,
+          "label": "自主日志保留天数",
+          "hint": "autonomy_cycles 的滚动保留天数。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_actions_enabled",
+          "type": "bool",
+          "default": true,
+          "label": "允许自主行动",
+          "hint": "允许 act：从行动注册表里选一件非聊天的事（只读类默认允许）。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_actions_write_enabled",
+          "type": "bool",
+          "default": false,
+          "label": "允许内部写入类行动",
+          "hint": "如「随手拍一张」会写世界存档/可能触发生图；默认关闭。对外发言另由 autonomy_mode=live 控制。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_growth_writes_only",
+          "type": "bool",
+          "default": false,
+          "label": "仅允许成长相关写入",
+          "hint": "仍需开启内部写入。只允许成长目标、相关作品、反思和观点提案。禁止自主随手拍、改日程和续写其他项目。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_growth_life_writes_only",
+          "type": "bool",
+          "default": false,
+          "label": "仅允许成长与生活写入",
+          "hint": "继续禁止自主随手拍、独立反思、自由改写明日日程和自由续写。若选择了仅允许成长相关写入，以仅成长为准。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_life_enabled",
+          "type": "bool",
+          "default": false,
+          "label": "自主生活",
+          "hint": "按日程、体力和世界状态决定是否行动。正式执行需允许内部写入并关闭仅允许成长相关写入。影子模式只预演。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_life_daily_limit",
+          "type": "int",
+          "default": 6,
+          "min": 0,
+          "max": 20,
+          "label": "生活行动次数上限",
+          "hint": "每个角色滚动 24 小时独立计数。设为 0 停止生活行动。原行动总开关和 0 次限制仍生效。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_life_min_gap_minutes",
+          "type": "int",
+          "default": 90,
+          "min": 15,
+          "max": 1440,
+          "label": "生活行动最短间隔（分钟）",
+          "hint": "只限制已成功的生活行动，不改变发言间隔。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_life_sharing_enabled",
+          "type": "bool",
+          "default": false,
+          "label": "允许聊起生活经历",
+          "hint": "相关回复能引用已完成的公开经历，也可生成限时发言候选。作品正文、邀约对象和群聊原文不会进入候选。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_growth_enabled",
+          "type": "bool",
+          "default": false,
+          "label": "自主目标与成长",
+          "hint": "角色自己形成目标、创作和学习。影子模式只预演，正式写入还需开启内部写入。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_agency_enabled",
+          "type": "bool",
+          "default": false,
+          "label": "自主注意力与日常成长",
+          "hint": "使用目标提醒、群内反馈、临时偏好、共同经历和自选行动。关闭后恢复基础成长。",
+          "tier": "advanced"
+        },
+        {
+          "key": "autonomy_agency_steps",
+          "type": "int",
+          "default": 2,
+          "label": "一次探索最多几步",
+          "hint": "每一步消耗原有行动额度，1 为单步，最多 3 步。每步都可以停止，不自动发送。",
+          "tier": "advanced",
+          "min": 1,
+          "max": 3
+        },
+        {
+          "key": "autonomy_agency_reserve",
+          "type": "int",
+          "default": 1,
+          "label": "为自主成长预留行动次数",
+          "hint": "滚动 24 小时内为首次成长保留的次数。不会提高总额度，设为 0 不预留。",
+          "tier": "advanced",
+          "min": 0,
+          "max": 3
+        },
+        {
+          "key": "autonomy_growth_interval_hours",
+          "type": "int",
+          "default": 4,
+          "label": "自主目标思考间隔（小时）",
+          "hint": "每人格一次最多两轮模型调用，共用现有行动预算，优先处理群聊回复。",
+          "tier": "advanced",
+          "min": 1,
+          "max": 48
+        },
+        {
+          "key": "autonomy_actions_daily_limit",
+          "type": "int",
+          "default": 3,
+          "min": 0,
+          "max": 20,
+          "label": "每日行动次数上限",
+          "hint": "每人格过去 24 小时最多 act 次数；0=关闭所有行动。",
+          "tier": "advanced"
         }
       ]
     }

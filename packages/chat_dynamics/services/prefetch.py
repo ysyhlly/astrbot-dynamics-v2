@@ -15,12 +15,31 @@ from ..defaults import (
     DEFAULT_TIERED_CONTEXT_BUDGET_ENABLED,
 )
 from ..sdk import ReplyContext
+from . import conversation
 from . import delivery_control as dc
 from . import image_context as img_ctx
 from . import latency_trace as lt
 from . import tool_profiles as tp
 
 logger = logging.getLogger("chat_dynamics.prefetch")
+
+
+def _prepare_context(ctx: ReplyContext, dag: Any, msg_id: str, routing: Any, image_store: Any, runtime_tuning: dict[str, Any]) -> None:
+    """Keep optional media signals out of participation decisions and persistent member profiles."""
+    node = dag.nodes.get(msg_id)
+    if node is not None:
+        img_ctx.prepare_reply_image_context(ctx, dag=dag, node=node, routing=routing, image_store=image_store, runtime_tuning=runtime_tuning)
+    if ctx.group_id and not ctx.extra.get("is_private"):
+        ctx.extra["defer_reply_selection"] = True
+        if node is not None:
+            ctx.extra["trigger_is_sticker"] = bool(node.metadata.get("is_sticker"))
+            ctx.extra["room_sticker_count"] = sum(
+                1 for n in dag.get_recent_nodes(8)
+                if not n.is_bot and 0 <= node.timestamp - n.timestamp <= 90 and n.metadata.get("is_sticker")
+            )
+    conversation.configure(ctx, runtime_tuning)
+    if reply_prompt := str(runtime_tuning.get("reply_prompt") or "").strip():
+        ctx.add_block("dynamics_style", reply_prompt[:2000])
 
 
 @dataclass(slots=True)
@@ -64,10 +83,7 @@ def start_speculative_prefetch(
             "context_tier": tier, "speculative_prefetch": True, **reply_meta,
         },
     )
-    if (trig_node := dag.nodes.get(msg_id)) is not None:
-        img_ctx.prepare_reply_image_context(ctx, dag=dag, node=trig_node, routing=base_routing, image_store=image_store, runtime_tuning=runtime_tuning)
-    if reply_prompt := str(runtime_tuning.get("reply_prompt") or "").strip():
-        ctx.add_block("dynamics_style", reply_prompt[:2000])
+    _prepare_context(ctx, dag, msg_id, base_routing, image_store, runtime_tuning)
 
     hook_timings: dict[str, float] = {}
     timed_out: list[str] = []
@@ -169,10 +185,7 @@ async def resolve_reply_context(
     if cached_persona_prompt:
         ctx.extra["_cached_persona_prompt"] = cached_persona_prompt
         ctx.extra["_cached_persona_at"] = cached_persona_at
-    if (trig_node := dag.nodes.get(msg_id)) is not None:
-        img_ctx.prepare_reply_image_context(ctx, dag=dag, node=trig_node, routing=routing, image_store=image_store, runtime_tuning=runtime_tuning)
-    if reply_prompt := str(runtime_tuning.get("reply_prompt") or "").strip():
-        ctx.add_block("dynamics_style", reply_prompt[:2000])
+    _prepare_context(ctx, dag, msg_id, routing, image_store, runtime_tuning)
     if goal_block:
         ctx.add_block("dynamics_goal", goal_block)
 

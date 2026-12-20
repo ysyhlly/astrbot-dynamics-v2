@@ -6,15 +6,21 @@ import asyncio
 import json
 import logging
 import math
+import time
 from typing import Any
 
 from chat_dynamics.sdk import ExtensionHandle
+from chat_dynamics.sdk.model_profiles import supports as supports_local
 
 from ..defaults import DEFAULT_CONFIG, UNIFIED_EXTRACTION_SYSTEM_PROMPT
 from ..models import EvidenceTurn, MemoryRecord, ReviewItem, compute_ttl
 from ..store import UnifiedMemoryStore
+from ..store.memory_conflicts import source_digest, transition
 from .chronicle import ChronicleService
+from .extraction_commit import commit_batch, local_batch, local_profile, validate_local_payload
+from .extraction_policy import TAIL_NEIGHBOR_SECONDS, TAIL_SECONDS, BatchStats, local_limit
 from .learning import LearningService, PersonaRedlineError
+from .memory_relation import proposals
 from .text_utils import build_fts_query, has_substantive_signal, index_text, parse_json_object
 
 logger = logging.getLogger("dynamics_memory.extraction")
@@ -82,6 +88,8 @@ class UnifiedExtractionService:
             self.config = config
         else:
             self.config = dict(DEFAULT_CONFIG)
+        self._deferred_until: dict[int, float] = {}
+        self.batch_stats = BatchStats()
         self._embed_warned = False
         self._poison_counts: dict[tuple[int, ...], int] = {}
         self._umo_locks: dict[str, asyncio.Lock] = {}
@@ -112,12 +120,16 @@ class UnifiedExtractionService:
         persona_id: str = "",
         batch_size: int | None = None,
         min_turns: int | None = None,
+        tail_before: float | None = None,
     ) -> dict[str, Any]:
         """Run a single unified extraction pass over unextracted evidence turns for one UMO."""
         async with self._get_umo_lock(umo):
-            return await self._extract_pending_turns_unlocked(
-                umo, persona_id=persona_id, batch_size=batch_size, min_turns=min_turns
+            started = time.monotonic()
+            result = await self._extract_pending_turns_unlocked(
+                umo, persona_id=persona_id, batch_size=batch_size, min_turns=min_turns, tail_before=tail_before
             )
+            self.batch_stats.note(result, time.monotonic() - started)
+            return result
 
     async def _extract_pending_turns_unlocked(
         self,
@@ -126,30 +138,42 @@ class UnifiedExtractionService:
         persona_id: str = "",
         batch_size: int | None = None,
         min_turns: int | None = None,
+        tail_before: float | None = None,
     ) -> dict[str, Any]:
         limit = max(1, int(batch_size or self.config["extraction_batch_size"]))
         threshold = max(1, int(min_turns if min_turns is not None else self.config["extraction_min_turns"]))
-        turns = await self.store.arun(lambda: self.store.list_unextracted_evidence(umo, limit=limit))
-        if len(turns) < threshold:
-            return {"skipped": True, "reason": "below_min_turns", "pending_turns": len(turns)}
-
-        # Keep the activation threshold independent from the size of a generation.
-        # Retry only a smaller prefix after invalid JSON. The suffix stays pending.
         route = (self.config.get("provider_settings_background_llm_provider_id")
                  or self.config.get("learning_analysis_provider")
                  or self.config.get("provider_settings_llm_provider_id") or "")
-        if "qwen4-35b-a3b-cyber" in str(route).lower():
-            turns = turns[:7]
-        while len(turns) > 1 and tuple(t.id for t in turns) in self._poison_counts:
+        llm_pid = str(route).strip()
+        local = supports_local(llm_pid, "structured")
+        prefetch = max(limit, threshold, min(64, 2 * threshold) if local else 0)
+        turns = await self.store.arun(lambda: local_batch(self, umo, prefetch, local))
+        if tail_before is not None:
+            # A previously queued job cannot promote a newer first item after a
+            # withdrawal, competing extraction, or retry deferral.
+            if not local or not turns or turns[0].timestamp > tail_before:
+                return {"skipped": True, "reason": "tail_no_longer_due", "pending_turns": len(turns)}
+            neighbour_limit = tail_before + TAIL_SECONDS - TAIL_NEIGHBOR_SECONDS
+            turns = [t for t in turns if t.timestamp <= neighbour_limit]
+        if len(turns) < threshold:
+            return {"skipped": True, "reason": "below_min_turns", "pending_turns": len(turns)}
+        cap = local_limit(turns, threshold, limit) if local and tail_before is None else (7 if local else limit)
+        turns = turns[:min(limit, cap)]
+        for i, turn in enumerate(turns[1:], 1):
+            if turn.persona_id != turns[0].persona_id or (local and turn.timestamp - turns[i-1].timestamp > 3600):
+                turns = turns[:i]
+                break
+        while local and len(turns) > 1 and tuple(t.id for t in turns) in self._poison_counts:
             turns = turns[:max(1, len(turns) // 2)]
         turn_ids = [t.id for t in turns]
         batch_key = tuple(turn_ids)
         if not has_substantive_signal(turns):
-            await self.store.arun(lambda: self.store.mark_evidence_extracted(turn_ids))
+            await self.store.arun(lambda: commit_batch(self.store, umo, turns, lambda: {}))
             self._poison_counts.pop(batch_key, None)
             return {"skipped": True, "reason": "no_substantive_signal", "processed_turns": len(turn_ids)}
 
-        effective_persona = persona_id or next((t.persona_id for t in reversed(turns) if t.persona_id), "")
+        effective_persona = turns[0].persona_id
         tok = str(self.config.get("tokenizer", "builtin"))
 
         def _load_existing() -> list[dict[str, Any]]:
@@ -164,63 +188,78 @@ class UnifiedExtractionService:
             seen_ids: set[int] = set()
             for m in (*matched, *recent):
                 mid = int(m.get("id") or 0)
-                if mid and mid not in seen_ids:
+                if mid and mid not in seen_ids and m.get("persona_id") == effective_persona:
+                    try:
+                        digest = source_digest(self.store, umo, effective_persona, m["evidence_ids"])
+                    except ValueError:
+                        continue
                     seen_ids.add(mid)
-                    merged.append(m)
+                    merged.append({**m, "evidence_hash": digest})
             return merged[:10]
 
         existing = await self.store.arun(_load_existing)
         prompt = self._build_batch_prompt(turns, existing)
 
-        llm_pid = str(route).strip()
+        prompt_suffix, options = local_profile(local)
         try:
             raw_reply = await self.handle.llm.chat(
                 prompt,
-                system=UNIFIED_EXTRACTION_SYSTEM_PROMPT,
+                system=UNIFIED_EXTRACTION_SYSTEM_PROMPT + prompt_suffix,
+                **options,
                 provider_id=llm_pid,
                 timeout=_EXTRACTION_CHAT_TIMEOUT_S,
                 umo=umo,
             )
             extracted = parse_json_object(raw_reply)
+            if local:
+                validate_local_payload(extracted, turns)
             for key in ("memories", "traits", "events", "culture"):
                 if key in extracted and not isinstance(extracted[key], list):
                     raise ValueError(f"Invalid extraction list: {key}")
         except Exception as exc:
-            import time as _t
-
             err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
             self.last_error = err_msg[:240]
-            self.last_error_at = _t.time()
+            self.last_error_at = time.time()
             # Only poison-count deterministic JSON/payload parse errors; never silently drop turns on transient LLM outage.
-            is_parse_err = isinstance(exc, (ValueError, json.JSONDecodeError, TypeError))
+            # Strata rejects invalid generated JSON before our parser receives it. Check the
+            # structured code as well as the HTTP status. An ordinary 502 is a transport error.
+            rejected_json = (local and getattr(exc, "status_code", None) == 502
+                             and getattr(exc, "code", None) == "structured_output_failed")
+            is_parse_err = rejected_json or isinstance(exc, (ValueError, json.JSONDecodeError, TypeError))
             poisoned = self._record_poison(batch_key) if is_parse_err else False
-            if poisoned and len(turn_ids) > 1:
+            if local and poisoned and len(turn_ids) > 1:
+                poisoned = False
+            deferred = poisoned and local
+            if deferred:
+                # Leave the original evidence pending, but let other messages make progress.
+                self._deferred_until[turn_ids[0]] = time.monotonic() + 1800.0
+                self._poison_counts.pop(batch_key, None)
                 poisoned = False
             if poisoned:
                 logger.warning("Marking poisoned extraction batch for %s after repeated parse failure: %s", umo, err_msg)
-                await self.store.arun(lambda: self.store.mark_evidence_extracted(turn_ids))
+                await self.store.arun(lambda: commit_batch(self.store, umo, turns, lambda: {}))
                 self._poison_counts.pop(batch_key, None)
             else:
                 logger.warning("Unified extraction failed for %s (will retry): %s", umo, err_msg)
             return {
                 "skipped": False,
-                "error": err_msg,
-                "poisoned": poisoned,
+                "error": err_msg, "batch_size": len(turn_ids),
+                "poisoned": poisoned, "deferred": deferred, "split": local and is_parse_err and len(turn_ids) > 1,
                 "processed_turns": len(turn_ids) if poisoned else 0,
             }
         self.last_error = ""
         self.last_error_at = 0.0
 
         try:
-            summary = await self.apply_extraction_payload(umo, effective_persona, turns, extracted)
+            summary = await self.apply_extraction_payload(umo, effective_persona, turns, extracted, acknowledge=True,
+                                                          offered={m["id"]: m for m in existing})
         except Exception as exc:
-            logger.warning("Unexpected error applying extraction payload for %s: %s", umo, exc)
-            summary = {"error": str(exc)}
-        finally:
-            await self.store.arun(lambda: self.store.mark_evidence_extracted(turn_ids))
-            for key in list(self._poison_counts):
-                if key and key[0] == turn_ids[0]:
-                    self._poison_counts.pop(key, None)
+            self.last_error, self.last_error_at = type(exc).__name__, time.time()
+            logger.warning("Memory extraction rolled back (%s), evidence remains pending", type(exc).__name__)
+            return {"error": type(exc).__name__, "processed_turns": 0, "batch_size": len(turn_ids)}
+        for key in list(self._poison_counts):
+            if key and key[0] == turn_ids[0]:
+                self._poison_counts.pop(key, None)
         summary["processed_turns"] = len(turn_ids)
         return summary
 
@@ -250,22 +289,11 @@ class UnifiedExtractionService:
         persona_id: str,
         turns: list[EvidenceTurn],
         extracted: dict[str, Any],
+        *, acknowledge: bool = False, offered: dict[int, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Persist validated memories, learning trait proposals, chronicle events, and culture items."""
-        valid_ids = {t.id for t in turns}
-        tokenizer = str(self.config.get("tokenizer", "builtin"))
-        stats = {
-            "memories_added": 0,
-            "conflicts_queued": 0,
-            "traits_queued": 0,
-            "traits_rejected_redline": 0,
-            "events_admitted": 0,
-            "events_queued": 0,
-            "culture_approved": 0,
-            "culture_queued": 0,
-            "items_skipped": 0,
-        }
-
+        if any(t.umo != umo or t.persona_id != persona_id or t.hidden for t in turns):
+            raise ValueError("Extraction scope changed")
         # 1. Memories + optional batch embedding + supersede conflict queueing
         raw_mem_list = extracted.get("memories")
         raw_memories = (
@@ -293,6 +321,33 @@ class UnifiedExtractionService:
                         embed_pid,
                         exc,
                     )
+
+        def persist():
+            def write():
+                return self._persist(umo, persona_id, turns, extracted, raw_memories, embeddings, offered)
+            if acknowledge:
+                return commit_batch(self.store, umo, turns, write)
+            with self.store.transaction() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                return write()
+        return await self.store.arun(persist)
+
+    def _persist(self, umo, persona_id, turns, extracted, raw_memories, embeddings, offered):
+        valid_ids = {t.id for t in turns}
+        tokenizer = str(self.config.get("tokenizer", "builtin"))
+        stats = {
+            "memories_added": 0,
+            "conflicts_queued": 0,
+            "relations": {},
+            "traits_queued": 0,
+            "traits_rejected_redline": 0,
+            "events_admitted": 0,
+            "events_queued": 0,
+            "culture_approved": 0,
+            "culture_queued": 0,
+            "items_skipped": 0,
+        }
 
         saved_memories: list[MemoryRecord] = []
         for idx, item in enumerate(raw_memories):
@@ -324,43 +379,24 @@ class UnifiedExtractionService:
                     decay_type=decay_type.value,
                     ttl_days=ttl_days,
                 )
-                saved = await self.store.arun(
-                    lambda r=record, emb=embeddings[idx]: self.store.add_memory(
-                        r, indexed_tokens=index_text(r.content, tokenizer=tokenizer), embedding=emb
-                    )
-                )
-                saved_memories.append(saved)
-                stats["memories_added"] += 1
-
-                raw_supersedes = item.get("supersedes")
-                if isinstance(raw_supersedes, list):
-                    for raw_old in raw_supersedes:
-                        old_id = _safe_int(raw_old)
-                        if old_id is None or old_id <= 0:
-                            continue
-                        old_mem = await self.store.arun(lambda oid=old_id: self.store.get_memory(oid))
-                        if old_mem is None or old_mem.umo != umo or old_mem.status != "active":
-                            continue
-                        await self.store.arun(
-                            lambda om=old_mem, nm=saved: self.store.enqueue_review(
-                                ReviewItem(
-                                    umo=umo,
-                                    persona_id=persona_id,
-                                    domain="memory",
-                                    kind="memory_conflict",
-                                    target_id=str(om.id),
-                                    title=f"记忆冲突取代 #{om.id} -> #{nm.id}",
-                                    payload={"old_memory_id": om.id, "new_memory_id": nm.id, "new_content": nm.content},
-                                    before={"status": om.status, "superseded_by": om.superseded_by},
-                                    evidence_ids=nm.evidence_ids,
-                                    reason="新记忆与旧记忆冲突，待确认是否取代旧记忆",
-                                )
-                            )
-                        )
-                        stats["conflicts_queued"] += 1
-            except Exception as exc:
+            except (ValueError, TypeError, OverflowError) as exc:
                 logger.debug("Skipped malformed memory candidate: %s", exc)
                 stats["items_skipped"] += 1
+                continue
+            pending = proposals(self.store, record, item.get("supersedes"), offered, stats)
+            saved = self.store.add_memory(record, indexed_tokens=index_text(content, tokenizer=tokenizer), embedding=embeddings[idx])
+            saved_memories.append(saved)
+            stats["memories_added"] += 1
+            for old, relation in pending:
+                self.store.enqueue_review(ReviewItem(
+                    umo=umo, persona_id=persona_id, domain="memory", kind="memory_conflict", target_id=str(old.id),
+                    title=f"记忆冲突取代 #{old.id} -> #{saved.id}",
+                    payload={"old_memory_id": old.id, "new_memory_id": saved.id, "new_content": saved.content,
+                             "relation": relation},
+                    before={"status": old.status, "superseded_by": old.superseded_by}, evidence_ids=saved.evidence_ids,
+                    reason="本人明确更正或取消，待人工确认" if relation != "possible_conflict" else "同一成员的描述可能冲突，需核对时间和原话",
+                ))
+                stats["conflicts_queued"] += 1
 
         # 2. Social & Expression Learning Traits (strictly redline-checked -> review_queue)
         raw_traits = extracted.get("traits")
@@ -374,18 +410,10 @@ class UnifiedExtractionService:
                 continue
             try:
                 val = item.get("value") if isinstance(item.get("value"), dict) else {"text": str(item.get("value") or "")}
-                await self.store.arun(
-                    lambda it=item, ids=eids, v=val: self.learning.propose_trait(
-                        umo=umo,
-                        persona_id=persona_id,
-                        category=str(it.get("category") or ""),
-                        trait_key=str(it.get("trait_key") or ""),
-                        value=v,
-                        evidence_ids=ids,
-                        member_id=str(it.get("member_id") or ""),
-                        reason=str(it.get("reason") or ""),
-                        auto_approve=False,
-                    )
+                self.learning.propose_trait(
+                    umo=umo, persona_id=persona_id, category=str(item.get("category") or ""),
+                    trait_key=str(item.get("trait_key") or ""), value=val, evidence_ids=eids,
+                    member_id=str(item.get("member_id") or ""), reason=str(item.get("reason") or ""), auto_approve=False,
                 )
                 stats["traits_queued"] += 1
             except (PersonaRedlineError, ValueError, TypeError) as exc:
@@ -399,7 +427,7 @@ class UnifiedExtractionService:
                 stats["items_skipped"] += 1
                 continue
             try:
-                res = await self.store.arun(lambda it=item: self.chronicle.submit_event(umo, it, turns))
+                res = self.chronicle.submit_event(umo, item, turns)
                 if res["status"] == "admitted":
                     stats["events_admitted"] += 1
                 else:
@@ -415,7 +443,7 @@ class UnifiedExtractionService:
                 stats["items_skipped"] += 1
                 continue
             try:
-                res = await self.store.arun(lambda it=item: self.chronicle.submit_culture(umo, it, turns))
+                res = self.chronicle.submit_culture(umo, item, turns)
                 if res["status"] == "approved":
                     stats["culture_approved"] += 1
                 else:
@@ -425,14 +453,9 @@ class UnifiedExtractionService:
                 stats["items_skipped"] += 1
 
         if saved_memories and self.followup_queue is not None:
-            try:
-                stats["followups_captured"] = await self.store.arun(
-                    lambda: self.followup_queue.capture_from_extraction(
-                        umo, turns, saved_memories, persona_id=persona_id
-                    )
-                )
-            except Exception as exc:
-                logger.debug("Followup cue capture skipped: %s", exc)
+            stats["followups_captured"] = self.followup_queue.capture_from_extraction(
+                umo, turns, saved_memories, persona_id=persona_id
+            )
 
         return stats
 
@@ -446,13 +469,7 @@ class UnifiedExtractionService:
             raise ValueError(f"Review item {review_id} is '{item.status}', expected 'pending'.")
 
         if item.kind == "memory_conflict":
-            old_id = int(item.payload["old_memory_id"])
-            new_id = int(item.payload["new_memory_id"])
-            old_mem = self.store.get_memory(old_id)
-            before = {"status": old_mem.status, "superseded_by": old_mem.superseded_by} if old_mem else {}
-            self.store.update_memory_status(old_id, "superseded", superseded_by=new_id)
-            self.store.set_review_status(item.id, "approved", actor=actor, before=before)
-            return {"review_id": item.id, "domain": "memory", "status": "approved", "superseded_memory_id": old_id}
+            return transition(self.store, review_id, "approved", actor)
 
         if item.kind == "learning_trait":
             trait = self.learning.apply_review(item, actor=actor)
@@ -466,6 +483,10 @@ class UnifiedExtractionService:
         if item.kind in {"chronicle_event", "chronicle_culture"}:
             return self.chronicle.apply_review(item, actor=actor)
 
+        if item.kind == "persona_growth":
+            from .persona_growth import apply_review as _apply_growth_review
+            return _apply_growth_review(self.store, item, actor=actor)
+
         raise ValueError(f"Unsupported review kind '{item.kind}'.")
 
     def reject_review(self, review_id: int, *, actor: str = "admin") -> dict[str, Any]:
@@ -476,6 +497,8 @@ class UnifiedExtractionService:
             raise ValueError(f"Review item {review_id} is '{item.status}', expected 'pending'.")
         if item.kind in {"chronicle_event", "chronicle_culture"}:
             return self.chronicle.reject_review(item, actor=actor)
+        if item.kind == "memory_conflict":
+            return transition(self.store, review_id, "rejected", actor)
         self.store.set_review_status(item.id, "rejected", actor=actor)
         return {"review_id": item.id, "domain": item.domain, "status": "rejected"}
 
@@ -487,21 +510,7 @@ class UnifiedExtractionService:
             raise ValueError(f"Only approved review items can be rolled back (got '{item.status}').")
 
         if item.kind in {"memory_conflict", "memory_self_correction"}:
-            old_id = int(item.payload["old_memory_id"])
-            prev_status = str(item.before.get("status", "active"))
-            prev_sup = item.before.get("superseded_by") if isinstance(item.before, dict) else None
-            self.store.update_memory_status(
-                old_id,
-                prev_status,
-                superseded_by=int(prev_sup) if prev_sup is not None else None,
-                clear_superseded=prev_sup is None,
-            )
-            if item.kind == "memory_self_correction":
-                new_id = _safe_int(item.payload.get("new_memory_id"))
-                if new_id is not None and new_id > 0:
-                    self.store.update_memory_status(new_id, "rolled_back")
-            self.store.set_review_status(item.id, "rolled_back", actor=actor)
-            return {"review_id": item.id, "domain": "memory", "status": "rolled_back", "restored_memory_id": old_id}
+            return transition(self.store, review_id, "rolled_back", actor)
 
         if item.kind == "learning_trait":
             return self.learning.rollback_review(item, actor=actor)
@@ -513,6 +522,10 @@ class UnifiedExtractionService:
 
         if item.kind in {"chronicle_event", "chronicle_culture"}:
             return self.chronicle.rollback_review(item, actor=actor)
+
+        if item.kind == "persona_growth":
+            from .persona_growth import rollback_review as _rollback_growth_review
+            return _rollback_growth_review(self.store, item, actor=actor)
 
         raise ValueError(f"Unsupported review kind '{item.kind}'.")
 
@@ -534,18 +547,29 @@ class UnifiedExtractionService:
             )
             archived = int(cur.rowcount or 0)
         if self.config.get("memory_dedup_enabled", True):
-            rows = self.store.fetchall(
-                "SELECT id, content FROM memories WHERE umo = ? AND status = 'active' ORDER BY importance DESC, id DESC LIMIT 400",
-                (umo,),
-            )
-            seen: set[str] = set()
-            for r in rows:
-                norm = " ".join(str(r["content"] or "").strip().casefold().split())
-                if not norm:
-                    continue
-                if norm in seen:
-                    self.store.update_memory_status(int(r["id"]), "superseded")
-                    deduped += 1
-                else:
-                    seen.add(norm)
+            with self.store.transaction() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                rows = self.store.fetchall(
+                    "SELECT id, persona_id, atom_type, content, evidence_ids_json, metadata_json, entities_json "
+                    "FROM memories WHERE umo = ? AND status = 'active' AND superseded_by IS NULL "
+                    "ORDER BY importance DESC, id DESC LIMIT 400", (umo,),
+                )
+                seen = {}
+                for row in rows:
+                    norm = " ".join(row["content"].casefold().split())
+                    ids = self.store.loads_json(row["evidence_ids_json"], None)
+                    if not norm or not isinstance(ids, list) or any(type(i) is not int or i <= 0 for i in ids):
+                        continue
+                    key = (row["persona_id"], row["atom_type"], norm, tuple(sorted(set(ids))),
+                           row["metadata_json"], row["entities_json"])
+                    if key in seen:
+                        try:
+                            source_digest(self.store, umo, row["persona_id"], ids)
+                        except ValueError:
+                            continue
+                        self.store.update_memory_status(row["id"], "superseded", superseded_by=seen[key])
+                        deduped += 1
+                    else:
+                        seen[key] = row["id"]
         return {"archived": archived, "deduped": deduped}

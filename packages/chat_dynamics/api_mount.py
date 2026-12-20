@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .sdk import ApiRoute
+from .services.release_info import SERIES, runtime_build
 
 if TYPE_CHECKING:
     from .api import CoreWebHost
@@ -78,6 +79,10 @@ def mount_core_routes_on_astrbot(host: CoreWebHost, context: Any) -> bool:
     host.hub.panel.set_static_url_builder(astrbot_plugin_page_url)
 
     def _mount_route(route: ApiRoute) -> None:
+        # A companion can reload on the same URL. The original handler already
+        # looks up the current route, but its cached build fingerprint is stale.
+        if route.plugin_id in SERIES:
+            runtime_build.cache_clear()
         exact_route = astrbot_route_for(route.path)
         key = (exact_route, route.method)
         if key in host._mounted_astrbot_keys:

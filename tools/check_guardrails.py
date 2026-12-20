@@ -183,7 +183,7 @@ def run_ruff() -> tuple[bool, str]:
     ruff_bin = shutil.which("ruff")
     cmd = [ruff_bin, "check", "packages", "tools", "tests"] if ruff_bin else [sys.executable, "-m", "ruff", "check", "packages", "tools", "tests"]
     try:
-        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=False)
+        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     except FileNotFoundError:
         return True, "ruff not installed (skipped; AST checks passed)"
     if proc.returncode != 0 and "No module named ruff" in (proc.stderr or ""):

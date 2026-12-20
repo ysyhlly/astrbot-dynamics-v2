@@ -8,12 +8,13 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from chat_dynamics.sdk import get_hub
+
 from ..defaults import PERSONA_STATE_LABELS
 from ..models import PlayerBinding
 from ..store import SteamStore
 from .steam_client import SteamApiClient
 from .steam_parsers import (
-    KNOWN_APP_ALIASES,
     STEAM_STORE_COOKIES,
     clean_store_text,
     derive_scoped_group_id,
@@ -22,7 +23,6 @@ from .steam_parsers import (
     fmt_utc_date,
 )
 
-_KNOWN_APP_ALIASES = KNOWN_APP_ALIASES
 _STEAM_STORE_COOKIES = STEAM_STORE_COOKIES
 _clean_text = clean_store_text
 _extract_qq_hint = extract_qq_hint
@@ -133,9 +133,9 @@ class SteamLibraryService:
             return None, "游戏名称或 AppID 不能为空。"
         if raw.isdigit():
             return raw, ""
-        alias_hit = _KNOWN_APP_ALIASES.get(raw.lower())
-        if alias_hit:
-            return alias_hit, ""
+        game = get_hub().game_catalog.match(raw)
+        if game and game.steam_appid:
+            return game.steam_appid, ""
         res = await self.search_store(raw, country_code=country_code, limit=3)
         if not res.get("ok"):
             return None, str(res.get("error") or "无法解析游戏 AppID。")

@@ -414,7 +414,9 @@ def aggregate_playtime_window(
             exited_at = item.get("exited_at")
         if not sid or not gid:
             continue
-        upper = min(now_f, window_end)
+        # A live session is only confirmed up to the most recent observation.
+        seen = item.last_seen_at if isinstance(item, ActiveSession) else item.get("last_seen_at", now_f)
+        upper = min(now_f, window_end, float(seen or s_ts))
         if state == "confirming_exit" and exited_at is not None:
             upper = min(float(exited_at), upper)
         ov_start = max(float(s_ts), window_start)

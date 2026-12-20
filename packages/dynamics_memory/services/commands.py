@@ -60,6 +60,16 @@ class MemoryCommandSuite:
 
     # ---- Chat Commands ----------------------------------------------------
 
+    async def cmd_catchup(self, runtime, context, event, query="", *, timeline=False):
+        from .catchup_binding import command
+
+        text = await command(runtime, context, event, query, timeline=timeline)
+        if text is not None:
+            try:
+                yield cmd_plain(event, text)
+            finally:
+                stop_event(event)
+
     async def cmd_memory_status(self, umo: str) -> str:
         def _query() -> str:
             ev = int((self.store.fetchone("SELECT COUNT(*) AS c FROM evidence WHERE umo = ? AND hidden = 0", (umo,)) or {}).get("c", 0))
@@ -215,14 +225,8 @@ class MemoryCommandSuite:
 
     async def cmd_culture(self, umo: str, query: str = "") -> str:
         def _query() -> str:
-            items = self.cstore.list_culture(umo, status="approved", limit=50)
-            clean_q = str(query or "").strip().casefold()
-            if clean_q:
-                items = [
-                    c for c in items
-                    if clean_q in c.name.casefold() or clean_q in c.meaning.casefold()
-                    or any(clean_q in a.casefold() for a in c.aliases)
-                ]
+            clean_q = str(query or "").strip()
+            items = self.cstore.list_culture(umo, query=clean_q, limit=50) if umo.strip() else []
             if not items:
                 return f"未找到与「{query}」相关的群梗文化。" if clean_q else "本群暂无已收录的群梗文化词条。"
             lines = [f"【群梗文化词典】（共 {len(items)} 条）"]
@@ -381,10 +385,13 @@ class MemoryCommandSuite:
         return {"ok": True, "count": len(hits), "hits": [h.to_dict() for h in hits], "impressions": impressions}
 
     async def tool_store_memory(
-        self, umo: str, content: str, *, persona_id: str = "", atom_type: str = "factual", importance: float = 0.7
+        self, umo: str, content: str, *, persona_id: str = "", atom_type: str = "factual", importance: float = 0.7, allowed=None
     ) -> dict[str, Any]:
         if self.config.get("agent_tools_enable_memorize_tool", False) is False:
             return {"ok": False, "error": "主动记忆写入工具未启用（请在配置中开启）。"}
+        denied = {"ok": False, "error": "本轮受记忆偏好保护，无法写入长期记忆。"}
+        if allowed and not allowed():
+            return denied
         clean = str(content or "").strip()[:1000]
         if not clean:
             return {"ok": False, "error": "记忆内容不能为空。"}
@@ -406,7 +413,10 @@ class MemoryCommandSuite:
                 emb = None
         saved = await self.store.arun(
             lambda: self.store.add_memory(rec, indexed_tokens=index_text(clean, tokenizer=tok), embedding=emb)
+            if not allowed or allowed() else None
         )
+        if saved is None:
+            return denied
         return {"ok": True, "memory_id": saved.id, "content": saved.content}
 
     async def tool_query_group_social(self, umo: str, member_id: str = "", *, persona_id: str = "") -> dict[str, Any]:
@@ -454,10 +464,8 @@ class MemoryCommandSuite:
                 if clean_q:
                     evs = [e for e in evs if clean_q.casefold() in (e.title + e.detail).casefold()]
                 return {"ok": True, "kind": "events", "items": [e.to_dict() for e in evs[:10]]}
-            items = self.cstore.list_culture(umo, status="approved", limit=50)
-            if clean_q:
-                items = [c for c in items if clean_q.casefold() in (c.name + c.meaning).casefold()]
-            return {"ok": True, "kind": "culture", "items": [c.to_dict() for c in items[:10]]}
+            items = self.cstore.list_culture(umo, query=clean_q, limit=10) if umo.strip() else []
+            return {"ok": True, "kind": "culture", "items": [c.to_dict() for c in items]}
 
         return await self.store.arun(_query)
 
@@ -465,6 +473,8 @@ class MemoryCommandSuite:
     def command_catalog() -> list[dict[str, str]]:
         """Metadata list of registered commands & LLM tools for admin visibility."""
         return [
+            {"kind": "command", "name": "/补课", "aliases": "", "description": "按时长、提到我、决定或话题核对本群发言"},
+            {"kind": "command", "name": "/事件线", "aliases": "", "description": "按关键词串联本群事件原文"},
             {"kind": "command", "name": "/记忆", "aliases": "/记忆状态", "description": "查看当前群记忆、证据、学习与群史统计"},
             {"kind": "command", "name": "/搜索记忆", "aliases": "/查记忆", "description": "按关键词执行混合召回检索记忆"},
             {"kind": "command", "name": "/遗忘", "aliases": "/忘掉记忆", "description": "按编号遗忘指定记忆"},

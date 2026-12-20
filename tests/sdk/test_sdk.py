@@ -423,8 +423,10 @@ def test_sdk_hot_reload_preserves_single_hub_and_submodule_aliases() -> None:
     )
     assert spec and spec.loader
     alt_mod = importlib.util.module_from_spec(spec)
-    saved_sdk = sys.modules.get("chat_dynamics.sdk")
-    saved_subs = {s: sys.modules.get(f"chat_dynamics.sdk.{s}") for s in ("types", "bus", "slots", "store", "gateway", "panel", "hub")}
+    parent = sys.modules["chat_dynamics"]
+    saved_sdk = parent.sdk
+    saved = {key: mod for key, mod in sys.modules.items()
+             if key == "chat_dynamics.sdk" or key.startswith("chat_dynamics.sdk.")}
     try:
         sys.modules[alt_pkg] = alt_mod
         spec.loader.exec_module(alt_mod)
@@ -436,11 +438,11 @@ def test_sdk_hot_reload_preserves_single_hub_and_submodule_aliases() -> None:
         for key in list(sys.modules):
             if key == alt_pkg or key.startswith(f"{alt_pkg}."):
                 sys.modules.pop(key, None)
-        if saved_sdk is not None:
-            sys.modules["chat_dynamics.sdk"] = saved_sdk
-        for sub, mod in saved_subs.items():
-            if mod is not None:
-                sys.modules[f"chat_dynamics.sdk.{sub}"] = mod
+        for key in list(sys.modules):
+            if key.startswith("chat_dynamics.sdk.") and key not in saved:
+                sys.modules.pop(key)
+        sys.modules.update(saved)
+        parent.sdk = saved_sdk
 
 
 def test_panel_route_listener_replay_and_live_registration(tmp_path: Path) -> None:

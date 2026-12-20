@@ -83,7 +83,7 @@ def register_feedback_api(
     as_int: Callable[[Any, int], int],
     as_opt_float: Callable[[Any], float | None],
 ) -> None:
-    """Register all 12 `/api/dynamics/memory/feedback/*` routes."""
+    """Register review operations and `/api/dynamics/memory/feedback/*` routes."""
     exporter = feedback_export or FeedbackExportService(store)
 
     def _req_id(q: dict[str, Any], key: str) -> int:
@@ -358,7 +358,34 @@ def register_feedback_api(
         return await replay(store, feedback_eval, _req_id(q,"feedback_id"),
                             str(q.get("provider") or "").strip(),str(q.get("instruction") or ""))
 
+    from .store import feedback_retry, review_board
+
+    operations = review_board.ReviewOperations(store)
+
+    async def review_workbench(params=None, **kwargs):
+        q = extract_args(params, **kwargs)
+        return await store.arun(lambda: review_board.board(store, q))
+
+    async def review_change(body=None, **kwargs):
+        q = extract_args(body=body, **kwargs)
+        return await store.arun(lambda: operations.change(q))
+
+    async def retry_status(params=None, **kwargs):
+        q = extract_args(params, **kwargs)
+        return await store.arun(lambda: feedback_retry.status(store, str(q.get("umo") or "").strip()))
+
+    async def retry_resume(body=None, **kwargs):
+        q = extract_args(body=body, **kwargs)
+        if q.get("confirm") is not True:
+            raise ValueError("请确认解除隔离")
+        return await store.arun(lambda: feedback_retry.resume(
+            store, str(q.get("umo") or "").strip(), str(q.get("batch") or "")))
+
     routes = (
+        ("GET", f"{API_PREFIX}/reviews/board", review_workbench, "学习审核工作台"),
+        ("POST", f"{API_PREFIX}/reviews/change", review_change, "预览或确认归档与恢复"),
+        ("GET", f"{API_PREFIX}/feedback/retries", retry_status, "提炼失败批次"),
+        ("POST", f"{API_PREFIX}/feedback/resume", retry_resume, "解除提炼隔离"),
         ("GET", f"{API_PREFIX}/feedback/queue", review_queue, "优先审核"),
         ("POST", f"{API_PREFIX}/feedback/replay", review_replay, "生成盲测候选"),
         ("GET", f"{API_PREFIX}/feedback/stats", get_feedback_stats, "查询发言效果反馈与 RL 可导出素材统计"),

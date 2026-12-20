@@ -10,6 +10,7 @@ from chat_dynamics.sdk import ExtensionHandle, register_extension
 from .api import register_wiki_api
 from .defaults import (
     API_PREFIX,
+    DEFAULT_GAMES,
     PLUGIN_ID,
     PLUGIN_VERSION,
     apply_wiki_config_patch,
@@ -19,6 +20,7 @@ from .defaults import (
 )
 from .services import GameWikiService
 from .store import WikiCacheStore
+from .store.wiki_cache import STALE_GRACE_SECONDS
 
 
 class GameWikiRuntime:
@@ -36,28 +38,35 @@ class GameWikiRuntime:
     def get_config_payload(self) -> dict[str, Any]:
         return build_wiki_config_payload(self.config)
 
+    def _publish_games(self) -> None:
+        if self.handle is not None and not self.handle.disposed:
+            self.handle.publish_game_catalog(self.service.catalog)
+
     def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         self.config = apply_wiki_config_patch(self.config, patch, self._config_path)
+        self._publish_games()
         return dict(self.config)
 
     def reset_config(self, *, group_id: str | None = None) -> dict[str, Any]:
         self.config = reset_wiki_config(self.config, self._config_path, group_id=group_id)
+        self._publish_games()
         return dict(self.config)
 
     def start(self, *, register_sdk: bool = True) -> ExtensionHandle | None:
         self.store.init()
-        self.store.prune_expired()
+        self.store.prune_expired(grace_seconds=STALE_GRACE_SECONDS)
         if not register_sdk:
             return None
         handle = register_extension(
             plugin_id=PLUGIN_ID,
             version=PLUGIN_VERSION,
             title="游戏百科",
-            description="10 款热门游戏 Wiki + Spire Codex 实时检索与 SQLite 分级缓存。",
+            description=f"{len(DEFAULT_GAMES)} 款内置游戏 Wiki + Spire Codex 实时检索与 SQLite 分级缓存。",
             official=True,
             api_prefix=API_PREFIX,
         )
         self.handle = handle
+        self._publish_games()
         register_wiki_api(
             handle,
             store=self.store,

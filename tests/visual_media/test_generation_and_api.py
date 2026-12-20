@@ -285,7 +285,7 @@ def test_llm_tool_registration_and_execution(tmp_path: Path) -> None:
             }
             for attr in expected_tools:
                 method = getattr(VisualMediaPlugin, attr)
-                assert getattr(method, "_astrbot_llm_tool_name", None) == attr
+                assert _registered_tool(method, attr)
 
             event = SimpleNamespace(unified_msg_origin="qq:group:99")
             res = await plugin.visual_generate_image(event, prompt="pixel cat")
@@ -443,3 +443,10 @@ def test_load_order_bootstrap_before_core_plugin(tmp_path: Path) -> None:
     )
     proc = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+def _registered_tool(method, expected):
+    from visual_media.main import MessageChain
+    if MessageChain is None:
+        return getattr(method, "_astrbot_llm_tool_name", None) == expected
+    from astrbot.core.provider.register import llm_tools
+    return any(t.name == expected and t.handler is method for t in llm_tools.func_list)

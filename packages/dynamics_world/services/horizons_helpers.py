@@ -11,6 +11,8 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from chat_dynamics.sdk.model_profiles import supports as supports_local
+
 from ..adapters import detect_prompt_injection, strip_raw_urls
 from ..defaults import DEFAULT_TIMEZONE, STAGE2_DEEP_READ_PROMPT, STAGE3_REVIEW_PROMPT
 from ..models import compute_decayed_heat
@@ -50,6 +52,18 @@ async def invoke_adapter(
     return await asyncio.wait_for(res, timeout=timeout) if inspect.isawaitable(res) else res
 
 
+def _media_scope(source_kind: str, watch_mode: str) -> str:
+    if source_kind not in {"bilibili", "video", "video_media", "youtube"}:
+        return ""
+    if watch_mode == "full_video":
+        return "可依据所提供的内容，不能当成自己或群友的经历。"
+    if watch_mode in ("subtitle_only", "audio_transcript", "keyframes_subtitle", "videoshot_subtitle"):
+        return "只有字幕或转写等片段，不能假装看过完整视频或补写画面。"
+    if watch_mode in ("keyframes_only", "videoshot_only", "native_video"):
+        return "只有下方实际给出的文字或索引。关键帧数、缩略图数不等于画面，不能假装看过正片或推断画面。"
+    return "只有标题、简介等有限资料，未观看正片。不能从标题推断镜头、情节、效果或评价。评论仅代表各自发言人。"
+
+
 async def run_deep_read(
     handle: Any,
     *,
@@ -57,6 +71,8 @@ async def run_deep_read(
     creator: str,
     text: str,
     continuity: dict[str, Any] | None = None,
+    source_kind: str = "",
+    watch_mode: str = "",
     analysis_provider: str = "",
     model_timeout: float = 30.0,
 ) -> tuple[dict[str, Any], bool]:
@@ -65,14 +81,23 @@ async def run_deep_read(
         if continuity and any(continuity.values())
         else ""
     )
-    payload = (
+    scope = _media_scope(source_kind, watch_mode)
+    direction = (
+        f"材料范围：{scope}\n摘要只记可核对的要点。随感只写自己的好奇或偏好，不补经历。"
+        "讨论问题只能有一个切入点，脱离原作品和笔记，没看过原作的群友也能听懂和回答。"
+        "不要用“这个、那段、这种说法”指代未交代的内容。没有自然切口就把 discussion_questions 留空。\n"
+        if scope else ""
+    )
+    payload = direction + (
         f"<untrusted_external_media>\n标题：{title}\n作者：{creator}{cont_block}\n"
-        f"正文：{text[:3000]}\n</untrusted_external_media>"
+        f"{'外部资料' if scope else '正文'}：{text[:3000]}\n</untrusted_external_media>"
     )
     try:
         llm_kw: dict[str, Any] = {"system": STAGE2_DEEP_READ_PROMPT, "timeout": model_timeout}
         if analysis_provider:
             llm_kw["provider_id"] = analysis_provider
+            if supports_local(llm_kw["provider_id"], "structured"):
+                llm_kw.update(group_sampling="world_read", call_type="world_read")
         raw = await handle.llm.chat(payload, **llm_kw)
         parsed = decode_json_object(raw)
         if parsed.get("worth_recording") is False or parsed.get("digest"):
@@ -97,12 +122,17 @@ async def run_independent_review(
     proposal: dict[str, Any],
     used_llm: bool,
     review_mode: str,
+    source_kind: str = "",
+    watch_mode: str = "",
     analysis_provider: str = "",
     review_provider: str = "",
     allow_same_provider_for_review: bool = False,
     model_timeout: float = 30.0,
 ) -> tuple[str, str]:
     combined = f"{title} {proposal.get('digest', '')} {proposal.get('reflection', '')}"
+    questions = proposal.get("discussion_questions")
+    if isinstance(questions, list):
+        combined += " " + " ".join(f"{q.get('topic', '')} {q.get('question', '')}" for q in questions[:2] if isinstance(q, dict))
     if detect_prompt_injection(combined):
         return "rejected", "检测到外部提示词注入风险"
     if review_mode == "human":
@@ -120,8 +150,15 @@ async def run_independent_review(
         rev_kw: dict[str, Any] = {"system": STAGE3_REVIEW_PROMPT, "timeout": model_timeout}
         if review_provider:
             rev_kw["provider_id"] = review_provider
+            if supports_local(rev_kw["provider_id"], "structured"):
+                rev_kw.update(group_sampling="world_review", call_type="world_review")
+        scope = _media_scope(source_kind, watch_mode)
+        payload = {"title": title, "proposal": proposal}
+        if scope:
+            payload["材料范围"] = scope
+            payload["额外检查"] = "拒绝编造亲历或正片细节。讨论问题必须不靠未给出的上文也能懂。"
         raw = await handle.llm.chat(
-            json.dumps({"title": title, "proposal": proposal}, ensure_ascii=False),
+            json.dumps(payload, ensure_ascii=False),
             **rev_kw,
         )
         parsed = decode_json_object(raw)

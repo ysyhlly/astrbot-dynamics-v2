@@ -198,6 +198,9 @@ def build_decision_state(inp: DecisionInput, *, decision_prompt: str = DEFAULT_D
             if (ev := inp.extra.get(ek)) is not None and ev != "" and ev != [] and ev != {} and ek not in merged_ctx:
                 merged_ctx[ek] = ev
     if merged_ctx:
+        # Middleware finishes concurrently. Retain the compact agency cue even if the world card is large.
+        if "agency" in merged_ctx:
+            merged_ctx = {"agency": merged_ctx.pop("agency"), **merged_ctx}
         state["persona_context"] = _bound_persona_context(merged_ctx)
     state["decision_prompt"] = decision_prompt[:1000]
     raw = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
@@ -380,6 +383,10 @@ def _eligible_for_calibrated_ambient(inp: DecisionInput, *, raw_reason: str) -> 
     if inp.presence_knob not in {"lively", "sensible"}:
         return False
     if raw_reason == "boundary_or_sensitive":
+        return False
+    # A directed peer exchange isn't public chatter. Keep Jev's original outcome and normal thresholds.
+    if (inp.routing.reason.startswith("recipient_") and inp.routing.addressee_ids
+            and not inp.routing.bot_is_addressee):
         return False
     if inp.routing.reason == "rule_explicit_mention" and not inp.routing.bot_is_addressee:
         return False

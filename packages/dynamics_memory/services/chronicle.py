@@ -26,7 +26,8 @@ from ..models import (
     EvidenceTurn,
     ReviewItem,
 )
-from ..store import ChronicleStore, UnifiedMemoryStore
+from ..store import ChronicleStore, UnifiedMemoryStore, culture_reviews
+from .preference_access import contributors
 
 logger = logging.getLogger("dynamics_memory.chronicle")
 
@@ -36,11 +37,11 @@ def _contains_risk_word(text: str) -> bool:
 
 
 def _to_int(value: Any, default: int | None = None) -> int | None:
-    if isinstance(value, bool) or value is None:
+    if isinstance(value, bool) or value is None or (isinstance(value, float) and not value.is_integer()):
         return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -100,12 +101,19 @@ class ChronicleService:
         if not title or not detail:
             raise ValueError("Chronicle event requires title and detail.")
 
-        batch_map = {t.id: t for t in batch_turns if not t.hidden}
+        excluded = self.cstore.excluded(umo)
+        if excluded and any(
+            str(p.get("uid") if isinstance(p, dict) else p).strip() in excluded for p in (raw.get("participants") or [])
+        ):
+            return {"status": "excluded"}
+        batch_map = {t.id: t for t in batch_turns if not t.hidden and t.umo == umo}
         raw_eids = raw.get("evidence_ids") if isinstance(raw.get("evidence_ids"), list) else []
         cited_ids = [eid for item in raw_eids if (eid := _to_int(item)) is not None and eid in batch_map]
         if not cited_ids:
             raise ValueError("Chronicle event must cite valid evidence_ids from the batch.")
         cited_turns = [batch_map[i] for i in dict.fromkeys(cited_ids)]
+        if any(excluded & contributors(t.sender_id, t.metadata) for t in cited_turns):
+            return {"status": "excluded"}
         distinct_authors = count_independent_authors(cited_turns)
 
         risk = bool(raw.get("risk", False)) or kind in {"dispute", "discipline"} or _contains_risk_word(title + detail)
@@ -162,16 +170,28 @@ class ChronicleService:
         batch_turns: list[EvidenceTurn],
     ) -> dict[str, Any]:
         """Validate verbatim quotes & independent sources for group memes/slang/nicknames/scenes."""
-        name = str(raw.get("name", "")).strip()[:80]
-        meaning = str(raw.get("meaning", "")).strip()[:400]
-        usage = str(raw.get("usage", "")).strip()[:200]
+        if not umo.strip() or not isinstance(raw.get("name"), str) or not isinstance(raw.get("meaning"), str):
+            raise ValueError("Culture entry requires group, name and meaning.")
+        name = raw["name"].strip()
+        meaning = raw["meaning"].strip()[:400]
+        usage = str(raw.get("usage") or "").strip()[:200]
         kind = str(raw.get("kind", "slang")).strip()
         if kind not in CULTURE_KINDS:
             kind = "slang"
-        if not name or not meaning:
-            raise ValueError("Culture entry requires name and meaning.")
-
-        batch_map = {t.id: t for t in batch_turns if not t.hidden}
+        if not name or len(name) > 80 or not meaning:
+            raise ValueError("Invalid culture name or meaning.")
+        for field in ("aliases", "timeline", "subjects"):
+            if raw.get(field) is not None and not isinstance(raw[field], list):
+                raise ValueError(f"Culture {field} must be a list.")
+        if raw.get("origin") is not None and not isinstance(raw["origin"], dict):
+            raise ValueError("Culture origin must be an object.")
+        aliases = [a.strip() for a in (raw.get("aliases") or []) if isinstance(a, str) and a.strip()][:10]
+        excluded = self.cstore.excluded(umo)
+        if excluded.intersection(
+            str(uid) for uid in raw.get("subjects") or []
+        ):
+            return {"status": "excluded"}
+        batch_map = {t.id: t for t in batch_turns if not t.hidden and t.umo == umo and 0 < t.id < 2**63}
         raw_sources = list(raw.get("sources") or []) if isinstance(raw.get("sources"), list) else []
         valid_eids: list[int] = []
         for src in raw_sources:
@@ -189,72 +209,50 @@ class ChronicleService:
             raise ValueError("Culture entry must cite valid evidence_ids from the batch.")
 
         cited_turns = [batch_map[i] for i in dict.fromkeys(valid_eids)]
+        if any(excluded & contributors(t.sender_id, t.metadata) for t in cited_turns):
+            return {"status": "excluded"}
         indep = count_independent_authors(cited_turns, raw_sources if raw_sources else None)
-        risk = bool(raw.get("risk", False)) or kind == "nickname" or _contains_risk_word(name + meaning + usage)
-        origin = raw.get("origin") if isinstance(raw.get("origin"), dict) else None
+        risk = bool(raw.get("risk")) or kind == "nickname" or _contains_risk_word(name + meaning + usage + "".join(aliases))
+        origin = raw.get("origin")
         approved_directly = indep >= 2 and not risk and origin is None
-
-        entry = self.cstore.upsert_culture(
-            CultureEntry(
-                umo=umo,
-                name=name,
-                kind=kind,
-                meaning=meaning,
-                usage=usage,
-                aliases=[str(a).strip() for a in (raw.get("aliases") or []) if str(a).strip()][:10],
-                origin=origin,
-                timeline=list(raw.get("timeline") or [])[:10],
-                subjects=[str(s) for s in (raw.get("subjects") or [])][:20],
-                evidence_ids=[t.id for t in cited_turns],
-                independent_count=indep,
-                risk=risk,
-                status="approved" if approved_directly else "pending",
-            )
+        entry = CultureEntry(
+            umo=umo, name=name, kind=kind, meaning=meaning, usage=usage, aliases=aliases, origin=origin,
+            timeline=list(raw.get("timeline") or [])[:10],
+            subjects=[str(s) for s in (raw.get("subjects") or [])][:20],
+            evidence_ids=[t.id for t in cited_turns], independent_count=indep, risk=risk,
+            status="approved" if approved_directly else "pending",
         )
-        if approved_directly:
-            return {"status": "approved", "culture": entry.to_dict()}
-
-        review = self.store.enqueue_review(
-            ReviewItem(
-                umo=umo,
-                domain="chronicle",
-                kind="chronicle_culture",
-                target_id=str(entry.id),
-                title=f"[群文化/{kind}] {entry.name}",
-                payload=entry.to_dict(),
-                before={"status": "pending"},
-                evidence_ids=entry.evidence_ids,
-                reason="risk_or_origin_review" if (risk or origin) else "needs_independent_corroboration",
-            )
+        reason = "risk_or_origin_review" if risk or origin is not None else "needs_independent_corroboration"
+        return culture_reviews.propose(
+            self.cstore, entry, "existing_culture" if approved_directly else reason, cited_turns
         )
-        return {"status": "pending_review", "culture": entry.to_dict(), "review": review.to_dict()}
 
     def apply_review(self, review: ReviewItem, *, actor: str = "admin") -> dict[str, Any]:
+        if review.kind == "chronicle_culture":
+            return culture_reviews.decide(self.cstore, review, "approved", actor)
         tid = int(review.target_id)
         if review.kind == "chronicle_event":
             self.cstore.set_event_status(tid, "admitted")
-        elif review.kind == "chronicle_culture":
-            self.cstore.set_culture_status(tid, "approved")
         self.store.set_review_status(review.id, "approved", actor=actor)
         return {"review_id": review.id, "target_id": tid, "status": "approved"}
 
     def reject_review(self, review: ReviewItem, *, actor: str = "admin") -> dict[str, Any]:
+        if review.kind == "chronicle_culture":
+            return culture_reviews.decide(self.cstore, review, "rejected", actor)
         tid = _to_int(review.target_id, 0) or 0
         if tid > 0:
             if review.kind == "chronicle_event":
                 self.cstore.set_event_status(tid, "rejected")
-            elif review.kind == "chronicle_culture":
-                self.cstore.set_culture_status(tid, "rejected")
         self.store.set_review_status(review.id, "rejected", actor=actor)
         return {"review_id": review.id, "domain": review.domain, "target_id": tid, "status": "rejected"}
 
     def rollback_review(self, review: ReviewItem, *, actor: str = "admin") -> dict[str, Any]:
+        if review.kind == "chronicle_culture":
+            return culture_reviews.decide(self.cstore, review, "rolled_back", actor)
         tid = int(review.target_id)
         prev = str(review.before.get("status", "pending")) if isinstance(review.before, dict) else "pending"
         if review.kind == "chronicle_event":
             self.cstore.set_event_status(tid, prev)
-        elif review.kind == "chronicle_culture":
-            self.cstore.set_culture_status(tid, prev)
         self.store.set_review_status(review.id, "rolled_back", actor=actor)
         return {"review_id": review.id, "target_id": tid, "status": "rolled_back"}
 
@@ -312,13 +310,16 @@ class ChronicleService:
         """Compile or return cached biography (小记/小传/列传), honoring instant privacy hiding."""
         def _prepare() -> tuple[int, bool, BiographyResult | None, list[dict[str, Any]], dict[str, Any] | None]:
             rev_val = self.cstore.privacy_revision(umo)
-            if self.cstore.is_hidden(umo, "member", member_id):
+            if member_id in self.cstore.excluded(umo) or self.cstore.is_hidden(umo, "member", member_id):
                 return rev_val, True, None, [], None
             if not force:
                 cached_bio = self.cstore.get_cached_biography(umo, member_id, style, rev_val)
                 if cached_bio is not None:
                     return rev_val, False, cached_bio, [], None
             turns_page = self.store.list_evidence(umo, sender_id=member_id, limit=20)
+            excluded = self.cstore.excluded(umo)
+            turns_page["items"] = [t for t in turns_page["items"]
+                                   if not excluded & contributors(t["sender_id"], t.get("metadata"))]
             grade_info = self.evaluate_member_tier(umo, member_id)
             return rev_val, False, None, turns_page["items"], grade_info
 
@@ -419,8 +420,9 @@ class ChronicleService:
     ) -> ChronicleVolume:
         """Compile admitted events for a group into a persistent ChronicleVolume."""
         def _load_inputs() -> tuple[list[ChronicleEvent], int]:
+            rev = self.cstore.privacy_revision(umo)
             evs = list(reversed(self.cstore.list_events(umo, status="admitted", since=since, limit=80)))
-            return evs, self.cstore.privacy_revision(umo)
+            return evs, rev
 
         events, rev = await self.store.arun(_load_inputs)
         now = time.time()

@@ -8,6 +8,7 @@ import AppIcon from "@/components/AppIcon.vue";
 import BaseModal from "@/components/BaseModal.vue";
 import BaseDrawer from "@/components/BaseDrawer.vue";
 import MemoryRelationsPanel from "@/views/memory/MemoryRelationsPanel.vue";
+import ReviewWorkbench from "./ReviewWorkbench.vue";
 import MemoryFeedbackPanel from "@/views/memory/MemoryFeedbackPanel.vue";
 
 export interface ReviewItem {
@@ -22,6 +23,10 @@ export interface ReviewItem {
   before?: Record<string, unknown>;
   payload?: Record<string, unknown>;
   old_memory_content?: string;
+  review_state?: "current" | "recheck" | "unavailable";
+  manual_only?: boolean;
+  review_quarantined?: boolean;
+  current_meaning?: string;
   created_at?: number;
 }
 
@@ -87,6 +92,7 @@ const emit = defineEmits<{
 }>();
 
 const REVIEW_STATUS_LABELS: Record<string, string> = {
+  archived: "已归档",
   pending: "待审核",
   approved: "已通过",
   rejected: "已驳回",
@@ -146,13 +152,27 @@ const feedbackRef = ref<InstanceType<typeof MemoryFeedbackPanel> | null>(null);
 const loading = ref(false);
 
 // Reviews
-const reviewFilters = reactive({ status: "pending", domain: "" });
+const boardVersion = ref(0);
+const focusReview = ref(0);
+function inspectReview(id: number) {
+  focusReview.value = id;
+  Object.assign(reviewFilters, { quarantined: false, status: "pending", domain: "learning" });
+  void loadReviews(true);
+}
+function resetFocus() {
+  focusReview.value = 0;
+  void loadReviews(true);
+}
+const reviewFilters = reactive({ status: "pending", domain: "", quarantined: false });
+let reviewRequest = 0;
 const reviews = ref<ReviewItem[]>([]);
 const reviewsTotal = ref(0);
 const reviewsOffset = ref(0);
 const selectedReviewIds = ref<number[]>([]);
 const batchReviewBusy = ref(false);
-const pendingReviews = computed(() => reviews.value.filter((r) => r.status === "pending"));
+const canBatch = (r: ReviewItem) => r.status === "pending" && !r.manual_only && !r.review_quarantined &&
+  r.review_state !== "recheck" && r.review_state !== "unavailable";
+const pendingReviews = computed(() => reviews.value.filter(canBatch));
 
 // Traits
 const PAGE_SIZE = 50;
@@ -234,16 +254,23 @@ function summarizeJson(obj: unknown): string {
 
 async function loadReviews(resetOffset = false, allowClampRetry = true) {
   if (resetOffset) reviewsOffset.value = 0;
+  const request = ++reviewRequest;
+  const scope = props.umo;
+  selectedReviewIds.value = [];
+  reviews.value = [];
   loading.value = true;
   try {
     const res = await apiGet<{ items?: ReviewItem[]; total?: number }>(`${props.apiPrefix}/reviews`, {
       umo: props.umo || undefined,
+      review_id: focusReview.value || undefined,
+      quarantined: reviewFilters.quarantined || undefined,
       status: reviewFilters.status || "all",
       domain: reviewFilters.domain || undefined,
       limit: PAGE_SIZE,
       offset: reviewsOffset.value,
     });
     const items = res?.items ?? [];
+    if (request !== reviewRequest || scope !== props.umo) return;
     const total = res?.total ?? items.length;
     reviews.value = items;
     reviewsTotal.value = total;
@@ -258,7 +285,7 @@ async function loadReviews(resetOffset = false, allowClampRetry = true) {
   } catch (err) {
     pushToast(`加载审核队列失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    loading.value = false;
+    if (request === reviewRequest) loading.value = false;
   }
 }
 
@@ -269,26 +296,32 @@ function pageReviews(delta: number) {
   void loadReviews(false);
 }
 
-async function actOnReview(item: ReviewItem, action: "approve" | "reject" | "rollback") {
-  const labels = { approve: "通过", reject: "驳回", rollback: "回滚" };
-  if (action === "reject" || action === "rollback") {
+async function actOnReview(item: ReviewItem, action: "approve" | "reject" | "rollback" | "repropose") {
+  const labels = { approve: "通过", reject: "驳回", rollback: "回滚", repropose: "重新提审" };
+  const scope = props.umo;
+  if (action !== "approve" || item.review_quarantined) {
     const ok = await confirmAction({
       title: `确认${labels[action]}审核条目`,
       target: `#${item.id} · ${item.title}`,
-      message: `确定${labels[action]}该审核条目吗？`,
+      message: action === "repropose" ? "将按当前版本复核证据并生成新提案，仍需单独通过才能公开。" :
+        action === "approve" ? "通过后，仅此版本的释义会在原群公开。" : "确定执行该操作吗？",
       confirmLabel: `确认${labels[action]}`,
       danger: true,
     });
     if (!ok) return;
   }
+  if (scope !== props.umo || (scope && item.umo !== scope)) return;
   try {
     await apiPost(`${props.apiPrefix}/reviews/action`, {
       review_id: item.id,
+      umo: item.umo,
       action,
       actor: "admin",
     });
-    void logAudit("memory", `review_${action}`, { review_id: item.id, title: item.title });
+    void logAudit("memory", `review_${action}`, { review_id: item.id });
     pushToast(`审核条目 #${item.id} 已${labels[action]}`, "success");
+    boardVersion.value++;
+    focusReview.value = 0;
     await Promise.all([loadReviews(), loadTraits()]);
     emit("changed");
   } catch (err) {
@@ -342,6 +375,7 @@ async function batchActReviews(action: "approve" | "reject") {
         (res?.failed_count ? `，失败 ${res.failed_count} 条` : ""),
       "success",
     );
+    boardVersion.value++;
     await Promise.all([loadReviews(), loadTraits()]);
     emit("changed");
   } catch (err) {
@@ -675,6 +709,7 @@ async function refreshAll() {
 watch(
   () => props.umo,
   () => {
+    focusReview.value = 0;
     membersLoaded.value = false;
     void loadReviews(true);
     void loadTraits(true);
@@ -740,22 +775,30 @@ defineExpose({ refresh: refreshAll });
           <p class="card-desc">记忆冲突取代、学习特质提议与风险群史条目统一在此审阅并支持版本回滚。</p>
         </div>
         <div class="row">
-          <select v-model="reviewFilters.domain" class="select" style="width: 120px" @change="loadReviews(true)">
+          <label class="row" style="gap:6px">
+            <input type="checkbox" v-model="reviewFilters.quarantined" @change="resetFocus" />
+            仅看隔离群梗
+          </label>
+          <select :disabled="reviewFilters.quarantined" v-model="reviewFilters.domain" class="select" style="width: 120px" @change="resetFocus">
             <option value="">全部领域</option>
             <option value="memory">记忆</option>
             <option value="learning">学习</option>
             <option value="chronicle">群史</option>
           </select>
-          <select v-model="reviewFilters.status" class="select" style="width: 125px" @change="loadReviews(true)">
+          <select :disabled="reviewFilters.quarantined" v-model="reviewFilters.status" class="select" style="width: 125px" @change="resetFocus">
             <option value="pending">待审核</option>
             <option value="approved">已通过</option>
             <option value="rejected">已驳回</option>
             <option value="rolled_back">已回滚</option>
+            <option value="archived">已归档</option>
             <option value="all">全部状态</option>
           </select>
         </div>
       </div>
 
+      <ReviewWorkbench v-if="umo" :key="boardVersion" :umo="umo" :api-prefix="apiPrefix" @inspect="inspectReview" @changed="inspectReview(0)" />
+      <p v-else class="muted">选择群后可查看每日精选、相似候选和过期归档。</p>
+      <button v-if="focusReview" class="btn btn-sm" @click="inspectReview(0)">正在单独查看 #{{ focusReview }} · 返回队列</button>
       <div v-if="pendingReviews.length" class="row-between card-subtle" style="padding: 8px 12px">
         <label class="row" style="font-size: 12.5px; cursor: pointer">
           <input
@@ -789,7 +832,7 @@ defineExpose({ refresh: refreshAll });
           <div class="row-between">
             <div class="row" style="flex-wrap: wrap">
               <input
-                v-if="r.status === 'pending'"
+                v-if="canBatch(r)"
                 type="checkbox"
                 :checked="selectedReviewIds.includes(r.id)"
                 style="width: 15px; height: 15px; accent-color: var(--ds-accent); cursor: pointer"
@@ -813,7 +856,8 @@ defineExpose({ refresh: refreshAll });
               <span class="badge mono muted">{{ r.umo }}</span>
             </div>
             <div class="row">
-              <button v-if="r.status === 'pending'" class="btn btn-sm btn-primary" @click="actOnReview(r, 'approve')">
+              <button v-if="r.review_state === 'recheck'" class="btn btn-sm" @click="actOnReview(r, 'repropose')">重新提审</button>
+              <button v-else-if="r.status === 'pending' && r.review_state !== 'unavailable'" class="btn btn-sm btn-primary" @click="actOnReview(r, 'approve')">
                 <AppIcon name="check" :size="13" /> 通过
               </button>
               <button v-if="r.status === 'pending'" class="btn btn-sm btn-danger" @click="actOnReview(r, 'reject')">
@@ -826,6 +870,10 @@ defineExpose({ refresh: refreshAll });
           </div>
 
           <div style="font-weight: 650">{{ r.title }}</div>
+          <p v-if="r.review_state === 'unavailable'" class="muted">词条已隐藏或不可用，无法批准。</p>
+          <p v-else-if="r.review_state === 'recheck'" class="muted">旧提案与现有版本不一致。请重新核对证据后单独提审。</p>
+          <p v-else-if="r.review_quarantined" class="muted">当前词条已隔离。审核此版本后才能恢复群内查询。</p>
+          <p v-if="r.current_meaning">现行释义　{{ r.current_meaning }}</p>
           <div v-if="r.reason" class="muted" style="font-size: 12.5px">说明：{{ r.reason }}</div>
 
           <!-- Conflict / Proposal Diff Box -->
@@ -833,7 +881,7 @@ defineExpose({ refresh: refreshAll });
             <div v-if="r.old_memory_content || (r.before && Object.keys(r.before).length)" class="diff-pane is-before">
               <div class="field-label" style="margin-bottom: 4px">原值 / 旧记忆</div>
               <pre class="mono" style="margin: 0; white-space: pre-wrap; font-size: 12px">{{
-                r.old_memory_content || summarizeJson(r.before)
+                r.old_memory_content || summarizeJson(r.before?.base || r.before)
               }}</pre>
             </div>
             <div v-if="r.payload && Object.keys(r.payload).length" class="diff-pane is-after">

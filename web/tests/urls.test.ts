@@ -1,4 +1,5 @@
 import test from "node:test";
+import "./threadGraph.test.ts";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -759,4 +760,26 @@ test("V2-PART1-03: decision snapshot counterfactual payload, labeling specs, and
   };
   assert.equal(replayed.changed, true);
   assert.equal(replayed.counterfactual_overrides.override_reply_to_sender_id, "other_member_999");
+});
+
+
+test("生活设置保留成长限制，生活行动不挤占成长额度", async () => {
+  const {lifePatch, lifeStatus} = await import("../src/views/autonomy/life.ts");
+  const {actionWindow, displayStage} = await import("../src/views/autonomy/format.ts");
+  const base = {enabled:false, share:false, limited:false, gap:90, limit:6};
+  const on = {...base, enabled:true};
+  assert.deepEqual(lifePatch(base, on, false), {autonomy_life_enabled:true});
+  assert.deepEqual(lifePatch(base, on, true), {
+    autonomy_life_enabled:true, autonomy_growth_writes_only:false, autonomy_growth_life_writes_only:true,
+  });
+  assert.deepEqual(lifePatch(on, {...on,share:true}, false), {autonomy_life_sharing_enabled:true});
+  assert.deepEqual(lifePatch(on, base, true), {autonomy_life_enabled:false});
+  for (const bad of [{gap:14},{gap:1441},{limit:-1},{limit:21},{limit:1.5}]) {
+    assert.throws(() => lifePatch(on, {...on, ...bad}, false));
+  }
+  assert.equal(lifeStatus({blocked:"growth_only",available:[],recent:[]},on,"live"),"当前仅允许成长写入");
+  assert.equal(lifeStatus({available:["life_story"],recent:[]},on,"shadow"),"仅预演");
+  assert.equal(displayStage("life_story"),"推进手稿");
+  const rows = ["act","life","grow"].map((action,i)=>({cycle_id:String(i), action, mode:"live",created_at:100+i}));
+  assert.equal(actionWindow(rows,"live",3,130).consumed,2);
 });

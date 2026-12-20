@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from . import feedback_quality as quality
 import time
 from typing import Any
 
 from chat_dynamics.sdk import ExtensionHandle, ReplySentEvent
+from chat_dynamics.sdk.model_profiles import supports as supports_local
 
 from ..defaults import (
     DEFAULT_CONFIG,
@@ -20,8 +20,10 @@ from ..defaults import (
 )
 from ..models import UtteranceFeedback
 from ..store import UnifiedMemoryStore
+from . import feedback_quality as quality
 from .commands import normalize_persona_id
 from .feedback_emoji import compute_emoji_score_for_config
+from .feedback_lineage import FeedbackLineage, is_private_umo
 from .feedback_utils import (
     SIGNAL_BASE_REWARD as _SIGNAL_BASE_REWARD,  # noqa: F401
 )
@@ -119,6 +121,27 @@ class FeedbackEvalService:
 
     # ---- 1. Record Bot Reply ----------------------------------------------
 
+    def find_sent_reply(self, event: ReplySentEvent) -> UtteranceFeedback | None:
+        """Look up the delivery before taking any new feedback side effects."""
+        meta = event.metadata if isinstance(event.metadata, dict) else {}
+        for mid in (meta.get("platform_msg_ids") or [])[:16]:
+            existing = self.store.feedback.find_by_platform_msg_id(event.umo, str(mid).strip())
+            if existing:
+                return existing
+        bot_id = str(meta.get("bot_msg_id") or "").strip()[:120]
+        if bot_id:
+            row = self.store.fetchone(
+                "SELECT id FROM utterance_feedback WHERE umo=? AND bot_msg_id=? LIMIT 1", (event.umo, bot_id)
+            )
+        else:
+            row = self.store.fetchone(
+                "SELECT id FROM utterance_feedback WHERE umo=? AND replied_at=? AND trigger_msg_id=? "
+                "AND reply_text=? AND persona_id=? AND bot_msg_id='' AND platform_msg_ids_json='[]' LIMIT 1",
+                (event.umo, event.timestamp, str(meta.get("trigger_msg_id") or "").strip()[:120],
+                 event.reply_text.strip()[:4000], normalize_persona_id(event.persona_id, self.config)),
+            )
+        return self.store.feedback.get_feedback(row["id"]) if row else None
+
     def record_bot_reply(self, event: ReplySentEvent, bot_evidence_id: int) -> UtteranceFeedback | None:
         """Persist a newly sent bot reply as a pending utterance for window observation."""
         if self.config.get("feedback_learning_enabled", True) is False:
@@ -134,12 +157,14 @@ class FeedbackEvalService:
         target_name = str(meta.get("trigger_sender_name") or "").strip()[:120]
         trigger_text = str(meta.get("trigger_text") or "").strip()[:1000]
 
-        if (not target_id or not trigger_text) and trigger_msg_id:
+        trigger_ids = []
+        if trigger_msg_id:
             row = self.store.fetchone(
-                "SELECT sender_id, sender_name, text FROM evidence WHERE umo = ? AND message_id = ? ORDER BY id DESC LIMIT 1",
+                "SELECT id, sender_id, sender_name, text FROM evidence WHERE umo = ? AND message_id = ? ORDER BY id DESC LIMIT 1",
                 (event.umo, trigger_msg_id),
             )
             if row:
+                trigger_ids.append(row["id"])
                 target_id = target_id or str(row["sender_id"] or "").strip()[:120]
                 target_name = target_name or str(row["sender_name"] or "").strip()[:120]
                 trigger_text = trigger_text or str(row["text"] or "").strip()[:1000]
@@ -171,8 +196,8 @@ class FeedbackEvalService:
         item = UtteranceFeedback(
             umo=event.umo, group_id=str(event.group_id or ""),
             persona_id=normalize_persona_id(event.persona_id, self.config),
-            is_private=bool(meta.get("is_private", False)), bot_evidence_id=max(0, int(bot_evidence_id or 0)),
-            bot_msg_id=bot_msg_id, trigger_msg_id=trigger_msg_id, target_member_id=target_id,
+            is_private=is_private_umo(event.umo) or bool(meta.get("is_private", False)), bot_evidence_id=max(0, int(bot_evidence_id or 0)),
+            bot_msg_id=bot_msg_id, trigger_msg_id=trigger_msg_id, evidence_ids=trigger_ids, target_member_id=target_id,
             target_member_name=target_name, context_summary=ctx_summary, trigger_text=trigger_text,
             reply_text=reply_text[:4000], draft_text=str(meta.get("draft_text") or "").strip()[:4000],
             sent_segments=segments, vibe_mode=str(meta.get("vibe_mode") or "").strip()[:64],
@@ -187,7 +212,20 @@ class FeedbackEvalService:
         )
         tok = str(self.config.get("tokenizer", "builtin"))
         idx_src = " ".join(p for p in (trigger_text, reply_text, ctx_summary, target_name) if p)
-        return self.store.feedback.create_pending_utterance(item, indexed_tokens=index_text(idx_src, tokenizer=tok))
+        tokens = index_text(idx_src, tokenizer=tok)
+        with self.store.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            if duplicate := self.find_sent_reply(event):
+                return duplicate
+            lineage = FeedbackLineage(self.store)
+            cases = [
+                i for i in item.injected_case_ids if (case := self.store.feedback.get_feedback(i))
+                and case.umo == item.umo and case.window_status == "evaluated" and lineage.case(case, persona_id=item.persona_id)
+            ]
+            lessons = [i for i in item.injected_lesson_ids if lineage.lesson({"id": i}, item.umo, persona_id=item.persona_id)]
+            self.store.feedback.record_injection(cases, lessons, now=item.replied_at)
+            return self.store.feedback.create_pending_utterance(item, indexed_tokens=tokens)
 
     # ---- 2. Batched Window Evaluation & Closed-Loop Backprop --------------
 
@@ -262,7 +300,8 @@ class FeedbackEvalService:
             )
             if persona_id:
                 raw = [c for c in raw if not c["feedback"].persona_id or c["feedback"].persona_id == persona_id]
-            return raw[:batch_lim]
+            lineage = FeedbackLineage(self.store)
+            return [c for c in raw if lineage.case(c["feedback"])][:batch_lim]
 
         candidates = await self.store.arun(_fetch)
         if not candidates:
@@ -281,6 +320,8 @@ class FeedbackEvalService:
                 raw_reply = await self.handle.llm.chat(
                     self._build_eval_prompt(batch, now), system=sys_prompt + quality.RUBRIC, provider_id=pid,
                     timeout=_EVAL_CHAT_TIMEOUT_S, umo=batch[0]["feedback"].umo,
+                    **({"group_sampling": "feedback_eval", "call_type": "feedback_eval"}
+                       if supports_local(pid, "structured") else {}),
                 )
                 obj = parse_json_object(raw_reply)
                 entries = obj.get("evaluations", [obj])
@@ -375,6 +416,8 @@ class FeedbackEvalService:
                 fb,followups,entry,verdict,sig,is_cold,conf,emoji_info)
             if evidence_meta["insufficient"] or sig == "natural_closure":
                 rewrite = ""
+            if evidence_meta.get("soft_boundary"):
+                diagnosis, tags = "对方要求收住当前表达，态度未确认，暂不参与正负学习。", ["边界待确认"]
             timing_miss = is_timing_miss_values(
                 verdict=verdict,
                 signal_type=sig,
@@ -398,7 +441,7 @@ class FeedbackEvalService:
             breakdown["feedback_layer"] = (
                 "timing_miss" if timing_miss else ("content_mistake" if verdict == "negative" else verdict)
             )
-            emoji_bonus = float(emoji_info["bonus"])
+            emoji_bonus = 0.0 if evidence_meta.get("soft_boundary") else float(emoji_info["bonus"])
             if fb.emoji_reactions or emoji_bonus != 0.0:
                 breakdown["base_reward_before_emoji"] = reward
                 breakdown["emoji_reaction_bonus"] = emoji_bonus
@@ -420,6 +463,9 @@ class FeedbackEvalService:
                 rs: str = react_summary, eids: list[int] = ev_ids, idx: str = indexed, eb: float = emoji_bonus,
                 tm: bool = timing_miss,
             ) -> UtteranceFeedback | None:
+                lineage = FeedbackLineage(self.store)
+                if not lineage.case(f_obj) or not lineage.visibility.evidence(f_obj.umo, f_obj.persona_id, set(eids)):
+                    return None
                 saved = self.store.feedback.save_evaluation(
                     i, verdict=v, signal_type=s, is_cold_room=cold, confidence=c_val, reward=rew,
                     reward_breakdown=brk, tags=tgs, diagnosis=diag, suggested_rewrite=rw,
@@ -455,6 +501,7 @@ class FeedbackEvalService:
         sender_id: str = "",
         query: str = "",
         config: dict[str, Any] | None = None,
+        consume: bool = True,
     ) -> tuple[str, list[int], list[int]]:
         """Recall relevant positive/negative cases and active lessons into a budgeted prompt block."""
         cfg = config if config is not None else self.config
@@ -475,23 +522,29 @@ class FeedbackEvalService:
             umo, persona_id=persona_id, sender_id=sender_id, fts_query=fts_q,
             min_confidence=min_conf, cooldown_s=cooldown_s, limit=24,
         )
-        eligible = [c for c in candidates if not quality.uncertain(c) and (c.pinned or c.effectiveness_score > 0.25)]
-        pos_cases = [c for c in eligible if c.effective_verdict == "positive"][:max_pos]
-        neg_cases = [
-            c for c in eligible
-            if c.effective_verdict == "negative" and not is_timing_miss(c)
-        ][:max_neg]
+        lineage = FeedbackLineage(self.store)
+        pos_cases, neg_cases = [], []
+        for case in candidates:
+            if len(pos_cases) >= max_pos and len(neg_cases) >= max_neg:
+                break
+            if quality.uncertain(case) or not (case.pinned or case.effectiveness_score > 0.25):
+                continue
+            if case.effective_verdict == "positive" and len(pos_cases) < max_pos:
+                if lineage.case(case, persona_id=persona_id):
+                    pos_cases.append(case)
+            elif case.effective_verdict == "negative" and len(neg_cases) < max_neg and not is_timing_miss(case):
+                if lineage.case(case, persona_id=persona_id):
+                    neg_cases.append(case)
 
         forbidden = self._forbidden_phrases()
-        raw_lessons = self.store.feedback.list_active_lessons(
-            umo, persona_id=persona_id, include_global=include_global, member_id=sender_id,
+        lessons = self.store.feedback.list_active_lessons(
+            umo, persona_id=persona_id, include_global=include_global, member_id=sender_id, lineage=lineage,
+            take=max_lessons, accept=lambda ls: (
+                not (ls.hit_count >= 3 and ls.effectiveness_score < 0.30)
+                and (sender_id or not ls.member_id)
+                and not find_redline_violation(f"{ls.situation} {ls.guidance}", forbidden)
+            ),
         )
-        lessons = [
-            ls for ls in raw_lessons
-            if not (ls.hit_count >= 3 and ls.effectiveness_score < 0.30)
-            and (sender_id or not ls.member_id)
-            and not find_redline_violation(f"{ls.situation} {ls.guidance}", forbidden)
-        ][:max_lessons]
 
         if not pos_cases and not neg_cases and not lessons:
             return "", [], []
@@ -535,5 +588,6 @@ class FeedbackEvalService:
         if not used_case_ids and not used_lesson_ids:
             return "", [], []
 
-        self.store.feedback.record_injection(used_case_ids, used_lesson_ids)
+        if consume:
+            self.store.feedback.record_injection(used_case_ids, used_lesson_ids)
         return "\n".join(lines), used_case_ids, used_lesson_ids

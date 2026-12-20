@@ -288,9 +288,13 @@ def test_mem09_mem18_mem19_mem25_web13_feedback_fixes(tmp_path: Path) -> None:
 
         # MEM-19: review_queue for expression_lesson stores real evidence_ids, not feedback_ids
         rt.config["feedback_lesson_review_mode"] = "review_queue"
-        rt.store.feedback.create_pending_utterance(
+        # Real evidence records are required. Their IDs must not overlap the case IDs.
+        for i in range(1, 89):
+            rt.store.add_evidence(EvidenceTurn(umo=umo, sender_id="speaker", text=f"sample {i}"))
+        sample = rt.store.feedback.create_pending_utterance(
             UtteranceFeedback(umo=umo, reply_text="样本", window_status="evaluated", verdict="positive", evidence_ids=[77, 88])
         )
+        assert sample.id not in {77, 88}
         hub.llm.bind_chat(lambda *_a, **_kw: asyncio.sleep(0, result=json.dumps({"group_lessons": [{"lesson_key": "k_ev", "kind": "do", "situation": "s", "guidance": "保持自然"}]})))
         asyncio.run(rt.feedback_distill.distill_lessons(umo, force=True))
         revs = rt.store.list_reviews(umo, domain="learning", status="pending")["items"]

@@ -283,7 +283,7 @@ async function load() {
         plugin_id: "game_wiki",
         permission: "member",
         usage: "/wiki <游戏|列表> [关键词]",
-        description: "手动检索 10 款内置游戏 Wiki（BWIKI / PRTS / wiki.gg / Liquipedia / Spire Codex）",
+        description: "检索游戏百科，例如 /wiki 鸭科夫 地窖钥匙",
       });
       const wikiTools: LlmToolSpec[] = [
         {

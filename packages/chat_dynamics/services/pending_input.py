@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -16,6 +17,58 @@ logger = logging.getLogger("chat_dynamics.pending")
 
 SpawnFn = Callable[[Awaitable[Any]], asyncio.Task[Any]]
 SoftTimeoutCallback = Callable[[DebounceResult], Awaitable[None]]
+
+
+class IncompletenessDetector:
+    """Zero-dependency bilingual incompleteness detector for turn-taking debounce."""
+
+    RE_ZH_CONJ = re.compile(
+        r"(?:因为|所以|但是|但|而且|并且|如果|要是|假如|虽然|虽说|不过|然后|还有|以及|或者|或是|另外|话说|就是说|也就是|比如|譬如|哪怕|万一|既然|不仅|况且|除非|免得|以防|只要|只有)"
+        r"[，,、:：…\.。 \t~～]*$",
+        re.IGNORECASE,
+    )
+    RE_ZH_CONJ_EXEMPT = re.compile(r"(?:然后呢|所以呢|不过如此|知其所以然|理所当然)[？?。！!\s]*$")
+    RE_EN_CONJ = re.compile(
+        r"\b(?:and|or|but|because|so|if|then|although|even\s+though|also|plus|yet|while|when|since|unless|until|otherwise|cuz|cos)\b"
+        r"[\s.,:;~…—\-_]*$",
+        re.IGNORECASE,
+    )
+    RE_EN_CONJ_EXEMPT = re.compile(
+        r"\b(?:think|hope|guess|suppose|believe|told\s+you|see\s+you|okay|ok|alright)\s+(?:so|then)\b[\s.!?]*$",
+        re.IGNORECASE,
+    )
+    RE_HANGING_PUNCT = re.compile(r"(?:\.{2,}|…+|。{2,}|——+|—+|--+|[,，、\\:：;；])\s*$")
+    RE_SUSPENSION = re.compile(
+        r"^\s*(?:等一下|等等|稍等|稍等一下|等我一下|等下|等会|等会儿|慢着|别急|先别|马上来|"
+        r"wait|hold\s+on|one\s+sec|sec|gimme\s+a\s+sec|brb)[\s.,!~…—\-]*$",
+        re.IGNORECASE,
+    )
+    RE_HANGING_HEAD = re.compile(
+        r"^\s*(?:我刚才|刚才|刚刚|关于|至于|对于|按照|根据|如果说|我想说|实际上|其实|你看|还有)[^。！？!?]+$"
+    )
+    AUTONOMOUS_COMPLETE = frozenset(
+        {
+            "好", "好的", "行", "不行", "可以", "收到", "明白", "对", "对的", "是的", "不是",
+            "没问题", "知道", "知道了", "不用", "谢谢", "没事", "算了", "6", "666", "确实",
+            "赞", "早", "晚安", "拜拜", "再见", "哈哈", "哈哈哈", "草",
+            "ok", "okay", "kk", "yes", "no", "yep", "nope", "sure", "fine", "thanks", "ty", "lol",
+        }
+    )
+    BRACKET_PAIRS = (("(", ")"), ("[", "]"), ("{", "}"), ("（", "）"), ("【", "】"), ("《", "》"), ("「", "」"))
+
+    def is_incomplete(self, text: str) -> bool:
+        clean = (text or "").strip()
+        if not clean or clean.lower() in self.AUTONOMOUS_COMPLETE:
+            return False
+        if self.RE_SUSPENSION.match(clean) or clean.count("```") % 2 != 0:
+            return True
+        if any(clean.count(o) > clean.count(c) for o, c in self.BRACKET_PAIRS):
+            return True
+        if self.RE_ZH_CONJ.search(clean) and not self.RE_ZH_CONJ_EXEMPT.search(clean):
+            return True
+        if self.RE_EN_CONJ.search(clean) and not self.RE_EN_CONJ_EXEMPT.search(clean):
+            return True
+        return bool(self.RE_HANGING_PUNCT.search(clean) or (len(clean) <= 18 and self.RE_HANGING_HEAD.match(clean)))
 
 
 @dataclass(slots=True)
@@ -104,6 +157,11 @@ class PendingInputManager:
         for key, entry in list(self._entries.items()):
             if entry.result is result and not entry.awaiting_input:
                 self._entries.pop(key, None)
+
+    def pending_for(self, umo: str, user_id: str, *, now: float) -> PendingUtterance | None:
+        """Inspect ownership without cancelling a still-valid per-speaker wait."""
+        entry = self._entries.get((umo, user_id.strip()))
+        return entry if entry is not None and now < entry.deadline else None
 
     def claim_for_user(
         self, umo: str, user_id: str, *, now: float | None = None

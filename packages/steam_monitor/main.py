@@ -18,6 +18,7 @@ if "chat_dynamics.sdk" not in sys.modules:
 
 from .defaults import PLUGIN_VERSION
 from .runtime import SteamMonitorRuntime
+from .services.delivery import send_direct
 from .services.html_renderer import is_http_url
 
 logger = logging.getLogger("steam_monitor.main")
@@ -125,18 +126,17 @@ class SteamMonitorPlugin(Star):
             html_render_fn=html_render_fn if callable(html_render_fn) else None,
         )
 
-    async def _send_direct_notification(self, target_umo: str, text: str, image_ref: Path | str | None) -> None:
+    async def _send_direct_notification(self, target_umo: str, text: str, image_ref: Path | str | None) -> Any:
         sender = getattr(self.context, "send_message", None)
         if not callable(sender) or not target_umo:
-            return
+            return False
+        message: Any = text
         if MessageChain is not None and Plain is not None:
-            comps: list[Any] = ([Plain(text)] if text else [])
+            comps: list[Any] = [Plain(text)] if text else []
             if (img_comp := await _build_image_component(image_ref)) is not None:
                 comps.append(img_comp)
-            if comps:
-                await sender(target_umo, MessageChain(comps))
-        elif text:
-            await sender(target_umo, text)
+            message = MessageChain(comps) if comps else None
+        return await send_direct(sender, target_umo, message) if message else False
 
     async def _send_notification(self, target_umo: str, text: str, image_ref: Path | str | None) -> None:
         rt = getattr(self, "runtime", None)

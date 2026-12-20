@@ -175,9 +175,9 @@ class SpireCodexClient:
                 )
                 return data
         except Exception:
-            stale, _ = await asyncio.to_thread(self.cache.get_json, ckey, allow_stale=True)
+            stale, fresh = await asyncio.to_thread(self.cache.get_json, ckey, allow_stale=True)
             if isinstance(stale, list):
-                return stale
+                return [dict(item, _stale=True) for item in stale if isinstance(item, dict)] if not fresh else stale
         return []
 
     async def _load_all_catalogs(
@@ -232,6 +232,7 @@ class SpireCodexClient:
                         score,
                         {
                             "title": title_token,
+                            "stale": bool(item.get("_stale") or en_item.get("_stale")),
                             "display_name": display,
                             "category": cat_label,
                             "source_id": source.source_id,
@@ -293,6 +294,7 @@ class SpireCodexClient:
             return {"ok": False, "error": f"未在杀戮尖塔 2 Spire Codex 找到「{raw}」。"}
 
         cat, it, en_it = found
+        stale = bool(it.get("_stale") or (en_it or {}).get("_stale"))
         md = _format_entity_markdown(cat, cat_labels[cat], it, en_it)
         truncated = len(md) > max_chars
         if truncated:
@@ -304,6 +306,8 @@ class SpireCodexClient:
             "source_label": source.label,
             "lang": "zh",
             "title": str(it.get("name") or eid),
+            "stale": stale,
+            "cached": stale,
             "canonical_id": f"{cat}:{eid}",
             "category": cat_labels[cat],
             "url": f"{source.page_base.rstrip('/')}/{cat}/{eid.lower()}",

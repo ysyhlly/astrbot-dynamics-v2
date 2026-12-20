@@ -9,8 +9,16 @@ import CoreDecisionsGraphTab from "@/views/core/CoreDecisionsGraphTab.vue";
 import CorePromptXrayTab from "@/views/core/CorePromptXrayTab.vue";
 import CoreTokensTab from "@/views/core/CoreTokensTab.vue";
 import CoreConfigTab from "@/views/core/CoreConfigTab.vue";
+import LaunchTab from "@/views/core/LaunchTab.vue";
+import ModelCenter from "@/views/core/ModelCenter.vue";
+import GroupActivityTab from "@/views/core/GroupActivityTab.vue";
+import QualitySample from "@/views/core/QualitySample.vue";
+import DeliveryHealth, { type RuntimeMetrics } from "@/views/core/DeliveryHealth.vue";
 
-interface CoreOverview {
+import type { ThreadRuntime } from "@/views/core/threadGraph";
+
+interface CoreOverview extends RuntimeMetrics {
+  threadlm?: ThreadRuntime;
   enabled?: boolean;
   shadow_mode?: boolean;
   presence_knob?: string;
@@ -31,8 +39,16 @@ interface CoreOverview {
 const props = defineProps<{ apiPrefix: string }>();
 const { requestedCoreSubtab } = useDynamics();
 
-type CoreSubtab = "sessions" | "decisions" | "xray" | "tokens" | "config";
+type CoreSubtab = "sessions" | "decisions" | "xray" | "tokens" | "config" | "launch" | "models" | "group-work";
 const subtab = ref<CoreSubtab>("sessions");
+const coreTabs = [
+  {id:"sessions",label:"群聊与会话",icon:"users"}, {id:"models",label:"模型中心",icon:"cpu"},
+  {id:"decisions",label:"图谱与回放",icon:"activity"},
+  {id:"xray",label:"上下文",icon:"eye"}, {id:"tokens",label:"用量统计",icon:"zap"},
+  {id:"group-work",label:"群资料与事务",icon:"book"}, {id:"launch",label:"接入向导",icon:"settings"},
+  {id:"config",label:"快捷配置",icon:"sliders"},
+] as const;
+const loadError = ref("");
 
 async function selectSubtab(next: CoreSubtab) {
   if (next === subtab.value) return;
@@ -45,6 +61,8 @@ const overview = ref<CoreOverview>({});
 const sessions = ref<SessionItem[]>([]);
 const health = ref<HealthSnapshot | null>(null);
 const inspectUmo = ref("");
+const needsSetup = computed(() => health.value?.warnings?.find(w =>
+  ["empty_scope", "missing_jev", "missing_rerank", "no_chat", "missing_reply", "missing_local"].includes(w.code ?? ""))?.message);
 
 const PRESENCE_LABELS: Record<string, string> = {
   ghost: "安静",
@@ -61,18 +79,19 @@ const budgetPct = computed(() =>
 );
 const umos = computed(() => sessions.value.map((s) => s.umo));
 const trackedGroups = computed(() =>
-  Array.from(new Set(sessions.value.map((s) => s.group_id).filter((g): g is string => Boolean(g)))),
+  Array.from(new Set(sessions.value.filter(s => s.group_id && !s.is_private).map(s => s.scope_key || s.umo))),
 );
 
 function formatUptime(sec?: number): string {
   if (!sec || sec < 0) return "—";
   const h = Math.floor(sec / 3600);
   const m = Math.floor((sec % 3600) / 60);
-  return h > 0 ? `${h}h ${m}m` : `${m}m`;
+  return h > 0 ? h + "小时" + m + "分" : m + "分";
 }
 
 async function load() {
   loading.value = true;
+  loadError.value = "";
   try {
     const [ov, sessRes, healthRes] = await Promise.all([
       apiGet<CoreOverview>(`${props.apiPrefix}/overview`),
@@ -83,6 +102,7 @@ async function load() {
     sessions.value = sessRes?.items ?? [];
     health.value = healthRes;
   } catch (err) {
+    loadError.value = "未能更新核心状态，请刷新重试。";
     pushToast(`加载核心总览失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
     loading.value = false;
@@ -105,7 +125,7 @@ async function handleInspectGraph(umo: string) {
 
 function consumeRequestedSubtab() {
   const req = requestedCoreSubtab.value;
-  if (req && ["sessions", "decisions", "xray", "tokens", "config"].includes(req)) {
+  if (req && coreTabs.some(t => t.id === req)) {
     subtab.value = req as typeof subtab.value;
     requestedCoreSubtab.value = "";
   }
@@ -121,95 +141,47 @@ onMounted(() => {
 
 <template>
   <div class="stack">
-    <!-- 5-Column Unified Hairline KPI Observation Strip -->
-    <div class="kpi-strip cols-5">
-      <div class="kpi-cell">
-        <div class="kpi-cell-label">
-          <span>活跃会话</span>
-          <AppIcon name="users" :size="14" />
-        </div>
-        <div class="kpi-cell-value">{{ overview.active_sessions ?? sessions.length }}</div>
-        <div class="kpi-cell-sub">冷却中 {{ overview.cooling_sessions ?? 0 }} 群</div>
+    <div class="ds-kpi core-kpis" aria-label="核心运行统计">
+      <div>
+        <span class="label"><AppIcon name="users" :size="16"/>活跃会话</span>
+        <strong>{{ overview.active_sessions ?? sessions.length }}</strong>
+        <small>{{ overview.cooling_sessions ?? 0 }} 个冷却中 · {{ trackedGroups.length }} 个群</small>
       </div>
-
-      <div class="kpi-cell">
-        <div class="kpi-cell-label">
-          <span>存在感策略</span>
-          <AppIcon name="sparkles" :size="14" />
-        </div>
-        <div class="kpi-cell-value" style="font-size: 20px">
-          {{ PRESENCE_LABELS[overview.presence_knob || "sensible"] || "懂事" }}
-        </div>
-        <div class="kpi-cell-sub">
-          {{ overview.shadow_mode ? "影子演练模式" : overview.enabled === false ? "调度已暂停" : "正式接管中" }}
-        </div>
+      <div>
+        <span class="label"><AppIcon name="sparkles" :size="16"/>参与策略</span>
+        <strong>{{ PRESENCE_LABELS[overview.presence_knob || "sensible"] }}</strong>
+        <small>{{ overview.enabled === false ? "调度已暂停" : overview.shadow_mode ? "影子模式" : "正式接管" }} · 合并窗口 {{ overview.debounce_seconds ?? "—" }} 秒</small>
       </div>
-
-      <div class="kpi-cell">
-        <div class="kpi-cell-label">
-          <span>碎发防抖窗口</span>
-          <AppIcon name="zap" :size="14" />
-        </div>
-        <div class="kpi-cell-value">{{ overview.debounce_seconds ?? 2.5 }}s</div>
-        <div class="kpi-cell-sub">
-          槽位 {{ overview.active_debounce_slots ?? 0 }} · 片段 {{ overview.pending_fragments ?? 0 }}
-        </div>
+      <div>
+        <span class="label"><AppIcon name="cpu" :size="16"/>并发任务</span>
+        <strong>{{ inFlightCount }} <span class="ds-meta">/ {{ maxConcurrency }}</span></strong>
+        <small>{{ overview.pending_fragments ?? 0 }} 个片段待合并 · {{ budgetPct }}% 占用</small>
       </div>
-
-      <div class="kpi-cell">
-        <div class="kpi-cell-label">
-          <span>Agent 并发预算</span>
-          <AppIcon name="cpu" :size="14" />
-        </div>
-        <div class="kpi-cell-value">{{ inFlightCount }} / {{ maxConcurrency }}</div>
-        <div class="progress-track" style="margin-top: 3px">
-          <div class="progress-fill is-info" :style="{ width: `${budgetPct}%` }" />
-        </div>
-      </div>
-
-      <div class="kpi-cell" style="cursor: pointer" title="点击查看 Token 用量统计" @click="selectSubtab('tokens')">
-        <div class="kpi-cell-label">
-          <span>今日 Token 消耗</span>
-          <AppIcon name="zap" :size="14" />
-        </div>
-        <div class="kpi-cell-value">{{ fmtCompact(overview.today_tokens) }}</div>
-        <div class="kpi-cell-sub">
-          今日 {{ overview.today_calls ?? 0 }} 次 · 运行 {{ formatUptime(overview.uptime_seconds) }}
-        </div>
-      </div>
-    </div>
-
-    <!-- Observatory Sub-tabs -->
-    <div class="row-between" style="flex-wrap: wrap; gap: 10px">
-      <div class="subtabs">
-        <button class="subtab" :class="{ active: subtab === 'sessions' }" @click="selectSubtab('sessions')">
-          <AppIcon name="grid" :size="14" />
-          <span>多群矩阵与实时会话</span>
-          <span class="subtab-count">{{ sessions.length }}</span>
-        </button>
-        <button class="subtab" :class="{ active: subtab === 'decisions' }" @click="selectSubtab('decisions')">
-          <AppIcon name="activity" :size="14" />
-          <span>对话图谱与决策回放</span>
-        </button>
-        <button class="subtab" :class="{ active: subtab === 'xray' }" @click="selectSubtab('xray')">
-          <AppIcon name="eye" :size="14" />
-          <span>上下文透视 (X-Ray)</span>
-        </button>
-        <button class="subtab" :class="{ active: subtab === 'tokens' }" @click="selectSubtab('tokens')">
-          <AppIcon name="zap" :size="14" />
-          <span>Token 用量</span>
-        </button>
-        <button class="subtab" :class="{ active: subtab === 'config' }" @click="selectSubtab('config')">
-          <AppIcon name="sliders" :size="14" />
-          <span>快捷配置与预设</span>
-        </button>
-      </div>
-      <button class="btn btn-sm" :disabled="loading" @click="load">
-        <AppIcon name="refresh" :size="13" />
-        <span>{{ loading ? "同步中..." : "刷新观测" }}</span>
+      <button type="button" title="查看 Token 用量" @click="selectSubtab('tokens')">
+        <span class="label"><AppIcon name="zap" :size="16"/>今日 Token</span>
+        <strong>{{ overview.today_tokens == null ? '—' : fmtCompact(overview.today_tokens) }}</strong>
+        <small>调用 {{ overview.today_calls ?? '—' }} 次 · 已运行 {{ formatUptime(overview.uptime_seconds) }}</small>
       </button>
     </div>
+    <div class="ds-section-bar">
+      <nav class="ds-sections" aria-label="核心功能">
+        <button v-for="t in coreTabs" :key="t.id" :class="{ active: subtab === t.id }"
+          :aria-current="subtab === t.id ? 'page' : undefined" @click="selectSubtab(t.id)">
+          <AppIcon :name="t.icon" :size="16"/>{{ t.label }}
+        </button>
+      </nav>
+      <button class="btn btn-sm btn-ghost" title="刷新概览" aria-label="刷新概览" :disabled="loading" @click="load">
+        <AppIcon name="refresh" :size="14"/><span>{{ loading ? "更新中" : "刷新概览" }}</span>
+      </button>
+    </div>
+    <div v-if="loadError" class="alert alert-warn" role="status">{{ loadError }}</div>
 
+    <div v-if="subtab === 'sessions' && needsSetup" class="alert alert-warn row-between" role="status">
+      <span>{{ needsSetup }}</span>
+      <button type="button" class="btn btn-sm" @click="selectSubtab('launch')">检查接入</button>
+    </div>
+    <QualitySample v-if="subtab === 'decisions'" :api-prefix="apiPrefix" />
+    <DeliveryHealth v-if="subtab === 'sessions' && overview.qq_receipts" :metrics="overview" />
     <CoreSessionsTab
       v-if="subtab === 'sessions'"
       :api-prefix="apiPrefix"
@@ -223,6 +195,7 @@ onMounted(() => {
       v-else-if="subtab === 'decisions'"
       :api-prefix="apiPrefix"
       :umos="umos"
+      :runtime="overview.threadlm"
       :initial-umo="inspectUmo"
     />
     <CorePromptXrayTab
@@ -235,6 +208,9 @@ onMounted(() => {
       :api-prefix="apiPrefix"
       @changed="load"
     />
+    <GroupActivityTab v-else-if="subtab === 'group-work'" :api-prefix="apiPrefix" />
+    <ModelCenter v-else-if="subtab === 'models'" :api-prefix="apiPrefix" @saved="load" />
+    <LaunchTab v-else-if="subtab === 'launch'" :api-prefix="apiPrefix" @saved="load" />
     <CoreConfigTab v-else :api-prefix="apiPrefix" :tracked-groups="trackedGroups" @saved="load" />
   </div>
 </template>

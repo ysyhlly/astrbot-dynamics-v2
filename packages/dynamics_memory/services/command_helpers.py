@@ -93,7 +93,8 @@ def event_is_admin(event: Any) -> bool:
 
 def event_at_target(event: Any) -> str:
     msg_obj = getattr(event, "message_obj", None)
-    bot_id = str(getattr(msg_obj, "self_id", "") or "")
+    get_self = getattr(event, "get_self_id", None)
+    bot_id = str(getattr(msg_obj, "self_id", "") or (get_self() if callable(get_self) else "") or "").strip()
     for seg in getattr(msg_obj, "message", None) or ():
         if type(seg).__name__.lower() == "at" and (
             uid := str(getattr(seg, "qq", "") or getattr(seg, "target_id", "") or "").strip()

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 import logging
 import time
@@ -14,26 +13,29 @@ from typing import Any
 
 from .. import defaults as d
 from .. import models as m
+from .. import scope
 from ..models import CoreConfig, GroupChatMode, ParticipationDecision
 from ..sdk import BUILTIN_PROVIDER_ID, ExtensionHandle, PersonaChangedEvent, ReplyContext, ReplySentEvent, TurnEvent
 from ..store import CoreSessionStore, RecentImageStore
+from ..store.group_activity import note_input
+from . import autonomy_feedback, conversation, recipient_route
 from . import decision_replay as dr
 from . import delivery_control as dc
 from . import image_context as img_ctx
-from . import group_interaction as gi
-from . import comfort
 from . import latency_trace as lt
 from . import prefetch as pf
-from . import tool_profiles as tp
 from . import tuning_sync as ts
 from .budget import AgentBudgetScheduler
 from .command_guard import is_command_text
-from .debounce import DebounceBuffer
-from .decider import PRIVATE_BOUNDARY_BACKEND, BuiltinParticipationDecider, private_boundary_decision
+from .debounce import DebounceBuffer, match_bot_call
+from .decider import BuiltinParticipationDecider, private_boundary_decision
 from .graph import ConversationDAG, ConversationRouter
+from .graph_identity import quote_author
+from .image_intent import shield_incoming
 from .pacer import BuiltinPacer
-from .social_voice import SocialVoice
+from .qq_sticker import collection_metadata, is_incoming_sticker
 from .room_rhythm import BatchPlan, RoomBudgetTracker, plan_batch_turns
+from .social_voice import SocialVoice
 from .vibe import VibeAnalyzer
 
 logger = logging.getLogger("chat_dynamics.scheduler")
@@ -101,9 +103,6 @@ class CoreDialogueScheduler:
         self._active_deliveries: dict[tuple[str, str], set[dc.ActiveDelivery]] = {}
         self.handle.register_slot("chat.decider", BUILTIN_PROVIDER_ID, self.decider, label="内置 Jev / LLM 参与决策器", description="基于封闭词表的参与决策器，支持 Jev 原生抉择模型与普通 LLM 切换。", is_builtin=True)
         self.handle.register_slot("chat.pacer", BUILTIN_PROVIDER_ID, self.pacer, label="内置自然分段节奏器", description="结合群聊氛围的去模板化分段与拟人化打字节奏控制。", is_builtin=True)
-        self._restore_persisted_state()
-
-    def _restore_persisted_state(self) -> None:
         ts.restore_persisted_state(self)
 
     def _spawn_bg_task(self, coro: Awaitable[Any], *, name: str = "") -> asyncio.Task[Any]:
@@ -132,14 +131,13 @@ class CoreDialogueScheduler:
         self._group_profiles_cache = None
         self._group_profiles_ver = -1
 
-    def is_shadow_mode_for(self, group_id: str) -> bool:
-        """Resolve effective shadow_mode for a scope, honoring per-group overrides."""
-        if group_id and isinstance(g_prof := self.get_group_profiles().get(group_id), dict):
-            if g_prof.get("shadow_mode") is not None:
-                return bool(g_prof["shadow_mode"])
-        return self.config.shadow_mode
+    def is_shadow_mode_for(self, group_id: str, *, umo: str = "") -> bool:
+        return bool(scope.profile(self.get_group_profiles(), group_id, umo)[0].get("shadow_mode", self.config.shadow_mode))
 
     def apply_config(self, config: CoreConfig, *, persist: bool = True) -> CoreConfig:
+        center = getattr(self, "model_center", None)
+        if persist and center:
+            center.protect(config.to_dict())
         self.config = config
         tuned_ext = self.runtime_tuning.get("debounce_extended_cooldown")
         base_ext = float(tuned_ext) if isinstance(tuned_ext, (int, float)) else config.extended_debounce_seconds
@@ -154,7 +152,8 @@ class CoreDialogueScheduler:
         self.decider.configure(backend=config.participation_backend, decision_provider=config.decision_provider)
         if persist:
             base = self._base_config.to_dict()
-            diff = {k: v for k, v in config.to_dict().items() if v != base.get(k)}
+            values = center.persisted(config.to_dict()) if center else config.to_dict()
+            diff = {k: v for k, v in values.items() if v != base.get(k)}
             self.store.save_config_override({**diff, "_diff_version": 2})
         return self.config
 
@@ -183,7 +182,7 @@ class CoreDialogueScheduler:
     ) -> bool:
         """Ingest an incoming platform message into UMO state and debounce buffer."""
         t_ingest0 = time.monotonic()
-        if not self.config.is_scope_enabled(group_id, is_private=is_private):
+        if not self.config.is_scope_enabled(group_id, is_private=is_private, umo=umo):
             return False
         extra_meta = dict(metadata or {})
         resolved_p_prompt = (persona_prompt or str(extra_meta.pop("_persona_prompt", "") or "")).strip()
@@ -196,8 +195,23 @@ class CoreDialogueScheduler:
         mid = msg_id or f"m_{uuid.uuid4().hex[:12]}"
         mentions = list(mentioned_users or ())
         sess = self._get_or_create_session(umo, group_id=group_id, is_private=is_private, persona_id=persona_id, bot_id=bot_id)
+        if ((persona_id and sess.persona_id and sess.persona_id != persona_id)
+                or (sess.bot_id and bot_id and sess.bot_id != bot_id and sess.turn_count)):
+            self.cancel_user_delivery(umo)
+            self.debounce.evict_session(umo)
+            sess.dag = ConversationDAG(umo)
+            sess.last_reply_at = 0.0
+            sess.previous_state, sess.last_decision = "observing", None
+            sess.persona_prompt, sess.persona_prompt_at = "", 0.0
+        sess.dag.threads.lifetime = min(self.router.topic_window_seconds, sess.dag.ttl_seconds)
+        quoted = sess.dag.receipts.resolve(sess.dag, reply_to_id, now, quote_author(extra_meta))
+        blocked = shield_incoming(self.runtime_tuning, clean, extra_meta, quoted)
         node_meta = img_ctx.record_ingested_images(self.image_store, umo=umo, msg_id=mid, user_id=user_id, sender_name=sender_name, extra_meta=extra_meta, reply_to_id=reply_to_id, timestamp=now)
 
+        if blocked:
+            node_meta["image_blocked"] = True
+        elif group_id and not is_private and is_incoming_sticker(event, extra_meta.get("image_attachments")):
+            node_meta["is_sticker"] = True
         persona_changed: PersonaChangedEvent | None = None
         quoted_bot, quoted_node = False, None
         async with sess.lock:
@@ -213,51 +227,71 @@ class CoreDialogueScheduler:
             sess.last_activity, sess.last_dispatch_async = now, bool(dispatch_async)
             sess.turn_count += 1
             last_reply_at = sess.last_reply_at
-            if reply_to_id and (quoted := sess.dag.nodes.get(reply_to_id)) is not None:
+            if reply_to_id and (quoted := sess.dag.receipts.resolve(sess.dag, reply_to_id, now, quote_author(extra_meta))) is not None:
                 quoted_node = quoted
                 quoted_bot = bool(quoted.is_bot or (bot_id and quoted.user_id == bot_id))
             turn_meta, reply_sender_id = ts.canonicalize_turn_metadata(
                 extra_meta, reply_to_id=reply_to_id, mentioned_users=mentions, is_private=is_private, quoted_node=quoted_node, bot_id=bot_id, quoted_bot=quoted_bot,
             )
+            mentions = turn_meta["mentioned_ids"]
             for rk in ("reply_to_sender_id", "reply_to_sender_name", "reply_to_text", "reply_sender_id", "reply_sender_name", "reply_text"):
                 if turn_meta.get(rk):
                     node_meta[rk] = turn_meta[rk]
+            note_input(self, sess, user_id, mid, now)
             self.vibe.record_message(umo, clean, timestamp=now, user_id=user_id)
-            sess.dag.add_message(
+            node = sess.dag.add_message(
                 msg_id=mid, user_id=user_id, sender_name=sender_name, text=clean,
                 timestamp=now, reply_to_id=reply_to_id, mentioned_users=mentions, is_bot=False, metadata=node_meta or None,
             )
 
+            explicit_mention = bool(bot_id and bot_id in mentions)
+            is_reply_to_bot = (not mentions or explicit_mention) and (quoted_bot or bool(bot_id and reply_sender_id == bot_id))
+            addressed_elsewhere = not (is_private or explicit_mention or is_reply_to_bot) and bool(mentions or reply_sender_id)
+            bot_call = match_bot_call(clean, self.config.bot_names) if group_id and not is_private and not addressed_elsewhere and not reply_to_id and not mentions else ""
+            turn_meta["feedback_target"] = self.router.feedback_target(
+                sess.dag, node, bot_id=bot_id, direct=bool(is_private or explicit_mention or bot_call),
+            )
         if persona_changed is not None:
             await self.hub.bus.emit("on_persona_changed", persona_changed)
 
-        explicit_mention = bool(bot_id and bot_id in mentions)
-        is_reply_to_bot = quoted_bot or bool(bot_id and reply_sender_id == bot_id)
-        if group_id and not is_private and (explicit_mention or is_reply_to_bot) and not self.is_shadow_mode_for(group_id):
+        if group_id and not is_private and (explicit_mention or is_reply_to_bot) and not self.is_shadow_mode_for(group_id, umo=umo):
             self.social_voice.note_boundary(umo, sess.persona_id, user_id, clean, now)
         is_active_chat = last_reply_at > 0.0 and (now - last_reply_at) <= d.DEFAULT_ONGOING_THREAD_WINDOW_SECONDS
-        if (is_private or explicit_mention or is_reply_to_bot or is_active_chat) and not self.is_shadow_mode_for(group_id):
+        if (is_private or explicit_mention or is_reply_to_bot or bot_call or (is_active_chat and not addressed_elsewhere)) and not self.is_shadow_mode_for(group_id, umo=umo):
             self.budget.mark_foreground_activity()
 
+        if (node_meta.get("is_sticker") and not blocked and not is_private and not self.is_shadow_mode_for(group_id, umo=umo)
+                and persona_id and resolved_p_prompt and user_id != bot_id):
+            turn_meta.update(collection_metadata(event, extra_meta.get("image_attachments"), group_id, user_id, resolved_p_prompt))
         turn_event = TurnEvent(
             umo=umo, group_id=group_id, sender_id=user_id, sender_name=sender_name, text=clean, timestamp=now,
             message_id=mid, is_bot=False, mentions_bot=explicit_mention, persona_id=sess.persona_id, metadata=turn_meta,
         )
-        g_prof = self.get_group_profiles().get(group_id) if group_id else None
+        # Resolve an explicit stop before a reply can prefetch this work. Ordinary turns retain the original bus timing.
+        if reply_to_id and group_id and not is_private and getattr(self, "autonomy_service", None):
+            try:
+                await autonomy_feedback.stop_on_quote(self.autonomy_service, turn_event)
+            except Exception:
+                logger.exception("Work retraction unavailable at ingress, will recheck the feedback window")
+        g_prof = scope.profile(self.get_group_profiles(), group_id, umo)[0]
         raw_db = g_prof.get("debounce_seconds") if isinstance(g_prof, dict) else None
         try:
             eff_debounce = float(raw_db) if raw_db is not None else None
         except (TypeError, ValueError):
             eff_debounce = None
-        direct_tail = (not immediate) and (explicit_mention or is_private or is_reply_to_bot)
+        direct_tail = bool(explicit_mention or is_private or is_reply_to_bot or bot_call)
         replied_barge: list[bool] = []
-        if dc.trigger_user_barge_in(self, umo=umo, user_id=user_id, is_private=is_private, replied_out=replied_barge) and replied_barge:
+        if not addressed_elsewhere and dc.trigger_user_barge_in(
+            self, umo=umo, user_id=user_id, is_private=is_private, replied_out=replied_barge,
+            incoming_text=clean, bot_names=self.config.bot_names,
+        ) and replied_barge:
             self.room_budget.record_barge_in(umo, now=now)
 
         debounce_kw: dict[str, Any] = {
             "umo": umo, "user_id": user_id, "text": clean, "event": event, "on_flush": self._on_turn_flushed,
             "sender_name": sender_name, "msg_id": mid, "reply_to_id": reply_to_id, "mentioned_users": mentions,
             "image_attachments": extra_meta.get("image_attachments"), "immediate": immediate,
+            "bot_call": bot_call, "addressed_elsewhere": addressed_elsewhere,
             "room_batch": not is_private, "direct_tail": direct_tail, "base_cooldown": eff_debounce, "dispatch_async": dispatch_async,
         }
         if immediate and not dispatch_async:
@@ -284,6 +318,8 @@ class CoreDialogueScheduler:
         async with sess.turn_lock:
             if not self.debounce.is_turn_current(turn):
                 return
+            if not self.config.is_scope_enabled(sess.group_id, is_private=sess.is_private, umo=turn.umo):
+                return
             dispatch_async = sess.last_dispatch_async
             await self.debounce.set_umo_busy(turn.umo, True)
             try:
@@ -305,15 +341,18 @@ class CoreDialogueScheduler:
             if sess.cooldown_until > now:
                 p_mid, p_uid = plans[0].primary_item.msg_id or turn.last_msg_id, plans[0].primary_item.user_id or turn.user_id
                 sess.last_decision = ParticipationDecision(False, "ignore", "disengaging", "brief", "cooldown_active", 1.0, 0.0, p_mid, "cooldown")
-                self.store.record_decision(umo=turn.umo, msg_id=p_mid, user_id=p_uid, should_reply=False, action="ignore", reason="cooldown_active", backend="cooldown", confidence=1.0)
+                self.store.record_decision(track_activity=False, umo=turn.umo, msg_id=p_mid, user_id=p_uid, should_reply=False, action="ignore", reason="cooldown_active", backend="cooldown", confidence=1.0)
                 self._persist_session_locked(sess, self.vibe.get_mode(sess.umo, now=now))
                 return
             self.room_budget.record_human_turn(turn.umo, now=now, count=len(turn.items))
 
-        if len(plans) == 1:
+        # Limit event and quote fallbacks to the selected speaker, even for a single anchor with bystanders.
+        if len(plans) == 1 and not plans[0].background_items:
             await self._process_planned_turn(sess, turn, plans[0], now=now, pending_sent=pending_sent)
             return
         for plan in plans:
+            if not self.debounce.is_turn_current(turn):
+                break
             sub_turn = m.DebounceResult(
                 umo=turn.umo, user_id=plan.primary_item.user_id or turn.user_id, consolidated_text=plan.consolidated_text,
                 items=list(plan.target_items), metadata={**turn.metadata, "superseded": False},
@@ -328,19 +367,22 @@ class CoreDialogueScheduler:
             node, target_uid, target_text, reply_meta = ts.resolve_batch_dag_node(sess.dag, plan, turn, bot_id=sess.bot_id, now=now)
             vibe_mode = self.vibe.get_mode(sess.umo, now=now)
             telemetrics = self.vibe.get_telemetrics(sess.umo, now=now)
+            recipient_route.mark_fragments(sess.dag, node, plan, target_uid)
             base_routing, candidates, history = self.router.route_deterministic(
                 sess.dag, node, bot_id=sess.bot_id, bot_names=tuple(self.config.bot_names), exclude_msg_ids=plan.merged_msg_ids,
             )
+            recipients = recipient_route.prepare_turn(self, sess, node, plan, base_routing)
             snap = (node.msg_id, node.sender_name, sess.persona_id, sess.bot_id, sess.previous_state, sess.is_private, sess.group_id)
 
         msg_id, sender_name, persona_id, bot_id, prev_state, is_private, group_id = snap
         target_speakers = {it.user_id for it in plan.target_items if it.user_id} | ({target_uid} if target_uid else set())
         coalesce_n = int(turn.metadata.get("coalesce_count") or 0)
         can_barge_in = (not plan.multi_speaker_ambient) and coalesce_n < d.DEFAULT_MAX_BARGE_IN_COALESCES
+        umo = turn.umo
         delivery, dkeys = dc.register_active_delivery(self, umo=turn.umo, target_speakers=target_speakers, is_private=is_private, can_barge_in_pre_send=can_barge_in)
-        g_prof = self.get_group_profiles().get(group_id) if group_id else None
+        g_prof = scope.profile(self.get_group_profiles(), group_id, umo)[0]
         eff_presence = str(g_prof.get("presence_knob")) if isinstance(g_prof, dict) and g_prof.get("presence_knob") else self.config.presence_knob
-        eff_shadow = self.is_shadow_mode_for(group_id)
+        eff_shadow = self.is_shadow_mode_for(group_id, umo=umo)
         trigger_event = plan.primary_item.event or next((it.event for it in reversed(plan.target_items) if it.event is not None), turn.last_event)
         boundary = private_boundary_decision(plan.target_items[-1].text, msg_id) if is_private and plan.target_items else None
         prefetch_job: pf.PrefetchJob | None = None
@@ -349,7 +391,7 @@ class CoreDialogueScheduler:
                 own_items = [it for it in plan.target_items if not it.user_id or it.user_id == target_uid] or plan.target_items
                 self.debounce.begin_judging(turn, user_id=target_uid, items=own_items)
 
-            if boundary is None:
+            if boundary is None and recipient_route.can_prefetch(recipients):
                 prefetch_job = pf.maybe_start_prefetch(
                     self, sess, umo=turn.umo, group_id=group_id, persona_id=persona_id, target_text=target_text,
                     target_uid=target_uid, sender_name=sender_name, msg_id=msg_id, history=history, vibe_mode_value=vibe_mode.value,
@@ -358,25 +400,37 @@ class CoreDialogueScheduler:
                 )
 
             t_route0 = time.monotonic()
-            if is_private or base_routing.explicit_mention or base_routing.explicit_reply_to_bot:
+            if is_private or base_routing.explicit_mention or base_routing.explicit_reply_to_bot or node.metadata.get("image_blocked"):
                 routing: m.RoutingResult = base_routing
             else:
-                routing_chat_pid = str(self.runtime_tuning.get("discussion_llm_provider") or self.config.reply_provider)
+                routing_chat_pid = str(self.runtime_tuning.get("discussion_llm_provider") or ("" if recipients else self.config.reply_provider))
                 cancelled, routing = await dc.await_cancellable(
                     self.router.attribute_out_of_lock(
                         base=base_routing, text=target_text, author_id=target_uid, bot_id=bot_id,
                         candidates=candidates, history=history, backend=self.config.routing_backend, llm=self.hub.llm,
                         rerank_provider=self.config.rerank_provider, chat_provider=routing_chat_pid, umo=turn.umo,
+                        recipients=recipients, busy=self.budget.foreground_busy,
                     ),
                     delivery.cancel_ev,
                 )
                 if cancelled or not self.debounce.is_turn_current(turn):
                     return
-                async with sess.lock:
-                    if routing.topic_id and msg_id in sess.dag.nodes:
-                        sess.dag.assign_topic(sess.dag.nodes[msg_id], routing.topic_id)
-                        if self.image_store is not None:
-                            self.image_store.update_topic(turn.umo, msg_id, routing.topic_id)
+            async with sess.lock:
+                if sess.dag.nodes.get(msg_id) is not node or delivery.cancel_ev.is_set() or not self.debounce.is_turn_current(turn):
+                    return
+                if self._sessions.get(turn.umo) is not sess or sess.persona_id != persona_id or sess.bot_id != bot_id:
+                    return
+                routing = recipient_route.commit(sess.dag, node, routing, recipients)
+                if routing.topic_id:
+                    sess.dag.assign_topic(node, routing.topic_id)
+                    if self.image_store is not None:
+                        self.image_store.update_topic(turn.umo, msg_id, routing.topic_id)
+                allow_state = bool(group_id and not is_private and not plan.multi_speaker_ambient)
+                sess.dag.threads.commit(node, routing, bot_id=bot_id, allow=allow_state)
+                if allow_state:
+                    routing.trace.update(thread_id=node.thread_id, parent=node.metadata.get("resolved_parent_id")
+                                         or node.metadata.get("inferred_parent_id") or routing.trace.get("parent",""),
+                                         state=sess.dag.threads.state_for(routing.topic_id, node.timestamp))
             trace.routing_ms = (time.monotonic() - t_route0) * 1000.0
 
             dec_input = m.DecisionInput(
@@ -409,10 +463,16 @@ class CoreDialogueScheduler:
             gate_blocked, peer_bots = ts.apply_post_decision_gates(
                 self, decision, umo=turn.umo, target_uid=target_uid, presence_knob=eff_presence, is_direct=is_direct, is_ongoing=is_ongoing, now=now,
             )
+            if reason := conversation.keep_quiet(dec_input, decision, self.runtime_tuning):
+                decision.should_reply, decision.action, decision.reason = False, "ignore", reason
+                decision.state, decision.goal = "observing", d.ACTION_GOALS_ZH["ignore"]
             self.store.record_decision(
-                umo=turn.umo, msg_id=msg_id, user_id=target_uid, should_reply=decision.should_reply, action=decision.action,
+                track_activity=False, umo=turn.umo, msg_id=msg_id, user_id=target_uid, should_reply=decision.should_reply, action=decision.action,
                 reason=decision.reason, backend=f"{decision.backend}:shadow" if (eff_shadow and decision.should_reply) else decision.backend, confidence=decision.confidence,
             )
+            if allow_state and decision.action == "close" and not sess.dag.threads.acknowledged_trial(node, routing):
+                sess.dag.threads.close(routing.topic_id, node.timestamp)
+                routing.trace["state"] = sess.dag.threads.state_for(routing.topic_id, node.timestamp)
             snapshot_id = dr.capture_decision_snapshot(self, dec_input, decision)
             async with sess.lock:
                 sess.last_decision, sess.previous_state = decision, decision.state
@@ -421,6 +481,8 @@ class CoreDialogueScheduler:
             if not decision.should_reply or eff_shadow or gate_blocked or self._reply_generator is None:
                 return
             delivery.decided_to_reply = True
+            # Only an internally derived flag crosses to the delivery gate. Never copy a draft or a member's quote.
+            reply_meta = {**reply_meta, "_agency_match": bool(dec_input.context_blocks.get("agency"))}
             delivered = await self._generate_and_deliver(
                 sess=sess, turn=turn, batch_plan=plan, delivery=delivery, umo=turn.umo, target_uid=target_uid, target_text=target_text,
                 msg_id=msg_id, sender_name=sender_name, persona_id=persona_id, group_id=group_id, vibe_mode=vibe_mode, mpm=telemetrics.mpm,
@@ -472,122 +534,9 @@ class CoreDialogueScheduler:
         """Signal in-flight reply generations/pacings for `(umo, user_id)` or whole room (`""` / `__room__`) to stop."""
         return dc.cancel_active_delivery(self, umo, user_id)
 
-    async def _generate_and_deliver(
-        self, *, sess: UMOSession, turn: m.DebounceResult, batch_plan: BatchPlan, delivery: dc.ActiveDelivery,
-        umo: str, target_uid: str, target_text: str, msg_id: str, sender_name: str, persona_id: str,
-        group_id: str, vibe_mode: GroupChatMode, mpm: float, history: list[dict[str, Any]],
-        routing: m.RoutingResult, decision: ParticipationDecision, image_attachments: list[dict[str, Any]],
-        trigger_event: Any, multi_speaker_ambient: bool = False, is_direct: bool = False,
-        is_ongoing: bool = False, reply_meta: dict[str, Any] | None = None, snapshot_id: int = 0,
-        prefetch_job: pf.PrefetchJob | None = None, trace: lt.TurnLatencyTrace | None = None,
-        pending_sent: list[ReplySentEvent] | None = None,
-    ) -> bool:
-        cancel_ev, tr = delivery.cancel_ev, trace or lt.TurnLatencyTrace(umo=umo)
-        if decision.backend == PRIVATE_BOUNDARY_BACKEND:
-            ctx = ReplyContext(
-                umo=umo, group_id=group_id, persona_id=persona_id, trigger_text=target_text,
-                sender_id=target_uid, sender_name=sender_name, history=history, extra=reply_meta or {},
-            )
-            return await dc.build_and_deliver_draft(
-                self, sess=sess, turn=turn, batch_plan=batch_plan, delivery=delivery, ctx=ctx, umo=umo, group_id=group_id,
-                msg_id=msg_id, target_uid=target_uid, target_text=target_text, persona_id=persona_id, vibe_mode=vibe_mode,
-                mpm=mpm, routing=routing, decision=decision, draft_text="好啦", staged_atts=[],
-                short_close=True, allow_ambient_skip=False, is_direct=is_direct, is_ongoing=is_ongoing,
-                snapshot_id=snapshot_id, budget_enter=time.monotonic(), trace=tr, pending_sent=pending_sent,
-            )
-        allow_ambient_skip = not is_direct and not is_ongoing and not sess.is_private and not routing.explicit_reply_to_bot
-        group_close = decision.action == "close" and not sess.is_private
-        reply_text = str((reply_meta or {}).get("reply_text") or "")
-        final_tier = tp.select_context_tier(
-            action=decision.action, state=decision.state, length=decision.length, is_private=sess.is_private,
-            trigger_text=target_text, reply_text=reply_text,
-            tiered_enabled=bool(self.runtime_tuning.get("tiered_context_budget_enabled", d.DEFAULT_TIERED_CONTEXT_BUDGET_ENABLED)),
-        )
-        tr.context_tier = final_tier
-        voice = None
-        if group_id and not sess.is_private and not group_close:
-            voice = self.social_voice.plan(
-                umo=umo, persona=persona_id, uid=target_uid, text=target_text, decision=decision,
-                tier=final_tier, multi=multi_speaker_ambient, ongoing=is_ongoing,
-            )
-        motive = ""
-        if voice and allow_ambient_skip and not multi_speaker_ambient:
-            motive = gi.motive(target_text, routing, sess.dag, time.time())
-            if gi.skip_unmotivated(decision, motive):
-                self.store.record_decision(umo=umo, msg_id=msg_id, user_id=target_uid, should_reply=False,
-                                           action="ignore", reason="no_public_motive", backend="delivery", confidence=1.0)
-                return False
-        goal_block = ts.build_reply_goal_block(
-            decision, multi_speaker_ambient=multi_speaker_ambient, allow_ambient_skip=allow_ambient_skip,
-            group_close=group_close, expression=voice.hint + motive if voice else "",
-        )
-        fresh_persona = sess.persona_prompt if (sess.persona_prompt and (time.monotonic() - sess.persona_prompt_at) <= d.DEFAULT_PERSONA_CACHE_TTL_SECONDS) else ""
-        cancelled, ctx = await pf.resolve_reply_context(
-            bus=self.hub.bus, prefetch=prefetch_job, cancel_ev=cancel_ev, final_tier=final_tier, decision=decision,
-            routing=routing, umo=umo, group_id=group_id, persona_id=persona_id, target_text=target_text, target_uid=target_uid,
-            sender_name=sender_name, msg_id=msg_id, history=history, vibe_mode_value=vibe_mode.value,
-            image_attachments=image_attachments, trigger_event=trigger_event, is_private=sess.is_private,
-            multi_speaker_ambient=multi_speaker_ambient, reply_meta=reply_meta or {}, dag=sess.dag, image_store=self.image_store,
-            runtime_tuning=self.runtime_tuning, goal_block=goal_block,
-            timeout=float(self.runtime_tuning.get("reply_context_timeout_seconds", d.DEFAULT_REPLY_CONTEXT_TIMEOUT_SECONDS)),
-            trace=tr, cached_persona_prompt=fresh_persona, cached_persona_at=sess.persona_prompt_at if fresh_persona else 0.0,
-        )
-        if cancelled or ctx is None or cancel_ev.is_set() or not self.debounce.is_turn_current(turn):
-            return False
-
-        if voice:
-            ctx.extra["expression_mode"] = voice.mode
-            if not multi_speaker_ambient and not image_attachments and not (ctx.extra.get("_image_context") or {}).get("attached_count"):
-                ctx.history = gi.focused_history(ctx.history, sess.dag, routing, msg_id, target_uid,
-                                                 tp.resolve_history_limit(self.config.reply_history_messages, final_tier))
-        tool_profile = tp.select_tool_profile(
-            action=decision.action, state=decision.state, length=decision.length, is_private=sess.is_private,
-            multi_speaker_ambient=multi_speaker_ambient, trigger_text=target_text, reply_text=reply_text,
-            has_unattached_images=tp.has_unattached_recent_images(ctx.extra),
-            has_current_images=bool(image_attachments),
-            tiered_enabled=bool(self.runtime_tuning.get("tiered_tool_routing_enabled", d.DEFAULT_TIERED_TOOL_ROUTING_ENABLED)),
-        )
-        if voice and not image_attachments and decision.length != "detailed" and final_tier != "full":
-            self.social_voice.prepare_comfort(ctx, direct=is_direct, ongoing=is_ongoing, multi=multi_speaker_ambient)
-            if ctx.extra.get("comfort_kind"):
-                tool_profile = "lean"
-        ctx.extra["tool_profile"] = tr.tool_profile = tool_profile
-        budget_enter, gen_enter = time.monotonic(), []
-
-        async def _timed_gen() -> str:
-            gen_enter.append(time.monotonic())
-            return await self._reply_generator(ctx, decision)  # type: ignore[misc]
-
-        with self.hub.open_turn_staging(umo, ctx.extra) as staged_turn:
-            try:
-                cancelled, draft_text = await dc.await_cancellable(
-                    self.budget.run("reply", _timed_gen, provider_id=self.resolve_reply_provider_id(is_private=sess.is_private) or "host_default", acquire_timeout=45.0),
-                    cancel_ev,
-                )
-                if cancelled:
-                    return False
-            except Exception as exc:
-                logger.warning("Reply generation failed for %s: %s", umo, exc)
-                self.store.record_decision(umo=umo, msg_id=msg_id, user_id=target_uid, should_reply=False, action="ignore", reason=f"reply_error:{type(exc).__name__}", backend="delivery", confidence=1.0)
-                if not group_close and (decision.backend == "builtin:direct" or sess.is_private or routing.explicit_reply_to_bot) and self._segment_sender and not cancel_ev.is_set():
-                    with contextlib.suppress(Exception):
-                        await self._segment_sender(umo, group_id, "刚才走神了一下，稍等再叫我～", {"fallback_notice": True})
-                return False
-        if ctx.extra.get("comfort_kind"):
-            draft_text = comfort.finish(ctx, draft_text)
-        gen_done = time.monotonic()
-        gen_start = gen_enter[0] if gen_enter else budget_enter
-        tr.budget_wait_ms, tr.llm_gen_ms = max(0.0, (gen_start - budget_enter) * 1000.0), max(0.0, (gen_done - gen_start) * 1000.0)
-        staged_atts = ts.collect_staged_attachments(staged_turn, ctx.extra)
-        if cancel_ev.is_set() or not self.debounce.is_turn_current(turn) or (not (draft_text or "").strip() and not staged_atts):
-            return False
-        return await dc.build_and_deliver_draft(
-            self, sess=sess, turn=turn, batch_plan=batch_plan, delivery=delivery, ctx=ctx, umo=umo, group_id=group_id,
-            msg_id=msg_id, target_uid=target_uid, target_text=target_text, persona_id=persona_id, vibe_mode=vibe_mode,
-            mpm=mpm, routing=routing, decision=decision, draft_text=draft_text or "", staged_atts=staged_atts,
-            short_close=group_close, allow_ambient_skip=allow_ambient_skip, is_direct=is_direct, is_ongoing=is_ongoing,
-            snapshot_id=snapshot_id, budget_enter=budget_enter, trace=tr, pending_sent=pending_sent,
-        )
+    async def _generate_and_deliver(self, **kwargs: Any) -> bool:
+        from .scheduler_delivery import generate_and_deliver
+        return await generate_and_deliver(self, **kwargs)
 
     def _persist_session_locked(self, sess: UMOSession, vibe_mode: GroupChatMode) -> None:
         self.store.upsert_session(

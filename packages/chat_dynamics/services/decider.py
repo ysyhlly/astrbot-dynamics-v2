@@ -34,6 +34,7 @@ from .decision_codec import (
     sanitize_error_detail,
 )
 from .jev_adapter import CURRENT_DECISION_UMO
+from .topic_state import stop_reply
 
 logger = logging.getLogger("chat_dynamics.decider")
 _INCOMPLETE_DETECTOR = IncompletenessDetector()
@@ -228,7 +229,7 @@ class BuiltinParticipationDecider:
         if not text:
             return ParticipationDecision(False, "ignore", "observing", "brief", "low_value_chatter", 1.0, 0.0, inp.msg_id, "builtin:rule")
 
-        if not inp.is_private and _STOP_RE.match(text):
+        if not inp.is_private and (_STOP_RE.match(text) or stop_reply(text)):
             return ParticipationDecision(
                 False, "ignore", "disengaging", "brief", "boundary_or_sensitive",
                 0.95, 0.05, inp.msg_id, "builtin:rule", ACTION_GOALS_ZH["ignore"],

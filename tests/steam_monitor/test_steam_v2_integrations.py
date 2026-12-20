@@ -189,3 +189,15 @@ def test_steam_to_game_wiki_bridge_hint_in_before_reply_context(tmp_path: Path) 
     finally:
         rt.stop()
         reset_hub()
+
+
+def test_duckov_steam_and_wiki_share_appid_and_aliases(tmp_path: Path) -> None:
+    rt = SteamMonitorRuntime(tmp_path, {"enabled": False})
+    try:
+        for alias in ("Duckov", "Escape from Duckov", "鸭科夫", "逃离鸭科夫", "鴨科夫"):
+            assert asyncio.run(rt.library.resolve_appid(alias)) == ("3167020", "")
+            assert match_wiki_games([{"game_name": alias}]) == [("duckov", "逃离鸭科夫")]
+        assert match_wiki_games([{"game_id": "3167020"}, {"game_name": "Escape from Duckov"}]) == [("duckov", "逃离鸭科夫")]
+        assert not match_wiki_games([{"game_name": "Escape from Tarkov"}])
+    finally:
+        rt.stop()

@@ -30,8 +30,11 @@ def _make_png(color: tuple[int, int, int], *, stripe: bool = False, size: tuple[
 def test_lazy_imports_no_pil_or_numpy_on_import() -> None:
     """Importing visual_media must NOT eagerly import PIL, numpy, or cv2."""
     code = (
-        "import sys; import visual_media; "
-        "loaded = [m for m in ('PIL', 'numpy', 'cv2') if m in sys.modules]; "
+        "import sys, importlib.util; "
+        "exec('import astrbot.api.event, astrbot.api.message_components, astrbot.api.star') "
+        "if importlib.util.find_spec('astrbot') else None; "
+        "before = set(sys.modules); import visual_media; "
+        "loaded = [m for m in ('PIL', 'numpy', 'cv2') if m in sys.modules and m not in before]; "
         "assert not loaded, f'Eagerly imported heavy deps: {loaded}'"
     )
     env_path = str(Path(__file__).resolve().parents[2] / "packages")

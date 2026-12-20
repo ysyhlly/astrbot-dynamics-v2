@@ -258,6 +258,8 @@ def test_on_turn_ingested_auto_collect_is_non_blocking_and_supports_fallback(
         rt.start()
         try:
             assert rt.tools is not None
+            # This covers the original compatibility path on older hosts without IORunner.
+            monkeypatch.setattr(rt.handle, "submit_io", None)
             img_1 = _make_png((200, 80, 120), pattern=5)
             img_2 = _make_png((30, 190, 210), pattern=6)
             bg_names: list[str] = []

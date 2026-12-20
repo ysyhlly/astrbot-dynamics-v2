@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { createOverlayId, popOverlay, pushOverlay } from "@/composables/useOverlay";
 import { authError, setAuthToken } from "@/api/client";
 import { pushToast, useDynamics } from "@/composables/useDynamics";
 import { confirmDiscardDirty } from "@/composables/useSafety";
@@ -9,6 +10,7 @@ import ConfirmDialog from "@/components/ConfirmDialog.vue";
 import CommandPalette, { type PaletteCommand } from "@/components/CommandPalette.vue";
 import AuditLogDrawer from "@/components/AuditLogDrawer.vue";
 import CoreOverviewView from "@/views/CoreOverviewView.vue";
+import AutonomyView from "@/views/AutonomyView.vue";
 import ExtensionsSlotsView from "@/views/ExtensionsSlotsView.vue";
 import ConfigConsoleView from "@/views/ConfigConsoleView.vue";
 import MemoryView from "@/views/MemoryView.vue";
@@ -39,8 +41,35 @@ const {
 } = useDynamics();
 
 const { theme, setTheme } = useTheme();
-const railExpanded = ref(false);
+const navStorage = "dynamics.navigation.expanded";
+function initialRail() {
+  try { return localStorage.getItem(navStorage) !== "0"; } catch { return true; }
+}
+const railExpanded = ref(initialRail());
 const mobileMenuOpen = ref(false);
+const navRef = ref<HTMLElement | null>(null);
+const navOverlay = createOverlayId("navigation");
+const wide = window.matchMedia("(min-width:1025px)");
+const syncViewport = () => { if (wide.matches) mobileMenuOpen.value = false; };
+watch(railExpanded, value => {
+  try { localStorage.setItem(navStorage, value ? "1" : "0"); } catch { /* embedded storage unavailable */ }
+});
+watch(mobileMenuOpen, async open => {
+  if (open) {
+    pushOverlay(navOverlay, () => { mobileMenuOpen.value = false; });
+    await nextTick();
+    navRef.value?.querySelector<HTMLElement>(".nav-item.active, .nav-dismiss")?.focus();
+  } else popOverlay(navOverlay);
+});
+const tabIcons: Record<string, string> = {
+  core: "grid", autonomy: "compass", memory: "brain", world: "globe",
+  visual: "image", steam: "gamepad", game_wiki: "book",
+};
+function navName(id:string, title:string) {
+  return ({core:"群间核心", autonomy:"群间自主", memory:"群间记忆",world:"群间世界", visual:"群间影像",
+    steam:"Steam 动态",game_wiki:"游戏百科"} as Record<string,string>)[id] || title;
+}
+
 const paletteOpen = ref(false);
 const auditOpen = ref(false);
 const reauthTokenInput = ref("");
@@ -56,6 +85,7 @@ async function selectTab(tabId: string): Promise<boolean> {
   if (!ok) return false;
   activeTabId.value = tabId;
   mobileMenuOpen.value = false;
+  window.scrollTo({ top: 0, behavior: "instant" });
   return true;
 }
 
@@ -74,22 +104,15 @@ async function submitReauthToken() {
   await refreshAll(false, true);
 }
 
-const currentEyebrow = computed(() => {
-  if (activeTabId.value === "__config_console__") return "3-PANE CONFIG CONSOLE · LIVE PREVIEW";
-  if (activeTabId.value === "__extensions__") return "SDK V2 GOVERNANCE · SLOTS";
-  if (activeTab.value?.tab_id === "core") return "CHAT DYNAMICS OBSERVATORY";
-  if (activeTab.value?.tab_id === "memory") return "UNIFIED MEMORY & CHRONICLE ARCHIVE";
-  if (activeTab.value?.tab_id === "world") return "LIVING CABIN STAGE & HORIZONS";
-  if (activeTab.value?.tab_id === "visual") return "CURATED VISUAL WORKSHOP";
-  if (activeTab.value?.tab_id === "steam") return "STEAM ACTIVITY & PLAYTIME MONITOR";
-  if (activeTab.value?.tab_id === "game_wiki") return "GAME WIKI & KNOWLEDGE BASE";
-  return "ASTRBOT DYNAMICS V2";
+const navigationGroup = computed(() => {
+  if (activeTabId.value.startsWith("__")) return "系统管理";
+  return officialTabs.value.some(t => t.tab_id === activeTabId.value) ? "群间" : "扩展";
 });
 
 const currentTitle = computed(() => {
   if (activeTabId.value === "__config_console__") return "全局参数控制台";
   if (activeTabId.value === "__extensions__") return "扩展与策略槽位";
-  return activeTab.value?.title || "群间 Dynamics v2";
+  return activeTab.value ? navName(activeTab.value.tab_id, activeTab.value.title) : "群间";
 });
 
 const paletteCommands = computed<PaletteCommand[]>(() => {
@@ -108,6 +131,19 @@ const paletteCommands = computed<PaletteCommand[]>(() => {
   ];
   if (hasCoreTab) {
     cmds.push({
+      id: "nav:models", label: "切换模型方案", category: "群间核心", icon: "cpu",
+      hint: "统一管理群聊、后台任务和识图的模型", keywords: "模型中心 换模型 预设 跟随 provider model",
+      run: async () => { if (await selectTab("core")) requestedCoreSubtab.value = "models"; },
+    }, {
+      id: "nav:launch",
+      label: "检查模型、平台和接入设置", category: "群间核心",
+      hint: "选择接入方式，核对缺少的模型或工具", icon:"cpu", keywords:"向导 配置 模型 适配器",
+      run: async () => { if(await selectTab("core")) requestedCoreSubtab.value = "launch"; },
+    }, {
+      id:"nav:group-work", label:"查看群资料与事务", category:"群间核心",
+      hint:"活动、投票、报名、群规和已确认资料",icon:"book", keywords:"报名 接龙 知识库 群规 群事务",
+      run:async () => { if(await selectTab("core")) requestedCoreSubtab.value = "group-work"; },
+    }, {
       id: "nav:token-usage",
       label: "查看 Token 用量统计",
       category: "可观测性",
@@ -156,7 +192,7 @@ const paletteCommands = computed<PaletteCommand[]>(() => {
       tab.tab_id === "steam"
         ? " 游戏 游玩 时长 成就 绑定 监控 gamepad playtime"
         : tab.tab_id === "game_wiki"
-          ? " 百科 攻略 wiki 游戏 尖塔 方舟 终末地 泰拉瑞亚 我的世界 三角洲 无畏契约 cs2 吉星派对"
+          ? " 百科 攻略 wiki 游戏 尖塔 方舟 终末地 泰拉瑞亚 我的世界 三角洲 无畏契约 cs2 吉星派对 逃离鸭科夫 鴨科夫 duckov escape from duckov"
           : "";
     cmds.push({
       id: `tab:${tab.tab_id}`,
@@ -223,6 +259,7 @@ const paletteCommands = computed<PaletteCommand[]>(() => {
 });
 
 function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.isComposing || mobileMenuOpen.value) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     paletteOpen.value = !paletteOpen.value;
@@ -230,11 +267,14 @@ function onGlobalKeydown(e: KeyboardEvent) {
 }
 
 onMounted(() => {
+  wide.addEventListener("change", syncViewport);
   window.addEventListener("keydown", onGlobalKeydown);
   void refreshAll(true);
 });
 
 onUnmounted(() => {
+  wide.removeEventListener("change", syncViewport);
+  popOverlay(navOverlay);
   window.removeEventListener("keydown", onGlobalKeydown);
 });
 </script>
@@ -243,25 +283,32 @@ onUnmounted(() => {
   <div class="app-shell" :class="{ 'rail-expanded': railExpanded }">
     <div v-if="mobileMenuOpen" class="sidebar-backdrop" @click="mobileMenuOpen = false" />
 
-    <!-- 56px Collapsible Icon Rail (expands to 208px) -->
-    <aside class="app-sidebar" :class="{ open: mobileMenuOpen }">
+    <aside id="side-navigation" ref="navRef" class="app-sidebar" :class="{ open: mobileMenuOpen }">
       <div class="rail-brand">
-        <div class="brand-mark" title="群间 Dynamics v2">群</div>
+        <div class="brand-mark" title="群间 Dynamics v2">
+          <svg viewBox="0 0 36 36" width="32" height="32" aria-hidden="true" fill="none">
+            <path d="M6 17c0-6.1 5.3-11 12-11s12 4.9 12 11-5.3 11-12 11c-1.7 0-3.4-.3-4.9-.9L6.6 30l1.5-6.8A10.4 10.4 0 0 1 6 17Z" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round"/>
+            <path d="M12 14q7 0 6 7-6 0-6-7Z" fill="currentColor"/>
+            <path d="M24.7 11.2c0 5.2-1.8 8-6.4 8-.4-4.4 1.9-7.3 6.4-8Z" fill="currentColor" opacity=".82"/>
+            <path d="M18 23v-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+        </div>
         <div v-if="showSidebarLabels" style="min-width: 0">
-          <div class="brand-title">群间 Dynamics</div>
+          <div class="brand-title">群间 <span>Dynamics</span></div>
           <div class="brand-meta">
             <span class="pulse-dot" :class="{ 'is-warn': offlineMockMode, 'is-danger': Boolean(backendError) }" />
-            <span>v{{ capabilities?.sdk_version ?? "2.0" }}</span>
+            <span :title="'SDK v' + (capabilities?.sdk_version ?? '2.0')">v{{ plugins.find(p => p.plugin_id === 'chat_dynamics')?.version ?? capabilities?.sdk_version ?? "2" }}</span>
             <span>·</span>
-            <span>{{ plugins.length }} 模块</span>
+            <span>{{ plugins.length }} 个插件</span>
           </div>
         </div>
+        <button class="nav-dismiss btn btn-ghost" aria-label="关闭菜单" @click="mobileMenuOpen=false"><AppIcon name="x-circle" :size="19" /></button>
       </div>
 
       <div class="rail-divider" />
 
       <div v-if="showSidebarLabels" class="nav-section-label">
-        <span>模块观星台</span>
+        <span>功能模块</span>
         <span class="badge" style="font-size: 10px">{{ officialTabs.length }}</span>
       </div>
       <nav class="nav-list" aria-label="官方模块">
@@ -271,11 +318,12 @@ onUnmounted(() => {
           class="nav-item"
           :class="{ active: activeTabId === tab.tab_id }"
           :title="tab.title"
-          :aria-label="tab.title"
+          :aria-current="activeTabId === tab.tab_id ? 'page' : undefined"
+          :aria-label="navName(tab.tab_id,tab.title)"
           @click="selectTab(tab.tab_id)"
         >
-          <AppIcon :name="tab.icon || 'layers'" :size="17" style="flex: none" />
-          <span v-if="showSidebarLabels" class="nav-item-label">{{ tab.title }}</span>
+          <AppIcon :name="tabIcons[tab.tab_id] || tab.icon || 'layers'" :size="18" style="flex: none" />
+          <span v-if="showSidebarLabels" class="nav-item-label">{{ navName(tab.tab_id,tab.title) }}</span>
         </button>
       </nav>
 
@@ -304,7 +352,7 @@ onUnmounted(() => {
       <div class="rail-divider" />
 
       <div v-if="showSidebarLabels" class="nav-section-label">
-        <span>专业治理</span>
+        <span>系统管理</span>
       </div>
       <nav class="nav-list" aria-label="系统治理">
         <button
@@ -336,6 +384,8 @@ onUnmounted(() => {
       <div class="sidebar-footer">
         <button
           class="nav-item"
+          data-rail-control
+          :aria-expanded="railExpanded"
           :title="railExpanded ? '折叠为窄图标栏' : '展开导航标签'"
           :aria-label="railExpanded ? '折叠为窄图标栏' : '展开导航标签'"
           @click="railExpanded = !railExpanded"
@@ -357,23 +407,19 @@ onUnmounted(() => {
       </div>
     </aside>
 
-    <!-- 1680px Airy Canvas + Sticky Floating Frosted-Glass Topbar -->
-    <div class="app-main">
+    <div class="app-main" :inert="mobileMenuOpen || undefined">
       <header class="app-topbar">
         <div class="topbar-left">
-          <button class="btn btn-sm mobile-menu-btn" aria-label="打开菜单" @click="mobileMenuOpen = !mobileMenuOpen">
+          <button class="btn btn-sm mobile-menu-btn" aria-controls="side-navigation" :aria-expanded="mobileMenuOpen" aria-label="打开菜单" @click="mobileMenuOpen = !mobileMenuOpen">
             <AppIcon name="menu" :size="16" />
           </button>
-          <div style="min-width: 0">
-            <div class="eyebrow">{{ currentEyebrow }}</div>
-            <div class="row" style="gap: 8px">
-              <span style="font-weight: 700; font-size: 15.5px; letter-spacing: -0.02em">{{ currentTitle }}</span>
-              <span v-if="offlineMockMode" class="badge badge-warn">离线模拟</span>
-              <span v-else-if="backendError" class="badge badge-danger">连接异常</span>
-              <span v-else class="badge badge-accent">
-                <span class="pulse-dot" style="width: 6px; height: 6px" /> 实时在线
-              </span>
-            </div>
+          <div class="page-trail">
+            <span class="trail-parent">{{ navigationGroup }} <span aria-hidden="true">/</span></span>
+            <h1>{{ currentTitle }}</h1>
+            <span v-if="offlineMockMode" class="badge badge-warn">离线演示</span>
+            <span v-else-if="backendError || authError" class="badge badge-danger">连接异常</span>
+            <span v-else-if="capabilities" class="online-signal" title="已连接控制台"><i/>已连接</span>
+            <span v-else class="muted">连接中</span>
           </div>
         </div>
 
@@ -386,7 +432,7 @@ onUnmounted(() => {
             @click="paletteOpen = true"
           >
             <AppIcon name="search" :size="14" />
-            <span class="topbar-btn-label">快捷跳转</span>
+            <span class="topbar-btn-label">搜索功能</span>
             <kbd class="kbd-hint topbar-kbd">Ctrl K</kbd>
           </button>
           <button
@@ -484,6 +530,11 @@ onUnmounted(() => {
           <CoreOverviewView
             v-if="activeTab.kind === 'official' && activeTab.tab_id === 'core'"
             :key="`core:${viewRefreshKey}`"
+            :api-prefix="activeTab.api_prefix || '/api/dynamics/core'"
+          />
+          <AutonomyView
+            v-else-if="activeTab.kind === 'official' && activeTab.tab_id === 'autonomy'"
+            :key="`autonomy:${viewRefreshKey}`"
             :api-prefix="activeTab.api_prefix || '/api/dynamics/core'"
           />
           <MemoryView

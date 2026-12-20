@@ -114,7 +114,7 @@ def _seed_evaluated_case(
 
 
 def test_schema_v4_config_and_prompt_snapshot_dedup(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 6
+    assert SCHEMA_VERSION == 8
     mgr = get_config_manager()
     normalized = mgr.normalize(dict(DEFAULT_CONFIG))
     for key in (
@@ -508,8 +508,8 @@ def test_chat_dynamics_delivery_control_to_memory_runtime_e2e_closed_loop(tmp_pa
         assert any(b.startswith("[expression_feedback]") for b in ctx.system_blocks)
         assert seeded_case.id in ctx.extra["feedback_injected_case_ids"]
         assert seeded_lesson.id in ctx.extra["feedback_injected_lesson_ids"]
-        assert plugin.store.feedback.get_feedback(seeded_case.id).hit_count == 1  # type: ignore[union-attr]
-        assert plugin.store.feedback.get_lesson(seeded_lesson.id).hit_count == 1  # type: ignore[union-attr]
+        assert plugin.store.feedback.get_feedback(seeded_case.id).hit_count == 0  # type: ignore[union-attr]
+        assert plugin.store.feedback.get_lesson(seeded_lesson.id).hit_count == 0  # type: ignore[union-attr]
 
         # 2. Run real host_adapter.generate_host_reply() with a mock AstrBot host context
         fake_provider = SimpleNamespace(model_name="qwen2.5-72b-instruct")
@@ -563,6 +563,8 @@ def test_chat_dynamics_delivery_control_to_memory_runtime_e2e_closed_loop(tmp_pa
         assert rec.provider_id == "chat_qwen"
         assert rec.model_name == "qwen2.5-72b-instruct"
         assert rec.target_member_id == "u_lin"
+        assert plugin.store.feedback.get_feedback(seeded_case.id).hit_count == 1
+        assert plugin.store.feedback.get_lesson(seeded_lesson.id).hit_count == 1
         assert rec.injected_case_ids == [seeded_case.id]
         assert rec.injected_lesson_ids == [seeded_lesson.id]
         snaps = plugin.store.feedback.get_prompt_snapshots([rec.persona_prompt_hash, rec.system_prompt_hash])
@@ -649,6 +651,55 @@ def test_closed_loop_demotion_of_bad_lesson_and_case(tmp_path: Path) -> None:
         assert bad_case.id not in used_cases
         assert pinned_case.id in used_cases  # pinned benchmark stays eligible
         assert "置顶标杆正例" in block
+    finally:
+        plugin.dispose()
+
+
+def test_prefetched_feedback_matches_rendered_prompt_without_second_injection(tmp_path, monkeypatch):
+    from chat_dynamics.services.host_adapter import build_reply_inputs
+
+    async def no_recall(*args, **kwargs):
+        return []
+
+    plugin = DynamicsMemoryPlugin(hub=DynamicsHub(), data_dir=tmp_path)
+    monkeypatch.setattr(plugin.runtime.recall_service, "recall", no_recall)
+    try:
+        umo = "qq:GroupMessage:1001"
+        case = _seed_evaluated_case(plugin, umo=umo, persona_id="p1", trigger_text="今天抽卡又歪了")
+        feedback = plugin.store.feedback
+        lesson, _ = feedback.upsert_lesson(ExpressionLesson(
+            scope_type="group", umo=umo, persona_id="p1", lesson_key="one", kind="do",
+            situation="日常", guidance="接住具体情绪，不要重复原话", confidence=0.9, status="active",
+        ))
+        ctx = ReplyContext(umo, "1001", "p1", "今天抽卡又歪了", sender_id="u1",
+                           extra={"context_tier": "standard", "speculative_prefetch": True})
+        ctx = asyncio.run(plugin.runtime._before_reply_context(ctx))
+        block, = [b for b in ctx.system_blocks if b.startswith("[expression_feedback]")]
+        assert ctx.extra["feedback_injected_case_ids"] == [case.id]
+        assert ctx.extra["feedback_injected_lesson_ids"] == [lesson.id]
+        ctx.add_block("learning", "- 群聊表达参考: 接住具体情绪，不要重复原话")
+        ctx.add_block("memory", "保留原话证据。" * 280)
+        ctx.extra.pop("speculative_prefetch")
+        for _ in range(2):
+            system, user = build_reply_inputs(ctx)
+            assert block not in system and user.count(block) == 1
+            assert case.reply_text in user and "群聊表达参考" not in user
+            assert ctx.extra["feedback_injected_case_ids"] == [case.id]
+            assert ctx.extra["feedback_injected_lesson_ids"] == [lesson.id]
+            assert feedback.get_feedback(case.id).hit_count == feedback.get_lesson(lesson.id).hit_count == 0
+            assert feedback.get_feedback(case.id).last_injected_at == feedback.get_lesson(lesson.id).last_injected_at == 0
+        event = ReplySentEvent(umo, "1001", "下次一起抽", persona_id="p1", metadata={
+            **ctx.extra, "trigger_sender_id": "u1", "bot_msg_id": "b1",
+        })
+        for _ in range(2):
+            asyncio.run(plugin.runtime._on_reply_sent(event))
+            assert feedback.get_feedback(case.id).hit_count == feedback.get_lesson(lesson.id).hit_count == 1
+            assert feedback.get_feedback(case.id).last_injected_at == event.timestamp
+        assert feedback.paginate_cases(umo=umo, window_status="pending")["total"] == 1
+        _, next_cases, _ = plugin.runtime.feedback_eval.build_reply_feedback_block(
+            umo, persona_id="p1", sender_id="u1", query=ctx.trigger_text,
+        )
+        assert case.id not in next_cases
     finally:
         plugin.dispose()
 

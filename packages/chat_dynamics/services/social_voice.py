@@ -10,8 +10,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from .. import defaults as d
-from . import group_interaction as gi
 from . import comfort
+from . import group_interaction as gi
 
 log = logging.getLogger(__name__)
 
@@ -84,14 +84,14 @@ class SocialVoice:
         return "social_voice_v1:" + _key(umo, persona)
 
     def note_boundary(self, umo, persona, uid, text, now):
-        if not uid or not (gi.STOP.search(text) or comfort.REFUSE.search(text)):
+        if not uid or not (gi.STOP.search(text) or gi.SOFT_BOUNDARY.search(text) or comfort.REFUSE.search(text)):
             return
         try:
             key = self.scope(umo, persona)
             state = self.store.get_kv(key, {})
             if comfort.REFUSE.search(text):
                 state.setdefault("comfort_optout", {})[_key(uid)] = True
-            if gi.STOP.search(text):
+            if gi.STOP.search(text) or gi.SOFT_BOUNDARY.search(text):
                 gi.learn_member(state, _key(uid), text, "", now)
             state.get("feelings", {}).pop(_key(uid), None)
             self.store.set_kv(key, state)
@@ -142,7 +142,7 @@ class SocialVoice:
             if comfort.REFUSE.search(trigger):
                 state.setdefault("comfort_optout", {})[who] = True
             gi.learn_member(state, who, trigger, text, now)
-            if re.search(r"对不起|抱歉|不闹了|原谅|别生气|和好", trigger):
+            if gi.SOFT_BOUNDARY.search(trigger) or re.search(r"对不起|抱歉|不闹了|原谅|别生气|和好", trigger):
                 feelings.pop(who, None)
             elif not _SUPPORT.search(trigger) and not re.search(r"[「『“\"？?]|别说|你说|不开心|没生气", text):
                 for mood, pattern in _MOOD:
@@ -176,11 +176,34 @@ class SocialVoice:
             log.exception("Using default reply instructions")
             return None
 
+    def respects_distance(self, umo: str, persona: str, uid: str) -> bool:
+        if not uid:
+            return False
+        data = self.store.get_kv(self.scope(umo, persona), {})
+        member = data.get("members", {}).get(_key(uid), {})
+        return bool(member.get("quiet") or member.get("pause_until", 0) > time.time())
+
+    @staticmethod
+    def free_expression(voice: Plan, text: str, *, ongoing: bool) -> Plan:
+        if (gi.STOP.search(text) or gi.SOFT_BOUNDARY.search(text) or gi.SERIOUS.search(text) or _SUPPORT.search(text)
+                or voice.mode not in {"reaction", "brief", "casual", "banter", "stance"}):
+            return voice
+        hint = voice.hint.replace("只回一个1～6字的短反应。", "按当下兴致自然应声，简短就好。")
+        hint = hint.replace("半句话就够，随口回一句，约3～12字。", "可以简短接话，说到意思就停。")
+        if ongoing and re.search(r"我指的是|说错了|弄错了|你误会|我说的是|不是这个", text):
+            hint += "先接受新的澄清，之前理解错了就自然改口。"
+        elif voice.mode in {"casual", "banter", "stance"}:
+            hint += "可以有保留，聊自己真正在意的一点，也可以自然收尾。"
+        return Plan(voice.mode, hint)
+
     @staticmethod
     def _plan(state, uid, text, decision, tier, multi, ongoing, now):
         if gi.STOP.search(text):
             return Plan("brief", "尊重对方叫停，简短确认，不追问、不再接梗。")
-        quiet = bool(uid and not multi and state.get("members", {}).get(_key(uid), {}).get("quiet"))
+        if gi.SOFT_BOUNDARY.search(text):
+            return Plan("brief", "收住调侃，简短温和地应一声。不追问、不翻旧事、不揣测对方情绪。")
+        member = state.get("members", {}).get(_key(uid), {}) if uid and not multi else {}
+        quiet = bool(member.get("quiet") or member.get("pause_until", 0) > now)
         support = bool(_SUPPORT.search(text) or decision.state == "supportive")
         if gi.SERIOUS.search(text):
             return Plan("support", "认真看清当下处境和实际需求，安全优先，不开玩笑，必要时直接提供帮助。")

@@ -446,6 +446,14 @@ def apply_unified_schema(conn: sqlite3.Connection) -> None:
     """Apply all idempotent DDL statements for the unified Memory/Learning/Chronicle DB."""
     for stmt in SCHEMA_STATEMENTS:
         conn.execute(stmt)
+    for stmt in PERSONA_GROWTH_SCHEMA_STATEMENTS:
+        conn.execute(stmt)
+    for table in ("persona_stances", "persona_reflections"):
+        cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        if "scope_umo" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN scope_umo TEXT NOT NULL DEFAULT ''")
+        if "autonomous" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN autonomous INTEGER NOT NULL DEFAULT 0")
     uf_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(utterance_feedback)").fetchall()}
     for col_name, col_ddl in (
         ("platform_msg_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
@@ -454,3 +462,86 @@ def apply_unified_schema(conn: sqlite3.Connection) -> None:
     ):
         if col_name not in uf_cols:
             conn.execute(f"ALTER TABLE utterance_feedback ADD COLUMN {col_name} {col_ddl}")
+
+
+PERSONA_GROWTH_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS persona_stances (
+        stance_id TEXT PRIMARY KEY,
+        persona_id TEXT NOT NULL,
+        topic TEXT NOT NULL,
+        position TEXT NOT NULL,
+        confidence REAL NOT NULL DEFAULT 0.6,
+        status TEXT NOT NULL DEFAULT 'active',
+        evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+        revision INTEGER NOT NULL DEFAULT 1,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_persona_stances ON persona_stances(persona_id, status, updated_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS persona_stance_revisions (
+        revision_id TEXT PRIMARY KEY,
+        stance_id TEXT NOT NULL,
+        persona_id TEXT NOT NULL,
+        topic TEXT NOT NULL,
+        position TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+        reason TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_persona_stance_revisions ON persona_stance_revisions(stance_id, created_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS persona_reflections (
+        reflection_id TEXT PRIMARY KEY,
+        persona_id TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+        created_at REAL NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_persona_reflections ON persona_reflections(persona_id, created_at DESC)",
+)
+
+# Keep the expression identical in the index and both candidate lookup queries.
+CONFLICT_FILTER = "domain='memory' AND kind='memory_conflict' AND status='pending'"
+NEW_MEMORY_ID = "CAST(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.new_memory_id') END AS INTEGER)"
+
+
+def apply_memory_extensions(conn: sqlite3.Connection) -> None:
+    """Additive migration, also for existing v8 databases. Keep all historic cue IDs and keys."""
+    from .feedback_store import install_feedback_indexes
+    from .quote_links import install
+
+    install(conn)
+
+    install_feedback_indexes(conn)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_bot_msg ON utterance_feedback(umo, bot_msg_id, id)")
+    conn.execute(f"CREATE INDEX IF NOT EXISTS idx_conflict_old ON review_queue(target_id, umo) WHERE {CONFLICT_FILTER}")
+    conn.execute(f"CREATE INDEX IF NOT EXISTS idx_conflict_new ON review_queue({NEW_MEMORY_ID}, umo) WHERE {CONFLICT_FILTER}")
+    # Reads and reinforcement must not invalidate a pending review.
+    if "review_revision" not in {r[1] for r in conn.execute("PRAGMA table_info(memories)")}:
+        conn.execute("ALTER TABLE memories ADD COLUMN review_revision INTEGER NOT NULL DEFAULT 0")
+    conn.execute("""
+        CREATE TRIGGER IF NOT EXISTS memory_review_revision
+        AFTER UPDATE OF content, atom_type, entities_json, evidence_ids_json, umo, persona_id, metadata_json,
+                        status, superseded_by, importance, confidence, created_at, ttl_days, decay_type ON memories
+        BEGIN
+            UPDATE memories SET review_revision = OLD.review_revision + 1 WHERE id = NEW.id;
+        END
+    """)
+    # Existing tables have UNIQUE(umo, member_id, cue_key). Use a distinct physical
+    # key per occurrence and a stable logical key for pending-only uniqueness.
+    if "series_key" not in {r[1] for r in conn.execute("PRAGMA table_info(followup_cues)")}:
+        conn.execute("ALTER TABLE followup_cues ADD COLUMN series_key TEXT")
+    conn.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_followup_active_series ON followup_cues(
+            umo, member_id, persona_id, COALESCE(series_key, cue_key)
+        ) WHERE status='pending'
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_followup_history ON followup_cues("
+                 "umo, member_id, persona_id, COALESCE(series_key, cue_key))")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_followup_expiry ON followup_cues(expires_at) WHERE status='pending'")

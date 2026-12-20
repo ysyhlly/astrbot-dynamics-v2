@@ -6,6 +6,7 @@ import math
 import time
 from typing import Any
 
+from .. import scope
 from ..store import TokenUsageStore
 from .admin_ops import build_health_snapshot, load_group_profiles, save_group_profile, toggle_group_scope
 from .scheduler import CoreDialogueScheduler
@@ -23,9 +24,13 @@ _ACTION_ALIASES = {
 _OFFICIAL_COMMANDS: dict[str, list[dict[str, Any]]] = {
     "chat_dynamics": [
         {"command": "/群间", "plugin_id": "chat_dynamics", "permission": "all", "usage": "/群间 [自检|帮助]", "description": "查看群间生态状态卡；管理员加「自检」输出健康诊断"},
+        {"command": "/群间模型", "plugin_id": "chat_dynamics", "permission": "admin", "usage": "/群间模型 [状态|方案|切换|回滚]", "description": "预览、确认或撤销系列模型方案"},
+        {"command": "/群间偏好", "plugin_id": "chat_dynamics", "permission": "all", "usage": "/群间偏好 [项目 开|关]", "description": "本人在此会话的记忆、群史、主动互动、游戏通知与回复偏好"},
+        {"command": "/群资料", "plugin_id": "chat_dynamics", "permission": "all", "usage": "/群资料 [帮助|查询|投稿]", "description": "查阅本群已核准的群规、公告和常见问题"},
+        {"command": "/群事务", "plugin_id": "chat_dynamics", "permission": "all", "usage": "/群事务 [帮助|列表|创建|查看]", "description": "投票、活动、报名候补、接龙、协作待办与值日"},
         {"command": "/群间帮助", "plugin_id": "chat_dynamics", "permission": "all", "usage": "/群间帮助", "description": "查看群间功能与已加载扩展指令说明"},
         {"command": "/dynamics_stop", "plugin_id": "chat_dynamics", "permission": "all", "usage": "/dynamics_stop", "description": "停止自己尚未发出的碎发队列或正在发送的分段回复"},
-        {"command": "/dynamics", "plugin_id": "chat_dynamics", "permission": "admin", "usage": "/dynamics status|why|on|off|presence|shadow|cool|uncool|reset", "description": "群聊调度管理（状态监控、排障透镜、开关接管、分寸、冷却、重置）"},
+        {"command": "/dynamics", "plugin_id": "chat_dynamics", "permission": "admin", "usage": "/dynamics status|why|on|off|presence|shadow|cool|uncool|reset|autonomy", "description": "群聊调度管理（状态监控、排障透镜、开关接管、分寸、冷却、重置、自主模式）"},
     ],
     "dynamics_memory": [
         {"command": "/记忆", "plugin_id": "dynamics_memory", "permission": "all", "usage": "/记忆", "description": "查看本群长期记忆与召回状态"},
@@ -33,6 +38,8 @@ _OFFICIAL_COMMANDS: dict[str, list[dict[str, Any]]] = {
         {"command": "/遗忘", "plugin_id": "dynamics_memory", "permission": "admin", "usage": "/遗忘 <关键词|ID>", "description": "归档或移除指定长期记忆条目"},
         {"command": "/学习状态", "plugin_id": "dynamics_memory", "permission": "all", "usage": "/学习状态", "description": "查看社交与表达学习特征及待审核队列"},
         {"command": "/关系图", "plugin_id": "dynamics_memory", "permission": "all", "usage": "/关系图", "description": "渲染本群成员 2D QQ 头像社交关系图"},
+        {"command": "/补课", "plugin_id": "dynamics_memory", "permission": "all", "usage": "/补课 [时长] [话题]", "description": "按讨论查阅错过的消息、提及和决定"},
+        {"command": "/事件线", "plugin_id": "dynamics_memory", "permission": "all", "usage": "/事件线 话题", "description": "追踪事件变化及群内来源"},
         {"command": "/群史", "plugin_id": "dynamics_memory", "permission": "all", "usage": "/群史", "description": "查看本群史记卷册与重大事件"},
         {"command": "/小传", "plugin_id": "dynamics_memory", "permission": "all", "usage": "/小传 [成员]", "description": "查看群成员人物小传与列传"},
         {"command": "/群梗", "plugin_id": "dynamics_memory", "permission": "all", "usage": "/群梗", "description": "查看本群文化词典与流行群梗"},
@@ -68,7 +75,7 @@ _OFFICIAL_COMMANDS: dict[str, list[dict[str, Any]]] = {
         {"command": "/steamwho", "plugin_id": "steam_monitor", "permission": "all", "usage": "/steamwho", "description": "快速查看群里谁正在玩 Steam 游戏"},
     ],
     "game_wiki": [
-        {"command": "/wiki", "plugin_id": "game_wiki", "permission": "all", "usage": "/wiki [来源] <关键词>", "description": "检索游戏 Wiki 攻略、机制、词条与数值资料"},
+        {"command": "/wiki", "plugin_id": "game_wiki", "permission": "all", "usage": "/wiki <游戏|列表> [关键词]", "description": "检索游戏百科，例如 /wiki 鸭科夫 地窖钥匙"},
     ],
 }
 
@@ -202,10 +209,12 @@ async def handle_qunjian_help(scheduler: CoreDialogueScheduler, event: Any) -> s
     lines = [
         "📖 【群间 · Chat Dynamics v2 使用帮助】",
         "• /群间 — 查看本会话接管状态、分寸档位与已加载模块",
+        "• /群间偏好 更改本人偏好，/群事务 发起报名、投票、活动、接龙、待办或值日",
+        "• /群资料 查询本群公告、群规、常见问题，或提交建议",
         "• /dynamics_stop — 立即停止自己尚未发出的碎发或正在发送的分段回复",
     ]
     if "dynamics_memory" in loaded:
-        lines.append("• 群间记忆：/记忆 · /搜索记忆 <词> · /关系图 · /群史 · /小传 · /群梗")
+        lines.append("• 群间记忆：/记忆 · /搜索记忆 <词> · /关系图 · /群史 · /小传 · /群梗 · /补课 · /事件线")
     if "dynamics_world" in loaded:
         lines.append("• 群间世界：/小屋 · /世界手账 · /随手拍 · /投递 · /浇水 · /书架 · /安利")
     if "visual_media" in loaded:
@@ -215,6 +224,7 @@ async def handle_qunjian_help(scheduler: CoreDialogueScheduler, event: Any) -> s
     if is_admin:
         lines.extend([
             "• 管理员诊断：/群间 自检 · /dynamics status · /dynamics why [1-10]",
+            "• 模型中心：/群间模型 状态 · /群间模型 方案 · /群间模型 切换 性价比 · /群间模型 回滚",
             "• 管理员控制：/dynamics on|off|presence|shadow|cool|uncool|reset confirm",
         ])
     return "\n".join(lines)
@@ -253,8 +263,9 @@ async def handle_qunjian_command(
     caps = scheduler.hub.get_capabilities_payload()
     group_id = _safe_group_id(event)
     is_private = not bool(group_id)
-    enabled = scheduler.config.is_scope_enabled(group_id, is_private=is_private)
-    g_prof = (load_group_profiles(scheduler).get(group_id) or {}) if group_id else {}
+    umo = str(getattr(event, "unified_msg_origin", "") or (f"group:{group_id}" if group_id else ""))
+    enabled = scheduler.config.is_scope_enabled(group_id, is_private=is_private, umo=umo)
+    g_prof = scope.profile(load_group_profiles(scheduler), group_id, umo)[0]
     eff_presence = str(g_prof.get("presence_knob") or scheduler.config.presence_knob)
     presence_label = _PRESENCE_LABELS.get(eff_presence, eff_presence)
     scope_label = "当前私聊接管" if is_private else "当前群接管"
@@ -266,16 +277,16 @@ async def handle_qunjian_command(
         "• 成员可用：/dynamics_stop（停止自己的待发回复） · /群间帮助（完整指令说明）",
     ]
     if is_admin:
-        lines.append("• 管理员可用：/dynamics status|why|on|off|presence|shadow|cool|uncool|reset · /群间 自检")
+        lines.append("• 管理员可用：/dynamics status|why|on|off|presence|shadow|cool|uncool|reset|autonomy · /群间 自检")
     return "\n".join(lines)
 
 
 async def handle_dynamics_stop(scheduler: CoreDialogueScheduler, event: Any) -> str:
     group_id = _safe_group_id(event)
     is_private = not bool(group_id)
-    if not scheduler.config.is_scope_enabled(group_id, is_private=is_private):
-        return "当前会话尚未开启群间对话调度，没有需要停止的待发回复。"
     umo = str(getattr(event, "unified_msg_origin", "") or (f"group:{group_id}" if group_id else f"private:{_safe_sender_id(event)}"))
+    if not scheduler.config.is_scope_enabled(group_id, is_private=is_private, umo=umo):
+        return "当前会话尚未开启群间对话调度，没有需要停止的待发回复。"
     user_id = _safe_sender_id(event)
     if not user_id:
         return "无法识别当前成员 ID。"
@@ -303,6 +314,28 @@ async def handle_dynamics_admin(
     act = _ACTION_ALIASES.get(raw_act, raw_act)
     arg = str(param or "").strip()
 
+    if act == "autonomy":
+        svc = getattr(scheduler, "autonomy_service", None)
+        if svc is None:
+            return "自主性服务尚未初始化。"
+        cmd = arg.lower() or "status"
+        if cmd in {"off", "shadow", "live"}:
+            from .console_ops import save_full_core_config
+            save_full_core_config(scheduler, {"autonomy_mode": cmd})
+            scheduler.runtime_tuning["autonomy_mode"] = cmd
+            scheduler.store.record_audit(actor="command", domain="autonomy", action="set_mode", detail={"mode": cmd})
+            return f"自主模式已设为 {cmd}（off=关闭，shadow=只记录，live=允许主动）。"
+        if cmd in {"now", "run"}:
+            res = await svc.step(force=True)
+            return f"已触发自主周期：{res.get('ran') or '无到期的人格'}"
+        if cmd in {"status", "state"}:
+            today = time.time() - 86400.0
+            cyc = int((scheduler.store.fetchone("SELECT COUNT(*) AS c FROM autonomy_cycles WHERE created_at >= ?", (today,)) or {}).get("c") or 0)
+            spk = int((scheduler.store.fetchone("SELECT COUNT(*) AS c FROM autonomy_cycles WHERE action = 'speak' AND created_at >= ?", (today,)) or {}).get("c") or 0)
+            mode = svc.mode()
+            return f"🧭 【群间自主】模式={mode}｜24h 周期={cyc}｜24h 候选发言={spk}\n用法：/dynamics autonomy status|off|shadow|live|now"
+        return "用法：/dynamics autonomy status|off|shadow|live|now"
+
     if is_private and act not in {"status", "why", "reset", "help"}:
         return "此子命令仅在群聊中有效（私聊支持 /dynamics status|why|reset）。"
 
@@ -313,11 +346,11 @@ async def handle_dynamics_admin(
         mode_raw = scheduler.vibe.get_mode(umo).value if sess is not None else str((persisted or {}).get("vibe_mode") or "chill_fade")
         mode_label = _VIBE_LABELS.get(mode_raw, mode_raw)
         profiles = load_group_profiles(scheduler) if group_id else {}
-        g_prof = profiles.get(group_id) or {}
+        g_prof, sources = scope.profile(profiles, group_id, umo)
         eff_p = str(g_prof.get("presence_knob") or scheduler.config.presence_knob)
         eff_p_label = _PRESENCE_LABELS.get(eff_p, eff_p)
         eff_shadow = g_prof.get("shadow_mode", scheduler.config.shadow_mode)
-        enabled = scheduler.config.is_scope_enabled(group_id, is_private=is_private)
+        enabled, origin = scope.takeover(scheduler.config, group_id, is_private, umo)
         cool_until = sess.cooldown_until if sess is not None else float((persisted or {}).get("cooldown_until") or 0.0)
         cool_rem = round(max(0.0, cool_until - time.time()), 1)
         turn_cnt = sess.turn_count if sess is not None else int((persisted or {}).get("turn_count") or 0)
@@ -327,9 +360,9 @@ async def handle_dynamics_admin(
         header = "📊 【私聊动态状态监控】" if is_private else "📊 【群聊动态状态监控】"
         return "\n".join(
             [
-                header,
+                header, f"• {umo} | 接管来源 {origin}",
                 f"• {scope_title}接管：{'已开启' if enabled else '未开启'} | 氛围：{mode_label} | 速率：{tm.mpm} MPM",
-                f"• 调度画像：分寸={eff_p_label} | 观察模式={'开' if eff_shadow else '关'}（{'本群独立覆写' if g_prof else '继承全局'}）",
+                f"• 调度画像：分寸={eff_p_label} | 观察模式={'开' if eff_shadow else '关'}（分寸来源 {sources['presence_knob']}，观察来源 {sources['shadow_mode']}）",
                 f"• 冷却剩余：{cool_rem}s | 活跃节点：{len(sess.dag.nodes) if sess else 0} | 碎发积压：{scheduler.debounce.pending_fragment_count(umo)}",
                 f"• 累计轮次：{turn_cnt} | 已回复：{reply_cnt} | 今日 Token：{today['today_tokens']}",
             ]
@@ -357,10 +390,14 @@ async def handle_dynamics_admin(
             )
         return "\n".join(lines)
 
+    if group_id and not scope.scope_keys(group_id, umo):
+        return "当前会话和群号不匹配，未修改设置。"
     if act in {"on", "off"}:
         desired = act == "on"
-        res = toggle_group_scope(scheduler, group_id, desired)
-        scheduler.store.record_audit(actor="command", domain="core", action="toggle_group", detail={"group_id": group_id, "enabled": res["enabled"]})
+        res = toggle_group_scope(scheduler, group_id, desired, umo=umo)
+        scheduler.store.record_audit(actor="command", domain="core", action="toggle_group", detail={"umo": umo, "group_id": group_id, "enabled": res["enabled"]})
+        if desired and not res["enabled"] and scheduler.config.enable:
+            return "本群仍受上级黑名单限制，未开启接管。"
         if desired and not res["enabled"]:
             return "已将本群加入接管名单，但群间核心全局总开关（enable）当前为关闭状态，请先在控制面板或插件配置中开启 enable。"
         return "已为本群开启群间对话调度接管。" if desired else "已为本群暂停群间对话调度接管。"
@@ -369,31 +406,31 @@ async def handle_dynamics_admin(
         clean_p = _PRESENCE_ALIASES.get(arg.lower(), arg.lower())
         if not clean_p:
             profiles = load_group_profiles(scheduler)
-            cur_p = (profiles.get(group_id) or {}).get("presence_knob") or scheduler.config.presence_knob
+            cur_p = scope.profile(profiles, group_id, umo)[0].get("presence_knob") or scheduler.config.presence_knob
             return f"当前本群分寸档位：{_PRESENCE_LABELS.get(cur_p, cur_p)}。\n用法：/dynamics presence ghost|sensible|lively|reset"
         if clean_p in {"reset", "default", "全局"}:
-            save_group_profile(scheduler, group_id, clear_keys=["presence_knob"])
-            return "已清除本群独立分寸覆写，恢复继承全局分寸（已保留观察模式等其他独立设置）。"
+            save_group_profile(scheduler, group_id, umo=scope.reset_key(scheduler, group_id, umo), clear_keys=["presence_knob"])
+            return "已清除本群独立分寸覆写，恢复继承上级分寸（已保留观察模式等其他独立设置）。"
         if clean_p not in {"ghost", "sensible", "lively"}:
             return "分寸档位仅支持：ghost（隐身）| sensible（懂事）| lively（活跃）| reset（恢复全局）"
-        save_group_profile(scheduler, group_id, presence_knob=clean_p)
+        save_group_profile(scheduler, group_id, umo=umo, presence_knob=clean_p)
         return f"已将本群独立分寸档位设为 {_PRESENCE_LABELS.get(clean_p, clean_p)}。"
 
     if act == "shadow":
         low = arg.lower()
         if not low:
-            cur_sh = scheduler.is_shadow_mode_for(group_id)
-            has_pin = "shadow_mode" in (load_group_profiles(scheduler).get(group_id) or {})
-            src = "本群独立覆写" if has_pin else "继承全局"
+            cur_sh = scheduler.is_shadow_mode_for(group_id, umo=umo)
+            src = scope.profile(load_group_profiles(scheduler), group_id, umo)[1]["shadow_mode"]
             return f"当前本群仅观察模式：{'开启' if cur_sh else '关闭'}（{src}）。\n用法：/dynamics shadow on|off|reset"
         if low in {"reset", "default", "全局"}:
-            save_group_profile(scheduler, group_id, clear_keys=["shadow_mode"])
-            return "已清除本群独立观察模式覆写，恢复继承全局设置。"
+            save_group_profile(scheduler, group_id, umo=scope.reset_key(scheduler, group_id, umo), clear_keys=["shadow_mode"])
+            src = scope.profile(load_group_profiles(scheduler), group_id, umo)[1]["shadow_mode"]
+            return f"已清除本群独立观察模式覆写，恢复继承{src}设置。"
         if low in {"on", "1", "true", "开", "开启"}:
-            save_group_profile(scheduler, group_id, shadow_mode=True)
+            save_group_profile(scheduler, group_id, umo=umo, shadow_mode=True)
             return "已为本群开启仅观察模式（记录决策与对话图，不发送回复）。"
         if low in {"off", "0", "false", "关", "关闭"}:
-            save_group_profile(scheduler, group_id, shadow_mode=False)
+            save_group_profile(scheduler, group_id, umo=umo, shadow_mode=False)
             return "已关闭本群仅观察模式，恢复正常发言。"
         return "用法：/dynamics shadow on|off|reset"
 

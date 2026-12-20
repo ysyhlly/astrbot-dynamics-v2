@@ -13,9 +13,9 @@ from .api import ASTRBOT_PLUGIN_NAME, CoreWebHost
 from .defaults import DEFAULT_IDLE_TICK_INTERVAL
 from .models import CoreConfig, ParticipationDecision
 from .sdk import ReplyContext, register_extension
-from .services import CoreDialogueScheduler
+from .services import CoreDialogueScheduler, ingress, model_commands, threadlm_route, turn_input
 from .services import host_adapter as ha
-from .services.command_guard import is_command_event, resolve_display_text, stop_command_event
+from .services.command_guard import stop_command_event
 from .services.commands import handle_dynamics_admin, handle_dynamics_stop, handle_qunjian_command, handle_qunjian_help
 from .services.console_ops import _sync_runtime_tuning, load_full_core_config
 from .services.image_context import INSPECT_IMAGES_TOOL_NAME, execute_inspect_recent_images
@@ -78,21 +78,26 @@ class ChatDynamicsPlugin(Star):
             handle=self.handle, config=self.core_config, store=self.store, image_store=self.image_store,
             reply_generator=self._generate_host_reply, segment_sender=self._send_host_segment,
         )
-        ha.bind_host_llm_gateway(self.context, self.handle.llm, lambda: self.scheduler.config, budget=self.scheduler.budget)
+        ha.bind_host_llm_gateway(self.context, self.handle.llm, lambda: self.scheduler.config, budget=self.scheduler.budget, get_tuning=lambda: self.scheduler.runtime_tuning)
         ha.bind_host_jev_evaluator(self.context, self.scheduler.decider, lambda: self.scheduler.config, usage_recorder=self.token_store.record)
-        self.scheduler.decider.bind_closure_jev_evaluator(load_closure_jev_evaluator(base_dir, context))
+        self.scheduler.reload_closure = lambda: self.scheduler.decider.bind_closure_jev_evaluator(load_closure_jev_evaluator(base_dir, context))
+        self.scheduler.autonomy_base = {k: v for k, v in self.raw_config.items() if k.startswith(("autonomy_", "media_")) or k == "core_local_text"}
         _sync_runtime_tuning(self.scheduler, load_full_core_config(self.scheduler))
+        astr_logger.info(f"Natural group dialogue active personas={len(self.scheduler.runtime_tuning.get('natural_dialogue_personas', []))}")
         self.web_host = CoreWebHost(handle=self.handle, scheduler=self.scheduler, store=self.store, context=context, token_store=self.token_store)
+        self.scheduler.reload_closure()
+        ingress.bind(self)
         self.web_host.mount_on_astrbot(context)
         self._idle_interval, self._idle_task = max(0.01, float(idle_tick_interval)), None
+        self._waiting_for_host = hasattr(filter, "on_astrbot_loaded") and ingress.host_starting(context)
         self._start_idle_pump()
         cfg = self.scheduler.config
         if cfg.enable and not cfg.takeover_all and not cfg.takeover_groups and not cfg.private_chat_enabled:
             astr_logger.info("群间核心已启用但当前未配置任何接管群/私聊范围；可在群内发送 /dynamics on 或在控制面板开启接管。")
 
     async def initialize(self) -> None:
-        """AstrBot Star async startup hook: guarantees background idle heartbeat starts on boot."""
         self._start_idle_pump()
+        await threadlm_route.warm(self.scheduler, astr_logger)
 
     @staticmethod
     def _resolve_data_dir(context: Any) -> Path:
@@ -106,7 +111,15 @@ class ChatDynamicsPlugin(Star):
                 return Path(getter()) / PLUGIN_ID
         return Path.cwd() / "data" / PLUGIN_ID
 
+    @getattr(filter, "on_astrbot_loaded", lambda: lambda fn: fn)()
+    async def on_host_ready(self) -> None:
+        """A cold AstrBot boot loads plugins before providers, unlike a live plugin reload."""
+        self._waiting_for_host = False
+        self._start_idle_pump()
+
     def _start_idle_pump(self) -> None:
+        if self._waiting_for_host or self.handle.disposed:
+            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -122,6 +135,9 @@ class ChatDynamicsPlugin(Star):
             try:
                 persona_id, _ = await ha.resolve_persona(self.context, "")
                 await self.scheduler.tick_idle(default_persona_id=persona_id or "default")
+                await ingress.idle_tick(self.scheduler)
+                if getattr(self, "web_host", None) is not None and getattr(self.web_host, "autonomy", None) is not None:
+                    self.web_host.autonomy.kick(default_persona_id=persona_id or "default")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -154,6 +170,34 @@ class ChatDynamicsPlugin(Star):
         yield await self._reply_plain(event, await handle_qunjian_command(self.scheduler, self.token_store, event, subcommand))
         stop_command_event(event)
 
+    @filter.command("群间模型")
+    async def cmd_models(self, event: AstrMessageEvent) -> Any:
+        """管理员查看、预览、确认或回滚模型方案。"""
+        if result := model_commands.command(self, event):
+            yield await self._reply_plain(event, result)
+            stop_command_event(event)
+
+    @filter.command("群间偏好")
+    async def cmd_preferences(self, event: AstrMessageEvent) -> Any:
+        """查看或修改本人在本会话的互动偏好。"""
+        if result := await ingress.command(self, event, "群间偏好"):
+            yield await self._reply_plain(event, result)
+            stop_command_event(event)
+
+    @filter.command("群资料")
+    async def cmd_handbook(self, event: AstrMessageEvent) -> Any:
+        """查阅或按权限维护本群已确认的资料。"""
+        if result := await ingress.command(self, event, "群资料"):
+            yield await self._reply_plain(event, result)
+            stop_command_event(event)
+
+    @filter.command("群事务")
+    async def cmd_affairs(self, event: AstrMessageEvent) -> Any:
+        """创建或参与群活动、投票、接龙和待办。"""
+        if result := await ingress.command(self, event, "群事务"):
+            yield await self._reply_plain(event, result)
+            stop_command_event(event)
+
     @filter.command("群间帮助")
     async def cmd_qunjian_help(self, event: AstrMessageEvent) -> Any:
         """查看群间帮助与指令说明。"""
@@ -173,9 +217,7 @@ class ChatDynamicsPlugin(Star):
         stop_command_event(event)
 
     @filter.llm_tool(name=INSPECT_IMAGES_TOOL_NAME)
-    async def inspect_recent_images(
-        self, event: AstrMessageEvent, image_ids: list[str] | None = None, sender_name: str = "", limit: int = 2
-    ) -> Any:
+    async def inspect_recent_images(self, event: AstrMessageEvent, image_ids: list[str] | None = None, sender_name: str = "", limit: int = 2) -> Any:
         """查看当前群聊/私聊中未自动附带的近期历史图片原图（只读）。
 
         Args:
@@ -183,53 +225,14 @@ class ChatDynamicsPlugin(Star):
             sender_name(string): 可选，按发言人昵称或 QQ 号筛选近期图片。
             limit(number): 返回图片张数上限（1-4，默认 2）。
         """
-        return await execute_inspect_recent_images(
-            self.scheduler, self.image_store, event, image_ids=image_ids, sender_name=sender_name, limit=limit
-        )
+        return await execute_inspect_recent_images(self.scheduler, self.image_store, event, image_ids=image_ids, sender_name=sender_name, limit=limit)
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=turn_input.BEFORE_EMPTY_MENTION)
+    async def prepare_empty_mention(self, event: AstrMessageEvent) -> None:
+        turn_input.quiet_empty_mention(self.scheduler, event)
 
     @filter.event_message_type(filter.EventMessageType.ALL, priority=100)
     async def on_message(self, event: AstrMessageEvent) -> None:
-        """Filter-First scoped ingress suppressing only default LLM replies."""
-        self._start_idle_pump()
-        is_stopped_fn = getattr(event, "is_stopped", None)
-        if callable(is_stopped_fn) and is_stopped_fn():
-            return
-        group_id = str((event.get_group_id() if callable(getattr(event, "get_group_id", None)) else "") or "").strip()
-        is_private = not bool(group_id)
-        scope_enabled = self.scheduler.config.is_scope_enabled(group_id, is_private=is_private)
-        prefix = str(self.scheduler.runtime_tuning.get("command_prefix") or "/")
-        if is_command_event(event, context=self.context, command_prefix=prefix):
-            if scope_enabled and not self.scheduler.is_shadow_mode_for(group_id):
-                ha.suppress_native_llm(event, allow_stop_fallback=False)
-            return
-        if not scope_enabled:
-            return
-        bot_id = str((event.get_self_id() if callable(getattr(event, "get_self_id", None)) else "bot") or "bot").strip()
-        user_id = str((event.get_sender_id() if callable(getattr(event, "get_sender_id", None)) else "") or "").strip()
-        if user_id and bot_id and user_id == bot_id:
-            return
-        text = resolve_display_text(event)
-        fields = ha.extract_event_fields(event, bot_id=bot_id, is_private=is_private)
-        if not text and not fields["image_attachments"]:
-            return
-        if not self.scheduler.is_shadow_mode_for(group_id):
-            ha.suppress_native_llm(
-                event, allow_stop_fallback=is_private or bool(bot_id and bot_id in fields["mentioned_users"])
-            )
-        umo = str(getattr(event, "unified_msg_origin", "") or (f"group:{group_id}" if group_id else f"private:{user_id}"))
-        raw_name = event.get_sender_name() if callable(getattr(event, "get_sender_name", None)) else ""
-        sender_name = str(raw_name or user_id).strip()
-        persona_id, persona_prompt = await ha.resolve_persona(self.context, umo)
-        meta: dict[str, Any] = {"mentioned_ids": list(fields["mentioned_users"])}
-        for rkey in ("image_attachments", "reply_image_attachments", "reply_sender_id", "reply_sender_name", "reply_text", "reply_to_sender_id", "reply_to_sender_name", "reply_to_text"):
-            if fields.get(rkey):
-                meta[rkey] = fields[rkey]
-        await self.scheduler.ingest_message(
-            umo=umo, group_id=group_id, user_id=user_id, sender_name=sender_name, text=text,
-            msg_id=fields["msg_id"], reply_to_id=fields["reply_to_id"], mentioned_users=fields["mentioned_users"],
-            persona_id=persona_id, persona_prompt=persona_prompt, bot_id=bot_id, is_private=is_private, event=event,
-            dispatch_async=True, metadata=meta or None,
-        )
+        await ingress.ingest(self, event)
 
     async def terminate(self) -> None:
         if self._idle_task and not self._idle_task.done():
@@ -237,7 +240,9 @@ class ChatDynamicsPlugin(Star):
             with contextlib.suppress(asyncio.CancelledError):
                 await self._idle_task
         self._idle_task = None
+        await self.web_host.autonomy.close()
         self.web_host.unmount()
+        self.web_host.usage_policy.close()
         self.handle.hub.llm.set_usage_listener(None)
         await self.scheduler.close()
         self.handle.hub.llm.unbind_all()

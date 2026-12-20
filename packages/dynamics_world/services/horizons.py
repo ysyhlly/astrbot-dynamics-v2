@@ -76,6 +76,7 @@ class HorizonsService:
         self.review_provider: str = ""
         self.model_timeout: float = 30.0
         self.bilibili_shared_cookie: str = ""
+        self.idle_reading_enabled = True
         self.proactive_enabled: bool = True
         self.proactive_sessions: set[str] = set()
         self.allow_same_provider_for_review: bool = False
@@ -108,6 +109,7 @@ class HorizonsService:
         self.allow_same_provider_for_review = bool(cfg.get("allow_same_provider_for_review", False))
         self.model_timeout = max(5.0, min(120.0, float(cfg.get("horizons_model_timeout") or 30.0)))
         self.bilibili_shared_cookie = str(cfg.get("bilibili_shared_cookie") or "").strip()
+        self.idle_reading_enabled = bool(cfg.get("enable_idle_reading", True))
         self.proactive_enabled = bool(cfg.get("proactive_enabled", True))
         self.proactive_sessions = {str(s).strip() for s in (cfg.get("proactive_sessions") or []) if str(s).strip()}
         self.horizons_sessions = {str(s).strip() for s in (cfg.get("horizons_sessions") or []) if str(s).strip()}
@@ -308,6 +310,7 @@ class HorizonsService:
         candidate_id: str = "",
         book_id: str = "",
         force: bool = False,
+        autonomous: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
         if persona_id in self._inflight:
@@ -320,7 +323,7 @@ class HorizonsService:
                 target_umo=target_umo,
                 candidate_id=candidate_id,
                 book_id=book_id,
-                force=force,
+                force=force and not autonomous, autonomous=autonomous,
                 now=now,
             )
         finally:
@@ -335,11 +338,12 @@ class HorizonsService:
         candidate_id: str = "",
         book_id: str = "",
         force: bool = False,
+        autonomous: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = time.time() if now is None else float(now)
         clock = self.clock_service.get_state(persona_id)
-        if not force and clock.state != "idle":
+        if not force and clock.state != "idle" and not (autonomous and clock.state == "awake"):
             return {"status": "skipped", "reason": f"clock_state={clock.state}"}
         if not force and clock.last_idle_read_at > 0 and (ts - clock.last_idle_read_at) < self.min_read_interval_seconds:
             return {"status": "skipped", "reason": "min_read_interval"}
@@ -358,6 +362,8 @@ class HorizonsService:
                 else next(iter(self.store.list_candidates(persona_id, status="new", limit=5)), None)
             )
         )
+        if autonomous and candidate_id and (target_cand is None or target_cand.status != "new"):
+            return {"status": "skipped", "reason": "candidate_unavailable"}
         if candidate_id and target_cand is not None and target_cand.persona_id != persona_id:
             return {"status": "skipped", "reason": "candidate_persona_mismatch"}
         if clean_book_id:
@@ -388,7 +394,8 @@ class HorizonsService:
             text, watch_mode = ch["text"], "metadata_only"
             title, creator, src_kind, cand_id = f"{book_reading['title']} · {ch['label']}", book_reading["author"], "ebook", book_reading["book_id"]
 
-        proposal, used_llm = await self._deep_read(title=title, creator=creator, text=text, continuity=prev_continuity)
+        proposal, used_llm = await self._deep_read(title=title, creator=creator, text=text, continuity=prev_continuity,
+                                                   source_kind=src_kind, watch_mode=watch_mode)
         if target_cand is None and book_reading is not None and not used_llm:
             fresh_clock = self.clock_service.get_state(persona_id)
             fresh_clock.last_idle_read_at = ts
@@ -404,7 +411,8 @@ class HorizonsService:
                     book_reading["book_id"], chapter_index=next_idx, status=next_status, continuity=prev_continuity
                 )
             return {"status": "skipped", "reason": "not_worth_recording"}
-        review_state, review_reason = await self._independent_review(title=title, proposal=proposal, used_llm=used_llm)
+        review_state, review_reason = await self._independent_review(title=title, proposal=proposal, used_llm=used_llm,
+                                                                     source_kind=src_kind, watch_mode=watch_mode)
 
         note = ReadingNote(
             persona_id=persona_id, candidate_id=cand_id, source_kind=src_kind,
@@ -473,9 +481,18 @@ class HorizonsService:
                         self.clock_service.propose_outreach(
                             persona_id, target_umo=target_umo or group_id,
                             topic=q_topic, draft_text=q_text, source_event_id=note.note_id,
+                            kind="discussion", source="reading", source_ref=note.note_id,
+                            audience_scope=(f"group:{group_id}" if group_id else f"umo:{target_umo or group_id}"),
+                            target_umos=[target_umo or group_id], heat=0.6,
+                            dedupe_key=f"reading:{note.note_id}:{idx}",
                         )
                     except ValueError:
                         pass
+        try:
+            from .life_threads import LifeThreadService
+            LifeThreadService(self.store).enroll_from_reading(persona_id, topic=topic or note.title, note=note, now=now_ts)
+        except Exception:
+            pass
 
     async def _load_candidate_text(self, cand: HorizonCandidate) -> tuple[str, str]:
         if cand.content_ready and cand.full_text:
@@ -498,7 +515,8 @@ class HorizonsService:
             return cand.summary or cand.title, "metadata_only"
 
     async def _deep_read(
-        self, *, title: str, creator: str, text: str, continuity: dict[str, Any] | None = None
+        self, *, title: str, creator: str, text: str, continuity: dict[str, Any] | None = None,
+        source_kind: str = "", watch_mode: str = "",
     ) -> tuple[dict[str, Any], bool]:
         return await run_deep_read(
             self.handle,
@@ -506,16 +524,19 @@ class HorizonsService:
             creator=creator,
             text=text,
             continuity=continuity,
+            source_kind=source_kind, watch_mode=watch_mode,
             analysis_provider=self.analysis_provider,
             model_timeout=self.model_timeout,
         )
 
-    async def _independent_review(self, *, title: str, proposal: dict[str, Any], used_llm: bool) -> tuple[str, str]:
+    async def _independent_review(self, *, title: str, proposal: dict[str, Any], used_llm: bool,
+                                  source_kind: str = "", watch_mode: str = "") -> tuple[str, str]:
         return await run_independent_review(
             self.handle,
             title=title,
             proposal=proposal,
             used_llm=used_llm,
+            source_kind=source_kind, watch_mode=watch_mode,
             review_mode=self.review_mode,
             analysis_provider=self.analysis_provider,
             review_provider=self.review_provider,
@@ -548,6 +569,9 @@ class HorizonsService:
     def list_interests(self, persona_id: str, *, now: float | None = None) -> list[dict[str, Any]]:
         ts = time.time() if now is None else float(now)
         items = [i.to_dict(now=ts, half_life_days=self.interest_half_life_days) for i in self.store.list_interests(persona_id)]
+        # Old unscoped group quotes were saved as global interests. Keep the records but
+        # exclude them from persona-wide context and tools.
+        items = [i for i in items if not str(i.get("summary") or "").startswith("群聊里反复出现的闲谈")]
         items.sort(key=lambda x: x["decayed_heat"], reverse=True)
         return items
 

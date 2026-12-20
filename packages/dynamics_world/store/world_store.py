@@ -23,14 +23,24 @@ from ..models import (
     WorldBook,
 )
 from .horizons_store import HorizonsRepository
-from .schema import SCHEMA_SQL, SCHEMA_V2_SQL, SCHEMA_V3_SQL, SCHEMA_V4_SQL
+from .schema import (
+    SCHEMA_SQL,
+    SCHEMA_V2_SQL,
+    SCHEMA_V3_SQL,
+    SCHEMA_V4_SQL,
+    SCHEMA_V6_SQL,
+    SCHEMA_V7_SQL,
+    SCHEMA_V8_SQL,
+    SCHEMA_V9_SQL,
+    SCHEMA_V10_SQL,
+)
 
 
 class WorldSQLiteStore(SQLiteStore):
     """Single SQLite store backing all Dynamics World & Horizons features."""
 
     def __init__(self, db_path: str | Path) -> None:
-        super().__init__(db_path, schema_version=5)
+        super().__init__(db_path, schema_version=10)
         self.init()
         self._horizons = HorizonsRepository(self)
 
@@ -47,6 +57,41 @@ class WorldSQLiteStore(SQLiteStore):
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(postcards)").fetchall()}
             if "meta_json" not in cols:
                 conn.execute("ALTER TABLE postcards ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'")
+        if current_version < 6:
+            conn.executescript(SCHEMA_V6_SQL)
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(outreach_intents)").fetchall()}
+            for col, ddl in (
+                ("kind", "TEXT NOT NULL DEFAULT 'discussion'"),
+                ("source", "TEXT NOT NULL DEFAULT 'manual'"),
+                ("source_ref", "TEXT NOT NULL DEFAULT ''"),
+                ("audience_scope", "TEXT NOT NULL DEFAULT ''"),
+                ("target_umos_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("payload_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("heat", "REAL NOT NULL DEFAULT 0.5"),
+                ("dedupe_key", "TEXT NOT NULL DEFAULT ''"),
+                ("updated_at", "REAL NOT NULL DEFAULT 0"),
+                ("defer_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("next_consider_after", "REAL NOT NULL DEFAULT 0"),
+                ("last_considered_at", "REAL NOT NULL DEFAULT 0"),
+                ("drop_reason", "TEXT NOT NULL DEFAULT ''"),
+                ("claimed_at", "REAL NOT NULL DEFAULT 0"),
+                ("claimed_by", "TEXT NOT NULL DEFAULT ''"),
+                ("sent_at", "REAL NOT NULL DEFAULT 0"),
+                ("sent_umo", "TEXT NOT NULL DEFAULT ''"),
+                ("fail_count", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE outreach_intents ADD COLUMN {col} {ddl}")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_outreach_persona_due ON outreach_intents(persona_id, status, next_consider_after)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_outreach_dedupe ON outreach_intents(persona_id, dedupe_key)")
+        if current_version < 7:
+            conn.executescript(SCHEMA_V7_SQL)
+        if current_version < 8:
+            conn.executescript(SCHEMA_V8_SQL)
+        if current_version < 9:
+            conn.executescript(SCHEMA_V9_SQL)
+        if current_version < 10:
+            conn.executescript(SCHEMA_V10_SQL)
 
     def get_config_overrides(self) -> dict[str, Any]:
         rows = self.fetchall("SELECT key, value_json FROM world_config WHERE key NOT LIKE '\\_%' ESCAPE '\\'")
@@ -199,12 +244,22 @@ class WorldSQLiteStore(SQLiteStore):
         return self.execute("DELETE FROM postcards WHERE postcard_id = ?", (postcard_id,)).rowcount > 0
 
     def save_outreach(self, intent: OutreachIntent) -> OutreachIntent:
+        cols = (
+            "intent_id", "persona_id", "target_umo", "topic", "draft_text", "status", "source_event_id",
+            "created_at", "expires_at", "kind", "source", "source_ref", "audience_scope", "target_umos_json",
+            "payload_json", "heat", "dedupe_key", "updated_at", "defer_count", "next_consider_after",
+            "last_considered_at", "drop_reason", "claimed_at", "claimed_by", "sent_at", "sent_umo", "fail_count",
+        )
+        vals = (
+            intent.intent_id, intent.persona_id, intent.target_umo, intent.topic, intent.draft_text, intent.status,
+            intent.source_event_id, intent.created_at, intent.expires_at, intent.kind, intent.source, intent.source_ref,
+            intent.audience_scope, self.dumps_json(intent.target_umos or []), self.dumps_json(intent.payload or {}),
+            float(intent.heat), intent.dedupe_key, float(intent.updated_at or intent.created_at), int(intent.defer_count),
+            float(intent.next_consider_after), float(intent.last_considered_at), intent.drop_reason, float(intent.claimed_at),
+            intent.claimed_by, float(intent.sent_at), intent.sent_umo, int(intent.fail_count),
+        )
         self.execute(
-            "INSERT OR REPLACE INTO outreach_intents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                intent.intent_id, intent.persona_id, intent.target_umo, intent.topic,
-                intent.draft_text, intent.status, intent.source_event_id, intent.created_at, intent.expires_at,
-            ),
+            f"INSERT OR REPLACE INTO outreach_intents ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})", vals
         )
         return intent
 
@@ -222,11 +277,19 @@ class WorldSQLiteStore(SQLiteStore):
 
     def save_project(self, project: CreativeProject) -> CreativeProject:
         project.updated_at = time.time()
+        payload = project.to_dict()
+        legacy = self.fetchone("SELECT project_json FROM creative_projects WHERE project_id=? AND persona_id=?",
+                               (project.project_id, project.persona_id))
+        if legacy:
+            payload = {**self.loads_json(legacy["project_json"], {}), **payload}
+            if "total_chars" in payload:
+                payload["total_chars"] = sum(len(str(c.get("text") or "")) for c in project.chapters or project.parts
+                                             if isinstance(c, dict)) or len(project.outline)
         self.execute(
             "INSERT OR REPLACE INTO creative_projects VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 project.project_id, project.persona_id, project.title, project.status,
-                project.stage, self.dumps_json(project.to_dict()), project.updated_at,
+                project.stage, self.dumps_json(payload), project.updated_at,
             ),
         )
         return project

@@ -408,6 +408,8 @@ class FeedbackEmojiService:
             return {"feedback_id": fb.id, "umo": umo, "is_add": is_add, "bonus": score_info["bonus"], "reaction_count": len(updated), "verdict_changed": False}
 
         bd = dict(fb.reward_breakdown or {})
+        if bd.get("soft_boundary") and not fb.human_verified:
+            score_info = dict(score_info, bonus=0.0)
         base_without_emoji = float(bd.get("base_reward_before_emoji", fb.reward - fb.emoji_reaction_bonus))
         new_verdict, new_signal, new_cold, verdict_changed = fb.verdict, fb.signal_type, fb.is_cold_room, False
         if not fb.human_verified:

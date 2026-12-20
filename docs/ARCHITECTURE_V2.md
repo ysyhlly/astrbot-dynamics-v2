@@ -1,7 +1,7 @@
 # AstrBot Dynamics v2 — Architecture & Frozen SDK Contract
 
 **SDK API Version:** `2.0` (`chat_dynamics.sdk.SDK_API_VERSION`)
-**Topology:** Star Topology — 1 Core (`chat_dynamics`) + 4 Official Extensions (`dynamics_memory`, `dynamics_world`, `visual_media`, plus optional `steam_monitor`) + 1 Unified Vue 3 SPA (`web/` -> `packages/chat_dynamics/web_dist/`).
+**Topology:** Star Topology — 1 Core (`chat_dynamics`) + 5 Official Extensions (`dynamics_memory`, `dynamics_world`, `visual_media`, optional `steam_monitor`, optional `game_wiki`) + 1 Unified Vue 3 SPA (`web/` -> `packages/chat_dynamics/web_dist/`). See [AUTONOMY.md](AUTONOMY.md) for the autonomy layer contract (M0–M5).
 
 ---
 
@@ -14,6 +14,7 @@
 | `dynamics_world` | `astrbot_plugin_dynamics_world` | Unified Persona Clock & Narrative, Living Cabin Stage, Works/Schedule/Residents/Ecology, Worldbook/Maps (`pages/azgaar`, `pages/cabin3d`), Horizons | `/api/dynamics/world/*` |
 | `visual_media` | `astrbot_plugin_visual_media` | Sticker/Meme library, unified sticker splitter, character references, multimodal image gen/edit, templates & quota governance | `/api/dynamics/visual/*` |
 | `steam_monitor` | `astrbot_plugin_steam_monitor` | Optional lean Steam player status monitor, exit-debounced group notifications, achievement tracking, playtime leaderboard, `/steam` commands, `query_steam_playing` LLM tool, and `before_reply_context` `[steam_playing]` awareness | `/api/dynamics/steam/*` |
+| `game_wiki` | `astrbot_plugin_game_wiki` | Optional game wiki lookup, cleaned page cache, declarative config tab | `/api/dynamics/game_wiki/*` |
 | *(3rd-party plugins)* | `astrbot_plugin_*` | External plugins using `chat_dynamics.sdk` | `/api/dynamics/ext/<plugin_id>/*` |
 
 **Explicitly excluded / dropped in v2:**

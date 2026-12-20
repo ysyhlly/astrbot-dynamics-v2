@@ -1,9 +1,10 @@
 import pytest
+
 from chat_dynamics.models import ParticipationDecision
 from chat_dynamics.sdk import ReplyContext
-from chat_dynamics.services.social_voice import SocialVoice, _key
 from chat_dynamics.services.group_interaction import sampling_mode
 from chat_dynamics.services.host_adapter import build_reply_inputs
+from chat_dynamics.services.social_voice import SocialVoice, _key
 
 
 def choose(text, quiet=False, multi=False, tier="minimal", state="casual"):

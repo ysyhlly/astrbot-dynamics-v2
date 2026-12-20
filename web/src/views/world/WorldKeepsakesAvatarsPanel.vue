@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { placeNames } from "../autonomy/format";
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { apiGet, apiPost, unwrapWorld } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
@@ -182,13 +183,23 @@ function formatTime(val?: string | number): string {
   return String(val).replace("T", " ").slice(0, 16);
 }
 
+interface Handmade { object_id:string; name:string; description:string; position:string; revision:number }
+const personalCabinet = ref<Handmade[]>([]);
+let loadTicket = 0;
 async function loadAll() {
   loading.value = true;
   try {
-    const [ksRes, scRes] = await Promise.all([
+    const ticket = ++loadTicket;
+    const pid = props.personaId;
+    personalCabinet.value = [];
+    const [ksRes, scRes, cabinet] = await Promise.all([
       apiGet(`${props.apiPrefix}/keepsakes`, { persona_id: props.personaId }),
       apiGet(`${props.apiPrefix}/scene`, { persona_id: props.personaId }),
+      apiGet(`${props.apiPrefix}/autonomy/goals`, {persona_id:pid,view:"cabinet"}).catch(()=>null),
     ]);
+    if (ticket !== loadTicket || pid !== props.personaId) return;
+    const made = cabinet ? unwrapWorld<{persona_id?:string;objects?:Handmade[]}>(cabinet) : null;
+    if (made && made.persona_id===pid) personalCabinet.value = made.objects || [];
     keepsakes.value = unwrapWorld<KeepsakesPayload>(ksRes);
     scene.value = unwrapWorld<ScenePayload>(scRes);
   } catch (err) {
@@ -392,6 +403,17 @@ defineExpose({ refresh: loadAll });
         <AppIcon name="star" :size="22" />
         <span>{{ loading ? "正在加载身边物件..." : "暂无手边礼物或物件，可点击上方按钮记录，或在群聊中自然赠予。" }}</span>
       </div>
+
+      <section v-if="personalCabinet.length" class="stack" aria-label="自己的手作">
+        <span class="field-label">自己的手作 · {{ personalCabinet.length }}</span>
+        <div class="grid-2">
+          <article class="card-subtle stack" style="padding:12px; gap:6px; overflow-wrap:anywhere"
+            v-for="item in personalCabinet" :key="item.object_id">
+            <div class="row wrap"><span class="badge">{{placeNames[item.position]}}</span><b>{{item.name}}</b></div>
+            <small class="muted">{{item.description}}</small>
+          </article>
+        </div>
+      </section>
 
       <!-- Archive List -->
       <div class="stack" style="gap: 8px; padding-top: 10px; border-top: 1px solid var(--ds-border)">

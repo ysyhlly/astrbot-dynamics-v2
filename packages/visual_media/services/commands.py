@@ -9,6 +9,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from chat_dynamics.sdk.qq_sticker import sticker_receipt_ids
+
 from ..defaults import MAX_IMAGE_BYTES, scope_candidates
 from .generation_service import GenerationService
 from .qq_sticker import try_send_qq_sticker_for_event
@@ -199,6 +201,7 @@ async def send_tool_images(
     handle: Any = None,
     sticker_id: str = "",
     metadata: dict[str, Any] | None = None,
+    runtime: Any = None,
 ) -> bool:
     """Stage tool images into Core Pacer during an active turn, else fall back to direct chat delivery."""
     valid = [p for p in paths if p and await asyncio.to_thread(Path(p).is_file)]
@@ -213,7 +216,9 @@ async def send_tool_images(
     send_fn = getattr(event, "send", None)
     ctx_send = getattr(context, "send_message", None)
     for img_path in valid[:4]:
-        if as_sticker and await try_send_qq_sticker_for_event(event, img_path, context=context):
+        receipts = []
+        if as_sticker and await try_send_qq_sticker_for_event(event, img_path, context=context, receipts=receipts):
+            _confirm(runtime, event, sticker_id, receipts)
             sent = True
             continue
         payload: Any = None
@@ -229,12 +234,16 @@ async def send_tool_images(
             if callable(send_fn):
                 res = send_fn(payload)
                 if asyncio.iscoroutine(res):
-                    await res
+                    res = await res
+                if as_sticker:
+                    _confirm(runtime, event, sticker_id, sticker_receipt_ids(res))
                 sent = True
             elif callable(ctx_send) and umo:
                 res = ctx_send(umo, payload)
                 if asyncio.iscoroutine(res):
-                    await res
+                    res = await res
+                if as_sticker:
+                    _confirm(runtime, event, sticker_id, sticker_receipt_ids(res))
                 sent = True
         except Exception:
             continue
@@ -257,7 +266,13 @@ def sanitize_tool_result(res: dict[str, Any], *, delivered: bool, staged: bool =
     return out
 
 
-async def try_deliver_sticker_result(event: Any, res: dict[str, Any], *, context: Any = None) -> bool:
+def _confirm(runtime, event, sid, receipts):
+    umo = scope_from_event(event)
+    if runtime and umo and sid and receipts:
+        runtime.feedback_store.confirm_once(umo, receipts, lambda: runtime.library.record_sent(sid, scope_key=umo))
+
+
+async def try_deliver_sticker_result(event: Any, res: dict[str, Any], *, context: Any = None, runtime=None) -> bool:
     """Deliver a sticker-only command result directly as a QQ 动画表情; return False to fall back."""
     if not isinstance(res, dict) or not res.get("ok") or not res.get("as_sticker"):
         return False
@@ -266,7 +281,11 @@ async def try_deliver_sticker_result(event: Any, res: dict[str, Any], *, context
     img_path = str(res.get("image_path") or "").strip()
     if not img_path:
         return False
-    return await try_send_qq_sticker_for_event(event, img_path, context=context)
+    receipts = []
+    sent = await try_send_qq_sticker_for_event(event, img_path, context=context, receipts=receipts)
+    if sent:
+        _confirm(runtime, event, res.get("sticker_id"), receipts)
+    return sent
 
 
 def reply_result(event: Any, res: dict[str, Any], *, image_cls: Any = None, plain_cls: Any = None) -> Any:
@@ -316,7 +335,6 @@ class VisualCommandService:
         if not hits:
             return {"ok": False, "text": f"未找到与「{q}」匹配的表情包。"}
         best = hits[0].sticker
-        self.library.record_sent(best.sticker_id, scope_key=scope)
         label = best.overlay_text or best.description or best.category
         return {
             "ok": True,

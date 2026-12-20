@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -916,7 +917,7 @@ def test_runtime_tuning_sync_and_replay_wire_all_new_knobs(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
-def test_text_and_sticker_attachments_are_delivered_as_separate_bubbles(tmp_path: Path) -> None:
+def test_text_and_sticker_attachments_are_delivered_as_separate_bubbles(tmp_path: Path, monkeypatch) -> None:
     from chat_dynamics.services.host_adapter import send_segment_with_attachments
 
     async def run() -> None:
@@ -1005,7 +1006,10 @@ def test_text_and_sticker_attachments_are_delivered_as_separate_bubbles(tmp_path
                 async def send_message(self, umo: str, payload: Any) -> None:
                     host_sent.append((umo, payload))
 
-            await send_segment_with_attachments(FakeHostCtx(), "qq:g_stk", "咬了", [sticker])
+            # The bare sender accepts str/dict payloads, without AstrBot MessageChain.
+            with monkeypatch.context() as bare:
+                bare.setitem(sys.modules, "astrbot.api.event", None)
+                await send_segment_with_attachments(FakeHostCtx(), "qq:g_stk", "咬了", [sticker])
             assert host_sent == [
                 ("qq:g_stk", "咬了"),
                 ("qq:g_stk", {"text": "", "attachments": [sticker]}),
@@ -1234,7 +1238,7 @@ def _make_fake_astrbot_modules(monkeypatch: Any) -> dict[str, Any]:
     return {"MessageChain": FakeMessageChain, "Image": FakeImage, "Reply": FakeReply}
 
 
-def test_qq_sticker_umo_parsing_group_private_base64_and_url(tmp_path: Path) -> None:
+def test_qq_sticker_umo_parsing_group_private_base64_and_url(tmp_path: Path, monkeypatch) -> None:
     import base64
     from types import SimpleNamespace
 
@@ -1364,6 +1368,8 @@ def test_qq_sticker_umo_parsing_group_private_base64_and_url(tmp_path: Path) -> 
 
         ord_ctx = OrderedContext()
         ord_ctx._plat._bot = OrderedBot()
+        # Exercise the text fallback while retaining the real OneBot sticker path.
+        monkeypatch.setitem(sys.modules, "astrbot.api.event", None)
         await send_segment_with_attachments(
             ord_ctx,
             "夏目安安:GroupMessage:987654",

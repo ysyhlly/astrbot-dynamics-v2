@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,7 @@ from chat_dynamics.sdk import (
     TurnEvent,
     register_extension,
 )
+from chat_dynamics.sdk.growth import related
 
 from .api import WorldAPI
 from .defaults import (
@@ -42,10 +45,16 @@ from .services import (
     WorldSubsystemsService,
 )
 from .services.bg_tasks import WorldBackgroundTasks
-from .services.event_helpers import collect_schedule_context, sync_scene_with_clock
+from .services.event_helpers import PersonaHeartbeats, collect_schedule_context, sync_scene_with_clock
+from .services.project_progress import finalize_progress
+from .services.reading_context import eligible as reading_eligible
+from .services.reading_context import reading_cue
 from .store import WorldSQLiteStore
 
 logger = logging.getLogger("dynamics_world.runtime")
+
+_SCENE = re.compile(r"场景|世界观|身世|背景设定|角色设定|你是谁|你.{0,6}(?:住哪|住在哪|在哪|的家|小屋|房间|在做什么|在干嘛|在忙什么|的日程|的故事)")
+_MEDIA = re.compile(r"视频|纪录片|见闻|看书|读书|书单|小说|漫画|动画|最近.{0,5}(?:读|看|刷)|刷到|安利|推荐看|[bB]站")
 
 
 def derive_group_id(umo: str, metadata: dict[str, Any] | None = None) -> str:
@@ -124,6 +133,9 @@ class DynamicsWorldRuntime:
             config_service=self.config_service,
         )
         self._apply_live_config(self.config)
+        routes = getattr(self.handle.hub, "model_routes", None)
+        if routes is not None:
+            self.config_service.models = routes.bind(self.handle, lambda: self.config, self._activate_models)
         self.api = WorldAPI(
             self.handle,
             clock=self.clock,
@@ -147,9 +159,16 @@ class DynamicsWorldRuntime:
         self._last_active_session: dict[str, tuple[str, str]] = {}
         self._last_prune: dict[str, float] = {}
         self._last_idle_tick_at: float = 0.0
+        self._clock_ticks = PersonaHeartbeats()
         self._heartbeat_task: asyncio.Task[Any] | None = None
         self._bg = WorldBackgroundTasks(self)
         self._bind_hooks()
+
+    def _activate_models(self, patch):
+        self.config.update(patch)
+        self.clock.narrative_provider_id = self.config.get("narrative_provider_id") or ""
+        self.horizons.analysis_provider = self.config.get("analysis_provider") or ""
+        self.horizons.review_provider = self.config.get("review_provider") or ""
 
     def _apply_live_config(self, cfg: dict[str, Any]) -> None:
         self.config = dict(cfg)
@@ -170,6 +189,10 @@ class DynamicsWorldRuntime:
         self.handle.on("on_persona_changed", self.on_persona_changed, priority=30)
         self.handle.use("before_decision_context", self.before_decision_context, priority=30)
         self.handle.use("before_reply_context", self.before_reply_context, priority=30)
+        self.handle.use("finalize_reply_context", self._finalize_progress, priority=30)
+
+    async def _finalize_progress(self, ctx: ReplyContext) -> ReplyContext:
+        return await finalize_progress(self, ctx)
 
     def _is_enabled(self) -> bool:
         return bool(self.config.get("enabled", True))
@@ -349,9 +372,9 @@ class DynamicsWorldRuntime:
             return
         self._last_idle_tick_at = time.time()
         self.start_heartbeat()
-        targets = self._target_personas(event.persona_id)
-        ev_gid = derive_group_id(event.umo, event.metadata)
-        for persona_id in targets:
+        for persona_id, tick in self._clock_ticks.collect(self, event).items():
+            event = tick
+            ev_gid = derive_group_id(event.umo, event.metadata)
             if event.umo:
                 self._last_active_session[persona_id] = (event.umo, ev_gid)
             weather, wx_stale = self.geo_weather.get_weather_cached(persona_id, now=event.now)
@@ -360,7 +383,7 @@ class DynamicsWorldRuntime:
             clock_state, is_idle, rolled_over = self.clock.advance_tick_detailed(
                 persona_id,
                 now=event.now,
-                idle_seconds=event.idle_seconds,
+                idle_seconds=event.idle_seconds if event.umo or event.idle_seconds else None,
                 weather_label=w_lbl,
                 nearby_pois=sched_ctx["nearby_pois"],
                 city_name=sched_ctx["city_name"],
@@ -385,7 +408,14 @@ class DynamicsWorldRuntime:
                     now=event.now,
                 )
             if is_idle and self.config.get("enable_idle_reading", True):
-                self._schedule_idle_read(persona_id, derive_group_id(event.umo, event.metadata), event.umo, event.now)
+                self._schedule_idle_read(persona_id, ev_gid, event.umo, event.now)
+            if float(event.now or 0.0) - getattr(self, "_last_thread_decay", 0.0) >= 3600.0:
+                self._last_thread_decay = float(event.now or 0.0)
+                try:
+                    from .services.life_threads import LifeThreadService
+                    LifeThreadService(self.store).decay(now=event.now)
+                except Exception:
+                    pass
 
     async def on_persona_changed(self, event: PersonaChangedEvent) -> None:
         if not self._is_enabled():
@@ -439,6 +469,17 @@ class DynamicsWorldRuntime:
             body = body[: 120 - len(suffix)]
         return body + suffix, wx_stale
 
+    @staticmethod
+    def _matching_scene(scene: str, query: str) -> str:
+        # Pick complete sentences, never a truncated fragment of a scene or its instructions.
+        selected = []
+        remaining = 480
+        for sentence in re.split(r"(?<=[。！？])|\n", scene):
+            if sentence and len(sentence) <= remaining and related(query, sentence):
+                selected.append(sentence)
+                remaining -= len(sentence) + 1
+        return "\n".join(selected)
+
     def _build_reply_context_sync(
         self,
         *,
@@ -451,46 +492,68 @@ class DynamicsWorldRuntime:
         scenario: str,
         tier: str,
         wb_mode: str,
+        recent_reading: bool = False,
     ) -> tuple[list[tuple[str, str]], bool]:
         blocks: list[tuple[str, str]] = []
+        light = tier == "standard" and bool(group_id)
+        scene_request = bool(scenario or _SCENE.search(trigger_text))
         if card := self.worldbook.get_card_by_persona(persona_id):
-            if tier == "minimal" and group_id and wb_mode == "extra":
-                # Keep group voice and boundaries without replaying the full scenario.
-                voice = str(getattr(card, "group_addendum", "") or "").strip()
-                if voice:
-                    blocks.append(("world_card", voice[:320]))
-            if tier != "minimal" or wb_mode in {"both", "system"}:
-                blocks.append(("world_card", self.worldbook.build_card_prompt(card, is_group=bool(group_id))))
+            if tier == "minimal" and wb_mode == "extra":
+                # The host already supplies the role on this path. A missing group
+                # addendum costs zero characters, a configured one is indivisible.
+                if group_id and card.group_addendum.strip():
+                    blocks.append(("world_card", card.group_addendum.strip()))
+            else:
+                # Never mutate the cached card or put a selected scene in the fixed prefix.
+                core = replace(card, scenario="") if card.scenario else card
+                blocks.append(("world_card", self.worldbook.build_card_prompt(core, is_group=bool(group_id))))
+                if card.scenario and tier != "minimal":
+                    scene = card.scenario
+                    if light and not scene_request:
+                        scene = self._matching_scene(scene, trigger_text)
+                    if scene:
+                        blocks.append(("world_scene", f"【场景】\n{scene}"))
 
-        if tier == "minimal":
+        if tier == "minimal" or (light and not scene_request):
             now_text, wx_stale = self._build_compact_world_now(persona_id)
             blocks.append(("world_now", now_text))
-            return blocks, wx_stale
+        else:
+            blocks.extend(self.context_builder.build_reply_context_blocks(
+                persona_id, sender_name=sender_name, trigger_text=trigger_text, history=history,
+            ))
+            _, wx_stale = self.geo_weather.get_weather_cached(persona_id)
 
-        blocks.extend(
-            self.context_builder.build_reply_context_blocks(
-                persona_id,
-                sender_name=sender_name,
-                trigger_text=trigger_text,
-                history=history,
-            )
-        )
-        _, wx_stale = self.geo_weather.get_weather_cached(persona_id)
-
-        if self.worldbook.enabled:
-            scan_text = self.worldbook.build_scan_text(trigger_text, history)
+        if tier != "minimal" and self.worldbook.enabled:
+            # A casual exchange must not activate lore via unrelated old messages.
+            scan_text = self.worldbook.build_scan_text(trigger_text, [] if light else history)
             wb_match = self.worldbook.match(
-                scan_text,
-                active_scenario=scenario,
-                book_ids=self.worldbook.resolve_persona_book_ids(persona_id),
+                scan_text, active_scenario=scenario, book_ids=self.worldbook.resolve_persona_book_ids(persona_id),
             )
+            if light and not scene_request:
+                # Keep whole entries (including behavior and injection guards).
+                selected = []
+                for match in wb_match.matched:
+                    entry = match.entry
+                    if entry.constant and not related(scan_text, " ".join([entry.name, *entry.keys, entry.content])):
+                        continue
+                    candidate = replace(wb_match, matched=[*selected, match])
+                    if len(self.worldbook.format_injection(candidate)) <= min(640, self.worldbook.max_chars):
+                        selected.append(match)
+                        if len(selected) == 2:
+                            break
+                wb_match = replace(wb_match, matched=selected)
             if wb_text := self.worldbook.format_injection(wb_match):
                 blocks.append(("worldbook", wb_text))
 
-        if self.horizons.is_session_allowed(umo) and not self.commands.is_opted_out(umo or group_id):
+        if recent_reading:
+            if cue := reading_cue(self, persona_id, umo, group_id, trigger_text):
+                blocks.append(("world_horizons", cue))
+        elif tier == "minimal" or (light and not _MEDIA.search(trigger_text)):
+            return blocks, wx_stale
+        elif self.horizons.is_session_allowed(umo) and not self.commands.is_opted_out(umo or group_id):
             muted = self.commands.muted_topics(umo or group_id)
             if horizons_text := self.horizons.build_context_block(
-                persona_id, group_id=group_id, muted_topics=muted, query=trigger_text, history=history
+                persona_id, group_id=group_id, muted_topics=muted, query=trigger_text, history=[] if light else history
             ):
                 blocks.append(("world_horizons", horizons_text))
         return blocks, wx_stale
@@ -506,11 +569,13 @@ class DynamicsWorldRuntime:
         ctx.extra["world_card_placement"] = "system" if wb_mode in {"both", "system"} else "extra"
         ctx.extra["worldbook_placement"] = "system" if wb_mode == "system" else "extra"
         scenario = str(ctx.extra.get("scenario") or "")
-        history_copy = list(ctx.history) if ctx.history else []
+        if tier == "standard" and (scenario or _SCENE.search(ctx.trigger_text)):
+            ctx.extra["world_scene_requested"] = True
+        history_copy = list(ctx.history) if ctx.history and tier != "minimal" else []
         blocks, wx_stale = await self.store.arun(
             lambda: self._build_reply_context_sync(
                 persona_id=persona_id,
-                group_id=ctx.group_id,
+                group_id="" if ctx.extra.get("is_private") else ctx.group_id,
                 umo=ctx.umo,
                 sender_name=ctx.sender_name,
                 trigger_text=ctx.trigger_text,
@@ -518,6 +583,7 @@ class DynamicsWorldRuntime:
                 scenario=scenario,
                 tier=tier,
                 wb_mode=wb_mode,
+                recent_reading=reading_eligible(ctx, persona_id),
             )
         )
         for tag, content in blocks:

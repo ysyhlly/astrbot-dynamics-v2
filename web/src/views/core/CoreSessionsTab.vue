@@ -8,7 +8,17 @@ import AppIcon from "@/components/AppIcon.vue";
 import BaseDrawer from "@/components/BaseDrawer.vue";
 import BaseModal from "@/components/BaseModal.vue";
 
-interface MatrixRow {
+interface ScopeInfo {
+  is_private?: boolean;
+  scope_key?: string;
+  scope_chain?: string[];
+  sources?: Record<string, string>;
+  shadow_mode?: boolean;
+}
+
+interface MatrixRow extends ScopeInfo {
+  bound?: boolean;
+  debounce_seconds?: number;
   group_id: string;
   umo: string;
   takeover_enabled: boolean;
@@ -26,7 +36,7 @@ interface MatrixRow {
   live?: boolean;
 }
 
-export interface SessionItem {
+export interface SessionItem extends ScopeInfo {
   umo: string;
   group_id?: string;
   persona_id?: string;
@@ -93,6 +103,36 @@ const busyKey = ref("");
 const viewMode = ref<"matrix" | "cards">("matrix");
 const matrixRows = ref<MatrixRow[]>([]);
 const matrixLoading = ref(false);
+const filterText = ref("");
+const statusFilter = ref("all");
+const page = ref(1);
+const pageSize = 12;
+const showMatrix = computed(() => viewMode.value === "matrix" && matrixRows.value.length > 0);
+function matchIdentity(umo: string, group?: string) {
+  return [umo,group].join(" ").toLowerCase().includes(filterText.value.trim().toLowerCase());
+}
+function matchStatus(enabled: boolean, cooldown: number, override: boolean, shadow?: boolean) {
+  switch (statusFilter.value) {
+    case "managed": return enabled;
+    case "paused": return !enabled;
+    case "cool": return cooldown > 0;
+    case "profile": return override;
+    case "shadow": return !!shadow;
+    default: return true;
+  }
+}
+const filteredGroups = computed(() => matrixRows.value.filter(g => matchIdentity(g.umo,g.group_id)
+  && matchStatus(g.takeover_enabled, g.cooldown_remaining_s, g.has_override, g.shadow_mode)));
+const filteredCards = computed(() => props.sessions.filter(s => matchIdentity(s.umo,s.group_id)
+  && matchStatus(s.takeover_enabled !== false, s.cooldown_remaining || 0, !!s.profile_override, s.shadow_mode ?? s.profile_override?.shadow_mode ?? props.shadowMode)));
+const totalShown = computed(() => showMatrix.value ? filteredGroups.value.length : filteredCards.value.length);
+const pages = computed(() => Math.max(1,Math.ceil(totalShown.value/pageSize)));
+const offset = computed(() => (page.value-1)*pageSize);
+const visibleGroups = computed(() => filteredGroups.value.slice(offset.value,offset.value+pageSize));
+const visibleCards = computed(() => filteredCards.value.slice(offset.value,offset.value+pageSize));
+watch([filterText, statusFilter, viewMode], () => { page.value=1; });
+watch(pages, count => { page.value=Math.min(page.value,count); });
+const matrixError = ref(false);
 const profileDrawerOpen = ref(false);
 const editingGroupId = ref("");
 const savingProfile = ref(false);
@@ -110,10 +150,12 @@ const copyBusy = ref(false);
 
 async function loadMatrix() {
   matrixLoading.value = true;
+  matrixError.value = false;
   try {
     const res = await apiGet<{ items?: MatrixRow[] }>(`${props.apiPrefix}/matrix`);
     matrixRows.value = res?.items ?? [];
   } catch (err) {
+    matrixError.value = true;
     pushToast(`加载多群状态矩阵失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
     matrixLoading.value = false;
@@ -134,8 +176,8 @@ onMounted(() => {
 const allGroupIds = computed(() =>
   Array.from(
     new Set([
-      ...props.sessions.map((s) => s.group_id).filter((g): g is string => Boolean(g)),
-      ...matrixRows.value.map((r) => r.group_id).filter(Boolean),
+      ...props.sessions.filter(s => s.group_id && !s.is_private).map(s => s.scope_key || s.umo),
+      ...matrixRows.value.filter(r => !r.is_private && r.bound !== false).map(r => r.scope_key || r.umo),
     ]),
   ),
 );
@@ -175,23 +217,29 @@ function sparklineGeom(series?: number[]): { line: string; area: string; lastX: 
 }
 
 async function toggleSession(s: SessionItem, enabled: boolean) {
-  const gid = s.group_id || s.umo;
-  if (!enabled) {
+  const gid = s.scope_key || s.umo;
+  if (!enabled || !gid.includes(":")) {
     const ok = await confirmAction({
-      title: "暂停群聊接管",
+      title: enabled ? "开启跨实例接管" : "暂停群聊接管",
       target: gid,
-      message: `确认暂停群聊 ${gid} 的群间动态接管吗？暂停期间 Bot 将不再主动参与该群节奏调度。`,
-      confirmLabel: "确认暂停",
+      message: !gid.includes(":") ? "裸群号规则会影响所有实例的同号群，确认修改吗？" : `确认暂停群聊 ${gid} 的群间动态接管吗？暂停期间 Bot 将不再主动参与该群节奏调度。`,
+      confirmLabel: enabled ? "确认开启" : "确认暂停",
       danger: true,
     });
     if (!ok) {
+      await loadMatrix();
       emit("refresh");
       return;
     }
   }
   busyKey.value = `toggle:${s.umo}`;
   try {
-    await apiPost(`${props.apiPrefix}/session/toggle`, { group_id: gid, enabled });
+    const result = await apiPost<{enabled: boolean}>(`${props.apiPrefix}/session/toggle`, { group_id: gid, enabled });
+    if (enabled && result?.enabled === false) {
+      pushToast("仍受全局开关或上级黑名单限制", "error");
+      emit("refresh");
+      return;
+    }
     pushToast(enabled ? `已启用群聊 ${gid}` : `已暂停接管群聊 ${gid}`, "success");
     emit("refresh");
   } catch (err) {
@@ -272,22 +320,46 @@ async function goLiveFromShadow() {
 }
 
 function openGroupProfile(s: SessionItem) {
-  editingGroupId.value = s.group_id || s.umo;
-  const ov = s.profile_override;
+  if (s.is_private || savingProfile.value) return;
+  editingGroupId.value = s.scope_key || s.umo;
+  profileScopes.value = s.scope_chain || [editingGroupId.value];
+  setProfileForm(s.profile_override);
+  profileDrawerOpen.value = true;
+}
+
+const profileScopes = ref<string[]>([]);
+async function selectProfileScope(event: Event) {
+  const key = (event.target as HTMLSelectElement).value;
+  savingProfile.value = true;
+  try {
+    const data = await apiGet<{profiles: Record<string, SessionItem["profile_override"]>}>(`${props.apiPrefix}/group_profiles`);
+    editingGroupId.value = key;
+    setProfileForm(data.profiles[key]);
+  } catch {
+    (event.target as HTMLSelectElement).value = editingGroupId.value;
+    pushToast("无法读取该范围的策略", "error");
+  } finally {
+    savingProfile.value = false;
+  }
+}
+
+function setProfileForm(ov: SessionItem["profile_override"]) {
   profileForm.presence_knob = ov?.presence_knob || "";
   profileForm.debounce_seconds = ov?.debounce_seconds ?? "";
   profileForm.shadow_mode =
     ov?.shadow_mode === true ? "true" : ov?.shadow_mode === false ? "false" : "inherit";
-  profileDrawerOpen.value = true;
 }
 
 async function saveGroupProfile(clear = false) {
   if (!editingGroupId.value) return;
+  if (!clear && (profileScopes.value.indexOf(editingGroupId.value) > 0 || !editingGroupId.value.includes(":")) &&
+      !await confirmAction({ title: "修改共享策略", target: editingGroupId.value,
+        message: "所有继承该范围的会话都会受到影响。裸群号会跨实例生效。", confirmLabel: "保存共享策略", danger: true })) return;
   if (clear) {
     const ok = await confirmAction({
       title: "清除单群独立覆盖",
       target: editingGroupId.value,
-      message: "清除后该群将重新继承全局核心调度配置。",
+      message: "清除后所有继承该范围的会话将回到上级设置。",
       confirmLabel: "确认清除",
       danger: true,
     });
@@ -404,58 +476,62 @@ async function submitCopyProfile() {
       </button>
     </div>
 
-    <div class="grid-2" style="align-items: start">
-      <!-- Live Group Sessions -->
-      <section class="card stack grid-span-2">
-        <div class="card-header" style="margin-bottom: 0">
-          <div>
-            <div class="eyebrow">MULTI-GROUP STATUS MATRIX</div>
-            <h3 class="card-title">多群状态矩阵与实时会话控制</h3>
-            <p class="card-desc">全局一览全部活跃与已配置群聊的接管状态、速率曲线、回复率、冷却与独立策略覆盖。</p>
-          </div>
-          <div class="row">
-            <div class="subtabs" style="padding: 3px">
-              <button class="subtab" style="padding: 4px 10px; font-size: 12px" :class="{ active: viewMode === 'matrix' }" @click="viewMode = 'matrix'">
-                多群矩阵（{{ matrixRows.length || sessions.length }}）
-              </button>
-              <button class="subtab" style="padding: 4px 10px; font-size: 12px" :class="{ active: viewMode === 'cards' }" @click="viewMode = 'cards'">
-                会话卡片（{{ sessions.length }}）
-              </button>
-            </div>
+    <section class="card stack room-board" aria-label="群聊管理">
+        <div class="row-between">
+          <div class="row"><h2 class="card-title">群聊管理</h2><span class="ds-meta">{{ totalShown }} 个结果</span></div>
+          <div class="ds-pillset" aria-label="布局">
+            <button :aria-pressed="viewMode === 'matrix'" @click="viewMode='matrix'"><AppIcon name="grid" :size="14"/>群列表</button>
+            <button :aria-pressed="viewMode === 'cards'" @click="viewMode='cards'"><AppIcon name="message" :size="14"/>会话卡片</button>
           </div>
         </div>
-
-        <!-- Multi-Group Status Matrix Table -->
-        <div v-if="viewMode === 'matrix' && matrixRows.length" class="matrix-table-wrap">
-          <table class="matrix-table">
+        <div class="ds-formrow">
+          <label class="ds-lookup"><AppIcon name="search" :size="16"/><input v-model="filterText" type="search" aria-label="搜索群聊" placeholder="搜索群号或会话标识"/></label>
+          <select v-model="statusFilter" class="input" aria-label="群聊状态">
+            <option value="all">全部状态</option><option value="managed">已接管</option><option value="paused">已暂停</option>
+            <option value="cool">冷却中</option><option value="shadow">影子模式</option><option value="profile">独立策略</option>
+          </select>
+          <button v-if="filterText || statusFilter !== 'all'" class="btn btn-sm btn-ghost" @click="filterText='';statusFilter='all'">清除筛选</button>
+          <span class="ds-meta push-end" v-if="showMatrix">已接管 {{ matrixRows.filter(m=>m.takeover_enabled).length }} / {{ matrixRows.length }} 个群</span>
+        </div>
+        <p v-if="matrixError && viewMode==='matrix'" class="alert alert-warn">群列表读取失败，暂时展示可用会话。<button class="btn btn-sm" @click="loadMatrix">重试</button></p>
+        <div v-if="!totalShown" class="ds-empty">
+          <template v-if="matrixLoading">正在读取群聊…</template>
+          <template v-else-if="filterText || statusFilter !== 'all'">没有符合条件的群聊或会话。</template>
+          <template v-else>暂时没有可查看的会话。</template>
+        </div>
+        <div v-else-if="showMatrix" class="matrix-table-wrap">
+          <table class="matrix-table" aria-label="群聊状态">
             <thead>
               <tr>
-                <th>群聊 / UMO</th>
+                <th>群聊</th>
                 <th>接管</th>
-                <th>存在感 / 氛围</th>
-                <th>活跃曲线 (MPM)</th>
-                <th>回合 / 回复率</th>
+                <th>参与策略</th>
+                <th>活跃度 · 条/分</th>
+                <th>回复 / 回合</th>
                 <th>状态</th>
-                <th style="text-align: right">快捷操作</th>
+                <th style="text-align: right">管理</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="m in matrixRows" :key="m.umo || m.group_id">
+              <tr v-for="m in visibleGroups" :key="m.umo || m.group_id">
                 <td>
                   <div class="row" style="gap: 6px">
                     <span class="pulse-dot" :class="{ 'is-warn': !m.live }" style="width: 6px; height: 6px" />
                     <strong class="mono">{{ m.group_id || m.umo }}</strong>
                     <span v-if="m.has_override" class="badge badge-terracotta" style="font-size: 10px">独立策略</span>
                   </div>
-                  <div class="mono muted" style="font-size: 10.5px">{{ m.umo }}</div>
+                  <div class="ds-meta room-source" :title="m.umo">{{ m.umo }} · {{ m.live ? "活跃" : m.bound === false ? "仅配置" : "已存档" }}</div>
+                  <div v-if="m.sources" class="ds-meta">接管 {{ m.sources.takeover }}</div>
                 </td>
                 <td>
-                  <label class="switch-control" title="启停接管">
+                  <span v-if="m.is_private" class="muted">私聊配置</span>
+                  <label v-else class="switch-control" title="启停接管">
                     <input
                       type="checkbox"
+                      :aria-label="'接管群 ' + m.umo"
                       :checked="m.takeover_enabled"
                       :disabled="busyKey === `toggle:${m.umo}`"
-                      @change="toggleSession({ umo: m.umo, group_id: m.group_id }, ($event.target as HTMLInputElement).checked)"
+                      @change="toggleSession(m, ($event.target as HTMLInputElement).checked)"
                     />
                     <span class="switch-track"><span class="switch-thumb" /></span>
                   </label>
@@ -470,6 +546,10 @@ async function submitCopyProfile() {
                           : "懂事"
                     }}</span>
                     <span class="badge badge-info">{{ vibeLabel(m.vibe_mode) }}</span>
+                  </div>
+                  <div v-if="m.sources" class="ds-meta">
+                    分寸 {{ m.sources.presence_knob }} · 观察{{ m.shadow_mode ? "开" : "关" }} {{ m.sources.shadow_mode }}
+                    · 防抖 {{ m.debounce_seconds }}s {{ m.sources.debounce_seconds }}
                   </div>
                 </td>
                 <td>
@@ -492,16 +572,21 @@ async function submitCopyProfile() {
                   <div class="muted" style="font-size: 11px">{{ Math.round((m.reply_rate ?? 0) * 100) }}%</div>
                 </td>
                 <td>
-                  <span v-if="m.cooldown_remaining_s > 0" class="badge badge-danger">冷却 {{ m.cooldown_remaining_s }}s</span>
+                  <span v-if="!m.takeover_enabled" class="badge">已暂停</span>
+                  <span v-else-if="m.cooldown_remaining_s > 0" class="badge badge-danger">冷却 {{ m.cooldown_remaining_s }}s</span>
                   <span v-else-if="m.shadow_mode" class="badge badge-warn">影子</span>
                   <span v-else class="badge badge-accent">正常</span>
                 </td>
                 <td style="text-align: right; white-space: nowrap">
                   <div class="row" style="justify-content: flex-end; gap: 5px">
-                    <button class="btn btn-sm" @click="emit('inspectGraph', m.umo)">图谱</button>
+                    <button v-if="m.live" class="btn btn-sm" @click="emit('inspectGraph', m.umo)">图谱</button>
+                    <button v-if="m.bound !== false" class="btn btn-sm" :disabled="!!busyKey"
+                      @click="setCooldown(m.umo, m.cooldown_remaining_s > 0 ? 0 : 300)">
+                      {{ m.cooldown_remaining_s > 0 ? "解除静默" : "静默 5m" }}
+                    </button>
                     <button
                       class="btn btn-sm"
-                      @click="openGroupProfile({ umo: m.umo, group_id: m.group_id, profile_override: m.profile_override })"
+                      v-if="!m.is_private" @click="openGroupProfile(m)"
                     >
                       策略
                     </button>
@@ -509,11 +594,11 @@ async function submitCopyProfile() {
                       v-if="m.has_override && allGroupIds.length > 1"
                       class="btn btn-sm"
                       title="复制策略到他群"
-                      @click="openCopyProfileModal(m.group_id)"
+                      @click="openCopyProfileModal(m.scope_key || m.umo)"
                     >
                       <AppIcon name="copy" :size="12" />
                     </button>
-                    <button class="btn btn-sm btn-danger" @click="resetSession(m.umo)">重置</button>
+                    <button v-if="m.bound !== false" class="btn btn-sm btn-ghost room-reset" :disabled="!!busyKey" @click="resetSession(m.umo)">重置</button>
                   </div>
                 </td>
               </tr>
@@ -521,13 +606,16 @@ async function submitCopyProfile() {
           </table>
         </div>
 
-        <div v-else-if="sessions.length" class="grid-2">
-          <article v-for="s in sessions" :key="s.umo" class="card-subtle stack" style="gap: 10px">
+        <div v-else class="grid-2 session-cards">
+          <article v-for="s in visibleCards" :key="s.umo" class="card-subtle stack" style="gap: 10px">
             <div class="row-between" style="align-items: flex-start; gap: 10px">
               <div style="min-width: 0; flex: 1">
                 <div class="row" style="flex-wrap: wrap">
                   <strong class="mono" style="word-break: break-all">{{ s.umo }}</strong>
                   <span v-if="s.profile_override" class="badge badge-terracotta">独立策略</span>
+                </div>
+                <div v-if="s.sources" class="ds-meta">
+                  接管 {{ s.sources.takeover }} · 分寸 {{ s.sources.presence_knob }} · 观察{{ s.shadow_mode ? "开" : "关" }} {{ s.sources.shadow_mode }} · 防抖 {{ s.sources.debounce_seconds }}
                 </div>
                 <div class="row" style="margin-top: 5px; gap: 6px; flex-wrap: wrap">
                   <span class="badge badge-info">{{ vibeLabel(s.vibe_mode) }}</span>
@@ -567,9 +655,10 @@ async function submitCopyProfile() {
                   <span class="muted mono" style="font-size: 10px">活跃趋势</span>
                 </div>
 
-                <label v-if="s.group_id" class="switch-control" title="启停该群接管">
+                <label v-if="s.group_id && !s.is_private" class="switch-control" title="启停该群接管">
                   <input
                     type="checkbox"
+                    :aria-label="'接管群 ' + s.umo"
                     :checked="s.takeover_enabled !== false"
                     :disabled="busyKey === `toggle:${s.umo}`"
                     @change="toggleSession(s, ($event.target as HTMLInputElement).checked)"
@@ -594,14 +683,14 @@ async function submitCopyProfile() {
                 <button class="btn btn-sm" @click="emit('inspectGraph', s.umo)">
                   <AppIcon name="activity" :size="12" /> 图谱
                 </button>
-                <button class="btn btn-sm" @click="openGroupProfile(s)">
+                <button v-if="s.group_id && !s.is_private" class="btn btn-sm" @click="openGroupProfile(s)">
                   <AppIcon name="sliders" :size="12" /> 策略
                 </button>
                 <button
                   v-if="s.group_id && s.profile_override && allGroupIds.length > 1"
                   class="btn btn-sm"
                   title="将该群策略复制到其他群"
-                  @click="openCopyProfileModal(s.group_id)"
+                  @click="openCopyProfileModal(s.scope_key || s.umo)"
                 >
                   <AppIcon name="copy" :size="12" /> 复制策略
                 </button>
@@ -635,18 +724,18 @@ async function submitCopyProfile() {
             </div>
           </article>
         </div>
-        <div v-else class="empty-state">
-          <AppIcon name="message" :size="24" />
-          <span>暂未记录到活跃群聊会话。</span>
+        <div class="ds-pager" v-if="pages>1">
+          <span>第 {{ page }} / {{ pages }} 页</span>
+          <button class="btn btn-sm" :disabled="page===1" @click="page--">上一页</button>
+          <button class="btn btn-sm" :disabled="page===pages" @click="page++">下一页</button>
         </div>
-      </section>
-    </div>
+    </section>
 
     <!-- Runtime Health & Budget Breakdown -->
     <section v-if="health" class="card stack">
       <div class="card-header" style="margin-bottom: 0">
         <div>
-          <h3 class="card-title">运行健康与预算诊断</h3>
+          <h3 class="card-title">运行健康与预算</h3>
           <p class="card-desc">实时监测并发预算、防抖队列、熔断槽位与配置健康警告。</p>
         </div>
         <span class="badge" :class="health.healthy !== false ? 'badge-accent' : 'badge-danger'">
@@ -703,15 +792,21 @@ async function submitCopyProfile() {
     <!-- Per-Group Profile Override Drawer -->
     <BaseDrawer
       :open="profileDrawerOpen"
-      title="单群独立策略覆盖"
+      title="调度策略覆盖"
       :subtitle="`目标群聊：${editingGroupId}`"
       @close="profileDrawerOpen = false"
     >
       <div class="stack">
         <label class="field">
+          <span class="field-label">编辑范围（从具体到通用）</span>
+          <select class="select" :value="editingGroupId" :disabled="savingProfile" @change="selectProfileScope">
+            <option v-for="key in profileScopes" :key="key" :value="key">{{ key }}{{ key.includes(":") ? "" : " · 所有实例" }}</option>
+          </select>
+        </label>
+        <label class="field">
           <span class="field-label">存在感档位覆盖</span>
           <select v-model="profileForm.presence_knob" class="select">
-            <option value="">跟随全局默认</option>
+            <option value="">继承上级</option>
             <option value="ghost">安静（ghost）</option>
             <option value="sensible">懂事（sensible）</option>
             <option value="lively">健谈（lively）</option>
@@ -719,12 +814,12 @@ async function submitCopyProfile() {
         </label>
 
         <label class="field">
-          <span class="field-label">碎发防抖窗口覆盖（秒，留空继承全局）</span>
+          <span class="field-label">碎发防抖窗口覆盖（秒，留空继承上级）</span>
           <input
             v-model="profileForm.debounce_seconds"
             type="number"
             step="any"
-            min="0.1"
+            min="0.2"
             max="15"
             class="input"
             placeholder="例如 2.5"
@@ -734,7 +829,7 @@ async function submitCopyProfile() {
         <label class="field">
           <span class="field-label">影子模式覆盖</span>
           <select v-model="profileForm.shadow_mode" class="select">
-            <option value="inherit">跟随全局默认</option>
+            <option value="inherit">继承上级</option>
             <option value="true">强制影子模式（仅决策不发）</option>
             <option value="false">强制正式发言</option>
           </select>

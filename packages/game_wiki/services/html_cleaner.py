@@ -7,6 +7,8 @@ from typing import Any
 
 from bs4 import BeautifulSoup, NavigableString, Tag
 
+from .duckov import prepare_duckov_html
+
 _WS_RE = re.compile(r"[ \t\r\f\v]+")
 _MULTI_NL_RE = re.compile(r"\n{3,}")
 _REF_RE = re.compile(r"\[\d+\]|\[编辑\]|\[edit\]|\[注 \d+\]", re.IGNORECASE)
@@ -243,7 +245,7 @@ def _walk_blocks(container: Tag, out: list[str], seen_tables: set[int]) -> None:
             _walk_blocks(child, out, seen_tables)
 
 
-def html_to_markdown(raw_html: str, *, max_chars: int = 6000) -> tuple[str, bool]:
+def html_to_markdown(raw_html: str, *, max_chars: int = 6000, source_id: str = "") -> tuple[str, bool]:
     """Convert MediaWiki HTML to clean Markdown and truncate gracefully at ``max_chars``."""
     if not raw_html or not raw_html.strip():
         return "", False
@@ -253,6 +255,9 @@ def html_to_markdown(raw_html: str, *, max_chars: int = 6000) -> tuple[str, bool
         soup = BeautifulSoup(raw_html, parser)
     except Exception:
         soup = BeautifulSoup(raw_html, "html.parser")
+
+    if source_id == "duckov:bwiki":
+        prepare_duckov_html(soup)
 
     for sel in _REMOVE_SELECTORS:
         for node in soup.select(sel):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -12,6 +13,7 @@ from chat_dynamics.sdk import ExtensionHandle, ReplySentEvent, TurnEvent
 from ..defaults import DEFAULT_CONFIG
 from ..models import MemoryRecord, ReviewItem, compute_ttl
 from ..store import UnifiedMemoryStore
+from ..store.memory_conflicts import expired_plan, memory_revision, source_digest
 from .command_helpers import normalize_persona_id
 from .impression import ImpressionService
 from .memory_correction_links import (
@@ -98,6 +100,10 @@ class MemoryCorrectionService:
         bot_id = str(meta.get("bot_id") or meta.get("self_id") or "").strip()
 
         link = self.find_reply_link(event.umo, reply_to_id=reply_to_id, reply_to_text=reply_to_text, now=now)
+        if reply_to_id and not link:
+            return None
+        if link and link["persona_id"] != normalize_persona_id(event.persona_id, self.config):
+            return None
         is_bot_quote = (
             link is not None
             or bool(meta.get("reply_to_bot") or meta.get("explicit_reply_to_bot"))
@@ -156,7 +162,21 @@ class MemoryCorrectionService:
                 for rec, _ in self.store.search_memories_fts(umo, mq, persona_id=persona_id, limit=5):
                     by_id.setdefault(rec.id, rec)
 
-        return {"speaker_identities": speaker_idents, "mentioned_members": mentioned, "memories": list(by_id.values())[:18]}
+        candidates = []
+        versions = {}
+        for rec in by_id.values():
+            if rec.persona_id != persona_id or rec.superseded_by is not None or expired_plan(rec):
+                continue
+            try:
+                digest = source_digest(self.store, umo, persona_id, rec.evidence_ids)
+            except ValueError:
+                continue
+            versions[rec.id] = (memory_revision(self.store, rec.id), digest)
+            candidates.append(rec)
+            if len(candidates) == 18:
+                break
+        return {"speaker_identities": speaker_idents, "mentioned_members": mentioned,
+                "memories": candidates, "versions": versions}
 
     def _is_memory_owned_by_speaker(
         self, mem: MemoryRecord, *, sender_id: str, speaker_idents: Sequence[str], third_party_terms: Sequence[str]
@@ -184,7 +204,7 @@ class MemoryCorrectionService:
         if hint_memory_id > 0 and hint_memory_id != exclude_memory_id:
             hint = self.store.get_memory(hint_memory_id)
             if (
-                hint is not None and hint.umo == umo and hint.status == "active" and not hint.metadata.get("hearsay")
+                hint is not None and hint.umo == umo and hint.persona_id == persona_id and hint.status == "active" and not hint.metadata.get("hearsay")
                 and (not subject_terms or mentions_any(f"{hint.content} {' '.join(hint.entities)}", subject_terms))
             ):
                 return hint
@@ -196,7 +216,7 @@ class MemoryCorrectionService:
         if not (q := build_fts_query(f"{' '.join(subject_terms)} {claim_text}", tokenizer=tok, max_terms=12)):
             return None
         for rec, _ in self.store.search_memories_fts(umo, q, persona_id=persona_id, limit=8):
-            if rec.id == exclude_memory_id or rec.status != "active" or rec.metadata.get("hearsay"):
+            if rec.persona_id != persona_id or rec.id == exclude_memory_id or rec.status != "active" or rec.metadata.get("hearsay"):
                 continue
             if not mentions_any(f"{rec.content} {' '.join(rec.entities)}", subject_terms):
                 continue
@@ -225,18 +245,48 @@ class MemoryCorrectionService:
             return {"ok": True, "triggered": False, "self_corrected": 0, "hearsay_added": 0, "conflicts_queued": 0}
 
         eff_persona = normalize_persona_id(event.persona_id, self.config)
-        ctx_data = await self.store.arun(
-            lambda: self._load_candidates(
-                event.umo, persona_id=eff_persona, sender_id=event.sender_id, sender_name=event.sender_name,
-                quoted_text=det["quoted_text"], correction_text=event.text, linked_memory_ids=det["linked_memory_ids"],
-            )
-        )
+
+        def load_snapshot():
+            with self.store.transaction() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN")
+                return self._load_candidates(
+                    event.umo, persona_id=eff_persona, sender_id=event.sender_id, sender_name=event.sender_name,
+                    quoted_text=det["quoted_text"], correction_text=event.text, linked_memory_ids=det["linked_memory_ids"],
+                )
+
+        ctx_data = await self.store.arun(load_snapshot)
         speaker_label = (event.sender_name or event.sender_id or "用户").strip()
+
+        def commit_if_current(write, old=None):
+            with self.store.transaction() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                if link := det.get("link"):
+                    if not self.store.fetchone(
+                        "SELECT id FROM bot_reply_memory_links WHERE id=? AND umo=? AND persona_id=? AND expires_at>?",
+                        (link["id"], event.umo, eff_persona, time.time()),
+                    ):
+                        return None
+                if evidence_id:
+                    source = self.store.get_evidence(evidence_id)
+                    if (not source or source.hidden or source.umo != event.umo or source.persona_id != eff_persona
+                            or source.sender_id != event.sender_id or source.text != event.text[:4000]):
+                        return None
+                if old:
+                    try:
+                        digest = source_digest(self.store, event.umo, eff_persona, old.evidence_ids)
+                    except ValueError:
+                        return None
+                    if expired_plan(old) or (memory_revision(self.store, old.id), digest) != ctx_data["versions"].get(old.id):
+                        return None
+                return write()
+
         payload = {
             "speaker": {"sender_id": event.sender_id, "sender_name": speaker_label, "identities": ctx_data["speaker_identities"]},
             "quoted_bot_reply": det["quoted_text"],
             "user_correction_text": event.text[:1000],
-            "linked_memory_ids": det["linked_memory_ids"],
+            "linked_memory_ids": [i for i in det["linked_memory_ids"] if i in ctx_data["versions"]],
             "mentioned_members": [
                 {"member_id": m["member_id"], "member_name": m["member_name"], "aliases": m.get("aliases", [])[:4]}
                 for m in ctx_data["mentioned_members"]
@@ -280,9 +330,9 @@ class MemoryCorrectionService:
             if not isinstance(item, dict) or not (corrected := str(item.get("corrected_content") or "").strip()[:1000]):
                 continue
             old_id = safe_int(item.get("old_memory_id"))
-            old_mem = await self.store.arun(lambda oid=old_id: self.store.get_memory(oid)) if old_id > 0 else None
-            if old_mem is not None and (old_mem.umo != event.umo or old_mem.status != "active"):
-                old_mem = None
+            old_mem = next((m for m in ctx_data["memories"] if m.id == old_id), None)
+            if old_id and old_mem is None:
+                continue
 
             # Ownership guard: never allow self-correction to overwrite a third party's memory!
             not_owned = old_mem is not None and not await self.store.arun(
@@ -300,6 +350,8 @@ class MemoryCorrectionService:
                 })
                 continue
 
+            if not evidence_id or (not old_mem and det.get('linked_memory_ids')):
+                continue
             atom_type = str(item.get("atom_type") or (old_mem.atom_type if old_mem else "factual")).strip().lower()
             try:
                 imp = max(0.75, min(1.0, float(item.get("importance", 0.8))))
@@ -343,7 +395,9 @@ class MemoryCorrectionService:
                     audit_id = audit.id
                 return {"new_memory_id": saved.id, "superseded_memory_id": om.id if om else None, "audit_review_id": audit_id}
 
-            self_results.append(await self.store.arun(_commit_self))
+            result = await self.store.arun(lambda fn=_commit_self, om=old_mem: commit_if_current(fn, om))
+            if result:
+                self_results.append(result)
 
         hearsay_results: list[dict[str, Any]] = []
         conflicts_queued = 0
@@ -401,7 +455,9 @@ class MemoryCorrectionService:
                     review_id = rev.id
                 return {"hearsay_memory_id": saved.id, "conflict_memory_id": conflict.id if conflict else None, "review_id": review_id}
 
-            h_res = await self.store.arun(_commit_hearsay)
+            h_res = await self.store.arun(lambda fn=_commit_hearsay: commit_if_current(fn))
+            if not h_res:
+                continue
             hearsay_results.append(h_res)
             if h_res["review_id"] > 0:
                 conflicts_queued += 1

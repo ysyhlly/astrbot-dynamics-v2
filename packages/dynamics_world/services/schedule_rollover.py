@@ -9,6 +9,8 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from chat_dynamics.sdk.model_profiles import supports as supports_local
+
 from ..defaults import ACTIVITIES, DEFAULT_QUIET_HOURS, DEFAULT_TIMEZONE
 from ..models import PersonaClockState, new_uid
 
@@ -378,6 +380,7 @@ def settle_body_and_active_slot(
     hydration = _normalize_meter(body.get("hydration"), 70.0)
     settled_at = float(body.get("settled_at") or clock.updated_at or now)
     elapsed_hours = max(0.0, min(12.0, (float(now) - settled_at) / 3600.0))
+    explicit_meal = float(body.get("explicit_meal_until") or 0.0)
     reasons: list[str] = []
 
     if is_quiet:
@@ -420,9 +423,9 @@ def settle_body_and_active_slot(
             clock.outfit = "日常常服"
 
         if elapsed_hours > 0.0:
-            if clock.activity_code == "eating":
-                satiety = min(100.0, satiety + 32.0 * max(0.3, elapsed_hours))
-                hydration = min(100.0, hydration + 24.0 * max(0.3, elapsed_hours))
+            if clock.activity_code == "eating" and explicit_meal <= now:
+                satiety = min(100.0, satiety + 32.0 * elapsed_hours)
+                hydration = min(100.0, hydration + 24.0 * elapsed_hours)
                 energy = min(100.0, energy + 4.0 * elapsed_hours)
                 reasons.append("用餐饮茶补充了饱腹与水分")
             elif clock.activity_code == "resting":
@@ -452,6 +455,8 @@ def settle_body_and_active_slot(
         "reasons": reasons[:4],
     }
 
+    if explicit_meal > now:
+        clock.body["explicit_meal_until"] = explicit_meal
     changed = rolled_over or (prev_sig != (clock.state, clock.activity_label, clock.location))
     if changed:
         _append_keyframe(clock, now=now, weather_label=weather_label, kind="schedule.rollover" if rolled_over else "state.transition")
@@ -499,6 +504,8 @@ async def enrich_daily_plan_with_llm(
         llm_kw: dict[str, Any] = {"system": "你是角色生活作息编排助手，只输出严格 JSON 对象。", "timeout": timeout}
         if str(provider_id or "").strip():
             llm_kw["provider_id"] = str(provider_id).strip()
+            if supports_local(llm_kw["provider_id"], "structured"):
+                llm_kw.update(group_sampling="world_schedule", call_type="world_schedule")
         raw = await handle.llm.chat(prompt, **llm_kw)
         txt = str(raw or "").strip()
         if m := re.fullmatch(r"```(?:json)?\s*([\s\S]*?)\s*```", txt, re.I):
@@ -553,6 +560,9 @@ async def enrich_daily_plan_with_llm(
         return False
     built.sort(key=lambda x: x["start"])
     fresh_clock = clock_service.get_state(persona_id)
+    # Late background generation cannot replace a plan the persona or operator just changed.
+    if fresh_clock.plan_date != clock.plan_date or fresh_clock.daily_plan != clock.daily_plan:
+        return False
     fresh_clock.plan_date = today
     fresh_clock.daily_plan = built
     fresh_clock.agenda = _merge_agenda(fresh_clock.agenda, built, max_items=300)

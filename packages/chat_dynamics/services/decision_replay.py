@@ -27,8 +27,10 @@ from ..models import (
     RoutingResult,
 )
 from ..sdk.config_schema import _coerce_bool
+from ..store.participation_archive import read_archive
 from ..store.session_store import ALLOWED_DECISION_LABELS
 from .decider import BuiltinParticipationDecider
+from .graph_review import review_state
 from .pacer import BuiltinPacer, StyleShaper
 
 if TYPE_CHECKING:
@@ -79,7 +81,9 @@ def sanitize_history_window(history: list[dict[str, Any]] | None, *, limit: int 
         ts_raw = row.get("timestamp", 0.0)
         try:
             ts = float(ts_raw) if ts_raw is not None else 0.0
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            ts = 0.0
+        if not 0 < ts < 10**14:
             ts = 0.0
         out.append(
             {
@@ -88,7 +92,8 @@ def sanitize_history_window(history: list[dict[str, Any]] | None, *, limit: int 
                 "sender_name": str(row.get("sender_name") or row.get("user_id") or ""),
                 "text": str(row.get("text") or "")[:300],
                 "is_bot": bool(row.get("is_bot")),
-                "reply_to_id": str(row.get("reply_to_id") or ""),
+                "reply_to_id": str(row.get("reply_to_id") or row.get("quote_id") or ""),
+                "topic_id": str(row.get("topic_id") or ""), "thread_id": str(row.get("thread_id") or ""),
                 "timestamp": ts,
             }
         )
@@ -154,8 +159,18 @@ def capture_decision_snapshot(
     if not force and not should_capture_snapshot(dec_input, decision, action_override=action_override):
         return 0
     meta = dec_input.metadata if isinstance(dec_input.metadata, dict) else {}
+    from ..sdk.member_preferences import excluded_users
+    blocked = excluded_users(dec_input.umo, hub=getattr(scheduler, "hub", None))
+    participants = {dec_input.user_id, str(meta.get("reply_to_sender_id") or meta.get("reply_sender_id") or "")}
+    if blocked:
+        participants.update(str(r.get("user_id", "")) for r in dec_input.recent_history or [] if isinstance(r, dict))
+        if participants & blocked:
+            return 0
     eff_action = (action_override or ("reply" if decision.should_reply else decision.action) or "ignore").strip()
     dec_dict = decision.to_dict()
+    dec_dict["routing"] = dec_input.routing.to_dict()
+    if dec_input.group_id and not dec_input.is_private:
+        dec_dict["graph"] = {**dec_input.routing.trace, "version": 1, "persona_id": dec_input.persona_id}
     if action_override:
         dec_dict["action"] = eff_action
         if eff_action == "ambient_self_skip":
@@ -199,6 +214,7 @@ async def _evaluate_side(
     sample_reply: str,
     reply_meta: dict[str, Any] | None = None,
     plugin_blocks: dict[str, Any] | None = None,
+    stored_route: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     presence = str(cfg_map.get("presence_knob") or "sensible").strip().lower()
     if presence not in {"ghost", "sensible", "lively"}:
@@ -225,6 +241,10 @@ async def _evaluate_side(
             else ("replay_other_quote" if addressees else "replay_ambient")
         ),
     )
+    if stored_route:
+        fields = {k:stored_route[k] for k in routing.to_dict() if k in stored_route}
+        fields["addressee_ids"] = tuple(fields.get("addressee_ids") or ())
+        routing = RoutingResult(**fields)
     ctx_blocks = dict(plugin_blocks) if isinstance(plugin_blocks, dict) else {}
     inp = DecisionInput(
         umo=umo,
@@ -233,13 +253,15 @@ async def _evaluate_side(
         sender_name=sender_name or user_id,
         text=text,
         msg_id="replay_msg",
-        persona_id=sess.persona_id if sess is not None else "",
+        persona_id=str(meta.pop("_historical_persona", "")) or (sess.persona_id if sess is not None else ""),
         vibe_mode=mode,
         telemetrics=tm,
         routing=routing,
         recent_history=history,
         explicit_mention=explicit_mention,
         explicit_reply_to_bot=explicit_reply_to_bot,
+        vocative_mention=routing.vocative_mention,
+        ongoing_bot_thread=routing.ongoing_bot_thread,
         is_private=is_private,
         presence_knob=presence,
         bot_names=bot_names,
@@ -270,7 +292,7 @@ async def _evaluate_side(
         decision = await temp_decider(inp)
     dec_dict = decision.to_dict()
 
-    is_direct_tail = explicit_mention or explicit_reply_to_bot or is_private
+    is_direct_tail = explicit_mention or explicit_reply_to_bot or routing.vocative_mention or is_private
     debounce_s = (
         float(cfg_map.get("direct_tail_seconds", DEFAULT_DIRECT_TAIL_SECONDS))
         if is_direct_tail
@@ -367,6 +389,8 @@ async def run_turn_replay(scheduler: CoreDialogueScheduler, payload: dict[str, A
         if snap_row is not None:
             snapshot = snap_row
             from_historical = True
+            if umo and umo != snap_row["umo"]:
+                raise ValueError("历史快照不允许移到其他会话回放。")
             text = text or str(snap_row.get("trigger_text") or "")
             umo = umo or str(snap_row.get("umo") or "")
             user_id = str(snap_row.get("user_id") or user_id)
@@ -378,6 +402,7 @@ async def run_turn_replay(scheduler: CoreDialogueScheduler, payload: dict[str, A
             explicit_reply = bool(snap_row.get("explicit_reply_to_bot", False))
             plugin_blocks = dict(snap_row.get("plugin_decision_blocks") or {})
             base_reply_meta = {
+                "_historical_persona": ((snap_row.get("decision_json") or {}).get("graph") or {}).get("persona_id", ""),
                 "reply_to_id": str(snap_row.get("reply_to_id") or ""),
                 "reply_to_sender_id": str(snap_row.get("reply_to_sender_id") or ""),
                 "reply_sender_id": str(snap_row.get("reply_to_sender_id") or ""),
@@ -448,20 +473,31 @@ async def run_turn_replay(scheduler: CoreDialogueScheduler, payload: dict[str, A
     if "override_reply_to_text" in overrides:
         draft_meta["reply_to_text"] = draft_meta["reply_text"] = overrides["override_reply_to_text"]
 
+    if "override_reply_to_sender_id" in overrides and not draft_meta.get("reply_to_sender_id"):
+        draft_meta.pop("reply_to_id", None)
+        if "override_explicit_reply_to_bot" not in overrides:
+            draft_reply_to_bot = False
+        draft_meta["reply_to_sender_name"] = draft_meta["reply_sender_name"] = ""
+        draft_meta["reply_text"] = draft_meta["reply_to_text"] = ""
+    stored_route = ((snapshot or {}).get("decision_json") or {}).get("routing")
+    if snapshot and (text != snapshot.get("trigger_text") or umo != snapshot.get("umo")):
+        stored_route = None
     cur_res = await _evaluate_side(
         scheduler, cfg_map=current_cfg, text=text, umo=umo, user_id=user_id, sender_name=sender_name,
         mode=mode, tm=tm, history=history, explicit_mention=explicit_mention,
         explicit_reply_to_bot=explicit_reply, sample_reply=sample_reply,
-        reply_meta=base_reply_meta, plugin_blocks=plugin_blocks,
+        reply_meta=base_reply_meta, plugin_blocks=plugin_blocks, stored_route=stored_route,
     )
     draft_res = await _evaluate_side(
         scheduler, cfg_map=draft_cfg, text=text, umo=umo, user_id=user_id, sender_name=sender_name,
         mode=draft_mode, tm=tm, history=history, explicit_mention=draft_mention,
         explicit_reply_to_bot=draft_reply_to_bot, sample_reply=sample_reply,
         reply_meta=draft_meta, plugin_blocks=plugin_blocks,
+        stored_route=stored_route if not any(k.startswith(("override_explicit_", "override_reply_to_")) for k in overrides) else None,
     )
     changed = (
-        cur_res["decision"]["should_reply"] != draft_res["decision"]["should_reply"]
+        cur_res["routing"] != draft_res["routing"]
+        or cur_res["decision"]["should_reply"] != draft_res["decision"]["should_reply"]
         or cur_res["decision"]["action"] != draft_res["decision"]["action"]
         or cur_res["decision"].get("reason") != draft_res["decision"].get("reason")
         or cur_res["debounce_ms"] != draft_res["debounce_ms"]
@@ -486,6 +522,9 @@ async def run_turn_replay(scheduler: CoreDialogueScheduler, payload: dict[str, A
         "changed": changed,
         "snapshot": snapshot,
         "counterfactual_overrides": overrides,
+        "historical_routing": bool(stored_route),
+        "evaluation": "current_config_on_snapshot" if snapshot else "live_or_synthetic",
+        "historical_decision": (snapshot or {}).get("decision_json") if snapshot else None,
     }
 
 
@@ -499,6 +538,7 @@ def query_decision_snapshots(
         "items": items,
         "total": len(items),
         "label_counts": counts,
+        "participation_archive": read_archive(scheduler.store, umo, action=action),
         "allowed_labels": list(ALLOWED_DECISION_LABELS),
     }
 
@@ -511,6 +551,7 @@ def get_decision_snapshot_detail(scheduler: CoreDialogueScheduler, decision_id: 
     snap = scheduler.store.get_decision_snapshot(did)
     if snap is None:
         raise KeyError(f"未找到决策快照 #{did}。")
+    snap["graph_review"],snap["graph_review_revision"] = review_state(scheduler.store, snap)
     return {"snapshot": snap}
 
 
@@ -541,4 +582,9 @@ def export_decision_snapshots(
     items = scheduler.store.list_decision_snapshots(
         umo=umo, action=action, label=label, labeled_only=labeled_only, limit=lim
     )
-    return {"items": items, "total": len(items), "exported_at": time.time()}
+    return {
+        "items": items,
+        "total": len(items),
+        "exported_at": time.time(),
+        "participation_archive": read_archive(scheduler.store, umo, action=action, label=label, limit=lim),
+    }

@@ -1,4 +1,5 @@
 import type { CapabilitiesPayload, SlotsPayload, SlotSnapshot } from "@/types/sdk";
+import { mockOperations } from "./mockOperations.ts";
 
 const mockSlotsState: SlotSnapshot[] = [
   {
@@ -189,7 +190,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
   plugins: [
     {
       plugin_id: "chat_dynamics",
-      version: "2.0.0",
+      version: "2.5.0",
       title: "群间核心 · Chat Dynamics",
       description: "群聊对话调度、碎发聚合、SDK v2 枢纽与统一管理面板",
       official: true,
@@ -199,7 +200,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "dynamics_memory",
-      version: "2.0.0",
+      version: "2.5.0",
       title: "群间记忆 · Dynamics Memory",
       description: "统一证据库、混合召回、社交学习审核与群聊纪事",
       official: true,
@@ -209,7 +210,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "dynamics_world",
-      version: "2.0.0",
+      version: "2.5.0",
       title: "群间世界 · Dynamics World",
       description: "统一角色时钟与叙事、现实地理/POI、世界书、生活随手拍及视野深读",
       official: true,
@@ -224,7 +225,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "visual_media",
-      version: "2.0.0",
+      version: "2.5.0",
       title: "视觉工坊 · Visual Media",
       description: "表情包库、统一智能切图、角色参考图与多模态生图编辑",
       official: true,
@@ -244,9 +245,9 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "game_wiki",
-      version: "2.0.0",
+      version: "2.5.0",
       title: "游戏百科 · Game Wiki",
-      description: "统一查询 10 款热门游戏 Wiki（BWIKI / PRTS / wiki.gg / Liquipedia / Spire Codex）与本地 SQLite 缓存",
+      description: "统一查询 11 款内置游戏 Wiki（BWIKI / PRTS / wiki.gg / Liquipedia / Spire Codex）与本地 SQLite 缓存",
       official: true,
       api_prefix: "/api/dynamics/wiki",
       healthy: true,
@@ -335,7 +336,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
       schema: {
         version: "1",
         title: "游戏百科 · Game Wiki",
-        description: "统一管理 10 款内置游戏 Wiki（BWIKI / PRTS / wiki.gg / Miraheze / Fandom / Liquipedia / Spire Codex）与 SQLite 本地缓存。",
+        description: "统一管理 11 款内置游戏 Wiki（BWIKI / PRTS / wiki.gg / Miraheze / Fandom / Liquipedia / Spire Codex）与 SQLite 本地缓存。",
         sections: [
           {
             id: "overview",
@@ -378,6 +379,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
               { name: "enable_english_fallback", label: "中文无匹配时自动回退英文 Wiki", type: "boolean", default: true },
               { name: "enable_esports_liquipedia", label: "启用 Liquipedia 电竞源（CS / 无畏契约）", type: "boolean", default: true },
               { name: "proxy_url", label: "可选 HTTP 代理地址（留空直连）", type: "text", placeholder: "http://127.0.0.1:7890" },
+              { name: "max_query_variants", label: "最多检索词数（含首选词）", type: "number", default: 3 },
               { name: "custom_wikis_json", label: "自定义扩展 MediaWiki JSON", type: "textarea", default: "[]" },
             ],
           },
@@ -603,6 +605,50 @@ const mockDecisionSnapshots: Array<Record<string, unknown>> = [
   },
 ];
 
+// Synthetic messages belong only to the explicitly selected offline demo.
+const demoThread = [
+  ["小林","先把网络切到手机热点试试。","网络"],
+  ["小满","周末几点出发？","出游"],
+  ["阿奇","试了下还是不行。","网络","link","0"],
+  ["小林","九点半，地铁口见。","出游","reply","1"],
+  ["星河","新买的镜头到了。","摄影"],
+  ["阿奇","路由器重启过了。","网络","self","2"],
+  ["小满","我带野餐垫和水。","出游","abstain"],
+  ["小林","样张发来看看？","摄影","actor","4"],
+  ["星河","我发两张夜景。","摄影","agree","7"],
+  ["阿奇","还是原来的问题。","网络","hint","0"],
+  ["小满","明早是九点半吧？","出游","inferred_reply","3"],
+  ["小林","对，地铁口见。","出游","link","10"],
+] as const;
+const demoUmo = "qq:group:10086";
+const demoNodes = demoThread.map((line,i) => {
+  const [author,text,topic,kind,ref] = line;
+  const other = ref ? demoThread[Number(ref)]?.[0] : undefined;
+  const self = kind==="self", peer = kind==="link" || kind==="actor";
+  return { msg_id: "demo-"+i, user_id: author, sender_name: author, text, topic_id: topic,
+    timestamp: mockDecisionNow-108+i*8,
+    reply_to_id: kind==="reply" ? "demo-"+ref : "",
+    recipient: { kind: self?"self":other?"single":"unknown",
+      source: self?"threadlm_self":peer?"threadlm":kind==="reply"?"quote":other?"combined":"insufficient",
+      to: other && !self ? [other] : [], confidence: peer?0.7:other&&!self?0.81:0 },
+  };
+});
+demoNodes.forEach((node,i) => {
+  const kind = demoThread[i]?.[3], ref = demoThread[i]?.[4];
+  const local = kind && kind!=="reply" && kind!=="inferred_reply";
+  const related = kind==="link" || kind==="self" || kind==="hint";
+  const graph = {
+    version:1, stage:kind==="hint"?"threadlm_hint":"rules", hint:kind==="hint"?node.topic_id:"",
+    recipient:{...node.recipient,evidence:related?["demo-"+ref]:[]},
+    threadlm:local?{version:"0.6.0rc4",status:kind==="hint"?"agree":kind,ms:3+i%5,
+      parent:kind==="hint"?"demo-"+ref:undefined}:undefined,
+  };
+  mockDecisionSnapshots.unshift({ ...node, decision_id:601+i, umo:demoUmo, trigger_text:node.text, label:"",
+    created_at:node.timestamp, action:"ignore", history_window:demoNodes.slice(Math.max(0,i-4),i),
+    decision_json:{graph,routing:{topic_id:node.topic_id,addressee_ids:node.recipient.to,
+      addressee_confidence:node.recipient.confidence,bot_is_addressee:false},action:"ignore",should_reply:false} });
+});
+
 const mockReviews = [
   {
     id: 101,
@@ -631,6 +677,7 @@ const mockGameWikiConfig: Record<string, unknown> = {
   page_cache_ttl_hours: 24,
   search_cache_ttl_hours: 6,
   codex_cache_ttl_hours: 12,
+  max_query_variants: 3,
   enable_english_fallback: true,
   enable_esports_liquipedia: true,
   proxy_url: "",
@@ -643,7 +690,7 @@ const mockGameWikiGroups = [
   {
     id: "wiki_general",
     title: "百科检索与缓存",
-    description: "控制 10 款游戏 Wiki 检索回退、章节输出上限与本地 SQLite 缓存时长。",
+    description: "控制游戏 Wiki 检索回退、章节输出上限与本地 SQLite 缓存时长。",
     items: [
       { key: "default_max_chars", label: "页面默认最大字数", type: "int", default: 6000, min: 1500, max: 20000, tier: "basic", hint: "单次 wiki_get_page 返回正文字符上限（保留 Infobox、数值表与完整目录）。" },
       { key: "page_cache_ttl_hours", label: "条目正文缓存（小时）", type: "int", default: 24, min: 1, max: 168, tier: "basic", hint: "Wiki 条目解析结果的 SQLite 本地缓存 TTL。" },
@@ -652,6 +699,7 @@ const mockGameWikiGroups = [
       { key: "enable_english_fallback", label: "自动回退英文 Wiki", type: "bool", default: true, tier: "basic", hint: "中文主源结果不足时自动查询英文官方/社区 Wiki。" },
       { key: "enable_esports_liquipedia", label: "启用 Liquipedia 电竞源", type: "bool", default: true, tier: "basic", hint: "允许查询 CS 与无畏契约的职业战队、选手与赛事数据（内置严格频控）。" },
       { key: "proxy_url", label: "HTTP 代理地址", type: "string", default: "", tier: "advanced", hint: "可选代理（如 http://127.0.0.1:7890），留空直接连接。" },
+      { key: "max_query_variants", label: "最多检索词数（含首选词）", type: "int", default: 3, min: 1, max: 5, tier: "advanced", hint: "含首选词在内的检索词上限，命中后停止改写。" },
       { key: "custom_wikis_json", label: "自定义扩展 Wiki (JSON)", type: "text", default: "[]", tier: "advanced", hint: "按 [{id, name, aliases, sources: [{source_id, label, lang, api_url, page_base}]}] 格式扩展任意 MediaWiki。" },
     ],
   },
@@ -861,10 +909,13 @@ export function handleMockRequest(method: string, path: string, body?: unknown):
     return { sdk_version: "2.0", slot: structuredClone(slot) };
   }
 
+  const ops = mockOperations(m, path, body);
+  if (ops !== undefined) return ops;
   // Core
   if (cleanPath === "/api/dynamics/core/overview") {
     return {
       ...mockCoreConfig,
+      threadlm:{version:"0.6.0rc4",enabled:true,loaded:true,lookback:32,seconds:900},
       uptime_seconds: 14820,
       active_sessions: 2,
       active_debounce_slots: 1,
@@ -897,10 +948,23 @@ export function handleMockRequest(method: string, path: string, body?: unknown):
       ],
     };
   }
+  if (cleanPath === "/api/dynamics/core/graph") {
+    const umo = new URLSearchParams(path.split("?")[1] || "").get("umo") || "";
+    if (umo!==demoUmo) return {umo,nodes:[],edges:[],topics:[]};
+    return structuredClone({umo,nodes:demoNodes,topics:[],edges:[
+      {source:"demo-1",target:"demo-3",kind:"reply"},
+      {source:"demo-3",target:"demo-10",kind:"inferred_reply"},
+    ]});
+  }
+  if (cleanPath === "/api/dynamics/core/graph-review/stats") return {reviewed:0,uncertain:0};
   if (cleanPath === "/api/dynamics/core/decisions") {
+    const params = new URLSearchParams(path.split("?")[1] || "");
+    const samples = mockDecisionSnapshots.filter(s =>
+      (!params.get("umo") || params.get("umo") === s.umo) && (!params.get("action") || params.get("action") === s.action));
+    const replied = samples.filter(s => s.action==="reply").length;
     return {
-      total: mockDecisionSnapshots.length,
-      items: mockDecisionSnapshots.map((s) => {
+      total: samples.length,
+      items: samples.map((s) => {
         const dj = (s.decision_json ?? {}) as Record<string, unknown>;
         return {
           id: s.decision_id,
@@ -916,10 +980,10 @@ export function handleMockRequest(method: string, path: string, body?: unknown):
         };
       }),
       summary: {
-        total: mockDecisionSnapshots.length,
-        replied: mockDecisionSnapshots.filter((s) => s.action === "reply").length,
-        ignored: mockDecisionSnapshots.filter((s) => s.action !== "reply").length,
-        reply_rate: 0.33,
+        total: samples.length,
+        replied,
+        ignored: samples.length-replied,
+        reply_rate: samples.length ? replied/samples.length : 0,
       },
     };
   }
@@ -1058,7 +1122,7 @@ export function handleMockRequest(method: string, path: string, body?: unknown):
         { command: "/世界手账", plugin_id: "dynamics_world", permission: "member", usage: "/世界手账", description: "查看角色时钟、今日日程与近期手账" },
         { command: "/找表情", plugin_id: "visual_media", permission: "member", usage: "/找表情 <关键词>", description: "按语义与标签搜索并发送本地表情包" },
         { command: "/steam", plugin_id: "steam_monitor", permission: "member", usage: "/steam 绑定|解绑|列表|状态|排行|设置|帮助", description: "Steam 群成员游玩监控、绑定与时长排行" },
-        { command: "/wiki", plugin_id: "game_wiki", permission: "member", usage: "/wiki <游戏|列表> [关键词]", description: "手动查询 10 款热门游戏 Wiki 条目" },
+        { command: "/wiki", plugin_id: "game_wiki", permission: "member", usage: "/wiki <游戏|列表> [关键词]", description: "检索游戏百科，例如 /wiki 鸭科夫 地窖钥匙" },
       ],
       llm_tools: [
         { name: "inspect_recent_images", plugin_id: "chat_dynamics", description: "按需回看并分析群聊近期消息中的图片内容" },
@@ -1723,8 +1787,8 @@ export function handleMockRequest(method: string, path: string, body?: unknown):
   if (cleanPath === "/api/dynamics/wiki/overview") {
     return {
       ok: true,
-      game_count: 10,
-      source_count: 20,
+      game_count: 11,
+      source_count: 22,
       active_entries: 46,
       total_hits: 184,
       size_kb: 312,
@@ -1738,6 +1802,7 @@ export function handleMockRequest(method: string, path: string, body?: unknown):
         { game_id: "arknights", name: "明日方舟 (Arknights)", aliases_text: "ak / prts / 明日方舟 / 方舟", sources_text: "PRTS 中文 Wiki → Arknights Terra Wiki (EN)", cache_entries: 12 },
         { game_id: "endfield", name: "明日方舟：终末地 (Arknights: Endfield)", aliases_text: "zmd / 终末地", sources_text: "终末地 BWIKI → Endfield Talos Wiki (EN)", cache_entries: 8 },
         { game_id: "valorant", name: "无畏契约 (VALORANT)", aliases_text: "val / vct / 瓦", sources_text: "BWIKI → PlayValorant → Fandom → Liquipedia", cache_entries: 6 },
+        { game_id: "duckov", name: "逃离鸭科夫 (Escape from Duckov)", aliases_text: "鸭科夫 / 逃离鸭科夫 / duckov / escape from duckov", sources_text: "逃离鸭科夫 BWIKI (中文) → Escape From Duckov Wiki (Fandom EN)", cache_entries: 0 },
         { game_id: "terraria", name: "泰拉瑞亚 (Terraria)", aliases_text: "tr / 泰拉", sources_text: "中文 Terraria Wiki → Terraria Wiki (EN)", cache_entries: 6 },
       ],
     };

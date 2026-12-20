@@ -9,6 +9,9 @@ from typing import Any
 
 from ..defaults import DEFAULT_DECISION_LOG_MAX
 from ..sdk import SQLiteStore
+from . import group_activity, participation_archive
+from .autonomy_schema import AUTONOMY_PROFILE_SCHEMA_SQL, AUTONOMY_SCHEMA_SQL
+from .graph_schema import ensure_schema
 
 ALLOWED_DECISION_LABELS: tuple[str, ...] = (
     "should_have_replied",
@@ -33,12 +36,27 @@ class CoreSessionStore(SQLiteStore):
         max_snapshot_rows: int = DEFAULT_SNAPSHOT_MAX_ROWS,
         snapshot_ttl_seconds: float = DEFAULT_SNAPSHOT_TTL_SECONDS,
     ) -> None:
-        super().__init__(db_path, schema_version=3)
+        super().__init__(db_path, schema_version=6)
         self._max_decision_rows = max(50, int(max_decision_rows))
         self._max_audit_rows = max(50, int(max_audit_rows))
         self._max_snapshot_rows = max(50, int(max_snapshot_rows))
         self._snapshot_ttl_seconds = max(3600.0, float(snapshot_ttl_seconds))
         self._kv_versions: dict[str, int] = {}
+
+    def init(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                return
+            super().init()
+            try:
+                with self.transaction() as conn:
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                    participation_archive.install(conn)
+                    group_activity.install(conn)
+            except BaseException:
+                self.close()
+                raise
 
     def _apply_schema(self, conn: sqlite3.Connection, current_version: int) -> None:
         if current_version < 1:
@@ -132,6 +150,12 @@ class CoreSessionStore(SQLiteStore):
                 CREATE INDEX IF NOT EXISTS idx_snapshots_label ON decision_snapshots(label, created_at DESC);
                 """
             )
+        if current_version < 4:
+            conn.executescript(AUTONOMY_SCHEMA_SQL)
+        if current_version < 5:
+            conn.executescript(AUTONOMY_PROFILE_SCHEMA_SQL)
+        if current_version < 6:
+            ensure_schema(conn)
 
     def upsert_session(
         self,
@@ -194,6 +218,10 @@ class CoreSessionStore(SQLiteStore):
             conn.execute("DELETE FROM sessions WHERE umo = ?", (umo,))
             conn.execute("DELETE FROM decision_log WHERE umo = ?", (umo,))
             conn.execute("DELETE FROM decision_snapshots WHERE umo = ?", (umo,))
+            conn.execute("DELETE FROM graph_reviews WHERE umo = ?", (umo,))
+            participation_archive.erase(conn, umo)
+            group_activity.erase(conn, umo)
+            conn.execute("DELETE FROM core_kv WHERE key=?", (f"outreach_hour:{umo}",))
 
     def save_slot_selection(self, slot_id: str, active: str | list[str]) -> None:
         self.execute(
@@ -249,9 +277,15 @@ class CoreSessionStore(SQLiteStore):
         backend: str,
         confidence: float,
         created_at: float | None = None,
+        track_activity: bool = True,
     ) -> None:
         ts = time.time() if created_at is None else float(created_at)
         with self.transaction() as conn:
+            # Compatibility for decision-only integrations. The scheduler records
+            # human messages at ingress so merged fragments and retries count once.
+            if track_activity and backend not in ("delivery", "reply_gate") and user_id not in ("", "bot", "system"):
+                bound = conn.execute("SELECT persona_id FROM sessions WHERE umo=?", (umo,)).fetchone()
+                group_activity.observe(conn, umo, bound[0] if bound else "", msg_id, ts)
             conn.execute(
                 """
                 INSERT INTO decision_log(
@@ -429,6 +463,8 @@ class CoreSessionStore(SQLiteStore):
                 """,
                 (self._max_snapshot_rows,),
             )
+            if row_id % 50 == 0:
+                conn.execute("DELETE FROM graph_reviews WHERE topic='' AND decision_id NOT IN (SELECT decision_id FROM decision_snapshots)")
         return row_id
 
     def update_decision_snapshot_action(
@@ -437,10 +473,17 @@ class CoreSessionStore(SQLiteStore):
         if decision_id <= 0:
             return False
         if decision_json is not None:
-            cur = self.execute(
-                "UPDATE decision_snapshots SET action = ?, decision_json = ? WHERE decision_id = ?",
-                (str(action), self.dumps_json(decision_json), int(decision_id)),
-            )
+            with self.transaction() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT decision_json FROM decision_snapshots WHERE decision_id=?", (decision_id,)).fetchone()
+                previous = self.loads_json(row[0], {}) if row else {}
+                updated = dict(decision_json)
+                for key in ("routing", "graph"):
+                    if key in previous:
+                        updated[key] = previous[key]
+                cur = conn.execute("UPDATE decision_snapshots SET action=?, decision_json=? WHERE decision_id=?",
+                                   (str(action), self.dumps_json(updated), int(decision_id)))
         else:
             cur = self.execute(
                 "UPDATE decision_snapshots SET action = ? WHERE decision_id = ?",

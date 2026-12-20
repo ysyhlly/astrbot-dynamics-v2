@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from chat_dynamics.sdk import ExtensionHandle, ReplyContext, register_extension
+from chat_dynamics.sdk import ExtensionHandle, ReplyContext, get_hub, register_extension
 
 from .api import register_steam_api
 from .defaults import (
@@ -22,6 +22,7 @@ from .defaults import (
     normalize_base_steam_config,
 )
 from .services import SteamApiClient, SteamCardRenderer, SteamCommandService, SteamLibraryService, SteamPollerService
+from .services.delivery import Outcome, outcome
 from .services.html_renderer import is_http_url
 from .services.poller import SendCallback, derive_scoped_group_id
 from .store import SteamStore
@@ -29,20 +30,6 @@ from .store import SteamStore
 logger = logging.getLogger("steam_monitor.runtime")
 
 CORE_OUTREACH_DISPATCH_PATH = "/api/dynamics/core/outreach/dispatch"
-
-# Lightweight alias/AppID table for known game_wiki titles (order matters: specific variants first).
-_WIKI_GAME_MATCHERS: tuple[tuple[str, str, frozenset[str], tuple[str, ...]], ...] = (
-    ("slay_the_spire_2", "杀戮尖塔 2", frozenset({"2868840"}), ("slay the spire 2", "slay the spire ii", "杀戮尖塔2", "杀戮尖塔 2")),
-    ("slay_the_spire", "杀戮尖塔", frozenset({"646570"}), ("slay the spire", "杀戮尖塔")),
-    ("endfield", "明日方舟：终末地", frozenset(), ("endfield", "终末地")),
-    ("arknights", "明日方舟", frozenset(), ("arknights", "明日方舟")),
-    ("cs", "CS / CS2", frozenset({"730"}), ("counter-strike", "cs2", "cs:go", "csgo", "反恐精英")),
-    ("terraria", "泰拉瑞亚", frozenset({"105600"}), ("terraria", "泰拉瑞亚")),
-    ("minecraft", "我的世界", frozenset(), ("minecraft", "我的世界")),
-    ("delta_force", "三角洲行动", frozenset({"2507950"}), ("delta force", "三角洲行动", "三角洲")),
-    ("astral_party", "吉星派对", frozenset({"2622000"}), ("astral party", "吉星派对", "星引擎")),
-    ("valorant", "无畏契约", frozenset(), ("valorant", "无畏契约")),
-)
 
 _CACHE_SENSITIVE_KEYS = frozenset(
     {
@@ -60,20 +47,14 @@ _CACHE_SENSITIVE_KEYS = frozenset(
 
 
 def match_wiki_games(players: list[dict[str, Any]]) -> list[tuple[str, str]]:
-    """Match active Steam players' games against known game_wiki titles without cross-plugin imports."""
-    matched: list[tuple[str, str]] = []
-    seen: set[str] = set()
-    for p in players:
-        gid = str(p.get("game_id") or "").strip()
-        gname = str(p.get("game_name") or "").strip().casefold()
-        for wiki_id, label, appids, keywords in _WIKI_GAME_MATCHERS:
-            if wiki_id in seen:
-                continue
-            if (gid and gid in appids) or (gname and any(kw in gname for kw in keywords)):
-                seen.add(wiki_id)
-                matched.append((wiki_id, label))
-                break
-    return matched
+    """Match each player exactly once using the current SDK directory, even after Wiki reload."""
+    catalog = get_hub().game_catalog
+    matched = {}
+    for player in players:
+        game = catalog.match(player.get("game_name"), player.get("game_id"))
+        if game:
+            matched[game.game_id] = game.label
+    return list(matched.items())
 
 
 def _resolve_local_image_path(ref: str) -> str:
@@ -154,15 +135,29 @@ class SteamMonitorRuntime:
     ) -> bool:
         """Dispatch proactive Steam alert through Core Outreach if registered.
 
-        Returns True when Core Outreach handled (sent or intentionally suppressed) the notification,
+        Returns True when Core owns the attempt, including uncertain outcomes,
         or False when Core Outreach is unavailable/unregistered and caller should fall back.
         """
-        if not target_umo or self.handle is None:
-            return False
-        panel = self.handle.panel
-        if panel.resolve_route("POST", CORE_OUTREACH_DISPATCH_PATH) is None:
-            return False
+        return await self._core_outcome(target_umo, text, image_ref, reason=reason) is not None
 
+    async def _core_outcome(
+        self, target_umo: str, text: str, image_ref: Path | str | None, *, reason: str = "steam_monitor",
+    ) -> Outcome | None:
+        """Only an absent route permits direct delivery."""
+        if not target_umo:
+            return Outcome.STOP
+        try:
+            panel = self.handle.panel if self.handle is not None else get_hub().panel
+            if panel.resolve_route("POST", CORE_OUTREACH_DISPATCH_PATH) is None:
+                return None
+            return await self._dispatch_core(panel, target_umo, text, image_ref, reason)
+        except Exception as exc:
+            logger.warning("Core outreach outcome unknown (%s): %s", target_umo, type(exc).__name__)
+            return Outcome.STOP
+
+    async def _dispatch_core(
+        self, panel: Any, target_umo: str, text: str, image_ref: Path | str | None, reason: str,
+    ) -> Outcome:
         attachments: list[dict[str, Any]] = []
         ref = str(image_ref or "").strip() if image_ref is not None else ""
         if ref:
@@ -173,30 +168,27 @@ class SteamMonitorRuntime:
 
         clean_text = str(text or "").strip()
         if not clean_text and not attachments:
-            return True
+            return Outcome.STOP
+        result = await panel.dispatch(
+            "POST",
+            CORE_OUTREACH_DISPATCH_PATH,
+            body={
+                "umo": target_umo,
+                "group_id": _extract_outreach_group_id(target_umo),
+                "text": clean_text,
+                "reason": reason,
+                "attachments": attachments,
+            },
+        )
+        return outcome(result) if isinstance(result, dict) else Outcome.STOP
 
-        try:
-            await panel.dispatch(
-                "POST",
-                CORE_OUTREACH_DISPATCH_PATH,
-                body={
-                    "umo": target_umo,
-                    "group_id": _extract_outreach_group_id(target_umo),
-                    "text": clean_text,
-                    "reason": reason,
-                    "attachments": attachments,
-                },
-            )
-            return True
-        except Exception as exc:
-            logger.warning("Core outreach dispatch failed (%s), falling back to direct send: %s", target_umo, exc)
-            return False
-
-    async def _dispatch_notification(self, target_umo: str, text: str, image_ref: Path | str | None) -> None:
-        if await self.try_dispatch_outreach(target_umo, text, image_ref):
-            return
-        if self._fallback_send_callback is not None:
-            await self._fallback_send_callback(target_umo, text, image_ref)
+    async def _dispatch_notification(self, target_umo: str, text: str, image_ref: Path | str | None) -> Outcome:
+        result = await self._core_outcome(target_umo, text, image_ref)
+        if result is not None:
+            return result
+        if self._fallback_send_callback is None:
+            return Outcome.STOP
+        return outcome(await self._fallback_send_callback(target_umo, text, image_ref))
 
     def _is_game_wiki_available(self) -> bool:
         if self.handle is None:
@@ -287,6 +279,9 @@ class SteamMonitorRuntime:
 
     def start(self, *, start_poller: bool = False) -> ExtensionHandle:
         self.store.init()
+        self.poller.health.restore(self.store, self.config)
+        self.poller.last_poll_at = self.poller.health.attempt
+        self.poller.last_error = self.poller.health.error
         handle = register_extension(
             plugin_id=PLUGIN_ID,
             version=PLUGIN_VERSION,

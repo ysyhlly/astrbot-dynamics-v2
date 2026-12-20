@@ -60,7 +60,20 @@ class VisualMediaRuntime:
     def get_config_payload(self) -> dict[str, Any]:
         return build_visual_config_payload(self.config)
 
+    def _activate_models(self, patch):
+        self.config.update(patch)
+        self.library.embedding_provider_id = str(self.config.get("embedding_provider_id") or "")
+        self.generation.checker.provider_id = str(self.config.get("character_check_provider") or "")
+
     def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        binding = getattr(self, "_model_binding", None)
+        if binding:
+            keys = []
+            if patch.get("reset"):
+                from .defaults import get_config_manager
+                group = str(patch.get("group_id") or "").strip()
+                keys = [it["key"] for g in get_config_manager().groups if not group or g["id"] == group for it in g["items"]]
+            patch = binding.protect(patch, reset_keys=keys)
         return apply_visual_config_patch(self, patch, self._config_path)
 
     def start(self) -> ExtensionHandle:
@@ -125,6 +138,10 @@ class VisualMediaRuntime:
             config_getter=cfg_get,
             feedback_store=self.feedback_store,
         )
+        routes = getattr(handle.hub, "model_routes", None)
+        if routes is not None:
+            self._model_binding = routes.bind(handle, lambda: self.config, self._activate_models,
+                                              lambda: self.store.fetchone("SELECT 1 FROM sticker_embeddings LIMIT 1"))
         self.tools.register_hooks()
         self.commands = VisualCommandService(self.library, self.splitter, self.generation)
         register_visual_api(

@@ -182,7 +182,12 @@ def _collect_pool(context: Any, pool_type: str, ctx_getters: tuple[str, ...], mg
                 raw_items.append(val)
     by_id: dict[str, dict[str, str]] = {}
     for prov in raw_items:
-        if (entry := _extract_provider_entry(prov, pool_type)) is None:
+        try:
+            entry = _extract_provider_entry(prov, pool_type)
+        except Exception:
+            logger.debug("Ignoring provider with unreadable metadata in %s", pool_type)
+            continue
+        if entry is None:
             continue
         prev = by_id.get(entry["id"])
         if prev is None or (prev["model"] == prev["id"] and entry["model"] != entry["id"]):

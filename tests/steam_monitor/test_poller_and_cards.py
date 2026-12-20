@@ -140,7 +140,9 @@ def test_poller_transitions_achievements_and_context_injection(tmp_path: Path) -
         # Context injection via SDK middleware while playing
         ctx = ReplyContext(umo="bot1:GroupMessage:8888", group_id="8888", persona_id="p1", trigger_text="谁在玩游戏")
         assert runtime.handle is not None
-        out_ctx = await runtime.handle.bus.run_middleware("before_reply_context", ctx)
+        from unittest.mock import patch
+        with patch("steam_monitor.services.poller.time.time", return_value=1000.0):
+            out_ctx = await runtime.handle.bus.run_middleware("before_reply_context", ctx)
         assert any("[steam_playing]" in b and "吉星派对" in b for b in out_ctx.system_blocks)
 
         # Poll 2 (+60s): New achievement unlocked!

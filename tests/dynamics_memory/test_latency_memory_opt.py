@@ -14,7 +14,7 @@ from typing import Any
 from chat_dynamics.sdk import DynamicsHub, ReplyContext
 from dynamics_memory.main import DynamicsMemoryPlugin
 from dynamics_memory.models import EvidenceTurn, ExpressionLesson, LearningTrait, MemoryRecord, RecallHit
-from dynamics_memory.services import index_text
+from dynamics_memory.services import index_text, vector_cache
 from dynamics_memory.services.text_utils import cosine_similarities
 from dynamics_memory.services.vector_cache import MemoryVectorCache
 
@@ -134,22 +134,29 @@ def test_vector_cache_accuracy_invalidation_lru_and_fallback(tmp_path: Path) -> 
         umo_c = "qq:GroupMessage:7003"
         for idx in range(20):
             store.add_memory(MemoryRecord(umo=umo_c, content=f"C-{idx}"), embedding=_unit_vec(idx, dim=256))
-        # Each 20 x 256 float16 matrix is ~10.6 KB; cap at 15 KB so only 1 of B/C fits
-        tiny_cache = MemoryVectorCache(max_mb=15.0 / 1024.0)
         q256 = _unit_vec(1, dim=256)
-        tiny_cache.search(store, umo_b, q256, limit=5)
-        assert tiny_cache.stats()["entries"] == 1
-        assert tiny_cache.stats()["total_bytes"] <= tiny_cache.stats()["max_bytes"]
-        tiny_cache.search(store, umo_c, q256, limit=5)
-        st = tiny_cache.stats()
-        assert st["entries"] == 1 and st["evictions"] >= 1
-        assert st["total_bytes"] <= st["max_bytes"]
+        # One 20x256 entry takes ~10.5 KiB as float16 or ~142 KiB as Python tuples.
+        # Keep the same one-entry constraint with and without the optional accelerator.
+        has_numpy = vector_cache._lazy_numpy() is not None
+        for fallback in (False, True) if has_numpy else (False,):
+            budget_kib = 15 if has_numpy and not fallback else 160
+            tiny_cache = MemoryVectorCache(max_mb=budget_kib / 1024, force_fallback=fallback)
+            for room in (umo_b, umo_c):
+                tiny_cache.search(store, room, q256, limit=5)
+                st = tiny_cache.stats()
+                assert st["entries"] == 1
+                assert st["max_bytes"] // 2 < st["total_bytes"] <= st["max_bytes"]
+            assert st["evictions"] == 1
+            tiny_cache.search(store, umo_c, q256, limit=5)
+            assert tiny_cache.stats()["hits"] == 1
+            tiny_cache.search(store, umo_b, q256, limit=5)
+            assert tiny_cache.stats()["misses"] == 3 and tiny_cache.stats()["evictions"] == 2
 
-        # Oversized single entry must not breach max_bytes
-        micro_cache = MemoryVectorCache(max_mb=1.0 / 1024.0)
-        res_micro = micro_cache.search(store, umo_b, q256, limit=3)
-        assert len(res_micro) >= 1 and res_micro[0][0].content == "B-1"
-        assert micro_cache.stats()["entries"] == 0 and micro_cache.stats()["total_bytes"] == 0
+            # Oversized entries still return results and never breach the byte cap.
+            micro_cache = MemoryVectorCache(max_mb=1.0 / 1024, force_fallback=fallback)
+            res_micro = micro_cache.search(store, umo_b, q256, limit=3)
+            assert len(res_micro) >= 1 and res_micro[0][0].content == "B-1"
+            assert micro_cache.stats()["entries"] == 0 and micro_cache.stats()["total_bytes"] == 0
     finally:
         plugin.dispose()
 

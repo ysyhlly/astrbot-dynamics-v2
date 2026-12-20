@@ -1,7 +1,7 @@
 name: astrbot_plugin_dynamics_world
 display_name: 群间世界 · Dynamics World
 desc: 群间系列 v2 统一世界与见闻插件：统一角色时钟与生活状态机、现实地理与周边 POI/天气、角色卡与世界书、分层对话反哺与抉择联动、visual_media 随手拍，以及多源外部见闻自主精读。
-version: 2.0.0
+version: 2.5.0
 author: ysyhlly
 astrbot_version: ">=4.29.4,<5"
 tags:

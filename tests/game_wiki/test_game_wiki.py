@@ -1,4 +1,4 @@
-"""Unit tests for game_wiki plugin (10-game registry, HTML cleaner, caching, Spire Codex, SDK Schema Tab)."""
+"""Unit tests for game_wiki plugin (built-in registry, HTML cleaner, caching, Spire Codex, SDK Schema Tab)."""
 
 from __future__ import annotations
 
@@ -72,10 +72,9 @@ def test_html_to_markdown_preserves_infobox_and_tables() -> None:
     assert "| 过载模式 | 30 | 攻击变为五连射 |" in md
 
 
-def test_all_10_games_registered_and_alias_routing(tmp_path: Path) -> None:
+def test_all_games_registered_and_alias_routing(tmp_path: Path) -> None:
     rt = GameWikiRuntime(tmp_path)
     rt.start(register_sdk=False)
-    assert len(DEFAULT_GAMES) == 10
     cases = {
         "星引擎": "astral_party",
         "鼠鼠": "delta_force",
@@ -87,7 +86,9 @@ def test_all_10_games_registered_and_alias_routing(tmp_path: Path) -> None:
         "尖塔1": "slay_the_spire",
         "尖塔2": "slay_the_spire_2",
         "泰拉": "terraria",
+        "鸭科夫": "duckov",
     }
+    assert {g.game_id for g in DEFAULT_GAMES} == set(cases.values())
     for alias, expected_id in cases.items():
         spec = rt.service.resolve_game(alias)
         assert spec is not None and spec.game_id == expected_id
@@ -237,10 +238,13 @@ def test_sdk_schema_tab_and_plugin_entrypoint(tmp_path: Path) -> None:
 
     overview = routes[("GET", "/api/dynamics/wiki/overview")].handler()
     assert overview["ok"] is True
-    assert overview["game_count"] == 10
+    assert overview["game_count"] == len(DEFAULT_GAMES)
+    assert overview["source_count"] == sum(len(g.sources) for g in DEFAULT_GAMES)
 
     sources = routes[("GET", "/api/dynamics/wiki/sources")].handler()
-    assert len(sources["items"]) == 10
+    assert len(sources["items"]) == len(DEFAULT_GAMES)
+    duckov = next(row for row in sources["items"] if row["game_id"] == "duckov")
+    assert "鸭科夫" in duckov["aliases_text"] and "Fandom" in duckov["sources_text"]
 
     rt.stop()
     after_tabs = {t["tab_id"] for t in hub.panel.capabilities_payload(hub.slots)["tabs"]}

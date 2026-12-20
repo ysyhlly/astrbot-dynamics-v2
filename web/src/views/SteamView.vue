@@ -38,6 +38,9 @@ interface SteamOverview {
   enabled?: boolean;
   polling?: boolean;
   last_poll_at?: number;
+  last_success_at?: number;
+  retry_at?: number;
+  unknown_count?: number;
   last_error?: string;
   api_key_set?: boolean;
   total_bindings?: number;
@@ -57,6 +60,8 @@ interface SteamBindingItem {
   updated_at?: number;
   groups?: string[];
   online_state?: number;
+  last_confirmed_at?: number;
+  status_known?: boolean;
   online_label?: string;
   is_online?: boolean;
   is_playing?: boolean;
@@ -535,10 +540,12 @@ onMounted(() => {
           <AppIcon name="activity" :size="14" />
         </div>
         <div class="kpi-cell-value" style="font-size: 18px">
-          {{ overview.enabled === false ? "已暂停" : overview.polling ? "轮询中" : "运行中" }}
+          {{ overview.enabled === false ? "已暂停" : overview.retry_at ? "等待重试" : overview.polling ? "轮询中" : "运行中" }}
         </div>
         <div class="kpi-cell-sub">
-          更新于 {{ formatTs(overview.last_poll_at) }} · Key {{ overview.api_key_set ? "已配置" : "未配" }}
+          最后尝试 {{ formatTs(overview.last_poll_at) }}<br />
+          最近有数据 {{ formatTs(overview.last_success_at) }}
+          <template v-if="overview.retry_at"><br />预计重试 {{ formatTs(overview.retry_at) }}</template>
         </div>
       </div>
     </div>
@@ -550,7 +557,7 @@ onMounted(() => {
           <span class="pulse-dot" :class="{ 'is-warn': !activePlayers.length }" />
           <h3 class="card-title">正在游玩实况（{{ activePlayers.length }}）</h3>
         </div>
-        <span class="muted" style="font-size: 12px">数据来自 Steam Web API 实时会话追踪</span>
+        <span class="muted" style="font-size: 12px">仅展示已确认状态 · {{ overview.unknown_count ?? 0 }} 人未知</span>
       </div>
 
       <div v-if="activePlayers.length" class="grid-3">
@@ -609,7 +616,7 @@ onMounted(() => {
         </article>
       </div>
       <div v-else class="muted" style="font-size: 13px; padding: 6px 2px">
-        当前暂无人正在游玩 Steam 游戏；点击右上角「立即轮询」可即时拉取最新在线状态。
+        暂无已确认的游玩状态。点击右上角「立即轮询」可重新查询。
       </div>
     </section>
 
@@ -752,8 +759,9 @@ onMounted(() => {
                     class="badge"
                     :class="b.is_playing ? 'badge-accent' : b.is_online ? 'badge-info' : 'muted'"
                   >
-                    {{ b.is_playing ? "游玩中" : b.online_label || (b.is_online ? "在线" : "离线") }}
+                    {{ b.is_playing ? "游玩中" : b.online_label || (b.is_online ? "在线" : "未知") }}
                   </span>
+                  <span v-if="!b.status_known && b.last_confirmed_at" class="muted">最后确认于 {{ formatTs(b.last_confirmed_at) }}</span>
                 </div>
                 <div class="row" style="gap: 6px; margin-top: 2px; flex-wrap: wrap">
                   <button

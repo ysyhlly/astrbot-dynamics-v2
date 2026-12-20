@@ -1,6 +1,8 @@
 """Evidence boundaries shared by the reviewer, distiller and training exporter."""
 import re
 
+from chat_dynamics.sdk.expression import SOFT_BOUNDARY
+
 WEAK = {"topic_shift", "cold_room_ignored", "insufficient_evidence"}
 DIMENSIONS = ("timing", "recipient", "context", "accuracy", "persona", "naturalness", "emotion", "relationship", "engagement")
 RUBRIC = """
@@ -17,10 +19,15 @@ def attributed(rows):
             or ("attribution" not in r and any(r.get(k) for k in ("reply_to_bot","mentions_bot","is_target_speaker")))]
 
 
+def soft_boundary(rows):
+    return any(SOFT_BOUNDARY.search(str(row.get("text") or "")) for row in attributed(rows))
+
+
 def uncertain(rec):
     if rec.human_verdict or rec.human_rewrite.strip():
         return False
-    return rec.signal_type in WEAK or bool(rec.reward_breakdown.get("insufficient"))
+    return (rec.signal_type in WEAK or bool(rec.reward_breakdown.get("insufficient"))
+            or (rec.verdict == "positive" and soft_boundary(rec.reaction_window)))
 
 
 def grade(rec):
@@ -47,6 +54,9 @@ def calibrate(rec, rows, entry, verdict, signal, cold, confidence, emoji):
     info = {"dimensions":axes, "insufficient":neutral, "attributed_count":len(evidence),
             "exact_count":sum(r.get("attribution")=="exact" for r in evidence),
             "original_signal":signal, "original_verdict":verdict, "judge_version":2}
+    if soft_boundary(evidence) and signal not in ("explicit_correction", "explicit_negative"):
+        info.update(insufficient=True, soft_boundary=True, dimensions={}, judge_version=3)
+        return "neutral", "insufficient_evidence", False, min(confidence, 0.35), info
     if neutral:
         axes.pop("engagement",None)
         if closure or signal=="natural_closure":
@@ -56,23 +66,63 @@ def calibrate(rec, rows, entry, verdict, signal, cold, confidence, emoji):
     return verdict,signal,cold,confidence,info
 
 
-def visible(store, rec):
+class FeedbackVisibility:
+    """Share evidence and privacy reads only within one synchronous projection."""
+
+    def __init__(self, store):
+        self.store = store
+        self._members = {}
+        self._evidence = {}
+
+    def hidden(self, umo):
+        if umo not in self._members:
+            self._members[umo] = {r["target_id"] for r in self.store.fetchall(
+                "SELECT target_id FROM privacy_hides WHERE umo=? AND target_type='member'", (umo,)
+            )}
+        return self._members[umo]
+
+    def evidence(self, umo, persona, ids, bot_id=0):
+        if any(type(i) is not int or not 0 < i < 2**63 for i in ids):
+            return False
+        missing = list(ids.difference(self._evidence))
+        for start in range(0, len(missing), 500):
+            batch = missing[start:start + 500]
+            ph = ",".join("?" for _ in batch)
+            rows = self.store.fetchall(
+                f"SELECT id,umo,persona_id,role,hidden,sender_id FROM evidence WHERE id IN ({ph})", batch
+            )
+            self._evidence.update(dict.fromkeys(batch))
+            self._evidence.update((r["id"], r) for r in rows)
+        for i in ids:
+            row = self._evidence[i]
+            if not row or row["hidden"] or row["umo"] != umo or row["sender_id"] in self.hidden(umo):
+                return False
+            if row["persona_id"] and row["persona_id"] != persona:
+                return False
+            if i == bot_id and row["role"] != "assistant":
+                return False
+        return True
+
+
+def visible(store, rec, *, visibility=None):
     if rec.status != "active":
         return False
-    hidden = {str(r["target_id"]) for r in store.fetchall(
-        "SELECT target_id FROM privacy_hides WHERE umo=? AND target_type='member'",(rec.umo,))}
+    visibility = visibility or FeedbackVisibility(store)
+    hidden = visibility.hidden(rec.umo)
     ids = {rec.target_member_id}
-    for row in [*rec.history_messages,*rec.reaction_window,*rec.emoji_reactions]:
-        ids.update(str(row.get(k) or "") for k in ("user_id","sender_id","reactor_id"))
-    if hidden & ids:
+    evidence = set(rec.evidence_ids)
+    if rec.bot_evidence_id:
+        evidence.add(rec.bot_evidence_id)
+    for row in [*rec.history_messages, *rec.reaction_window, *rec.emoji_reactions]:
+        ids.update(str(row.get(k) or "") for k in ("user_id", "sender_id", "reactor_id"))
+        if "evidence_id" in row:
+            ref = row["evidence_id"]
+            if type(ref) is not int or ref <= 0:
+                return False
+            evidence.add(ref)
+    if hidden & ids or any(x and x in rec.user_prompt for x in hidden):
         return False
-    if any(x and x in rec.user_prompt for x in hidden):
+    if hidden and any(not (r.get("sender_id") or r.get("user_id")) and r.get("role") == "user"
+                      for r in rec.history_messages):
         return False
-    if hidden and rec.history_messages and any(not (r.get("sender_id") or r.get("user_id")) and r.get("role")=="user" for r in rec.history_messages):
-        return False
-    if rec.evidence_ids:
-        ph = ",".join("?" for _ in rec.evidence_ids)
-        if store.fetchone(f"SELECT 1 FROM evidence WHERE hidden=1 AND id IN ({ph}) LIMIT 1",tuple(rec.evidence_ids)):
-            return False
-    return True
-
+    return visibility.evidence(rec.umo, rec.persona_id, evidence, rec.bot_evidence_id)

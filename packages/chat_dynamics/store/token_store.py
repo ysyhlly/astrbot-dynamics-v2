@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import datetime
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from ..sdk import SQLiteStore
@@ -32,9 +34,11 @@ class TokenUsageStore:
             self._store.init()
             self._owns_store = True
         self._writes_since_prune = 0
+        self._policy = None
         with self._store.transaction() as conn:
-            conn.executescript(
-                """
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            schema = """
                 CREATE TABLE IF NOT EXISTS token_usage_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     plugin_id TEXT NOT NULL DEFAULT 'chat_dynamics',
@@ -53,8 +57,36 @@ class TokenUsageStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_token_created ON token_usage_log(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_token_plugin ON token_usage_log(plugin_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS usage_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS usage_messages (
+                    day TEXT, umo TEXT, digest BLOB, PRIMARY KEY(day,umo,digest)
+                ) WITHOUT ROWID;
+                CREATE TABLE IF NOT EXISTS usage_cooldown (
+                    day TEXT, scope TEXT, admitted REAL, PRIMARY KEY(day,scope)
+                ) WITHOUT ROWID;
                 """
-            )
+            for statement in schema.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            existing = {row[1] for row in conn.execute("PRAGMA table_info(token_usage_log)")}
+            for column, kind in {
+                "cached_tokens": "INTEGER", "background": "INTEGER", "estimated_cost": "REAL",
+                "locality": "TEXT DEFAULT 'unknown'", "usage_source": "TEXT DEFAULT 'legacy'",
+            }.items():
+                if column not in existing:
+                    conn.execute(f"ALTER TABLE token_usage_log ADD COLUMN {column} {kind}")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_bg ON token_usage_log(background, created_at, umo)")
+
+    @contextmanager
+    def usage_transaction(self, *, write=False):
+        with self._store.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield conn
+
+    def bind_usage_policy(self, policy, *, expected=None):
+        if expected is None or self._policy is expected:
+            self._policy = policy
 
     def record(self, rec: Any) -> None:
         """Persist one TokenUsageRecord (dataclass or mapping); auto-prunes rows older than 30 days."""
@@ -62,32 +94,49 @@ class TokenUsageStore:
         now = float(g("created_at", 0.0) or time.time())
         p_tok, c_tok = max(0, int(g("prompt_tokens", 0) or 0)), max(0, int(g("completion_tokens", 0) or 0))
         t_tok = max(p_tok + c_tok, int(g("total_tokens", 0) or 0))
-        self._writes_since_prune += 1
+        policy = self._policy
+        if policy is not None and g("background") is None:
+            # JEV and other host adapters can write directly, outside the SDK gateway.
+            record = SimpleNamespace(
+                provider_id=g("provider_id", ""), model=g("model", ""), call_type=g("call_type", "chat"),
+                prompt_tokens=p_tok, completion_tokens=c_tok, total_tokens=t_tok, cached_tokens=g("cached_tokens"),
+                locality="unknown", estimated_cost=None, background=False,
+                usage_source=("estimated" if g("estimated", True) else "reported") if t_tok else "unknown",
+            )
+            policy.enrich(record)
+            original = g
+
+            def g(k, d=None):
+                return getattr(record, k, original(k, d))
+
         with self._store.transaction() as conn:
+            self._writes_since_prune += 1
             conn.execute(
                 """
                 INSERT INTO token_usage_log(
                     plugin_id, call_type, provider_id, model, umo,
                     prompt_tokens, completion_tokens, total_tokens,
-                    latency_ms, estimated, ok, error, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    latency_ms, estimated, ok, error, created_at,
+                    cached_tokens, background, estimated_cost, locality, usage_source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(g("plugin_id", "chat_dynamics") or "chat_dynamics")[:64],
-                    str(g("call_type", "chat") or "chat")[:16],
+                    str(g("call_type", "chat") or "chat")[:64],
                     str(g("provider_id", "") or "")[:128],
                     str(g("model", "") or "")[:128],
-                    str(g("umo", "") or "")[:160],
+                    str(g("umo", "") or "").strip(),
                     p_tok, c_tok, t_tok,
                     max(0, int(g("latency_ms", 0) or 0)),
                     1 if bool(g("estimated", True)) else 0,
                     1 if bool(g("ok", True)) else 0,
                     str(g("error", "") or "")[:200],
-                    now,
+                    now, g("cached_tokens"), g("background"), g("estimated_cost"),
+                    g("locality", "unknown"), g("usage_source", "legacy"),
                 ),
             )
             if self._writes_since_prune >= 50:
-                conn.execute("DELETE FROM token_usage_log WHERE created_at < ?", (now - _RETENTION_SECONDS,))
+                conn.execute("DELETE FROM token_usage_log WHERE created_at < ?", (time.time() - _RETENTION_SECONDS,))
                 self._writes_since_prune = 0
 
     def today_summary(
@@ -95,7 +144,7 @@ class TokenUsageStore:
     ) -> dict[str, int]:
         dt = datetime.datetime.fromtimestamp(time.time() if now is None else float(now))
         start = datetime.datetime(dt.year, dt.month, dt.day).timestamp()
-        clauses, params = ["created_at >= ?"], [start]
+        clauses, params = ["created_at >= ?", "created_at <= ?"], [start, dt.timestamp()]
         if plugin_id:
             clauses.append("plugin_id = ?")
             params.append(plugin_id.strip())
@@ -119,7 +168,7 @@ class TokenUsageStore:
     ) -> dict[str, Any]:
         cur = time.time() if now is None else float(now)
         rk = range_key if range_key in _RANGE_WINDOWS else "24h"
-        clauses, params = [], []
+        clauses, params = ["created_at <= ?"], [cur]
         if (window := _RANGE_WINDOWS[rk]) is not None:
             clauses.append("created_at >= ?")
             params.append(cur - window)
@@ -247,7 +296,9 @@ class TokenUsageStore:
                     "prompt_tokens": int(r["prompt_tokens"]), "completion_tokens": int(r["completion_tokens"]),
                     "total_tokens": int(r["total_tokens"]), "latency_ms": int(r["latency_ms"]),
                     "estimated": bool(r["estimated"]), "ok": bool(r["ok"]), "error": r["error"],
-                    "created_at": float(r["created_at"]),
+                    "created_at": float(r["created_at"]), "cached_tokens": r["cached_tokens"],
+                    "background": None if r["background"] is None else bool(r["background"]),
+                    "locality": r["locality"], "estimated_cost": r["estimated_cost"], "usage_source": r["usage_source"],
                 }
                 for r in recent_rows
             ],
@@ -278,6 +329,8 @@ class TokenUsageStore:
 
     def reset(self) -> int:
         with self._store.transaction() as conn:
+            conn.execute("DELETE FROM usage_messages")
+            conn.execute("DELETE FROM usage_cooldown")
             return int(conn.execute("DELETE FROM token_usage_log").rowcount or 0)
 
     def close(self) -> None:

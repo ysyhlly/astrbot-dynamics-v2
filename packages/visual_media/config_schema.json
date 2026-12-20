@@ -16,6 +16,27 @@
           "tier": "basic"
         },
         {
+          "key": "sticker_intake",
+          "type": "string",
+          "default": "legacy",
+          "label": "自动收图方式",
+          "options": ["legacy", "persona_qq"],
+          "labels": {
+            "legacy": "原有收集与复核",
+            "persona_qq": "按人设精选 QQ 群表情"
+          },
+          "hint": "人设精选仅检查群聊中带 QQ 表情标记的当前图片。本地模型确认符合当前角色的表达习惯后，通用图可跨群，群内梗仅原群可用。不确定的直接跳过，已有待审图不变。",
+          "tier": "basic"
+        },
+        {
+          "key": "sticker_intake_personas",
+          "type": "list",
+          "default": [],
+          "label": "允许精选收图的人设 ID",
+          "hint": "仅列表内的人设可在精选模式收图。空列表暂停精选收图。",
+          "tier": "advanced"
+        },
+        {
           "key": "steal_mode",
           "type": "string",
           "default": "probability",
@@ -88,7 +109,7 @@
           "type": "bool",
           "default": true,
           "label": "自动收录需人工复核",
-          "hint": "自动收录的表情默认先标记为待审核状态，确认后再公开使用。",
+          "hint": "用于原有收集方式和手动切图。人设精选使用独立的本地审核，只保存高置信表情。",
           "tier": "advanced"
         },
         {
@@ -99,9 +120,8 @@
           "max": 5000,
           "step": 10,
           "label": "待审核池容量上限",
-          "hint": "待审核队列允许保留的最大图片数量。",
-          "tier": "advanced",
-          "planned": true
+          "hint": "待审核图片达到该数量时暂停自动收录。保留已有图片，手动操作不受限。",
+          "tier": "advanced"
         },
         {
           "key": "qqofficial_steal_mode",
@@ -126,9 +146,8 @@
           "type": "string",
           "default": "",
           "label": "表情标注视觉模型 ID",
-          "hint": "用于自动识别图上文字与情绪标签的 VLM 提供商 ID（留空自动回退）。",
-          "tier": "advanced",
-          "planned": true
+          "hint": "人设精选只接受群间当前已校验的本地视觉路由。留空、非本地或不可用时跳过收图。",
+          "tier": "advanced"
         },
         {
           "key": "max_reg_num",
@@ -159,8 +178,8 @@
           "max": 2048,
           "step": 16,
           "label": "待审核池磁盘上限（MB）",
-          "tier": "advanced",
-          "planned": true
+          "hint": "达到上限或新图片超过剩余空间时跳过自动收录。待审核图片不占用正式图库的额度。",
+          "tier": "advanced"
         },
         {
           "key": "eviction_usage_weight",

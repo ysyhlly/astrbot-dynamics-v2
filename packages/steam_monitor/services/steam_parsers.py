@@ -7,6 +7,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from chat_dynamics.sdk.games import DEFAULT_CATALOG
+
 from ..defaults import STEAM_ID64_OFFSET
 from ..models import PlayerStatus, SessionEvent
 from .state_machine import end_game_tip, format_duration
@@ -29,32 +31,8 @@ STEAM_STORE_COOKIES: dict[str, str] = {
     "wants_mature_content": "1",
 }
 
-KNOWN_APP_ALIASES: dict[str, str] = {
-    "cs": "730",
-    "cs2": "730",
-    "csgo": "730",
-    "counter-strike": "730",
-    "counter-strike 2": "730",
-    "反恐精英": "730",
-    "astral party": "2622000",
-    "astral_party": "2622000",
-    "吉星派对": "2622000",
-    "星引擎": "2622000",
-    "星引擎party": "2622000",
-    "delta force": "2507950",
-    "delta_force": "2507950",
-    "三角洲行动": "2507950",
-    "三角洲": "2507950",
-    "slay the spire": "646570",
-    "slay_the_spire": "646570",
-    "杀戮尖塔": "646570",
-    "杀戮尖塔1": "646570",
-    "slay the spire 2": "2868840",
-    "slay_the_spire_2": "2868840",
-    "杀戮尖塔2": "2868840",
-    "terraria": "105600",
-    "泰拉瑞亚": "105600",
-}
+# Retain the importable built-in alias map for callers without an active Wiki runtime.
+KNOWN_APP_ALIASES = {name: game.steam_appid for name, game in DEFAULT_CATALOG.by_name.items() if game.steam_appid}
 
 _PRIVATE_MSG_TYPES = frozenset(
     {"friendmessage", "privatemessage", "directmessage", "private", "friend", "dm", "c2c", "usermessage"}

@@ -87,7 +87,7 @@ class VisualMediaPlugin(Star):
         _suppress_llm(event)
         try:
             res = await self.runtime.commands.cmd_search_sticker(event, _extract_after_cmd(event, query))
-            if not await _cmd.try_deliver_sticker_result(event, res, context=self.context):
+            if not await _cmd.try_deliver_sticker_result(event, res, context=self.context, runtime=self.runtime):
                 yield _reply_result(event, res)
         finally:
             _stop_event(event)
@@ -188,7 +188,7 @@ class VisualMediaPlugin(Star):
         staged = bool(res.get("ok")) and self._is_core_turn(event)
         delivered = bool(res.get("ok")) and await _cmd.send_tool_images(
             event, [str(res.get("file_path") or "")], image_cls=Image, chain_cls=MessageChain,
-            context=self.context, as_sticker=True, handle=self.runtime.handle, sticker_id=str(res.get("sticker_id") or ""),
+            context=self.context, as_sticker=True, handle=self.runtime.handle, runtime=self.runtime, sticker_id=str(res.get("sticker_id") or ""),
         )
         return _cmd.sanitize_tool_result(res, delivered=delivered, staged=staged and delivered)
 

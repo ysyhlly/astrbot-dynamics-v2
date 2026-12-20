@@ -233,7 +233,7 @@ class WorldBackgroundTasks:
 
         if not rt.handle.llm.submit_background(
             _job,
-            name=f"world_idle_read:{persona_id}",
+            name=f"world_idle_read:{persona_id}", deferrable_umo=umo,
             timeout=bg_timeout,
             plugin_id=PLUGIN_ID,
             on_drop=lambda _p=persona_id: rt._queued_reads.discard(_p),
@@ -261,7 +261,8 @@ class WorldBackgroundTasks:
                 from .schedule_rollover import enrich_daily_plan_with_llm
 
                 card = rt.worldbook.store.get_card_by_persona(persona_id)
-                recent = [e["title"] for e in rt.clock.list_events(persona_id, limit=5)]
+                recent = [e["title"] for e in rt.clock.list_events(persona_id, limit=60)
+                          if e["kind"] not in {"clock.transition", "schedule.rollover"}][:5]
                 sched_ctx = rt._collect_schedule_context(persona_id)
                 ok = await enrich_daily_plan_with_llm(
                     rt.handle,

@@ -209,6 +209,7 @@ def test_core_turn_staging_for_tools_and_receipt_feedback_loop(tmp_path: Path) -
                     persona_id="anan",
                     metadata={
                         "platform_msg_ids": ["msg_9001", "msg_9002"],
+                        "attachments": [{"sticker_id": stk.sticker_id, "platform_msg_ids": ["msg_9002"]}],
                         "staged_sticker_ids": [stk.sticker_id],
                     },
                 ),
@@ -216,7 +217,7 @@ def test_core_turn_staging_for_tools_and_receipt_feedback_loop(tmp_path: Path) -
             eff = plugin.runtime.feedback_store.get_sticker_effectiveness(stk.sticker_id)
             assert eff["sent_count"] == 1
             assert eff["confirmed_count"] == 1
-            assert eff["last_platform_msg_ids"] == ["msg_9001", "msg_9002"]
+            assert eff["last_platform_msg_ids"] == ["msg_9002"]
 
             # 4. Human positive reaction replying to platform_msg_id updates sticker effectiveness!
             await hub.bus.emit(

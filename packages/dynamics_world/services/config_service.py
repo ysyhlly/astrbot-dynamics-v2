@@ -120,6 +120,7 @@ class WorldConfigService:
         self.legacy_schema = _load_legacy_schema()
         self.defaults = self.manager.defaults()
         self._on_apply = on_apply
+        self.models = None
         self._base = self.manager.normalize(dict(initial_config or {}))
         self._migrate_legacy_overrides_if_needed()
 
@@ -153,6 +154,10 @@ class WorldConfigService:
         self.store.set_internal_state("diff_version", 2)
 
     def effective(self) -> dict[str, Any]:
+        cfg = self._local_config()
+        return self.models.effective(cfg) if self.models else cfg
+
+    def _local_config(self) -> dict[str, Any]:
         raw_stored = self.store.get_config_overrides()
         stored = {k: v for k, v in raw_stored.items() if k != "_diff_version" and not str(k).endswith("__clear")}
         merged_raw: dict[str, Any] = {**self._base, **stored}
@@ -173,6 +178,8 @@ class WorldConfigService:
         self._migrate_legacy_overrides_if_needed()
         cur = self.effective()
         raw = dict(incoming or {})
+        if self.models:
+            raw = self.models.protect(raw)
         raw.pop("_diff_version", None)
         clear_keys: set[str] = set()
         for k in list(raw.keys()):
@@ -213,6 +220,9 @@ class WorldConfigService:
     def reset(self, group_id: str | None = None) -> dict[str, Any]:
         self._migrate_legacy_overrides_if_needed()
         cur = self.effective()
+        if self.models:
+            self.models.protect({}, reset_keys=(it["key"] for g in self.manager.groups
+                                if not group_id or g["id"] == group_id for it in g["items"]))
         updated = self.manager.reset_group(cur, group_id or None)
         if not group_id:
             new_stored = {

@@ -34,7 +34,8 @@ def test_game_wiki_config_console_contract_and_aliases(tmp_path: Path) -> None:
         assert initial["ok"] is True
         assert initial["status"] == "ok"
         assert initial["version"] == "2.0"
-        assert initial["total_keys"] == 8
+        assert initial["total_keys"] == 9
+        assert initial["config"]["max_query_variants"] == 3
         assert isinstance(initial["groups"], list) and len(initial["groups"]) == 1
         assert initial["groups"][0]["id"] == "wiki_general"
         assert initial["config"]["default_max_chars"] == 6000

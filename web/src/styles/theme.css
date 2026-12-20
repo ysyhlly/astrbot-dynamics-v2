@@ -1408,6 +1408,7 @@ html[data-ui-theme="night"] .skeleton::after {
     flex-shrink: 0;
   }
 
+  .topbar-left .eyebrow,
   .topbar-btn-label,
   .topbar-kbd {
     display: none;

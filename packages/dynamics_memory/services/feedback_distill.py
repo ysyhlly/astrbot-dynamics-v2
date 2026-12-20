@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from .feedback_quality import uncertain
 import re
 import time
 from typing import Any
 
 from chat_dynamics.sdk import ExtensionHandle
+from chat_dynamics.sdk.model_profiles import supports as supports_local
 
 from ..defaults import (
     DEFAULT_CONFIG,
@@ -19,8 +19,10 @@ from ..defaults import (
     PERSONA_REDLINE_FORBIDDEN_PHRASES,
 )
 from ..models import ExpressionLesson, ReviewItem, UtteranceFeedback
-from ..store import UnifiedMemoryStore
+from ..store import UnifiedMemoryStore, feedback_retry
 from .feedback_eval import _cfg_float, _cfg_int, _safe_int, find_redline_violation
+from .feedback_lineage import FeedbackLineage, is_group_umo, source_ids
+from .feedback_quality import uncertain
 from .feedback_utils import find_duplicate_lesson, is_timing_miss
 from .learning import LearningService, PersonaRedlineError, _clip
 from .text_utils import parse_json_object
@@ -55,6 +57,61 @@ def _extract_umo_tokens(umo: str) -> set[str]:
         if len(part) >= 4 or (idx == len(parts) - 1 and len(part) >= 2):
             tokens.add(part)
     return tokens
+
+
+_LOCAL_RULES = (
+    "\n每个数组最多1条，lesson_key 最多24字符，situation 最多24字，guidance 最多40字，引用最多4个不同编号，优先返回有多条证据支持的规律。"
+    "禁止复述原话、个人信息或根据单一群友偏好推断跨群规则。跨群条目至少引用两条来自不同成员的记录。"
+    "source_feedback_ids 必须从 cases 的 id 里选择，按升序排列，每个编号只写一次。不能用行号、成员编号或示例编号。"
+    "若 member_id 非空，至少一个引用案例的 target_member_id 必须与之相同。两个数组都要返回。没有可泛化的规律时可全部留空。"
+)
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate feedback field")
+    return fields
+
+
+def _failure_reason(exc):
+    if isinstance(exc, json.JSONDecodeError):
+        return "json_syntax"
+    return {
+        "Unexpected fields": "fields", "Duplicate feedback field": "duplicate_field",
+        "Invalid lesson list": "bucket_size", "Missing or invalid lesson sources": "sources",
+        "Invalid lesson content": "content", "Unexpected lesson fields": "lesson_fields",
+        "Oversized lesson": "length", "Invalid lesson kind": "kind",
+        "Unexpected lesson recipient": "recipient", "Too many lessons": "count",
+    }.get(str(exc), "other")
+
+
+def _local_output(parsed, cases, compact=False):
+    if not isinstance(parsed, dict) or set(parsed) != {"group_lessons", "persona_global_lessons"}:
+        raise ValueError("Unexpected fields")
+    lookup = {str(c.id): c for c in cases}
+    for key in ("group_lessons", "persona_global_lessons"):
+        rows = parsed.get(key)
+        if not isinstance(rows, list) or len(rows) > 1:
+            raise ValueError("Invalid lesson list")
+        for row in rows:
+            ids = row.get("source_feedback_ids") if isinstance(row, dict) else None
+            if (not isinstance(ids, list) or not 1 <= len(ids) <= 4
+                    or any(type(i) is not int or str(i) not in lookup for i in ids) or len(set(ids)) != len(ids)):
+                raise ValueError("Missing or invalid lesson sources")
+            if any(not isinstance(row.get(k), str) or not row[k].strip() for k in ("guidance", "lesson_key", "situation")):
+                raise ValueError("Invalid lesson content")
+            fields = {"lesson_key", "guidance", "situation", "source_feedback_ids", "member_id", "kind", "confidence"}
+            confidence = row.get("confidence", .75)
+            if set(row) - fields or type(confidence) not in (int, float) or not 0 <= confidence <= 1:
+                raise ValueError("Unexpected lesson fields")
+            limits = (("guidance", 16 if compact else 40), ("situation", 16 if compact else 24), ("lesson_key", 24))
+            if any(len(row[k]) > n for k, n in limits):
+                raise ValueError("Oversized lesson")
+            if row.get("kind") not in LESSON_KINDS:
+                raise ValueError("Invalid lesson kind")
+            if (member := str(row.get("member_id") or "").strip()) and member not in {lookup[str(i)].target_member_id for i in ids}:
+                raise ValueError("Unexpected lesson recipient")
 
 
 class FeedbackDistillService:
@@ -151,7 +208,10 @@ class FeedbackDistillService:
             return False
         return not any(clean.casefold() in lower for term in group_slang if len(clean := str(term or "").strip()) >= 2)
 
-    def _build_distill_prompt(self, cases: list[UtteranceFeedback], existing: list[ExpressionLesson]) -> str:
+    def _build_distill_prompt(
+        self, cases: list[UtteranceFeedback], existing: list[ExpressionLesson], *,
+        output_limits: dict[str, bool] | None = None,
+    ) -> str:
         payload = {
             "existing_lessons": [
                 {
@@ -172,6 +232,8 @@ class FeedbackDistillService:
                 for c in cases
             ],
         }
+        if output_limits is not None:
+            payload["output_limits"] = output_limits
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
     async def distill_lessons(self, umo: str, *, persona_id: str = "", force: bool = False) -> dict[str, Any]:
@@ -189,41 +251,91 @@ class FeedbackDistillService:
             return _empty("disabled")
 
         min_cases = max(1, _cfg_int(self.config, "feedback_distill_min_cases", 10))
-        raw_cases = await self.store.arun(lambda: self.store.feedback.list_undistilled_cases(umo, persona_id=persona_id, limit=40))
+        pid = self._select_provider_id()
+        local = supports_local(pid, "structured")
+
+        def _load_cases():
+            rows = feedback_retry.available(self.store, umo, persona_id, 120 if local else 40)
+            lineage = FeedbackLineage(self.store)
+            eligible = [c for c, _ in rows if lineage.case(c)]
+            # Do not combine different personae, private chats, or group material into the same prompt.
+            batches: dict[tuple[str, bool], list[UtteranceFeedback]] = {}
+            for c in eligible:
+                batches.setdefault((c.persona_id, c.is_private), []).append(c)
+            return max(batches.values(), key=len, default=[]), {c.id: n for c, n in rows}
+
+        raw_cases, failures = await self.store.arun(_load_cases)
         timing_cases = [c for c in raw_cases if is_timing_miss(c) or uncertain(c)]
         cases = [c for c in raw_cases if not is_timing_miss(c) and not uncertain(c)][:30]
         if timing_cases:
-            await self.store.arun(lambda: self.store.feedback.mark_cases_distilled([c.id for c in timing_cases]))
+            def mark_timing():
+                with self.store.transaction() as conn:
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                    lineage = FeedbackLineage(self.store)
+                    safe = [c for c in timing_cases if self.store.feedback.get_feedback(c.id) == c and lineage.case(c)]
+                    self.store.feedback.mark_cases_distilled([c.id for c in safe])
+                    feedback_retry.clear(conn, safe)
+            await self.store.arun(mark_timing)
         if not cases:
             return _empty("only_timing_miss" if timing_cases else "below_min_cases", timing_miss_skipped=len(timing_cases))
         if not force and len(cases) < min_cases:
             return _empty("below_min_cases", timing_miss_skipped=len(timing_cases))
 
+        attempt = 0
+        if local:
+            attempt = max(failures[c.id] for c in cases[:max(12, min_cases)])
+            # Shrink only on a later scheduled pass. Never acknowledge the tail.
+            cases = cases[:max(min_cases, 12 >> attempt)]
+        private = not is_group_umo(umo) or any(c.is_private for c in cases)
         eff_persona = persona_id or next((c.persona_id for c in reversed(cases) if c.persona_id), "")
 
         def _load_ctx() -> tuple[list[ExpressionLesson], set[str], set[str], list[str]]:
-            existing = self.store.feedback.list_active_lessons(umo, persona_id=eff_persona, include_global=True)
+            existing = self.store.feedback.list_active_lessons(umo, persona_id=eff_persona, include_global=bool(self.config.get("feedback_cross_group_lessons_enabled", True)))
             names, slang = self._collect_desensitize_terms(umo, cases)
             return existing, names, slang, self._forbidden_phrases()
 
         existing_lessons, member_names, group_slang, forbidden = await self.store.arun(_load_ctx)
-        prompt = self._build_distill_prompt(cases, existing_lessons)
+        allow_global = (not private and bool(self.config.get("feedback_cross_group_lessons_enabled", True))
+                        and len({c.target_member_id for c in cases if c.target_member_id}) >= 2)
+        prompt = self._build_distill_prompt(
+            cases, existing_lessons[:8] if local else existing_lessons,
+            output_limits={"compact": bool(attempt), "allow_global": allow_global} if local else None,
+        )
+        rules = _LOCAL_RULES if local else ""
+        if local and attempt:
+            rules += "\n两数组合计最多一条，场景和建议各不超过16字。"
+        if private:
+            rules += "\n私聊只可形成本会话内的建议，persona_global_lessons 必须为空。"
+        elif local and not allow_global:
+            rules += "\n本批仅可形成本群建议，persona_global_lessons 必须为空。"
+        options = {"group_sampling": "feedback_distill", "call_type": "feedback_distill"} if local else {}
+        received = False
         try:
             raw_reply = await self.handle.llm.chat(
-                prompt, system=FEEDBACK_DISTILL_SYSTEM_PROMPT, provider_id=self._select_provider_id(),
-                timeout=_DISTILL_CHAT_TIMEOUT_S, umo=umo,
+                prompt, system=FEEDBACK_DISTILL_SYSTEM_PROMPT + rules, provider_id=pid,
+                timeout=_DISTILL_CHAT_TIMEOUT_S, umo=umo, **options,
             )
-            parsed = parse_json_object(raw_reply)
+            received = True
+            parsed = json.loads(raw_reply, object_pairs_hook=_unique_fields) if local else parse_json_object(raw_reply)
+            if local:
+                _local_output(parsed, cases, compact=bool(attempt))
+                if attempt and sum(map(len, parsed.values())) > 1:
+                    raise ValueError("Too many lessons")
         except Exception as exc:
-            err_msg = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            self.last_error, self.last_error_at = err_msg[:240], time.time()
-            logger.warning("Feedback distillation failed for %s: %s", umo, err_msg)
-            return _empty("llm_error", error=err_msg)
+            code = "truncated" if "truncat" in str(exc).lower() else (
+                "timeout" if isinstance(exc, TimeoutError) else "invalid_output" if received else "provider")
+            self.last_error, self.last_error_at = code, time.time()
+            # Never log model content, provider exceptions, member identifiers or raw prompts.
+            reason = _failure_reason(exc) if received else "request"
+            logger.warning("Feedback distillation failed (%s, %s)", code, reason)
+            state = await self.store.arun(lambda: feedback_retry.fail(self.store, cases, code))
+            return _empty("llm_error", error=code, **state)
 
         self.last_error, self.last_error_at = "", 0.0
         valid_ids = {c.id for c in cases}
         fallback_ids = [c.id for c in cases[:5]]
-        cross_enabled = bool(self.config.get("feedback_cross_group_lessons_enabled", True))
+        cross_enabled = not private and bool(self.config.get("feedback_cross_group_lessons_enabled", True))
         review_mode = str(self.config.get("feedback_lesson_review_mode", "auto") or "auto").strip().lower()
 
         candidates: list[ExpressionLesson] = []
@@ -255,7 +367,10 @@ class FeedbackDistillService:
                 member_id = "" if scope == "persona_global" else str(entry.get("member_id") or "").strip()[:120]
 
                 if scope == "persona_global":
-                    ok = self._validate_desensitized_lesson(f"{situation} {guidance}", umo=umo, member_names=member_names, group_slang=group_slang)
+                    ok = self._validate_desensitized_lesson(f"{key} {situation} {guidance}", umo=umo, member_names=member_names, group_slang=group_slang)
+                    if local:
+                        contributors = {c.target_member_id for c in cases if c.id in src_ids and c.target_member_id}
+                        ok = ok and allow_global and len(contributors) >= 2 and not entry.get("member_id")
                     if not cross_enabled or not ok:
                         logger.debug("Downgrading persona_global lesson '%s' to group scope in %s", key, umo)
                         scope, lesson_umo = "group", umo
@@ -303,6 +418,8 @@ class FeedbackDistillService:
                     q_cnt += 1
                 else:
                     saved, _ = self.store.feedback.upsert_lesson(ls, reason="feedback_distill", actor="system")
+                    if not FeedbackLineage(self.store).lesson(saved.to_dict(), umo):
+                        raise ValueError("Lesson has unavailable sources")
                     if saved.scope_type == "persona_global":
                         gl_cnt += 1
                     else:
@@ -313,7 +430,29 @@ class FeedbackDistillService:
             self.store.feedback.mark_cases_distilled([c.id for c in cases])
             return g_cnt, gl_cnt, q_cnt, archived_avoid
 
-        g_cnt, gl_cnt, q_cnt, archived_avoid = await self.store.arun(_commit)
+        def _checked_commit():
+            with self.store.transaction() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                lineage = FeedbackLineage(self.store)
+                for case in cases:
+                    saved = self.store.feedback.get_feedback(case.id)
+                    if saved != case or saved.distilled or not lineage.case(saved):
+                        raise ValueError("Feedback changed during distillation")
+                for lesson in existing_lessons[:8 if local else 24]:
+                    if not lineage.lesson(lesson.to_dict(), umo) or self.store.feedback.get_lesson(lesson.id) != lesson:
+                        raise ValueError("Lesson changed during distillation")
+                result = _commit()
+                feedback_retry.clear(conn, cases)
+                return result
+
+        try:
+            g_cnt, gl_cnt, q_cnt, archived_avoid = await self.store.arun(_checked_commit)
+        except Exception as exc:
+            self.last_error, self.last_error_at = type(exc).__name__, time.time()
+            logger.warning("Feedback write rolled back (%s)", self.last_error)
+            state = await self.store.arun(lambda: feedback_retry.fail(self.store, cases, "write"))
+            return _empty("write_error", error=self.last_error, **state)
         return {
             "distilled_cases": len(cases),
             "timing_miss_skipped": len(timing_cases),
@@ -330,6 +469,15 @@ class FeedbackDistillService:
 
     def apply_review(self, review: ReviewItem, *, actor: str = "admin") -> dict[str, Any]:
         """Approve a queued expression_lesson review item after persona redline verification."""
+        with self.store.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            original = self.store.get_review(review.id)
+            if not original or original.status != "pending" or original != review:
+                raise ValueError("Review changed or is no longer pending")
+            return self._approve(original, actor)
+
+    def _approve(self, review: ReviewItem, actor: str) -> dict[str, Any]:
         payload = review.payload if isinstance(review.payload, dict) else {}
         guidance = str(payload.get("guidance") or "").strip()[:1000]
         situation = str(payload.get("situation") or "").strip()[:500]
@@ -342,8 +490,21 @@ class FeedbackDistillService:
         scope = "persona_global" if str(payload.get("scope_type") or "") == "persona_global" else "group"
         kind = str(payload.get("kind") or "do").strip().lower()
         kind = kind if kind in LESSON_KINDS else "do"
-        raw_src = payload.get("source_feedback_ids", review.evidence_ids)
-        src_ids = [i for x in (raw_src if isinstance(raw_src, list) else []) if (i := _safe_int(x)) is not None and i > 0]
+        src_ids = sorted(source_ids(payload.get("source_feedback_ids")))
+        if not src_ids or not review.umo or payload.get("umo") not in (None, "", review.umo):
+            raise ValueError("Missing or conflicting lesson origin")
+        lineage = FeedbackLineage(self.store)
+        sources = [self.store.feedback.get_feedback(i) for i in src_ids]
+        if any(not c or c.umo != review.umo or c.rl_excluded or not lineage.case(c) for c in sources):
+            raise ValueError("Unavailable lesson sources")
+        if scope == "persona_global":
+            if not is_group_umo(review.umo) or not self.config.get("feedback_cross_group_lessons_enabled", True):
+                raise ValueError("Cannot promote this lesson")
+            names, slang = self._collect_desensitize_terms(review.umo, sources)
+            if not self._validate_desensitized_lesson(
+                f"{key} {situation} {guidance}", umo=review.umo, member_names=names, group_slang=slang
+            ):
+                raise ValueError("Lesson is not desensitized")
         lesson = ExpressionLesson(
             scope_type=scope, umo="" if scope == "persona_global" else str(payload.get("umo") or review.umo),
             persona_id=str(payload.get("persona_id") or review.persona_id),
@@ -355,6 +516,8 @@ class FeedbackDistillService:
         )
         saved, before = self.store.feedback.upsert_lesson(lesson, reason=review.reason or "review_approved", actor=actor)
         self.store.set_review_status(review.id, "approved", actor=actor, before=before, target_id=str(saved.id))
+        if not FeedbackLineage(self.store).lesson(saved.to_dict(), review.umo):
+            raise ValueError("Lesson has unavailable sources")
         return {"review_id": review.id, "domain": "learning", "status": "approved", "lesson": saved.to_dict()}
 
     def rollback_review(self, review: ReviewItem, *, actor: str = "admin") -> dict[str, Any]:

@@ -44,7 +44,7 @@ def create_mcp_server(data_dir: str | Path) -> Any:
         include_esports: bool = False,
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        """搜索指定游戏 Wiki（支持吉星派对、三角洲行动、无畏契约、CS2、我的世界、明日方舟、终末地、杀戮尖塔1/2、泰拉瑞亚）。"""
+        """搜索指定游戏 Wiki，可用游戏名、别名或 Steam AppID，支持范围见 wiki_list_sources。"""
         return await runtime.service.search(
             game, query, limit=limit, lang=lang, include_esports=include_esports, force_refresh=force_refresh
         )

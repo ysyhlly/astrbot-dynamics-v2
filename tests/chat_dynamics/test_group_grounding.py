@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 from chat_dynamics.sdk import LLMGateway
 from chat_dynamics.services.host_adapter import bind_host_llm_gateway
-from chat_dynamics.services.tool_profiles import select_context_tier, predict_prefetch_tier
+from chat_dynamics.services.tool_profiles import predict_prefetch_tier, select_context_tier
 from dynamics_memory.models import RecallHit
 from dynamics_memory.services.recall import HybridRecallService, grounded_hits
 
@@ -34,20 +34,23 @@ def test_subject_and_provenance():
 
 
 def test_pending_both_sides_and_pagination():
-    class Store:
-        async def arun(self, fn):
-            return fn()
+    from contextlib import closing
 
-        def get_evidence_by_ids(self, *_):
-            return []
+    from dynamics_memory.models import ReviewItem
+    from dynamics_memory.store import UnifiedMemoryStore
 
-        def list_reviews(self, *_, offset, **kwargs):
-            first = dict(kind="other", target_id="1")
-            last = dict(kind="memory_conflict", target_id="1", payload={"new_memory_id": 2},
-                        id=101, title="old", reason="review")
-            return {"total": 101, "items": [last] if offset else [first] * 100}
-    hits = [RecallHit(i, "测试", 1) for i in (1, 2)]
-    asyncio.run(HybridRecallService._attach_evidence_and_conflicts(SimpleNamespace(store=Store()), "g", hits))
+    with closing(UnifiedMemoryStore(":memory:")) as store:
+        store.init()
+        for _ in range(100):
+            store.enqueue_review(ReviewItem(umo="g", domain="memory", kind="other",
+                                            target_id="1", payload={}, title="test"))
+        store.enqueue_review(ReviewItem(umo="g", domain="memory", kind="memory_conflict",
+                                        target_id="1", payload={"new_memory_id": 2}, title="old", reason="review"))
+        for _ in range(105):
+            store.enqueue_review(ReviewItem(umo="g", domain="memory", kind="other",
+                                            target_id="1", payload={}, title="test"))
+        hits = [RecallHit(i, "测试", 1) for i in (1, 2)]
+        asyncio.run(HybridRecallService._attach_evidence_and_conflicts(SimpleNamespace(store=store), "g", hits))
     assert all(h.conflicts[0]["review_id"] == 101 for h in hits)
 
 
@@ -73,6 +76,7 @@ def test_fallback_reports_actual_provider():
 
 def test_invalid_extraction_shrinks_without_dropping_suffix(tmp_path):
     import json
+
     from chat_dynamics.sdk import DynamicsHub
     from dynamics_memory.main import DynamicsMemoryPlugin
     from dynamics_memory.models import EvidenceTurn
@@ -88,7 +92,7 @@ def test_invalid_extraction_shrinks_without_dropping_suffix(tmp_path):
     plugin = DynamicsMemoryPlugin(hub=hub, data_dir=tmp_path, config={"enable_vectors": False})
     try:
         group = "qq:GroupMessage:123"
-        plugin.config["provider_settings_background_llm_provider_id"] = "localhost/qwen4-35b-a3b-cyber"
+        plugin.config["provider_settings_background_llm_provider_id"] = "localhost/gemma-4-12b-it-qat"
         for i in range(14):
             plugin.store.add_evidence(EvidenceTurn(umo=group, sender_id="A", text=f"我计划周日去参加第{i}场音乐会"))
         for _ in range(2):

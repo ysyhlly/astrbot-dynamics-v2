@@ -1,12 +1,12 @@
 {
   "name": "astrbot-dynamics-v2-web",
-  "version": "2.0.0",
+  "version": "2.5.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "typecheck": "vue-tsc --noEmit",
-    "test": "node --test tests/urls.test.ts",
+    "test": "node --test tests/*.test.ts",
     "build": "vue-tsc --noEmit && vite build",
     "build:only": "vite build",
     "preview": "vite preview"

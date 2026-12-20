@@ -12,7 +12,7 @@ from typing import Any, TypeVar
 
 logger = logging.getLogger("chat_dynamics.sdk.bus")
 EVENT_NAMES = ("on_turn_ingested", "after_reply_sent", "on_idle_tick", "on_persona_changed")
-MIDDLEWARE_NAMES = ("before_decision_context", "before_reply_context", "after_reply_draft")
+MIDDLEWARE_NAMES = ("before_decision_context", "before_reply_context", "finalize_reply_context", "after_reply_draft")
 T = TypeVar("T")
 
 

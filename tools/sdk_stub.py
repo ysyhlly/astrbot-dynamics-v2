@@ -27,10 +27,11 @@ from pathlib import Path
 from typing import Any
 
 SDK_API_VERSION = "2.0"
+_IS_DYNAMICS_STUB = True
 BUILTIN_PROVIDER_ID = "builtin"
 SECRET_MASK = "••••••••"
 EVENT_NAMES = ("on_turn_ingested", "after_reply_sent", "on_idle_tick", "on_persona_changed")
-MIDDLEWARE_NAMES = ("before_decision_context", "before_reply_context", "after_reply_draft")
+MIDDLEWARE_NAMES = ("before_decision_context", "before_reply_context", "finalize_reply_context", "after_reply_draft")
 OFFICIAL_SLOT_MODES: dict[str, str] = {
     "chat.decider": "single",
     "chat.pacer": "single",
@@ -379,7 +380,10 @@ class StubExtensionHandle:
         return prefix
 
     def dispose(self) -> None:
+        if self.disposed:
+            return
         self.disposed = True
+        self.hub._extensions.pop(self.plugin_id, None)
         for bucket in (*self.hub.events.values(), *self.hub.middlewares.values()):
             bucket[:] = [item for item in bucket if item[1] != self.plugin_id]
         for slot_map in self.hub.slots.values():
@@ -396,6 +400,7 @@ class StubDynamicsHub:
 
     def __init__(self) -> None:
         self.llm = StubLLMGateway()
+        self._extensions: dict[str, StubExtensionHandle] = {}
         self.events: dict[str, list[tuple[int, str, Callable[..., Any]]]] = {k: [] for k in EVENT_NAMES}
         self.middlewares: dict[str, list[tuple[int, str, Callable[..., Any]]]] = {k: [] for k in MIDDLEWARE_NAMES}
         self.slots: dict[str, dict[str, dict[str, Any]]] = {k: {} for k in OFFICIAL_SLOT_MODES}
@@ -404,7 +409,14 @@ class StubDynamicsHub:
         self.static_mounts: dict[str, str] = {}
 
     def register_extension(self, plugin_id: str, version: str, **_kwargs: Any) -> StubExtensionHandle:
-        return StubExtensionHandle(self, plugin_id, version)
+        requested = _kwargs.get("sdk_version", SDK_API_VERSION)
+        if requested.split(".")[0] != SDK_API_VERSION.split(".")[0]:
+            raise ValueError(f"Incompatible SDK version '{requested}'; Core provides '{SDK_API_VERSION}'.")
+        if plugin_id in self._extensions:
+            self._extensions[plugin_id].dispose()
+        handle = StubExtensionHandle(self, plugin_id, version)
+        self._extensions[plugin_id] = handle
+        return handle
 
     async def emit(self, event_name: str, payload: Any) -> None:
         for _, _, fn in sorted(self.events.get(event_name, []), key=lambda x: x[0]):
@@ -424,6 +436,9 @@ class StubDynamicsHub:
         return current
 
 
+DynamicsHub = StubDynamicsHub
+ExtensionHandle = StubExtensionHandle
+LLMGateway = StubLLMGateway
 _STUB_HUB = StubDynamicsHub()
 
 
@@ -433,6 +448,8 @@ def get_hub() -> StubDynamicsHub:
 
 def reset_hub() -> StubDynamicsHub:
     global _STUB_HUB
+    for handle in list(_STUB_HUB._extensions.values()):
+        handle.dispose()
     _STUB_HUB = StubDynamicsHub()
     return _STUB_HUB
 
@@ -446,8 +463,20 @@ def install_if_missing() -> bool:
     try:
         __import__("chat_dynamics.sdk")
         return False
-    except ImportError:
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"chat_dynamics", "chat_dynamics.sdk"}:
+            raise
+        private = "data.plugins.astrbot_plugin_chat_dynamics.sdk"
+        try:
+            __import__(private)
+        except ModuleNotFoundError as missing:
+            if not missing.name or not (private + ".").startswith(missing.name + "."):
+                raise
+        else:
+            return False
         pkg = sys.modules.setdefault("chat_dynamics", types.ModuleType("chat_dynamics"))
+        if not hasattr(pkg, "__path__"):
+            pkg.__path__ = []
         sys.modules["chat_dynamics.sdk"] = sys.modules[__name__]
         pkg.sdk = sys.modules[__name__]  # type: ignore[attr-defined]
         return True

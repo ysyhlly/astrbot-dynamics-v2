@@ -325,8 +325,8 @@ class SteamApiClient:
                     ok = True
                     break
                 except Exception as exc:
-                    self.last_api_error = str(exc)
-                    logger.warning("GetPlayerSummaries batch failed (%d/%d): %s", attempt + 1, retries, exc)
+                    self.last_api_error = "Steam 状态查询失败"
+                    logger.warning("GetPlayerSummaries batch failed (%d/%d): %s", attempt + 1, retries, type(exc).__name__)
                     if attempt < retries - 1:
                         await asyncio.sleep(delay)
                         delay *= 2.0

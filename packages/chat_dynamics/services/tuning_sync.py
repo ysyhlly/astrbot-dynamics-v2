@@ -39,6 +39,7 @@ from ..defaults import (
     LENGTH_GOALS_ZH,
     REPLY_HYGIENE_PROMPT_ZH,
 )
+from .autonomy_config import autonomy_tuning_from_config
 from .delivery_control import (
     ActiveDelivery,
     await_cancellable,
@@ -51,30 +52,7 @@ from .delivery_control import (
 )
 from .room_rhythm import SINGLE_POINT_BATCH_PROMPT_ZH
 
-__all__ = [
-    "ActiveDelivery",
-    "apply_homeostatic_context",
-    "apply_post_decision_gates",
-    "await_cancellable",
-    "build_reply_goal_block",
-    "cancel_active_delivery",
-    "canonicalize_turn_metadata",
-    "collect_staged_attachments",
-    "configure_budget_safe",
-    "default_runtime_tuning",
-    "deliver_paced_segments",
-    "emit_idle_ticks",
-    "evict_session_runtime",
-    "handle_post_decision_wait",
-    "is_ambient_skip_reply",
-    "register_active_delivery",
-    "resolve_auto_quote_msg_id",
-    "resolve_batch_dag_node",
-    "restore_persisted_state",
-    "sync_runtime_tuning",
-    "trigger_user_barge_in",
-    "unregister_active_delivery",
-]
+__all__ = ["ActiveDelivery", "apply_homeostatic_context", "apply_post_decision_gates", "await_cancellable", "build_reply_goal_block", "cancel_active_delivery", "canonicalize_turn_metadata", "collect_staged_attachments", "configure_budget_safe", "default_runtime_tuning", "deliver_paced_segments", "emit_idle_ticks", "evict_session_runtime", "handle_post_decision_wait", "is_ambient_skip_reply", "register_active_delivery", "resolve_auto_quote_msg_id", "resolve_batch_dag_node", "restore_persisted_state", "sync_runtime_tuning", "trigger_user_barge_in", "unregister_active_delivery"]
 
 if TYPE_CHECKING:
     from ..models import DebounceResult, ParticipationDecision
@@ -105,6 +83,7 @@ def restore_persisted_state(scheduler: CoreDialogueScheduler) -> None:
 def default_runtime_tuning() -> dict[str, Any]:
     """Return initial runtime_tuning dictionary with all latency optimization defaults."""
     return {
+        "natural_dialogue_personas": [],
         "reply_prompt": "", "peer_bot_ids": [], "peer_bot_max_rounds": 3, "peer_bot_reset_seconds": 1800.0,
         "proactive_quota_enabled": True, "proactive_quota_per_hour": 2, "console_show_message_content": False,
         "discussion_llm_provider": "", "private_reply_provider_id": "", "deep_cooling_minutes": 15.0,
@@ -127,19 +106,17 @@ async def emit_idle_ticks(scheduler: CoreDialogueScheduler, *, default_persona_i
     from ..sdk import IdleTickEvent
 
     now, fallback_pid = _time.time(), str(default_persona_id or "").strip()
-    if not scheduler._sessions:
-        await scheduler.hub.bus.emit("on_idle_tick", IdleTickEvent(umo="", persona_id=fallback_pid or "default", now=now, idle_seconds=0.0, metadata={"heartbeat": True}))
-        return 1
-    emitted, seen_personas = 0, set()
-    for sess in list(scheduler._sessions.values()):
-        if sess.persona_id:
-            seen_personas.add(sess.persona_id)
-        await scheduler.hub.bus.emit("on_idle_tick", IdleTickEvent(umo=sess.umo, persona_id=sess.persona_id, now=now, idle_seconds=max(0.0, now - sess.last_activity), metadata={"group_id": sess.group_id}))
-        emitted += 1
-    if fallback_pid and fallback_pid not in seen_personas:
-        await scheduler.hub.bus.emit("on_idle_tick", IdleTickEvent(umo="", persona_id=fallback_pid, now=now, idle_seconds=0.0, metadata={"heartbeat": True}))
-        emitted += 1
-    return emitted
+    # Keep the per-session SDK events. Persona clocks need the complete sample,
+    # including default persona aliases that only the World plugin can resolve.
+    ticks = [IdleTickEvent(umo=s.umo, persona_id=s.persona_id, now=now,
+                           idle_seconds=max(0.0, now - s.last_activity), metadata={"group_id": s.group_id})
+             for s in list(scheduler._sessions.values())]
+    if not ticks or (fallback_pid and not any(t.persona_id == fallback_pid for t in ticks)):
+        ticks.append(IdleTickEvent(persona_id=fallback_pid or "default", now=now, metadata={"heartbeat": True}))
+    for tick in ticks:
+        tick.metadata["idle_batch_end"] = tick is ticks[-1]
+        await scheduler.hub.bus.emit("on_idle_tick", tick)
+    return len(ticks)
 
 
 def configure_budget_safe(
@@ -185,6 +162,9 @@ def sync_runtime_tuning(scheduler: CoreDialogueScheduler, cfg: dict[str, Any]) -
         fast_banter_enter_mpm=float(cfg.get("fast_banter_enter_mpm", 12.0)),
         chill_fade_enter_mpm=float(cfg.get("chill_fade_enter_mpm", 3.0)),
     )
+    scheduler.router.recipient_enabled = bool(cfg.get("recipient_routing_enabled", True))
+    scheduler.router.recipient_review_enabled = bool(cfg.get("recipient_review_enabled", True))
+    scheduler.router.threadlm_enabled = bool(cfg.get("threadlm_enabled", True))
     scheduler.router.configure(
         topic_window_seconds=float(cfg.get("topic_window_seconds", 900.0)),
         rerank_threshold=float(cfg.get("discussion_rerank_threshold", 0.65)),
@@ -245,6 +225,14 @@ def sync_runtime_tuning(scheduler: CoreDialogueScheduler, cfg: dict[str, Any]) -
     scheduler.runtime_tuning.update(
         {
             "reply_prompt": str(cfg.get("reply_prompt") or "").strip(),
+            "vision_provider": str(cfg.get("vision_provider") or "").strip(),
+            "media_understand_reply_enabled": bool(cfg.get("media_understand_reply_enabled", False)),
+            "media_privacy_strict": bool(cfg.get("media_privacy_strict", True)),
+            "media_input_mode": str(cfg.get("media_input_mode") or "off"),
+            "media_video_vision": cfg.get("media_video_vision") is True,
+            "core_local_text": cfg.get("core_local_text") is True,
+            "natural_dialogue_personas": [p.strip() for p in cfg["natural_dialogue_personas"] if isinstance(p, str) and p.strip()]
+            if isinstance(cfg.get("natural_dialogue_personas"), list) else [],
             "peer_bot_ids": [str(x).strip() for x in (cfg.get("peer_bot_ids") or ()) if str(x).strip()],
             "peer_bot_max_rounds": max(1, int(cfg.get("peer_bot_max_rounds", 3))),
             "peer_bot_reset_seconds": max(60.0, float(cfg.get("peer_bot_reset_seconds", 1800.0))),
@@ -270,6 +258,7 @@ def sync_runtime_tuning(scheduler: CoreDialogueScheduler, cfg: dict[str, Any]) -
             "image_lead_in_seconds": max(5.0, float(cfg.get("image_lead_in_seconds", 60.0))),
         }
     )
+    scheduler.runtime_tuning.update(autonomy_tuning_from_config(cfg))
 
 
 def apply_homeostatic_context(
@@ -470,6 +459,9 @@ def evict_session_runtime(scheduler: CoreDialogueScheduler, umo: str) -> None:
     scheduler.vibe.reset_session(umo)
     scheduler.room_budget.reset_session(umo)
     scheduler._outreach_timestamps.pop(umo, None)
+    for scope in tuple(getattr(scheduler, "_speaker_activity", {})):
+        if scope[0] == umo:
+            scheduler._speaker_activity.pop(scope, None)
     for pkey in [k for k in scheduler._peer_bot_rounds if k[0] == umo]:
         scheduler._peer_bot_rounds.pop(pkey, None)
 
@@ -538,6 +530,8 @@ def resolve_batch_dag_node(
         if node.metadata.get(k)
     }
     if node.reply_to_id:
+        if not node.parent_ids:
+            dag.connect_quote(node)
         reply_meta["reply_to_id"] = node.reply_to_id
     if node.mentioned_users:
         reply_meta["mentioned_ids"] = list(node.mentioned_users)
@@ -586,7 +580,7 @@ async def handle_post_decision_wait(
     decision.action = action
     decision.reason = reason
     scheduler.store.record_decision(
-        umo=turn.umo, msg_id=msg_id, user_id=target_uid, should_reply=False, action=action, reason=reason,
+        track_activity=False, umo=turn.umo, msg_id=msg_id, user_id=target_uid, should_reply=False, action=action, reason=reason,
         backend=f"{decision.backend}:shadow" if eff_shadow else decision.backend, confidence=decision.confidence,
     )
     if dec_input is not None:

@@ -7,6 +7,7 @@ import { downloadTextFile, logAudit } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import BaseModal from "@/components/BaseModal.vue";
 import BaseDrawer from "@/components/BaseDrawer.vue";
+import FeedbackRetries from "./FeedbackRetries.vue";
 import FeedbackReview from "./FeedbackReview.vue";
 const reviewedOnly = ref(true);
 const split = ref("all");
@@ -22,6 +23,7 @@ export interface FeedbackStats {
   cold_room?: number;
   human_verified?: number;
   with_emoji?: number;
+  late_quotes?: number;
   positive_rate?: number;
   cold_room_rate?: number;
   lessons_active?: number;
@@ -1003,7 +1005,9 @@ async function runExport() {
   }
 }
 
+const retryRefresh = ref(0);
 async function refreshAll(resetOffset = false) {
+  retryRefresh.value++;
   await Promise.all([loadStats(), loadCases(resetOffset), loadLessons(resetOffset)]);
 }
 
@@ -1023,6 +1027,7 @@ defineExpose({ refresh: () => refreshAll(false) });
 
 <template>
   <div class="stack">
+    <FeedbackRetries v-if="umo" :umo="umo" :api-prefix="apiPrefix" :refresh="retryRefresh" />
     <!-- Top Header & Actions -->
     <section class="card stack" style="gap: 14px">
       <div class="card-header" style="margin-bottom: 0; flex-wrap: wrap">
@@ -1076,6 +1081,7 @@ defineExpose({ refresh: () => refreshAll(false) });
           </div>
           <div class="kpi-cell-sub">
             冷场 {{ stats.cold_room ?? 0 }} · 人工核验 {{ stats.human_verified ?? 0 }}
+            <span title="未纳入原评分的可见精确引用，仅计互动"> · 窗口外引用 {{ stats.late_quotes ?? 0 }}</span>
           </div>
         </div>
 

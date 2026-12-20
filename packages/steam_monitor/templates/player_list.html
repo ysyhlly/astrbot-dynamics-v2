@@ -149,6 +149,7 @@
     <span class="badge badge-ingame"><span class="dot ingame"></span>游戏中 {{ ingame_players | length }}</span>
     <span class="badge badge-blue"><span class="dot online"></span>在线 {{ online_players | length }}</span>
     <span class="badge badge-slate"><span class="dot offline"></span>离线 {{ offline_players | length }}</span>
+    {% if unknown_players %}<span class="badge badge-slate">未知 {{ unknown_players | length }}</span>{% endif %}
   </div>
   {% endif %}
 </div>
@@ -304,11 +305,12 @@
     </div>
     {% endif %}
 
-    {% if offline_players %}
+    {% for section_label, section_players in [("离线", offline_players), ("状态未知", unknown_players)] %}
+    {% if section_players %}
     <div class="pl-section">
-      <div class="section-title"><span class="dot offline"></span>离线 ({{ offline_players | length }})</div>
+      <div class="section-title"><span class="dot offline"></span>{{ section_label }} ({{ section_players | length }})</div>
       <div class="pl-rows">
-        {% for p in offline_players %}
+        {% for p in section_players %}
         <div class="pl-row offline">
           <div class="avatar-wrap sm">
             <div class="avatar-box offline">
@@ -326,7 +328,7 @@
               {% endif %}
             </div>
             <div class="pl-detail">
-              <span style="color: var(--text-muted);">{{ p.last_logoff_text or "离线" }}</span>
+              <span style="color: var(--text-muted);">{{ p.last_logoff_text or section_label }}</span>
             </div>
           </div>
           <div class="pl-right">
@@ -337,6 +339,7 @@
       </div>
     </div>
     {% endif %}
+    {% endfor %}
   {% else %}
   <div class="empty-state">当前没有可展示的监控玩家</div>
   {% endif %}

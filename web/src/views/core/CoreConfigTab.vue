@@ -418,7 +418,7 @@ onUnmounted(() => {
             <label class="field">
               <span class="field-label">参与决策后端</span>
               <select v-model="config.participation_backend" class="select">
-                <option value="jev">Jev 启发式规则</option>
+                <option value="jev">Jev 原生抉择</option>
                 <option value="llm">LLM 智能仲裁</option>
               </select>
             </label>
@@ -483,7 +483,7 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- Visual Tag Chips for Group Allow/Deny & Bot Names -->
+          <p class="ds-meta">用 A:GroupMessage:* 设置实例范围，用 A:GroupMessage:123 指定群，完整会话 UMO 可细分到群内个人。裸群号适用于所有实例。任一黑名单命中均优先。</p>
           <div class="grid-3">
             <div class="card-subtle stack" style="gap: 8px">
               <span class="field-label">接管群白名单（{{ asStrArray(config.takeover_groups).length }}）</span>
@@ -498,7 +498,7 @@ onUnmounted(() => {
                 <input
                   v-model="chipInputs.takeover"
                   class="input mono"
-                  placeholder="输入群号回车添加"
+                  placeholder="输入 UMO 或群号"
                   @keydown.enter.prevent="
                     addChip('takeover_groups', chipInputs.takeover);
                     chipInputs.takeover = '';
@@ -543,7 +543,7 @@ onUnmounted(() => {
                 <input
                   v-model="chipInputs.exclude"
                   class="input mono"
-                  placeholder="输入排除群号"
+                  placeholder="输入 UMO 或群号"
                   @keydown.enter.prevent="
                     addChip('exclude_groups', chipInputs.exclude);
                     chipInputs.exclude = '';

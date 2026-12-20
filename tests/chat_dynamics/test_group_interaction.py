@@ -1,9 +1,9 @@
 import asyncio
 from types import SimpleNamespace as NS
 
+from chat_dynamics.models import ParticipationDecision
 from chat_dynamics.services import group_interaction as gi
 from chat_dynamics.services.social_voice import SocialVoice, _key
-from chat_dynamics.models import ParticipationDecision
 
 
 def test_keep_anchor_and_skip_other_topic():
@@ -63,7 +63,7 @@ def test_sampling_is_per_call():
     async def fallback(**kwargs):
         return "default"
     async def run():
-        kw=dict(chat_provider_id="localhost/qwen4-35b-a3b-cyber",prompt="p",system_prompt="s")
+        kw=dict(chat_provider_id="localhost/gemma-4-12b-it-qat",prompt="p",system_prompt="s")
         a,b=await asyncio.gather(*(gi.generate(context,fallback,kw,p) for p in ("recall","banter")))
         assert a["temperature"] < b["temperature"] and a["other"]
         assert shared.provider_config=={"custom_extra_body":{"other":True}}

@@ -2,11 +2,33 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from typing import Any
 
 from ..defaults import scopes_match
 from .visual_store import VisualStore
+
+
+def receipt_ids(*groups: object) -> list[str]:
+    """Keep opaque platform IDs, never stringify nulls or split scalar strings."""
+    return list(dict.fromkeys(
+        mid for values in groups if isinstance(values, (list, tuple)) for value in values
+        if isinstance(value, (str, int)) and not isinstance(value, bool)
+        and (mid := str(value).strip()) and mid != "0"
+    ))
+
+
+def normalize_delivery(ids: list[str], *statuses: object) -> tuple[str, list[str]]:
+    """A cancellation or failure at either level invalidates all feedback anchors."""
+    states = {str(value).strip().lower() for value in statuses if value}
+    if states & {"cancelled", "canceled", "barge_in_cancelled", "recalled", "revoked"}:
+        return "cancelled", []
+    if states & {"failed", "error"}:
+        return "failed", []
+    if not ids or states - {"sent", "delivered", "confirmed"}:
+        return "unconfirmed", []
+    return "sent", ids
 
 
 class StickerFeedbackStore:
@@ -19,6 +41,10 @@ class StickerFeedbackStore:
         with self.store.transaction() as conn:
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS confirmed_sticker_receipts (
+                    digest TEXT PRIMARY KEY,
+                    created_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS sticker_delivery_feedback (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     scope_key TEXT NOT NULL,
@@ -56,6 +82,20 @@ class StickerFeedbackStore:
             "updated_at": float(row["updated_at"] or 0.0),
         }
 
+    def confirm_once(self, umo: str, ids: list[str], write) -> bool:
+        """Claim the whole receipt set atomically with feedback and gallery accounting."""
+        if not umo or not ids:
+            return False
+        keys = [hashlib.sha256(self.store.dumps_json([umo, mid]).encode()).hexdigest() for mid in ids]
+        with self.store.pending_transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            if any(conn.execute("SELECT 1 FROM confirmed_sticker_receipts WHERE digest=?", (k,)).fetchone() for k in keys):
+                return False
+            conn.executemany("INSERT INTO confirmed_sticker_receipts VALUES (?,?)", [(k, time.time()) for k in keys])
+            write()
+            return True
+
     def record_delivery(
         self,
         scope_key: str,
@@ -72,7 +112,12 @@ class StickerFeedbackStore:
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = time.time() if now is None else float(now)
-        msg_ids = [str(m).strip() for m in (platform_msg_ids or []) if str(m).strip()]
+        status, msg_ids = normalize_delivery(receipt_ids(platform_msg_ids), delivery_status)
+        meta = dict(outcome_meta or {})
+        if "sole_sticker_turn" in meta:
+            meta["sole_sticker_turn"] = str(meta["sole_sticker_turn"] or "").strip() if msg_ids else ""
+        if status != "sent" and outcome_label == "delivered":
+            outcome_label = status
         cur = self.store.execute(
             """
             INSERT INTO sticker_delivery_feedback (
@@ -88,10 +133,10 @@ class StickerFeedbackStore:
                 str(sticker_id or "").strip(),
                 self.store.dumps_json(msg_ids),
                 str(delivery_mode or "core_pacer").strip(),
-                str(delivery_status or "sent").strip(),
+                status,
                 float(reaction_score),
                 str(outcome_label or "delivered").strip(),
-                self.store.dumps_json(dict(outcome_meta or {})),
+                self.store.dumps_json(meta),
                 ts,
                 ts,
             ),
@@ -106,6 +151,11 @@ class StickerFeedbackStore:
         *,
         sticker_id: str = "",
         reply_to_msg_id: str = "",
+        umo: str = "",
+        persona_id: str = "",
+        bot_msg_id: str = "",
+        reaction_id: str = "",
+        strict_persona: bool = False,
         reaction_score: float = 0.0,
         outcome_label: str = "",
         outcome_meta: dict[str, Any] | None = None,
@@ -115,30 +165,35 @@ class StickerFeedbackStore:
         """Attach reaction/effectiveness feedback to the matching recent delivered sticker."""
         ts = time.time() if now is None else float(now)
         cutoff = ts - max(10.0, float(window_seconds))
-        rows = self.store.fetchall(
-            "SELECT * FROM sticker_delivery_feedback WHERE created_at >= ? ORDER BY created_at DESC, id DESC LIMIT 30",
-            (cutoff,),
-        )
-        target_row: dict[str, Any] | None = None
         clean_reply = str(reply_to_msg_id or "").strip()
         clean_sid = str(sticker_id or "").strip()
+        if not scope_key or not (clean_reply or bot_msg_id or clean_sid):
+            return None
+        rows = self.store.fetchall(
+            "SELECT * FROM sticker_delivery_feedback WHERE scope_key=? AND created_at BETWEEN ? AND ? "
+            "AND delivery_status='sent' AND (?='' OR umo=?) AND (?=0 OR persona_id=?) "
+            "ORDER BY created_at DESC, id DESC LIMIT 30",
+            (scope_key, cutoff, ts, umo, umo, int(strict_persona or bool(persona_id)), persona_id),
+        )
+        target_row = None
         for row in rows:
-            if scope_key and not scopes_match(str(row.get("scope_key") or ""), scope_key):
+            if clean_sid and row["sticker_id"] != clean_sid:
                 continue
-            if str(row.get("delivery_status") or "") != "sent":
+            if clean_reply and clean_reply not in self.store.loads_json(row["platform_msg_ids_json"], []):
                 continue
-            msg_ids = [str(m).strip() for m in self.store.loads_json(row["platform_msg_ids_json"], []) if str(m).strip()]
-            if clean_reply and clean_reply in msg_ids:
-                target_row = row
-                break
-            if clean_sid and str(row.get("sticker_id") or "") == clean_sid:
-                target_row = row
-                break
-            if not clean_reply and not clean_sid and target_row is None:
-                target_row = row
+            if bot_msg_id and self.store.loads_json(row["outcome_meta_json"], {}).get("sole_sticker_turn") != bot_msg_id:
+                continue
+            if target_row is not None:
+                return None  # Ambiguous legacy receipts, never guess by recency.
+            target_row = row
         if target_row is None:
             return None
         merged_meta = dict(self.store.loads_json(target_row["outcome_meta_json"], {}))
+        if reaction_id:
+            seen = merged_meta.get("reaction_ids") or []
+            if reaction_id in seen:
+                return None
+            merged_meta["reaction_ids"] = [*seen[-31:], reaction_id]
         if outcome_meta:
             merged_meta.update(outcome_meta)
         new_score = max(-2.0, min(2.0, float(target_row["reaction_score"] or 0.0) + float(reaction_score)))
@@ -153,6 +208,25 @@ class StickerFeedbackStore:
         )
         updated = self.store.fetchone("SELECT * FROM sticker_delivery_feedback WHERE id = ?", (int(target_row["id"]),))
         return self._row_to_dict(updated) if updated else None
+
+    def familiar_stickers(self, scope_key: str, umo: str, persona_id: str) -> set[str]:
+        """Learn a small preference from delivered choices in this exact conversation and persona."""
+        if not scope_key or not umo or not persona_id:
+            return set()
+        rows = self.store.fetchall(
+            """
+            SELECT sticker_id FROM (
+                SELECT sticker_id, reaction_score FROM sticker_delivery_feedback
+                WHERE scope_key = ? AND umo = ? AND persona_id = ? AND created_at >= ?
+                  AND delivery_status = 'sent' AND platform_msg_ids_json NOT IN ('[]', '')
+                ORDER BY created_at DESC LIMIT 80
+            ) GROUP BY sticker_id
+            HAVING min(reaction_score) >= 0 AND (count(*) >= 2 OR max(reaction_score) >= 1)
+            ORDER BY sum(reaction_score) DESC, count(*) DESC, sticker_id LIMIT 8
+            """,
+            (scope_key, umo, persona_id, time.time() - 30 * 86400),
+        )
+        return {r["sticker_id"] for r in rows}
 
     def get_sticker_effectiveness(self, sticker_id: str) -> dict[str, Any]:
         rows = self.store.fetchall(

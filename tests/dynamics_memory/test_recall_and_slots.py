@@ -199,24 +199,43 @@ def test_hidden_member_memories_are_excluded_from_recall_and_context(tmp_path: P
 
 
 def test_lazy_imports_keep_heavy_libs_unloaded() -> None:
+    import importlib.util
     import os
     import subprocess
     import sys
 
-    code = (
-        "import sys; import dynamics_memory; "
-        "assert 'numpy' not in sys.modules and 'jieba' not in sys.modules and 'faiss' not in sys.modules"
-    )
+    # AstrBot loads its own tokenizer (jieba) while importing the public plugin API.
+    # Run independent processes so that cannot mask an eager import by Memory itself.
+    code = """
+import sys
+heavy = {"numpy", "jieba", "faiss"}
+if sys.argv[1] == "headless":
+    sys.modules["astrbot"] = None
+    baseline = set()
+else:
+    import astrbot.api.event
+    import astrbot.api.star
+    baseline = heavy.intersection(sys.modules)
+assert "dynamics_memory" not in sys.modules
+import dynamics_memory
+assert heavy.intersection(sys.modules) == baseline, heavy.intersection(sys.modules) - baseline
+"""
+
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "packages")}
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=str(Path(__file__).resolve().parents[2]),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
+    modes = ["headless"]
+    if importlib.util.find_spec("astrbot") is not None:
+        modes.append("host")
+    for mode in modes:
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", code, mode],
+            cwd=str(Path(__file__).resolve().parents[2]),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=45,
+        )
+        assert proc.returncode == 0, (mode, proc.stderr)
 
 
 def test_astrbot_load_order_bootstrap_and_data_dir(tmp_path: Path, monkeypatch: Any) -> None:

@@ -34,8 +34,13 @@
     "type": "string",
     "default": ""
   },
+  "max_query_variants": {
+    "description": "最多检索词数（含首选词，1-5），命中后停止改写",
+    "type": "int",
+    "default": 3
+  },
   "custom_wikis_json": {
-    "description": "可选自定义扩展 MediaWiki 站点 JSON 列表",
+    "description": "自定义 MediaWiki 站点 JSON 列表，可填 steam_appid 联动 Steam",
     "type": "text",
     "default": "[]"
   }

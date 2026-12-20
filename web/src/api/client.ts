@@ -216,7 +216,9 @@ export async function apiRequest<T = unknown>(
   const normalizedPath = trimmedPath.startsWith("/") ? trimmedPath : `/${trimmedPath}`;
 
   if (offlineMockMode.value) {
-    return handleMockRequest(method, normalizedPath, options.body) as T;
+    const query = new URLSearchParams(parseQueryParams(normalizedPath, options.query)).toString();
+    const mockPath = query ? normalizedPath.split("?")[0] + "?" + query : normalizedPath;
+    return handleMockRequest(method, mockPath, options.body) as T;
   }
 
   // 1. AstrBot Plugin Page host bridge (handles JWT auth & /api/plug/<plugin>/ prefix automatically)

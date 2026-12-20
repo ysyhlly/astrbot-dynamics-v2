@@ -170,7 +170,8 @@ class PersonaClockService:
         return [
             str(p.get("title") or "").strip()
             for p in self.store.list_projects(persona_id)
-            if p.get("status") == "active" and str(p.get("kind") or "").lower() != "commitment"
+            if p.get("status") == "active" and p.get("stage") not in {"ready", "commitment"}
+            and str(p.get("kind") or "").lower() != "commitment"
         ]
 
     def _active_book_titles(self, persona_id: str) -> list[str]:
@@ -189,7 +190,7 @@ class PersonaClockService:
         persona_id: str,
         *,
         now: float | None = None,
-        idle_seconds: float = 0.0,
+        idle_seconds: float | None = None,
         weather_label: str = "",
         nearby_pois: list[dict[str, Any]] | None = None,
         city_name: str = "",
@@ -220,7 +221,12 @@ class PersonaClockService:
         elif clock.busy_until > ts:
             clock.state = "busy"
         else:
-            since_chat = max(float(idle_seconds), ts - clock.last_interaction_at if clock.last_interaction_at else float(idle_seconds))
+            # A fresh interaction in any room wins, including one that arrived
+            # while Core was broadcasting the batch. A fallback has no room.
+            ages = [max(0.0, float(idle_seconds))] if idle_seconds is not None else []
+            if clock.last_interaction_at:
+                ages.append(max(0.0, ts - clock.last_interaction_at))
+            since_chat = min(ages, default=0.0)
             if since_chat >= self.idle_threshold_seconds:
                 clock.state = "idle"
                 if clock.activity_code in {"sleeping", "unknown"}:
@@ -259,7 +265,7 @@ class PersonaClockService:
         persona_id: str,
         *,
         now: float | None = None,
-        idle_seconds: float = 0.0,
+        idle_seconds: float | None = None,
         weather_label: str = "",
         nearby_pois: list[dict[str, Any]] | None = None,
         city_name: str = "",
@@ -352,21 +358,40 @@ class PersonaClockService:
         draft_text: str,
         source_event_id: str = "",
         ttl_seconds: float = 7200.0,
+        kind: str = "discussion",
+        source: str = "",
+        source_ref: str = "",
+        audience_scope: str = "",
+        target_umos: list[str] | None = None,
+        payload: dict[str, Any] | None = None,
+        heat: float = 0.5,
+        dedupe_key: str = "",
     ) -> OutreachIntent:
         now = time.time()
         if self.outreach_hourly_budget > 0:
             recent = [r for r in self.store.list_outreach(persona_id) if (now - float(r.get("created_at") or 0.0)) < 3600.0]
             if len(recent) >= self.outreach_hourly_budget:
                 raise ValueError(f"本小时外联意图已达上限（{self.outreach_hourly_budget}）")
+        targets = [str(x).strip() for x in (target_umos or ([target_umo] if target_umo else [])) if str(x).strip()]
+        scope = str(audience_scope or "").strip() or (f"umo:{targets[0]}" if targets else "free")
         intent = OutreachIntent(
             persona_id=persona_id,
-            target_umo=str(target_umo or "").strip(),
+            target_umo=targets[0] if targets else "",
             topic=str(topic or "").strip()[:120],
             draft_text=str(draft_text or "").strip()[:500],
             status="pending",
             source_event_id=source_event_id,
             created_at=now,
             expires_at=now + max(60.0, float(ttl_seconds)),
+            kind=str(kind or "discussion")[:40],
+            source=str(source or ("reading" if source_event_id else "manual"))[:40],
+            source_ref=str(source_ref or source_event_id)[:200],
+            audience_scope=scope[:120],
+            target_umos=targets,
+            payload=dict(payload or {}),
+            heat=max(0.0, min(1.0, float(heat))),
+            dedupe_key=str(dedupe_key or "")[:200],
+            updated_at=now,
         )
         return self.store.save_outreach(intent)
 
@@ -374,9 +399,13 @@ class PersonaClockService:
         if status not in OUTREACH_STATUSES:
             raise ValueError(f"Unsupported outreach status: {status}")
         rows = self.store.list_outreach(persona_id)
+        allowed = set(OutreachIntent.__dataclass_fields__)
         for r in rows:
             if r["intent_id"] == intent_id:
-                intent = OutreachIntent(**{**r, "status": status})
+                data = {k: v for k, v in r.items() if k in allowed}
+                data["target_umos"] = self.store.loads_json(r.get("target_umos_json"), [])
+                data["payload"] = self.store.loads_json(r.get("payload_json"), {})
+                intent = OutreachIntent(**{**data, "status": status})
                 self.store.save_outreach(intent)
                 return intent.to_dict()
         return None
@@ -403,7 +432,8 @@ class PersonaClockService:
         self.record_event(persona_id, kind="project.start", title=f"建立创作项目《{clean_title}》", detail=proj.outline[:200])
         return proj
 
-    def advance_project(self, project_id: str, *, action: str, title: str = "", text: str = "", section: int = 1) -> CreativeProject:
+    def advance_project(self, project_id: str, *, action: str, title: str = "", text: str = "", section: int = 1,
+                        record: bool = True) -> CreativeProject:
         proj = self.store.get_project(project_id)
         if proj is None:
             raise KeyError(f"Project not found: {project_id}")
@@ -423,9 +453,10 @@ class PersonaClockService:
             idx = max(1, int(section)) - 1
             if idx >= len(proj.parts):
                 raise ValueError("段落编号不存在")
-            proj.parts[idx]["text"] = text[:1000]
-            proj.parts[idx]["revised"] = True
-            proj.stage = "ready" if all(p.get("revised") for p in proj.parts) else "revision"
+            part = proj.parts[idx]
+            part.setdefault("draft", part.get("text", ""))
+            part.update(text=text[:1000], revised=True, revision=text[:1000], revised_at=time.time())
+            proj.stage = "ready" if all(p.get("revised") or p.get("revision") for p in proj.parts) else "revision"
         elif action == "finish":
             proj.status = "completed"
             proj.stage = "completed"
@@ -436,9 +467,20 @@ class PersonaClockService:
                 proj.outline = text.strip()[:600]
         else:
             raise ValueError(f"Unsupported project action: {action}")
+        if action in {"write", "revise"} and proj.chapters:
+            # The works panel prefers the legacy chapter log to parts. Keep the
+            # original draft there and append a new entry for this exact section.
+            pos = len(proj.parts) if action == "write" else idx + 1
+            changed = proj.parts[pos - 1]
+            proj.chapters.append({
+                "index": len(proj.chapters) + 1, "section": pos, "title": changed.get("title") or f"第{pos}段",
+                "stage": "draft" if action == "write" else "revision", "carrier_name": proj.carrier_name,
+                "text": changed["text"], "note_id": "", "created_at": time.time(),
+            })
         proj.revision += 1
         self.store.save_project(proj)
-        self.record_event(proj.persona_id, kind=f"project.{action}", title=f"创作项目《{proj.title}》：{action}")
+        if record:
+            self.record_event(proj.persona_id, kind=f"project.{action}", title=f"创作项目《{proj.title}》：{action}")
         return proj
 
     def build_context_block(self, persona_id: str) -> str:

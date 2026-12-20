@@ -74,7 +74,7 @@ def register_steam_api(
 
     def _build_groups_summary() -> list[dict[str, Any]]:
         groups = store.list_group_settings()
-        active_sids = {s.steam_id for s in store.list_active_sessions() if s.state == "playing"}
+        active_sids = set(poller.current_sessions())
         out: list[dict[str, Any]] = []
         for g in groups:
             members = store.list_group_players(g.group_id)
@@ -93,7 +93,7 @@ def register_steam_api(
             1
             for b in bindings
             if b["steam_id"] in active_sids
-            or ((st := poller.last_statuses.get(b["steam_id"])) is not None and st.is_online)
+            or ((st := poller.status_for(b["steam_id"])) is not None and st.is_online)
         )
         return {
             "status": "ok",
@@ -101,6 +101,9 @@ def register_steam_api(
             "polling": poller.is_polling,
             "last_poll_at": poller.last_poll_at,
             "last_error": poller.last_error,
+            "last_success_at": poller.health.success,
+            "retry_at": poller.health.retry_at,
+            "unknown_count": poller.unknown_count(),
             "api_key_set": bool(str(cfg.get("steam_api_key") or "").strip()),
             "total_bindings": len(bindings),
             "online_count": online_count,
@@ -128,18 +131,20 @@ def register_steam_api(
         def _load() -> dict[str, Any]:
             now_ts = time.time()
             raw_items = store.list_bindings_with_groups(group_id=group_id)
-            active_map = {s.steam_id: s for s in store.list_active_sessions() if s.state == "playing"}
+            active_map = poller.current_sessions(now_ts)
             enriched: list[dict[str, Any]] = []
             for item in raw_items:
                 sid = item["steam_id"]
                 sess = active_map.get(sid)
-                st = poller.last_statuses.get(sid)
-                pstate = st.personastate if st is not None else (1 if sess else 0)
+                st = poller.status_for(sid)
+                pstate = st.personastate if st is not None else (1 if sess else -1)
                 enriched.append(
                     {
                         **item,
                         "online_state": pstate,
-                        "online_label": "游戏中" if sess else PERSONA_STATE_LABELS.get(pstate, "离线"),
+                        "online_label": "游戏中" if sess else PERSONA_STATE_LABELS.get(pstate, "未知"),
+                        "last_confirmed_at": poller.health.confirmed.get(sid, 0),
+                        "status_known": pstate >= 0,
                         "is_online": bool(sess or (st is not None and st.is_online)),
                         "is_playing": sess is not None,
                         "current_game_id": sess.game_id if sess else None,
@@ -357,7 +362,7 @@ def register_steam_api(
         **kwargs: Any,
     ) -> dict[str, Any]:
         p = _merge(query, body, kwargs)
-        res = await poller.poll_once(notify=_as_bool(p.get("notify"), False))
+        res = await poller.poll_once(notify=_as_bool(p.get("notify"), False), manual=True)
         overview = await asyncio.to_thread(_build_overview)
         return {"status": "ok", **res, "overview": overview}
 

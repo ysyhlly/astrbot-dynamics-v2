@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import sys
 from pathlib import Path
+
+import pytest
 
 from chat_dynamics.api import CoreWebHost
 from chat_dynamics.main import ChatDynamicsPlugin
@@ -205,7 +209,7 @@ def test_core_web_api_and_static_asset_security(tmp_path: Path) -> None:
             # Capabilities & Slots
             st, caps = await web.dispatch_http("GET", "/api/dynamics/capabilities")
             assert st == 200 and caps["sdk_version"] == SDK_API_VERSION
-            assert [t["tab_id"] for t in caps["tabs"]] == ["core", "world"]
+            assert [t["tab_id"] for t in caps["tabs"]] == ["core", "autonomy", "world"]
 
             st, slots = await web.dispatch_http("GET", "/api/dynamics/slots")
             assert st == 200 and len(slots["slots"]) == 6
@@ -306,8 +310,12 @@ def test_plugin_entrypoint_lifecycle_and_filter_first(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
-def test_real_astrbot_context_contract_routes_static_persona_and_attachments(tmp_path: Path) -> None:
+def test_real_astrbot_context_contract_routes_static_persona_and_attachments(tmp_path: Path, monkeypatch) -> None:
     """Contract test mirroring real AstrBot srv_plug_route exact matching, JWT auth, Plugin Pages, and should_call_llm."""
+    # This simulated dashboard and sender require tuple responses and str/dict bubbles.
+    monkeypatch.setitem(sys.modules, "astrbot.api.web", None)
+    monkeypatch.setitem(sys.modules, "astrbot.api.event", None)
+
     async def run() -> None:
         hub = reset_hub()
         registered_web_apis: list[tuple[str, object, list[str], str]] = []
@@ -344,15 +352,14 @@ def test_real_astrbot_context_contract_routes_static_persona_and_attachments(tmp
             async def srv_plug_route(
                 self, subpath: str, method: str = "GET", *, auth_header: str = "", body: dict | None = None, query: dict | None = None
             ) -> tuple[int, dict]:
-                """Simulates AstrBot dashboard/server.py srv_plug_route: JWT check + exact string match + 0-arg handler."""
+                """Simulate the dashboard's JWT check and exact route matching."""
                 if auth_header != "Bearer valid-dashboard-jwt":
                     return 401, {"error": "Unauthorized"}
                 target = "/" + subpath.lstrip("/")
                 m = method.upper()
                 for route, handler, methods, _desc in registered_web_apis:
                     if route == target and m in methods:
-                        # Real AstrBot calls handler() with zero positional arguments.
-                        return await handler(body=body, query=query)
+                        return await handler(body=body, query=query or {})
                 return 404, {"error": f"Not found: {m} {target}"}
 
             def get_all_embedding_providers(self) -> list:
@@ -502,9 +509,42 @@ def test_real_astrbot_context_contract_routes_static_persona_and_attachments(tmp
     asyncio.run(run())
 
 
+@pytest.mark.skipif(importlib.util.find_spec("astrbot") is None, reason="requires AstrBot dashboard API")
+def test_host_web_response_with_explicit_query(tmp_path: Path, monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    import astrbot.api.web as web
+
+    # Preserve the actual PluginResponse, inspecting the payload at its public factory.
+    json_response = Mock(wraps=web.json_response)
+    monkeypatch.setattr(web, "json_response", json_response)
+    mounted = {}
+
+    class Dashboard:
+        def register_web_api(self, route, handler, methods, desc):
+            mounted[methods[0], route] = handler
+
+    async def run() -> None:
+        _, store, handle, scheduler, host, _, _ = _make_stack(tmp_path)
+        try:
+            assert host.mount_on_astrbot(Dashboard())
+            handler = mounted["GET", "/astrbot_plugin_chat_dynamics/dynamics/capabilities"]
+            response = await handler(query={})
+            json_response.assert_called_once()
+            assert json_response.call_args.args[0]["sdk_version"] == SDK_API_VERSION
+            assert json_response.call_args.kwargs["status_code"] == 200
+            assert response.status_code == 200
+        finally:
+            host.unmount()
+            await scheduler.close()
+            handle.dispose()
+            store.close()
+
+    asyncio.run(run())
+
+
 def test_astrbot_plugin_request_query_and_startools_data_dir(tmp_path: Path, monkeypatch) -> None:
     """Regression test for live AstrBot PluginRequest.query (no .args) and StarTools.get_data_dir."""
-    import sys
     import types
 
     async def run() -> None:
@@ -714,9 +754,9 @@ def test_core_full_schema_matrix_replay_and_peek_context(tmp_path: Path) -> None
         ext.use("before_reply_context", lambda c: (c.add_block("world", "当前时间 16:00，晴朗微风，正在书房看书。"), c)[1], priority=20)
 
         try:
-            # 1. Full grouped schema config (9 groups incl. reply-context) + single-group reset
+            # 1. Full grouped schema config (10 groups incl. reply-context + autonomy) + single-group reset
             st, cfg_res = await web.dispatch_http("GET", "/api/dynamics/core/config")
-            assert st == 200 and cfg_res["total_keys"] >= 140 and len(cfg_res["groups"]) == 9
+            assert st == 200 and cfg_res["total_keys"] >= 140 and len(cfg_res["groups"]) == 10
             assert "context" in {group.get("id") for group in cfg_res["groups"]}
             assert "debounce_seconds" in cfg_res["config"] and "chars_per_second" in cfg_res["config"]
 
@@ -1216,7 +1256,7 @@ def test_native_llm_suppression_private_group_shadow_and_passthrough(tmp_path: P
     asyncio.run(run())
 
 
-def test_core_experience_fixes_regression_suite(tmp_path: Path) -> None:
+def test_core_experience_fixes_regression_suite(tmp_path: Path, monkeypatch) -> None:
     """Regression tests for CORE-01/02/03/05/06/07/08/09/10/13/14/16/17/18 and XMOD-01/02/03."""
     import json
 
@@ -1224,6 +1264,8 @@ def test_core_experience_fixes_regression_suite(tmp_path: Path) -> None:
     from chat_dynamics.services import BuiltinPacer, BuiltinParticipationDecider, ConversationDAG, ConversationRouter
     from chat_dynamics.services.console_ops import load_full_core_config, run_turn_replay, save_full_core_config
 
+    # FakeCtx collects plain fallback text for both successful and failed turns.
+    monkeypatch.setitem(sys.modules, "astrbot.api.event", None)
     raw_schema = json.loads(
         (Path(__file__).resolve().parents[2] / "packages" / "chat_dynamics" / "config_schema.json").read_text("utf-8-sig")
     )
@@ -1316,7 +1358,10 @@ def test_core_experience_fixes_regression_suite(tmp_path: Path) -> None:
             assert r_email.explicit_mention is False and r_email.vocative_mention is False
             n_voc = dag.add_message(msg_id="n2", user_id="u1", sender_name="Alice", text="我跟小安说好了", timestamp=11.0)
             r_voc, _, _ = router.route_deterministic(dag, n_voc, bot_id="bot", bot_names=("AI", "小安"))
-            assert r_voc.explicit_mention is False and r_voc.vocative_mention is True
+            assert not r_voc.explicit_mention and not r_voc.vocative_mention  # reported speech
+            direct = dag.add_message(msg_id="n3", user_id="u1", sender_name="Alice", text="小安，帮我看看", timestamp=12.0)
+            called, _, _ = router.route_deterministic(dag, direct, bot_id="bot", bot_names=("AI", "小安"))
+            assert not called.explicit_mention and called.vocative_mention
 
             # 3. CORE-01 + CORE-02 + CORE-16 (None group_id -> private chat, tool_loop_agent + image_urls + failure notice)
             class Image:
@@ -1416,10 +1461,24 @@ def test_core_experience_fixes_regression_suite(tmp_path: Path) -> None:
             )
             assert rep["changed"] is True
 
-            # 8. XMOD-01 schema planned check (155 keys: reply-context group adds reply_history_messages,
-            # host_history_messages and quote_max_chars on top of the previous 152)
+            # The growth settings are opt-in and part of the persisted schema.
             full_cfg = load_full_core_config(plugin.scheduler)
-            assert len(full_cfg) == 155
+            life_defaults = {"autonomy_life_enabled": False, "autonomy_life_sharing_enabled": False,
+                             "autonomy_growth_life_writes_only": False, "autonomy_life_daily_limit": 6,
+                             "autonomy_life_min_gap_minutes": 90}
+            intake_defaults = {"core_local_text": False, "media_input_mode": "off", "media_video_vision": False}
+            assert len(full_cfg) == 180 + len(life_defaults) + len(intake_defaults)
+            assert {key: full_cfg[key] for key in intake_defaults} == intake_defaults
+            assert full_cfg["threadlm_enabled"] is True
+            assert full_cfg["recipient_routing_enabled"] and full_cfg["recipient_review_enabled"]
+            assert {k: full_cfg[k] for k in life_defaults} == life_defaults
+            assert full_cfg["natural_dialogue_personas"] == []
+            assert not full_cfg["autonomy_agency_enabled"]
+            assert full_cfg["autonomy_agency_steps"] == 2 and full_cfg["autonomy_agency_reserve"] == 1
+            assert full_cfg["autonomy_growth_writes_only"] is False
+            assert full_cfg["autonomy_growth_enabled"] is False
+            assert full_cfg["autonomy_growth_interval_hours"] == 4
+            assert set(full_cfg) == {it["key"] for g in raw_schema["groups"] for it in g["items"]}
             assert {"reply_history_messages", "host_history_messages", "quote_max_chars"} <= set(full_cfg)
             assert "private_reply_provider_id" in full_cfg
             planned_items = [it["key"] for g in raw_schema["groups"] for it in g["items"] if it.get("planned") is True]
@@ -1428,5 +1487,30 @@ def test_core_experience_fixes_regression_suite(tmp_path: Path) -> None:
         finally:
             steam_ext.dispose()
             await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_autonomy_api_modes_and_journal_contract(tmp_path: Path) -> None:
+    async def run() -> None:
+        _hub, store, handle, scheduler, web, *_ = _make_stack(tmp_path)
+        try:
+            st, overview = await web.dispatch_http("GET", "/api/dynamics/core/autonomy/overview")
+            assert st == 200 and overview["mode"] == "off" and "stats" in overview and isinstance(overview.get("group_profiles"), list)
+            st, empty = await web.dispatch_http("GET", "/api/dynamics/core/autonomy/cycles")
+            assert st == 200 and empty["total"] == 0
+            st, switched = await web.dispatch_http("POST", "/api/dynamics/core/autonomy/mode", body={"mode": "shadow"})
+            assert st == 200 and switched["mode"] == "shadow"
+            assert scheduler.runtime_tuning["autonomy_mode"] == "shadow"
+            st, bad = await web.dispatch_http("POST", "/api/dynamics/core/autonomy/mode", body={"mode": "loud"})
+            assert st == 400
+            st, exported = await web.dispatch_http("GET", "/api/dynamics/core/autonomy/export")
+            assert st == 200 and exported["count"] == 0 and exported["jsonl"] == ""
+            st, missing = await web.dispatch_http("POST", "/api/dynamics/core/autonomy/label",
+                                                 body={"cycle_id": "nope", "label": "should_send"})
+            assert st == 400
+        finally:
+            await scheduler.close()
+            handle.dispose()
 
     asyncio.run(run())

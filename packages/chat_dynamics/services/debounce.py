@@ -22,65 +22,21 @@ from ..defaults import (
     DEFAULT_PENDING_INPUT_TIMEOUT,
 )
 from ..models import DebounceItem, DebounceResult
-from .pending_input import PendingInputManager, SoftTimeoutCallback
+from .graph_identity import match_bot_call as match_bot_call
+from .pending_input import IncompletenessDetector, PendingInputManager, SoftTimeoutCallback
 
 logger = logging.getLogger("chat_dynamics.debounce")
 
 _TOPIC_SHIFT_RE = re.compile(r"^(?:换个话题|另一个问题|另外问(?:个|一下)|说个别的|与此无关)")
 ROOM_SLOT_KEY = "__room__"
 _BUSY_RESUME_SHORT_DELAY = 0.05
-
-
-class IncompletenessDetector:
-    """Zero-dependency bilingual incompleteness detector for turn-taking debounce."""
-
-    RE_ZH_CONJ = re.compile(
-        r"(?:因为|所以|但是|但|而且|并且|如果|要是|假如|虽然|虽说|不过|然后|还有|以及|或者|或是|另外|话说|就是说|也就是|比如|譬如|哪怕|万一|既然|不仅|况且|除非|免得|以防|只要|只有)"
-        r"[，,、:：…\.。 \t~～]*$",
-        re.IGNORECASE,
-    )
-    RE_ZH_CONJ_EXEMPT = re.compile(r"(?:然后呢|所以呢|不过如此|知其所以然|理所当然)[？?。！!\s]*$")
-    RE_EN_CONJ = re.compile(
-        r"\b(?:and|or|but|because|so|if|then|although|even\s+though|also|plus|yet|while|when|since|unless|until|otherwise|cuz|cos)\b"
-        r"[\s.,:;~…—\-_]*$",
-        re.IGNORECASE,
-    )
-    RE_EN_CONJ_EXEMPT = re.compile(
-        r"\b(?:think|hope|guess|suppose|believe|told\s+you|see\s+you|okay|ok|alright)\s+(?:so|then)\b[\s.!?]*$",
-        re.IGNORECASE,
-    )
-    RE_HANGING_PUNCT = re.compile(r"(?:\.{2,}|…+|。{2,}|——+|—+|--+|[,，、\\:：;；])\s*$")
-    RE_SUSPENSION = re.compile(
-        r"^\s*(?:等一下|等等|稍等|稍等一下|等我一下|等下|等会|等会儿|慢着|别急|先别|马上来|"
-        r"wait|hold\s+on|one\s+sec|sec|gimme\s+a\s+sec|brb)[\s.,!~…—\-]*$",
-        re.IGNORECASE,
-    )
-    RE_HANGING_HEAD = re.compile(
-        r"^\s*(?:我刚才|刚才|刚刚|关于|至于|对于|按照|根据|如果说|我想说|实际上|其实|你看|还有)[^。！？!?]+$"
-    )
-    AUTONOMOUS_COMPLETE = frozenset(
-        {
-            "好", "好的", "行", "不行", "可以", "收到", "明白", "对", "对的", "是的", "不是",
-            "没问题", "知道", "知道了", "不用", "谢谢", "没事", "算了", "6", "666", "确实",
-            "赞", "早", "晚安", "拜拜", "再见", "哈哈", "哈哈哈", "草",
-            "ok", "okay", "kk", "yes", "no", "yep", "nope", "sure", "fine", "thanks", "ty", "lol",
-        }
-    )
-    BRACKET_PAIRS = (("(", ")"), ("[", "]"), ("{", "}"), ("（", "）"), ("【", "】"), ("《", "》"), ("「", "」"))
-
-    def is_incomplete(self, text: str) -> bool:
-        clean = (text or "").strip()
-        if not clean or clean.lower() in self.AUTONOMOUS_COMPLETE:
-            return False
-        if self.RE_SUSPENSION.match(clean) or clean.count("```") % 2 != 0:
-            return True
-        if any(clean.count(o) > clean.count(c) for o, c in self.BRACKET_PAIRS):
-            return True
-        if self.RE_ZH_CONJ.search(clean) and not self.RE_ZH_CONJ_EXEMPT.search(clean):
-            return True
-        if self.RE_EN_CONJ.search(clean) and not self.RE_EN_CONJ_EXEMPT.search(clean):
-            return True
-        return bool(self.RE_HANGING_PUNCT.search(clean) or (len(clean) <= 18 and self.RE_HANGING_HEAD.match(clean)))
+_SHORT_QUESTION_SECONDS = 0.60
+_NAME_CALL_SECONDS = 0.75
+_SHORT_QUESTION_RE = re.compile(
+    r"(?:.[吗呢]|怎么(?:了|办|样|看|说)|为(?:什么|啥)|干(?:嘛|啥)|做什么|在哪(?:里|儿)?|"
+    r"几(?:点|岁)(?:了)?|多少(?:钱)?|是(?:谁|什么|啥)|在不在|行不行|好不好|可不可以|有没有|了没)[呀啊哦~～]*$"
+)
+_NAME_SEPARATOR = " ，,：:、\t\n"
 
 
 @dataclass(slots=True)
@@ -94,7 +50,7 @@ class _DebounceSlot:
     due_at: float = 0.0
     eff_cap: float = DEFAULT_DEBOUNCE_MAX_CAP
     was_extended: bool = False
-    has_direct_tail: bool = False
+    direct_speakers: set[str] = field(default_factory=set)
     deferred_while_busy: bool = False
     dropped_fragments: int = 0
     coalesce_count: int = 0
@@ -174,10 +130,21 @@ class DebounceBuffer:
             self.direct_complete_tail_seconds = max(0.0, min(10.0, float(direct_complete_tail_seconds)))
         self.pending.configure(pending_input_timeout=pending_input_timeout, pending_input_soft_timeout=pending_input_soft_timeout)
 
-    def _effective_direct_tail(self, text: str) -> float:
+    def _effective_direct_tail(self, text: str, *, name_only: bool = False, addressed_clause: str = "") -> float:
         clean = (text or "").strip()
-        if clean and clean != "[图片]" and (clean[-1] in "。！？?!" or len(clean) >= 10):
-            return min(self.direct_complete_tail_seconds, self.direct_tail_seconds)
+        complete = min(self.direct_complete_tail_seconds, self.direct_tail_seconds)
+        # A short vocative lead-in (e.g. “小安，快看！”) often precedes the actual question.
+        fragment = addressed_clause.strip("。！？?!~～呀啊 ")
+        if fragment and len(fragment) <= 3 and not _SHORT_QUESTION_RE.search(fragment):
+            return self.direct_tail_seconds
+        if clean and clean[-1] in "。！？?!":
+            return complete
+        if name_only:
+            return min(self.direct_tail_seconds, max(complete, _NAME_CALL_SECONDS))
+        if len(clean) >= 10:
+            return complete
+        if _SHORT_QUESTION_RE.search(clean):
+            return min(self.direct_tail_seconds, max(complete, _SHORT_QUESTION_SECONDS))
         return self.direct_tail_seconds
 
     def _spawn(self, coro: Awaitable[Any]) -> asyncio.Task[Any]:
@@ -212,7 +179,7 @@ class DebounceBuffer:
     def _reset_slot_state_locked(self, slot: _DebounceSlot) -> None:
         slot.items.clear()
         slot.was_extended = False
-        slot.has_direct_tail = False
+        slot.direct_speakers.clear()
         slot.deferred_while_busy = False
         slot.dropped_fragments = 0
         slot.coalesce_count = 0
@@ -229,12 +196,14 @@ class DebounceBuffer:
         consolidated = self._consolidate_items(items)
         is_room = slot.user_id == ROOM_SLOT_KEY
         res_user_id = (items[-1].user_id or slot.user_id) if is_room else slot.user_id
+        if is_room and slot.direct_speakers:
+            res_user_id = next((it.user_id for it in reversed(items) if it.user_id in slot.direct_speakers), res_user_id)
         meta = {
             "start_time": slot.start_time,
             "end_time": now,
             "duration": max(0.0, round(now - slot.start_time, 3)),
             "was_extended": slot.was_extended,
-            "has_direct_tail": slot.has_direct_tail,
+            "has_direct_tail": bool(slot.direct_speakers),
             "room_batch": is_room,
             "dropped_fragments": slot.dropped_fragments,
             "coalesce_count": slot.coalesce_count,
@@ -271,22 +240,9 @@ class DebounceBuffer:
 
                 if was_deferred or cap_expired or not timer_alive or remaining <= _BUSY_RESUME_SHORT_DELAY:
                     slot.deferred_while_busy = False
-                    last_uid = slot.items[-1].user_id
-                    same_texts = [it.text for it in slot.items if not it.user_id or it.user_id == last_uid]
-                    merged_same = self._merge_texts(same_texts, max_chars=self.max_turn_chars)
-                    slot_incomplete = self.detector.is_incomplete(merged_same)
-                    eff_dir = self._effective_direct_tail(merged_same)
-                    target_tail = self.extended_cooldown if slot_incomplete else (min(eff_dir, self.base_cooldown) if slot.has_direct_tail else self.base_cooldown)
-                    since_touch = max(0.0, now - slot.last_touch_time) if slot.last_touch_time > 0.0 else target_tail
-                    touch_grace = max(0.0, target_tail - since_touch) if not cap_expired else 0.0
-                    if cap_expired:
-                        delay = _BUSY_RESUME_SHORT_DELAY
-                    elif was_deferred or remaining <= _BUSY_RESUME_SHORT_DELAY:
-                        delay = max(_BUSY_RESUME_SHORT_DELAY, touch_grace)
-                    else:
-                        delay = max(remaining, touch_grace)
-                    if slot.has_direct_tail and not slot_incomplete:
-                        delay = min(delay, max(_BUSY_RESUME_SHORT_DELAY, eff_dir))
+                    # The computed deadline already includes the owner's tail, group override and cap.
+                    # A bystander may be the last item in the room without owning that deadline.
+                    delay = _BUSY_RESUME_SHORT_DELAY if cap_expired else max(_BUSY_RESUME_SHORT_DELAY, remaining)
                     slot.epoch += 1
                     epoch = slot.epoch
                     if slot.timer_task and not slot.timer_task.done():
@@ -310,6 +266,8 @@ class DebounceBuffer:
         immediate: bool = False,
         room_batch: bool = False,
         direct_tail: bool = False,
+        bot_call: str = "",
+        addressed_elsewhere: bool = False,
         base_cooldown: float | None = None,
         dispatch_async: bool = False,
     ) -> None:
@@ -339,15 +297,37 @@ class DebounceBuffer:
             if self._closed:
                 raise RuntimeError("DebounceBuffer is closed.")
             is_busy = umo in self._busy_umos
+            bounded_text = self._merge_texts([clean], max_chars=self.max_turn_chars)
+            item = DebounceItem(
+                text=bounded_text, event=event, timestamp=now, msg_id=msg_id, reply_to_id=reply_to_id,
+                mentioned_users=list(mentioned_users or ()), image_attachments=list(image_attachments or ()),
+                user_id=user_id, sender_name=sender_name or user_id,
+            )
+            topic_shift = bool(_TOPIC_SHIFT_RE.match(clean))
+            # Check ownership before claiming. A claim cancels the pending semantic wait, even for a quoted aside.
+            if pending := self.pending.pending_for(umo, user_id, now=now):
+                if addressed_elsewhere:
+                    return
+                if not topic_shift and pending.result.metadata.get("has_direct_tail"):
+                    direct_tail = True
+            if slot.direct_speakers and not direct_tail and (addressed_elsewhere or user_id not in slot.direct_speakers):
+                # Keep interjections as room context only. They cannot split, evict or retime an active request.
+                # A speaker explicitly turning elsewhere is already recorded separately in the DAG.
+                if user_id not in slot.direct_speakers:
+                    if len(slot.items) < self.max_fragments:
+                        slot.items.append(item)
+                    else:
+                        slot.dropped_fragments += 1
+                return
             slot.on_flush = on_flush
             slot.last_touch_time = now
 
-            topic_shift = bool(_TOPIC_SHIFT_RE.match(clean))
             if not is_busy and slot.items and topic_shift:
                 separated = self._extract_locked(slot, now)
 
-            if topic_shift:
+            if topic_shift and not addressed_elsewhere:
                 self.pending.clear_user(umo, user_id)
+            if topic_shift or addressed_elsewhere:
                 prior_items, prior_start, prior_deadline, prior_coalesces = [], 0.0, None, 0
             else:
                 prior_items, prior_start, prior_deadline, prior_coalesces = self.pending.claim_for_user(umo, user_id, now=now)
@@ -366,30 +346,31 @@ class DebounceBuffer:
                 slot.start_time = now
                 slot.cap_started_at = now
                 slot.was_extended = False
-                slot.has_direct_tail = False
+                slot.direct_speakers.clear()
                 slot.deferred_while_busy = False
                 slot.dropped_fragments = 0
                 slot.coalesce_count = 0
                 slot.input_deadline = None
 
             if direct_tail:
-                slot.has_direct_tail = True
+                slot.direct_speakers.add(user_id)
 
-            bounded_text = self._merge_texts([clean], max_chars=self.max_turn_chars)
-            slot.items.append(
-                DebounceItem(
-                    text=bounded_text, event=event, timestamp=now, msg_id=msg_id, reply_to_id=reply_to_id,
-                    mentioned_users=list(mentioned_users or ()), image_attachments=list(image_attachments or ()),
-                    user_id=user_id, sender_name=sender_name or user_id,
-                )
-            )
+            slot.items.append(item)
             if len(slot.items) > self.max_fragments:
                 slot.dropped_fragments += len(slot.items) - self.max_fragments
-                del slot.items[: len(slot.items) - self.max_fragments]
+                while len(slot.items) > self.max_fragments:
+                    victim = next((i for i, it in enumerate(slot.items) if it.user_id not in slot.direct_speakers), 0)
+                    del slot.items[victim]
+                slot.direct_speakers.intersection_update(it.user_id for it in slot.items)
 
             same_speaker_texts = [it.text for it in slot.items if not it.user_id or it.user_id == user_id]
             candidate = self._merge_texts(same_speaker_texts or [bounded_text], max_chars=self.max_turn_chars)
-            incomplete = self.detector.is_incomplete(candidate)
+            # Check the latest clause separately so a leading call or earlier sentence cannot hide “等一下”.
+            leading = bool(bot_call and bounded_text.casefold().startswith(bot_call.casefold()))
+            clause = bounded_text[len(bot_call):].lstrip(_NAME_SEPARATOR) if leading else bounded_text
+            incomplete = self.detector.is_incomplete(candidate) or (
+                bool(slot.direct_speakers) and clause != candidate and self.detector.is_incomplete(clause)
+            )
             if incomplete:
                 slot.was_extended = True
 
@@ -402,8 +383,10 @@ class DebounceBuffer:
             remaining_cap = eff_cap - elapsed
 
             desired = eff_ext if incomplete else eff_base
-            if slot.has_direct_tail and not incomplete:
-                desired = min(self._effective_direct_tail(candidate), desired)
+            if slot.direct_speakers and not incomplete:
+                name_only = leading and clause in ("", "啊", "呀", "~", "～")
+                direct_wait = self._effective_direct_tail(bounded_text, name_only=name_only, addressed_clause=clause if bot_call else "")
+                desired = min(direct_wait, desired)
 
             if is_busy:
                 slot.epoch += 1
@@ -473,7 +456,8 @@ class DebounceBuffer:
         self.pending.begin_judging(result, user_id=user_id or result.user_id, items=items or result.items)
 
     def is_turn_current(self, result: DebounceResult | None) -> bool:
-        return self.pending.is_current(result)
+        return bool(result is not None and self.pending.is_current(result)
+                    and result.metadata.get("session_generation", 0) == self._session_generations.get(result.umo, 0))
 
     def finish_judging(self, result: DebounceResult | None) -> None:
         self.pending.finish_judging(result)
@@ -570,6 +554,7 @@ class DebounceBuffer:
                 kept = [it for it in room_slot.items if it.user_id != user_id]
                 if len(kept) != len(room_slot.items):
                     had = True
+                    room_slot.direct_speakers.discard(user_id)
                     if not kept:
                         room_slot.epoch += 1
                         self._reset_slot_state_locked(room_slot)

@@ -20,6 +20,8 @@ from chat_dynamics.sdk import (
     TurnEvent,
     get_hub,
 )
+from chat_dynamics.sdk.growth import group_id as actual_group_id
+from chat_dynamics.sdk.growth import group_scope
 
 from ..api import get_config_manager, register_memory_api
 from ..defaults import (
@@ -32,9 +34,11 @@ from ..defaults import (
 )
 from ..models import EvidenceTurn
 from ..store import ChronicleStore, UnifiedMemoryStore
+from .catchup_binding import CatchupBinding, addressed_request
 from .chronicle import ChronicleService
 from .command_helpers import normalize_persona_id
 from .commands import MemoryCommandSuite
+from .conversation_trace import attach as attach_conversation_trace
 from .decision_context import DecisionContextService
 from .extraction import UnifiedExtractionService
 from .feedback_distill import FeedbackDistillService
@@ -44,44 +48,26 @@ from .feedback_export import FeedbackExportService
 from .followup_queue import FollowupQueueService
 from .impression import ImpressionService
 from .learning import LearningService
-from .recall import grounded_hits, passes_group_threshold
 from .memory_correction import MemoryCorrectionService
-from .recall import HybridRecallService
+from .preference_access import bind_controls, get_preferences, learnable, prepare_context
+from .recall import HybridRecallService, grounded_hits, passes_group_threshold
 from .runtime_bg import (
-    EXTRACT_BG_TIMEOUT_S,
-    EXTRACT_FAILURE_COOLDOWN_S,
     MAINTENANCE_INTERVAL_S,
     MAX_EXTRACT_PER_TICK,
     cfg_float,
-    find_ready_extraction_umos,
     find_ready_feedback_target,
+    schedule_extractions,
     schedule_feedback_cycle,
     schedule_impression_refresh,
     schedule_memory_correction,
 )
+from .runtime_helpers import _clean_mentioned_ids, _parse_id_set
 from .text_utils import index_text
 
 logger = logging.getLogger("dynamics_memory.runtime")
 
 _IMPRESSION_NEG_CACHE_TTL_S = 120.0
 _RECENT_CACHE_TTL_S = 300.0
-
-
-def _parse_id_set(raw: Any) -> set[str]:
-    if not raw:
-        return set()
-    if isinstance(raw, (list, tuple, set)):
-        return {str(x).strip() for x in raw if str(x).strip()}
-    parts = str(raw).replace("，", ",").replace("；", ",").replace(";", ",").replace("\n", ",").split(",")
-    return {p.strip() for p in parts if p.strip()}
-
-
-def _clean_mentioned_ids(raw: Any) -> list[str]:
-    if isinstance(raw, (list, tuple, set)):
-        return list(dict.fromkeys(str(x).strip() for x in raw if str(x or "").strip()))
-    if isinstance(raw, str) and raw.strip():
-        return [raw.strip()]
-    return []
 
 
 class DynamicsMemoryRuntime:
@@ -126,7 +112,7 @@ class DynamicsMemoryRuntime:
 
         self.recall_service = HybridRecallService(self.store, self.handle, self.config)
         self.learning_service = LearningService(self.store)
-        self.followup_queue = FollowupQueueService(self.store, self.config)
+        self.followup_queue = FollowupQueueService(self.store, self.config, allowed=self._is_umo_allowed)
         self.impression_service = ImpressionService(
             self.store, self.learning_service, self.handle, self.config, followup_queue=self.followup_queue
         )
@@ -150,6 +136,8 @@ class DynamicsMemoryRuntime:
         )
         self._inflight_extractions: set[str] = set()
         self._extract_cooldown_until: dict[str, float] = {}
+        self._last_extract_run: dict[str, float] = {}
+        self._last_extract_sweep: dict[str, float] = {}
         self._inflight_impressions: set[tuple[str, str]] = set()
         self._impression_cooldown_until: dict[tuple[str, str], float] = {}
         self._impression_neg_cache: dict[tuple[str, str], float] = {}
@@ -157,16 +145,17 @@ class DynamicsMemoryRuntime:
         self._feedback_cooldown_until: dict[str, float] = {}
         self._inflight_corrections: set[str] = set()
         self._recent_injected_memories: dict[str, tuple[float, list[int]]] = {}
-        self._recent_followup_cues: dict[tuple[str, str], tuple[float, int]] = {}
         self._last_maintenance: dict[str, float] = {}
         self._inflight_backfill_checks: set[tuple[str, str]] = set()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
+        bind_controls(self)
         self._register_slots_and_hooks()
         register_memory_api(
             self.handle, self.store, self.chronicle_store, self.recall_service, self.learning_service,
             self.chronicle_service, self.extraction_service, runtime_config=self.config, base_config=self._base_config,
             feedback_eval=self.feedback_eval, feedback_distill=self.feedback_distill, feedback_export=self.feedback_export,
+            growth_access=self._is_umo_allowed,
         )
 
     def _is_umo_allowed(self, umo: str, group_id: str = "", *, sender_id: str = "") -> bool:
@@ -175,6 +164,8 @@ class DynamicsMemoryRuntime:
         platform = clean_umo.split(":", 1)[0].strip() if ":" in clean_umo else ""
         sid = str(sender_id or "").strip()
         cands = {x for x in (clean_umo, eff_gid, sid, f"{platform}:{sid}" if (platform and sid) else "") if x}
+        if group_scope(clean_umo):
+            cands.add(actual_group_id(clean_umo))
         disabled = _parse_id_set(self.config.get("access_control_disabled_ids"))
         if disabled and (disabled & cands):
             return False
@@ -205,11 +196,15 @@ class DynamicsMemoryRuntime:
         self.handle.on("on_persona_changed", self._on_persona_changed, priority=50)
         self.handle.use("before_decision_context", self._before_decision_context, priority=20)
         self.handle.use("before_reply_context", self._before_reply_context, priority=20)
+        self.catchup = CatchupBinding(self)
 
     async def _on_turn_ingested(self, event: TurnEvent) -> None:
         if not event.umo or not event.text.strip():
             return
         if not self._is_umo_allowed(event.umo, event.group_id, sender_id=event.sender_id):
+            return
+        meta = event.metadata or {}
+        if not learnable(self._hub, event.umo, event.sender_id, meta):
             return
         hidden = await self.store.arun(lambda: self.chronicle_store.is_hidden(event.umo, "member", event.sender_id))
         tokenizer = str(self.config.get("tokenizer", "builtin"))
@@ -228,7 +223,10 @@ class DynamicsMemoryRuntime:
         )
         saved_turn = await self.store.arun(
             lambda: self.store.add_evidence(turn, indexed_tokens=index_text(turn.text, tokenizer=tokenizer))
+            if learnable(self._hub, turn.umo, turn.sender_id, turn.metadata) else None
         )
+        if saved_turn is None:
+            return
         if not event.is_bot and not hidden and self.config.get("learning_group_relations_enabled", True):
             meta = event.metadata if isinstance(event.metadata, dict) else {}
             reply_target = str(meta.get("reply_to_sender_id") or meta.get("reply_sender_id") or "").strip()
@@ -249,12 +247,19 @@ class DynamicsMemoryRuntime:
                 )
             )
         if not event.is_bot and not hidden:
+            if self.config.get("feedback_learning_enabled", True) and turn.metadata.get("reply_to_id"):
+                from ..store.quote_links import record
+                wait = max(0, cfg_float(self.config, "feedback_window_min_seconds", 60),
+                           cfg_float(self.config, "feedback_window_max_seconds", 300))
+                await self.store.arun(lambda: record(self.store, saved_turn, wait))
             det = await self.store.arun(lambda: self.memory_correction.detect_quoted_correction(event))
             if det is not None:
                 schedule_memory_correction(self, event, evidence_id=int(saved_turn.id), detection=det)
 
     async def _on_reply_sent(self, event: ReplySentEvent) -> None:
         if not event.umo or not event.reply_text.strip() or not self._is_umo_allowed(event.umo, event.group_id):
+            return
+        if not learnable(self._hub, event.umo, "", event.metadata or {}):
             return
         tokenizer = str(self.config.get("tokenizer", "builtin"))
         turn = EvidenceTurn(
@@ -269,9 +274,23 @@ class DynamicsMemoryRuntime:
             extracted=True,
             metadata=dict(event.metadata),
         )
-        saved_turn = await self.store.arun(
-            lambda: self.store.add_evidence(turn, indexed_tokens=index_text(turn.text, tokenizer=tokenizer))
-        )
+        def _save_delivery() -> bool:
+            if not learnable(self._hub, event.umo, "", turn.metadata):
+                return False
+            tokens = index_text(turn.text, tokenizer=tokenizer)
+            with self.store.transaction() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                learning = self.config.get("feedback_learning_enabled", True) is not False
+                if learning and self.feedback_eval.find_sent_reply(event):
+                    return False
+                saved_turn = self.store.add_evidence(turn, indexed_tokens=tokens)
+                if learning:
+                    self.feedback_eval.record_bot_reply(event, int(saved_turn.id))
+                return True
+
+        if not await self.store.arun(_save_delivery):
+            return
         now_ts = time.time()
         fallback_mids: list[int] = []
         cached_m = self._recent_injected_memories.pop(event.umo, None)
@@ -280,91 +299,40 @@ class DynamicsMemoryRuntime:
 
         meta = event.metadata if isinstance(event.metadata, dict) else {}
         target_sid = str(meta.get("trigger_sender_id") or "").strip()
-        cue_id = int(meta.get("followup_cue_id") or 0) if str(meta.get("followup_cue_id") or "").isdigit() else 0
-        if cue_id <= 0 and target_sid:
-            cached_f = self._recent_followup_cues.pop((event.umo, target_sid), None)
-            if cached_f is not None and (now_ts - cached_f[0]) <= _RECENT_CACHE_TTL_S:
-                cue_id = cached_f[1]
+        raw_cue = str(meta.get("followup_cue_id") or "")
+        cue_id = int(raw_cue) if re.fullmatch(r"[1-9][0-9]{0,18}", raw_cue) else 0
 
         def _post_reply_writes() -> None:
             delivered_ids = meta.get("injected_memory_ids") or []
             if delivered_ids:
                 self.store.touch_memories(delivered_ids, reinforce=False)
-            if self.config.get("feedback_learning_enabled", True) is not False:
-                self.feedback_eval.record_bot_reply(event, int(saved_turn.id))
             self.memory_correction.record_reply_memory_link(event, fallback_memory_ids=fallback_mids)
-            if cue_id > 0:
-                self.followup_queue.mark_consumed(cue_id)
+            if 0 < cue_id < 2**63 and (target_sid or (meta.get("autonomy") and meta.get("proactive"))):
+                self.followup_queue.mark_consumed(
+                    cue_id, umo=event.umo, member_id=target_sid, persona_id=turn.persona_id, reply_text=event.reply_text,
+                )
 
         await self.store.arun(_post_reply_writes)
-
-    def _find_ready_extraction_umos(self, event_umo: str, min_turns: int) -> list[str]:
-        return find_ready_extraction_umos(self, event_umo, min_turns)
 
     def _find_ready_feedback_target(self, event_umo: str, persona_id: str, now: float) -> tuple[str, bool, bool]:
         return find_ready_feedback_target(self, event_umo, persona_id, now)
 
-    async def _schedule_feedback_cycle(self, event: IdleTickEvent, now: float) -> bool:
-        return await schedule_feedback_cycle(self, event, now)
-
-    def _schedule_impression_refresh(
-        self, umo: str, member_id: str, *, persona_id: str = "", member_name: str = "", reason: str = ""
-    ) -> bool:
-        return schedule_impression_refresh(self, umo, member_id, persona_id=persona_id, member_name=member_name, reason=reason)
-
     async def _on_idle_tick(self, event: IdleTickEvent) -> None:
         now = float(event.now or time.time())
-        min_turns = max(1, int(self.config.get("extraction_min_turns", 6) or 6))
-        ready_umos = await self.store.arun(lambda: find_ready_extraction_umos(self, event.umo, min_turns))
-
-        submitted = 0
-        for umo in ready_umos:
-            if submitted >= MAX_EXTRACT_PER_TICK:
-                break
-            if not self._is_umo_allowed(umo) or umo in self._inflight_extractions:
-                continue
-            if now < self._extract_cooldown_until.get(umo, 0.0):
-                continue
-            self._inflight_extractions.add(umo)
-
-            async def _run_extract(u: str = umo, p: str = normalize_persona_id(event.persona_id, self.config)) -> None:
-                if self.handle.disposed:
-                    self._inflight_extractions.discard(u)
-                    return
-                failed = False
-                try:
-                    res = await self.extraction_service.extract_pending_turns(u, persona_id=p)
-                    failed = bool(res.get("error"))
-                except asyncio.CancelledError:
-                    raise
-                except BaseException:
-                    failed = True
-                    raise
-                finally:
-                    if not self.handle.disposed:
-                        if failed:
-                            self._extract_cooldown_until[u] = time.time() + EXTRACT_FAILURE_COOLDOWN_S
-                        else:
-                            self._extract_cooldown_until.pop(u, None)
-                    self._inflight_extractions.discard(u)
-
-            ok = self.handle.llm.submit_background(
-                _run_extract,
-                name=f"memory-extract:{umo}",
-                timeout=EXTRACT_BG_TIMEOUT_S,
-                on_drop=lambda u=umo: self._inflight_extractions.discard(u),
-            )
-            if ok:
-                submitted += 1
-            else:
-                self._inflight_extractions.discard(umo)
+        submitted = await schedule_extractions(self, event, now)
 
         maint_pool = [event.umo] if event.umo else await self.store.arun(self.store.list_active_umos)
         for umo in maint_pool:
             if not self._is_umo_allowed(umo) or umo in self._inflight_extractions:
                 continue
             if (now - self._last_maintenance.get(umo, 0.0)) >= MAINTENANCE_INTERVAL_S:
-                await self.store.arun(lambda u=umo: (self.extraction_service.run_maintenance(u), self.memory_correction.purge_expired_links()))
+                await self.store.arun(lambda u=umo: (
+                    self.extraction_service.run_maintenance(u), self.memory_correction.purge_expired_links(),
+                    self.store.execute(
+                        "UPDATE followup_cues SET status='expired',updated_at=? WHERE umo=? AND status='pending' AND expires_at<=?",
+                        (now, u, now),
+                    ),
+                ))
                 self._last_maintenance[umo] = time.time()
                 break
 
@@ -391,8 +359,10 @@ class DynamicsMemoryRuntime:
             await schedule_feedback_cycle(self, event, now)
 
         # Ultra-low-frequency proactive follow-up ONLY in high-familiarity private chats (NEVER groups!)
-        if self.config.get("followup_queue_enabled", True) is not False:
-            await self.followup_queue.maybe_dispatch_private_proactive(self.handle, umo=event.umo, now=now)
+        if event.umo and self.config.get("followup_queue_enabled", True) is not False:
+            await self.followup_queue.maybe_dispatch_private_proactive(
+                self.handle, umo=event.umo, persona_id=event.persona_id,
+            )
 
     async def _on_persona_changed(self, event: PersonaChangedEvent) -> None:
         logger.info("Persona switched in %s: %s -> %s", event.umo, event.old_persona_id, event.new_persona_id)
@@ -401,7 +371,8 @@ class DynamicsMemoryRuntime:
         umo = str(getattr(dec_input, "umo", "") or "").strip()
         group_id = str(getattr(dec_input, "group_id", "") or "").strip()
         user_id = str(getattr(dec_input, "user_id", "") or getattr(dec_input, "sender_id", "") or "").strip()
-        if not umo or not self._is_umo_allowed(umo, group_id, sender_id=user_id):
+        if (not umo or not self._is_umo_allowed(umo, group_id, sender_id=user_id)
+                or not get_preferences(umo, user_id, hub=self._hub)["remember"]):
             return dec_input
         eff_persona = (
             normalize_persona_id(getattr(dec_input, "persona_id", ""), self.config)
@@ -503,6 +474,8 @@ class DynamicsMemoryRuntime:
                     distant=bool(tone and float(tone["tone"] or 0) <= -0.15))
 
     async def _before_reply_context(self, ctx: ReplyContext) -> ReplyContext:
+        if not prepare_context(self._hub, ctx) or addressed_request(ctx):
+            return ctx
         if not ctx.umo or not ctx.trigger_text.strip() or not self._is_umo_allowed(ctx.umo, ctx.group_id, sender_id=ctx.sender_id):
             return ctx
         eff_persona = (
@@ -518,6 +491,7 @@ class DynamicsMemoryRuntime:
                 except Exception:
                     logger.warning("Comfort history unavailable, using reserved tone", exc_info=True)
                     ctx.extra["comfort_history"] = {"distant": True}
+        await attach_conversation_trace(self, ctx, eff_persona)
         if tier == "minimal":
             imp_block, _ = await self.store.arun(
                 lambda: self.impression_service.build_reply_impression_block(
@@ -548,11 +522,12 @@ class DynamicsMemoryRuntime:
                 config=learn_cfg, include_impression=not bool(imp_blk),
             )
             fb_blk, fb_cids, fb_lids = self.feedback_eval.build_reply_feedback_block(
-                ctx.umo, persona_id=eff_persona, sender_id=ctx.sender_id, query=ctx.trigger_text, config=self.config
+                ctx.umo, persona_id=eff_persona, sender_id=ctx.sender_id, query=ctx.trigger_text,
+                config=self.config, consume=False,
             )
             if fup_enabled:
                 fup_blk, fup_cid = self.followup_queue.build_reactive_followup_block(
-                    ctx.umo, ctx.sender_id, persona_id=eff_persona
+                    ctx.umo, ctx.sender_id, persona_id=eff_persona, query=ctx.trigger_text
                 )
             else:
                 fup_blk, fup_cid = "", 0
@@ -620,5 +595,4 @@ class DynamicsMemoryRuntime:
         self._inflight_corrections.clear()
         self._impression_neg_cache.clear()
         self._recent_injected_memories.clear()
-        self._recent_followup_cues.clear()
         self.store.close()

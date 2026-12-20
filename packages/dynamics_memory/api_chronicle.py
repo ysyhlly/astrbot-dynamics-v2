@@ -339,7 +339,7 @@ def register_chronicle_api(
             if row is None:
                 raise KeyError("Chronicle biography not found.")
             row_umo, m_id = str(row["umo"]), str(row["member_id"])
-            if chronicle_store.is_hidden(row_umo, "member", m_id):
+            if not chronicle_store.biography_visible(row_umo, m_id, row["privacy_revision"]):
                 raise KeyError("Chronicle biography is hidden.")
             m_name, tier = str(row["member_name"] or m_id), str(row["tier"])
             md = (

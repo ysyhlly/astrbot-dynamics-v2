@@ -5,7 +5,7 @@
     {
       "id": "wiki_general",
       "title": "百科检索与缓存",
-      "description": "控制 10 款游戏 Wiki 检索回退、章节输出上限与本地 SQLite 缓存时长。",
+      "description": "控制游戏 Wiki 检索回退、章节输出上限与本地 SQLite 缓存时长。",
       "icon": "book",
       "items": [
         {
@@ -84,13 +84,25 @@
           "description": "可选代理（如 http://127.0.0.1:7890），留空直接连接。"
         },
         {
+          "key": "max_query_variants",
+          "label": "最多检索词数（含首选词）",
+          "type": "int",
+          "default": 3,
+          "min": 1,
+          "max": 5,
+          "step": 1,
+          "tier": "advanced",
+          "hint": "每次查询最多尝试的检索词总数，含首选词、口语改写及术语翻译。设为 1 时只查首选词。",
+          "description": "含首选词在内的检索词上限，命中后停止改写。"
+        },
+        {
           "key": "custom_wikis_json",
           "label": "自定义扩展 Wiki (JSON)",
           "type": "text",
           "default": "[]",
           "tier": "advanced",
-          "hint": "按 [{id, name, aliases, sources: [{source_id, label, lang, api_url, page_base}]}] 格式扩展任意公网 MediaWiki（自动拦截内网/本地 SSRF 地址）。",
-          "description": "按 [{id, name, aliases, sources: [{source_id, label, lang, api_url, page_base}]}] 格式扩展任意 MediaWiki。"
+          "hint": "填写游戏 ID、名称、别名及 Wiki 来源。可选 steam_appid 让 Steam 监控同步识别游戏，仅支持公网 MediaWiki。",
+          "description": "按 [{id, name, aliases, steam_appid, sources: [{source_id, label, lang, api_url, page_base}]}] 格式扩展任意 MediaWiki。"
         }
       ]
     }

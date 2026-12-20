@@ -3,7 +3,8 @@ import json
 import random
 import time
 
-from .feedback_quality import grade, visible
+from .feedback_lineage import FeedbackLineage, is_group_umo
+from .feedback_quality import grade
 from .text_utils import parse_json_object
 
 
@@ -14,9 +15,10 @@ def queue(store, umo):
         AND (?='' OR umo=?) ORDER BY CASE WHEN signal_type IN ('explicit_correction','explicit_negative')
         THEN 0 WHEN emoji_reaction_bonus<0 THEN 1 ELSE 2 END, replied_at DESC LIMIT 100""", (umo,umo))
     items = []
+    lineage = FeedbackLineage(store)
     for row in rows:
         f = store.feedback._row_to_feedback(row)
-        if not visible(store,f):
+        if not is_group_umo(f.umo) or not lineage.case(f):
             continue
         b = f.reward_breakdown
         items.append(dict(id=f.id, trigger=f.trigger_text, reply=f.reply_text, grade=grade(f),
@@ -30,8 +32,9 @@ def queue(store, umo):
 
 async def replay(store, evaluator, fid, provider, instruction):
     def load():
+        lineage = FeedbackLineage(store)
         f = store.feedback.get_feedback(fid)
-        if not f or f.is_private or f.rl_excluded or f.window_status!="evaluated" or not visible(store,f):
+        if not f or f.is_private or f.rl_excluded or f.window_status!="evaluated" or not is_group_umo(f.umo) or not lineage.case(f):
             raise ValueError("当前记录不可回放")
         return f
     f = await store.arun(load)

@@ -1,12 +1,13 @@
-from types import SimpleNamespace
 import json
+from types import SimpleNamespace
+
 import pytest
 
-from chat_dynamics.models import ParticipationDecision
 from chat_dynamics.defaults import ACTION_GOALS_ZH
+from chat_dynamics.models import ParticipationDecision
+from chat_dynamics.sdk import ReplySentEvent
 from chat_dynamics.services.social_voice import SocialVoice
 from chat_dynamics.services.tuning_sync import build_reply_goal_block
-from chat_dynamics.sdk import ReplySentEvent
 
 
 @pytest.fixture
@@ -89,7 +90,8 @@ def test_actual_sent_only(voice):
 
 def test_group_voice_delivery_updates_only_after_send(tmp_path):
     import asyncio
-    from test_rhythm_pacing_and_batch import _make_scheduler, _jev_answers
+
+    from test_rhythm_pacing_and_batch import _jev_answers, _make_scheduler
 
     async def run():
         sent = []

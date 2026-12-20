@@ -117,17 +117,9 @@ class CoreConfig:
     def extended_debounce_seconds(self) -> float:
         return max(self.debounce_seconds + 1.5, min(DEFAULT_DEBOUNCE_MAX_CAP, DEFAULT_EXTENDED_COOLDOWN))
 
-    def is_scope_enabled(self, group_id: str, *, is_private: bool = False) -> bool:
-        if not self.enable:
-            return False
-        if is_private:
-            return self.private_chat_enabled
-        gid = str(group_id or "").strip()
-        if not gid or gid in self.exclude_groups:
-            return False
-        if self.takeover_all:
-            return True
-        return gid in self.takeover_groups
+    def is_scope_enabled(self, group_id: str, *, is_private: bool = False, umo: str = "") -> bool:
+        from .scope import takeover
+        return takeover(self, group_id, is_private, umo)[0]
 
 
 @dataclass(slots=True)
@@ -296,6 +288,8 @@ class RoutingResult:
     ongoing_bot_thread: bool = False
     backend_used: str = "rules"
     reason: str = "rule_default"
+    # Internal diagnostics only. Never included in the classifier or middleware payload.
+    trace: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {

@@ -212,13 +212,13 @@ def test_visual_send_sticker_uses_qq_sticker_while_generate_and_edit_stay_normal
             r_gen = await plugin.visual_generate_image(ev, prompt="sunny beach")
             assert r_gen["ok"] is True and r_gen["delivered"] is True
             assert len(bot.calls) == 1  # unchanged!
-            assert len(ev.sent_payloads) == 1 and ev.sent_payloads[0]["kind"] == "image_result"
+            assert len(ev.sent_payloads) == 1 and _is_normal_image(ev.sent_payloads[0])
 
             # 3. visual_edit_image -> MUST stay regular image via event.send, NEVER OneBot sticker!
             r_edit = await plugin.visual_edit_image(ev, prompt="add sunglasses", reference_ids=[stk.sticker_id])
             assert r_edit["ok"] is True and r_edit["delivered"] is True
             assert len(bot.calls) == 1  # still unchanged!
-            assert len(ev.sent_payloads) == 2 and ev.sent_payloads[1]["kind"] == "image_result"
+            assert len(ev.sent_payloads) == 2 and _is_normal_image(ev.sent_payloads[1])
 
             # 4. visual_send_sticker falls back to normal image when OneBot fails.
             ev_fb = _FakeEvent(
@@ -228,10 +228,7 @@ def test_visual_send_sticker_uses_qq_sticker_while_generate_and_edit_stay_normal
             )
             r_fb = await plugin.visual_send_sticker(ev_fb, stk.sticker_id)
             assert r_fb["ok"] is True and r_fb["delivered"] is True
-            assert len(ev_fb.sent_payloads) == 1 and ev_fb.sent_payloads[0] == {
-                "kind": "image_result",
-                "path": stk.file_path,
-            }
+            assert len(ev_fb.sent_payloads) == 1 and _is_normal_image(ev_fb.sent_payloads[0], stk.file_path)
 
             # 5. CancelledError propagates cleanly through try_send_qq_sticker_for_event.
             ev_cancel = _FakeEvent(bot=_FakeOneBot(fail_exc=asyncio.CancelledError()))
@@ -241,3 +238,14 @@ def test_visual_send_sticker_uses_qq_sticker_while_generate_and_edit_stay_normal
             await plugin.terminate()
 
     asyncio.run(run())
+
+def _is_normal_image(payload, expected_path=None):
+    from visual_media.main import Image, MessageChain
+    if MessageChain is None:
+        if expected_path is None:
+            return payload["kind"] == "image_result"
+        return payload == {"kind": "image_result", "path": expected_path}
+    assert isinstance(payload, MessageChain) and len(payload.chain) == 1
+    img = payload.chain[0]
+    assert isinstance(img, Image) and Path(img.path).is_file()
+    return expected_path is None or Path(img.path).resolve() == Path(expected_path).resolve()

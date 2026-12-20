@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 PLUGIN_ID = "visual_media"
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "2.5.0"
 API_PREFIX = "/api/dynamics/visual"
 OFFICIAL_TAB_ID = "visual"
 OFFICIAL_TAB_ORDER = 40
@@ -107,6 +107,24 @@ def scopes_match(scope_a: str, scope_b: str) -> bool:
     if len(pa) >= 3 and len(pb) >= 3 and pa[1].strip() and pb[1].strip() and pa[1].strip() != pb[1].strip():
         return False
     return bool(scope_candidates(a) & scope_candidates(b))
+
+
+def sticker_scope_matches(origin: str, current: str) -> bool:
+    """A group sticker never becomes a private sticker just because two numeric IDs match."""
+    def group(scope: str) -> tuple[str, str]:
+        parts = str(scope or "").strip().split(":")
+        if len(parts) == 1:
+            return "", parts[0]
+        if len(parts) == 2 and parts[0].lower() == "group":
+            return "", parts[1]
+        if len(parts) == 3 and parts[1].lower() in {"group", "groupmessage"}:
+            return parts[0], parts[2].split("_")[-1]
+        return "", ""
+
+    pa, a = group(origin)
+    pb, b = group(current)
+    return bool(a and a == b and (not pa or not pb or pa == pb))
+
 
 SUPPORTED_ASPECT_RATIOS = frozenset(
     {"1:1", "3:2", "2:3", "4:3", "3:4", "16:9", "9:16", "4:5", "5:4"}

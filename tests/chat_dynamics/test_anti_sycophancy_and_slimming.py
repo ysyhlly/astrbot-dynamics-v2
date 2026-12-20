@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ from dynamics_memory.services.learning import LearningService
 from dynamics_memory.store import UnifiedMemoryStore
 
 
-def test_build_reply_inputs_deduplicates_overlapping_world_card() -> None:
+def test_build_reply_inputs_only_deduplicates_complete_world_card() -> None:
     persona = (
         "你是夏目安安（夏目アンアン，囚犯编号 #660），《魔法少女的魔女审判》中的家里蹲少女，梦想成为作家。"
         "语感与自称：中文文字承接笔谈文气，第一人称稳定自称「吾辈」。平时直白随性、自带敏锐吐槽欲，"
@@ -37,8 +38,11 @@ def test_build_reply_inputs_deduplicates_overlapping_world_card() -> None:
     ctx = ReplyContext(umo="bot:GroupMessage:1", group_id="1", persona_id="anan", trigger_text="你好")
     ctx.add_block("world_card", stale_card)
     sys_prompt, _ = build_reply_inputs(ctx, persona_prompt=persona)
-    assert "[world_card]" not in sys_prompt
-    assert "她怕麻烦、常犯困" not in sys_prompt
+    assert stale_card in sys_prompt
+    assert "她怕麻烦、常犯困" in sys_prompt
+
+    duplicate, _ = build_reply_inputs(ctx, persona_prompt=stale_card)
+    assert duplicate == stale_card
 
     sys_short, _ = build_reply_inputs(ctx, persona_prompt="基础人设")
     assert "[world_card]" in sys_short
@@ -199,7 +203,7 @@ def test_steam_monitor_context_on_demand(tmp_path: Path) -> None:
         rt.store.upsert_active_session(
             ActiveSession(
                 steam_id="76561198000000001", game_id="12345", game_name="酒鬼女神的酒诡",
-                started_at=1000.0, state="playing", last_seen_at=1000.0, player_name="神成绘理",
+                started_at=time.time() - 300, state="playing", last_seen_at=time.time(), player_name="神成绘理",
             )
         )
         ctx_irrel = ReplyContext(umo="bot1:GroupMessage:8888", group_id="8888", persona_id="p1", trigger_text="今天晚饭吃什么好")

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable
 from typing import Any
 
 from chat_dynamics.sdk import ExtensionHandle
 
-from .defaults import API_PREFIX, CONFIG_ALIAS_PREFIX, TAB_ID, TAB_ORDER, build_wiki_config_payload
+from .defaults import API_PREFIX, CONFIG_ALIAS_PREFIX, DEFAULT_GAMES, TAB_ID, TAB_ORDER, build_wiki_config_payload
 from .services import GameWikiService
 from .store import WikiCacheStore
 
@@ -18,7 +19,7 @@ def build_wiki_schema_tab() -> dict[str, Any]:
     return {
         "version": "1",
         "title": "游戏百科 · Game Wiki",
-        "description": "统一管理 10 款内置游戏 Wiki（BWIKI / PRTS / wiki.gg / Miraheze / Fandom / Liquipedia / Spire Codex）与 SQLite 本地缓存。",
+        "description": f"统一管理 {len(DEFAULT_GAMES)} 款内置游戏 Wiki（BWIKI / PRTS / wiki.gg / Miraheze / Fandom / Liquipedia / Spire Codex）与 SQLite 本地缓存。",
         "sections": [
             {
                 "id": "overview",
@@ -31,6 +32,22 @@ def build_wiki_schema_tab() -> dict[str, Any]:
                     {"key": "active_entries", "label": "有效缓存条目", "unit": "条"},
                     {"key": "total_hits", "label": "累计缓存命中", "unit": "次"},
                     {"key": "size_kb", "label": "缓存占用", "unit": "KB"},
+                    {"key": "miss_total", "label": "累计未命中", "unit": "次"},
+                    {"key": "miss_last_24h", "label": "近 24 小时未命中", "unit": "次"},
+                ],
+            },
+            {
+                "id": "misses",
+                "type": "table",
+                "title": "未命中记录（零结果检索）",
+                "endpoint": f"{API_PREFIX}/misses",
+                "items_key": "items",
+                "columns": [
+                    {"key": "time", "label": "时间"},
+                    {"key": "game_id", "label": "游戏 ID"},
+                    {"key": "query", "label": "原始提问"},
+                    {"key": "variants_text", "label": "已尝试检索词"},
+                    {"key": "reason", "label": "原因"},
                 ],
             },
             {
@@ -42,6 +59,7 @@ def build_wiki_schema_tab() -> dict[str, Any]:
                 "columns": [
                     {"key": "game_id", "label": "游戏 ID"},
                     {"key": "name", "label": "游戏名称"},
+                    {"key": "steam_appid", "label": "Steam AppID"},
                     {"key": "aliases_text", "label": "识别别名"},
                     {"key": "sources_text", "label": "数据源链路"},
                     {"key": "cache_entries", "label": "缓存条目"},
@@ -61,6 +79,7 @@ def build_wiki_schema_tab() -> dict[str, Any]:
                     {"name": "enable_english_fallback", "label": "中文无匹配时自动回退英文 Wiki", "type": "boolean", "default": True},
                     {"name": "enable_esports_liquipedia", "label": "启用 Liquipedia 电竞源（CS / 无畏契约）", "type": "boolean", "default": True},
                     {"name": "proxy_url", "label": "可选 HTTP 代理地址（留空直连）", "type": "text", "placeholder": "http://127.0.0.1:7890"},
+                    {"name": "max_query_variants", "label": "最多检索词数（含首选词）", "type": "number", "default": 3},
                     {"name": "custom_wikis_json", "label": "自定义扩展 MediaWiki JSON", "type": "textarea", "default": "[]"},
                 ],
             },
@@ -128,6 +147,7 @@ def register_wiki_api(
                 {
                     "game_id": g.game_id,
                     "name": g.name,
+                    "steam_appid": g.steam_appid,
                     "aliases_text": " / ".join(g.aliases[:6]),
                     "sources_text": " → ".join(s.label for s in g.sources),
                     "cache_entries": int(g_stat.get("entries") or 0),
@@ -172,6 +192,8 @@ def register_wiki_api(
             str(params.get("game") or ""),
             str(params.get("q") or params.get("query") or ""),
             limit=int(params.get("limit") or 8),
+            lang=str(params.get("lang") or "auto"),
+            source_id=str(params.get("source_id") or ""),
             include_esports=str(params.get("esports") or "").lower() in {"1", "true", "yes"},
             force_refresh=str(params.get("force_refresh") or "").lower() in {"1", "true", "yes"},
         )
@@ -190,6 +212,30 @@ def register_wiki_api(
         removed = await asyncio.to_thread(store.prune_expired)
         return {"ok": True, "removed": removed, "message": f"已清理 {removed} 条过期 Wiki 缓存"}
 
+    def _misses(query: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
+        params = dict(query or {})
+        try:
+            limit = int(params.get("limit") or 50)
+        except (TypeError, ValueError):
+            limit = 50
+        gid = str(params.get("game_id") or "").strip()
+        rows = store.recent_misses(limit=limit, game_id=gid)
+        items = []
+        for row in rows:
+            items.append(
+                {
+                    "id": row["id"],
+                    "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row["created_at"])),
+                    "game_id": row["game_id"],
+                    "query": row["query"],
+                    "variants": row["variants"],
+                    "variants_text": " → ".join(str(v) for v in row["variants"]),
+                    "sources": row["sources"],
+                    "reason": row["reason"],
+                }
+            )
+        return {"ok": True, "items": items, "total": len(items)}
+
     async def _clear(body: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
         gid = str((body or {}).get("game_id") or "").strip()
         removed = await asyncio.to_thread(store.clear_all, game_id=gid)
@@ -197,6 +243,7 @@ def register_wiki_api(
 
     handle.register_api("GET", f"{API_PREFIX}/overview", _overview, summary="Game Wiki cache & source overview")
     handle.register_api("GET", f"{API_PREFIX}/sources", _sources, summary="List configured game wiki sources")
+    handle.register_api("GET", f"{API_PREFIX}/misses", _misses, summary="List recent zero-hit wiki queries")
     handle.register_api("GET", f"{API_PREFIX}/config", _get_config, summary="Read game_wiki schema config")
     handle.register_api("POST", f"{API_PREFIX}/config", _post_config, summary="Update or reset game_wiki config")
     handle.register_api("POST", f"{API_PREFIX}/config/reset", _post_config_reset, summary="Reset game_wiki config")

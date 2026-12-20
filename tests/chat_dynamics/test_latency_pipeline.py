@@ -221,11 +221,11 @@ def test_w2_tool_profiles_context_tiers_and_host_adapter_routing() -> None:
         action="reply", state="casual", length="normal", is_private=False,
         multi_speaker_ambient=True, trigger_text="看看图", has_unattached_images=True,
     ) == "full"
-    # Full escalations: private, focused, detailed, clarify, unattached images, keywords, disabled toggle
+    # Answer depth and context do not grant tools.
     assert select_tool_profile(action="reply", state="casual", length="brief", is_private=True, trigger_text="嗨") == "lean"
-    assert select_tool_profile(action="reply", state="focused", length="normal", is_private=False, trigger_text="这咋办") == "full"
-    assert select_tool_profile(action="reply", state="casual", length="detailed", is_private=False, trigger_text="展开讲讲") == "full"
-    assert select_tool_profile(action="clarify", state="casual", length="brief", is_private=False, trigger_text="哪个") == "full"
+    assert select_tool_profile(action="reply", state="focused", length="normal", is_private=False, trigger_text="这咋办") == "lean"
+    assert select_tool_profile(action="reply", state="casual", length="detailed", is_private=False, trigger_text="展开讲讲") == "lean"
+    assert select_tool_profile(action="clarify", state="casual", length="brief", is_private=False, trigger_text="哪个") == "lean"
     assert select_tool_profile(action="reply", state="casual", length="normal", is_private=False, trigger_text="画一张小猫") == "full"
     assert select_tool_profile(action="reply", state="casual", length="normal", is_private=False, trigger_text="看看谁在玩steam") == "full"
     assert select_tool_profile(action="reply", state="casual", length="normal", is_private=False, trigger_text="帮我记住明天开会") == "full"
@@ -426,7 +426,7 @@ def test_w3_ingress_egress_decoupling_and_at_bot_router_skip(tmp_path: Path) -> 
             # 4. Overview snapshot exposes latency summary!
             ov = sched.overview_snapshot()
             assert ov["latency"]["count"] >= 1
-            assert ov["latency"]["last"]["tool_profile"] == "full"
+            assert ov["latency"]["last"]["tool_profile"] == "lean"
             assert ov["latency"]["last"]["context_tier"] == "full"
         finally:
             await sched.close()

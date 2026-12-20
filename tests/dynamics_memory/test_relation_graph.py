@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import io
 import math
 import os
@@ -332,19 +333,35 @@ def test_spacious_layout_zero_overlap_and_circular_avatar_png() -> None:
 
 def test_relation_graph_does_not_eagerly_import_pillow() -> None:
     repo_root = Path(__file__).resolve().parents[2]
-    code = (
-        "import sys; import dynamics_memory; import dynamics_memory.services.relation_graph; "
-        "import dynamics_memory.services.avatar_cache; "
-        "assert 'PIL' not in sys.modules and 'numpy' not in sys.modules "
-        "and 'jieba' not in sys.modules and 'aiohttp' not in sys.modules"
-    )
+    code = """
+import sys
+heavy = {"PIL", "numpy", "jieba", "aiohttp"}
+if sys.argv[1] == "host":
+    import astrbot.api.event
+    import astrbot.api.star
+    baseline = heavy.intersection(sys.modules)
+else:
+    sys.modules["astrbot"] = None
+    baseline = set()
+assert "dynamics_memory" not in sys.modules
+import dynamics_memory
+import dynamics_memory.services.relation_graph
+import dynamics_memory.services.avatar_cache
+added = heavy.intersection(sys.modules) - baseline
+assert not added, added
+"""
     env = {**os.environ, "PYTHONPATH": str(repo_root / "packages")}
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=str(repo_root),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
+    modes = ["headless"]
+    if importlib.util.find_spec("astrbot") is not None:
+        modes.append("host")
+    for mode in modes:
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", code, mode],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=45,
+            check=False,
+        )
+        assert proc.returncode == 0, (mode, proc.stderr)

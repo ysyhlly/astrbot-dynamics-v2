@@ -89,13 +89,21 @@ class AgentBudgetScheduler:
         self._active_total = 0
         self._active_bg = 0
         self._last_foreground_mono = 0.0
+        self._last_topic_rank_mono = 0.0
+        self._grace_turn_used = False
+        # Wake in registration order when several aged workers compete for one quiet-period waiver.
+        self._background_waiters: dict[asyncio.Future[None], None] = {}
+        self._active_fg_groups: dict[str, int] = {}
         self._locality_resolver: Callable[[str], tuple[bool, str]] | None = None
         self._active_bg_tasks: dict[asyncio.Task[Any], _BgTaskSlot] = {}
         self._waiters: list[tuple[int, float, asyncio.Future[bool]]] = []
         # provider_id -> (consecutive_failures, open_until_mono, last_error)
         self._circuits: dict[str, tuple[int, float, str]] = {}
         self._probes: set[str] = set()
-        self._stats = {"completed": 0, "rejected": 0, "circuit_skips": 0, "errors": 0, "preempted": 0}
+        self._stats = {
+            "completed": 0, "rejected": 0, "circuit_skips": 0, "errors": 0, "preempted": 0,
+            "bg_grace_turns": 0, "topic_rank_short_grace": 0,
+        }
 
     def configure(
         self,
@@ -118,7 +126,7 @@ class AgentBudgetScheduler:
         self._locality_resolver = fn
 
     def _resolve_locality(self, provider_id: str) -> tuple[bool, str]:
-        if self._locality_resolver is None:
+        if self._locality_resolver is None or provider_id == "proactive":  # platform delivery, no inference
             return False, ""
         try:
             is_local, group = self._locality_resolver(str(provider_id or "").strip())
@@ -143,20 +151,66 @@ class AgentBudgetScheduler:
         if group or is_local:
             slot.is_local = is_local
             slot.resource_group = group
+        # The job may have been preparing inputs when a reply arrived. Interrupt at
+        # provider selection, before a local request or a provider fallback can start.
+        if self.preempt_local_same_origin and any(_matches_local_origin(key, slot) for key in self._active_fg_groups):
+            if not slot.preempted:
+                slot.preempted = True
+                self._stats["preempted"] += 1
+            raise asyncio.CancelledError
+
+    def _notify_background(self) -> None:
+        for waiter in self._background_waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+        self._background_waiters.clear()
 
     def mark_foreground_activity(self) -> None:
         self._last_foreground_mono = time.monotonic()
+        self._grace_turn_used = False
+        self._notify_background()
 
     @staticmethod
     def is_in_foreground() -> bool:
         return bool(_IN_FG_BUDGET.get())
 
+    def foreground_busy(self) -> bool:
+        return self._active_total > self._active_bg or any(p == 0 and not f.done() for p, _, f in self._waiters)
+
     def foreground_idle_remaining(self) -> float:
-        if (self._active_total - self._active_bg) > 0 or any(p == 0 and not f.done() for p, _, f in self._waiters):
+        if self.foreground_busy():
             return max(self.bg_idle_grace_seconds, 0.5)
-        if self.bg_idle_grace_seconds <= 0.0 or self._last_foreground_mono <= 0.0:
-            return 0.0
-        return max(0.0, self.bg_idle_grace_seconds - (time.monotonic() - self._last_foreground_mono))
+        # A successful sidecar ranking only needs to cover the next participation
+        # decision. Never overwrite a real interaction's longer quiet period.
+        grace = self.bg_idle_grace_seconds
+        regular = self._last_foreground_mono + grace if self._last_foreground_mono else 0.0
+        topic = self._last_topic_rank_mono + min(grace, 3.0) if self._last_topic_rank_mono else 0.0
+        return max(0.0, max(regular, topic) - time.monotonic())
+
+    async def wait_for_background_turn(self, *, aged_at: float, deadline: float) -> bool:
+        """Wait outside the admission queue. Age can waive one quiet period, never an active reply."""
+        while (now := time.monotonic()) < deadline:
+            delay = deadline - now
+            if self._can_admit("background"):
+                grace = self.foreground_idle_remaining()
+                if grace <= 0:
+                    return True
+                delay = min(delay, grace)
+                if not self._grace_turn_used and not self._active_bg:
+                    if now >= aged_at:
+                        self._grace_turn_used = True
+                        self._stats["bg_grace_turns"] += 1
+                        return True
+                    delay = min(delay, aged_at - now)
+            waiter = asyncio.get_running_loop().create_future()
+            self._background_waiters[waiter] = None
+            try:
+                await asyncio.wait_for(waiter, timeout=delay)
+            except asyncio.TimeoutError:
+                pass  # Re-evaluate grace, age and capacity against the monotonic clock.
+            finally:
+                self._background_waiters.pop(waiter, None)
+        return False
 
     def _preempt_local_same_origin(self, fg_group: str) -> int:
         count = 0
@@ -186,11 +240,12 @@ class AgentBudgetScheduler:
     def _can_admit(self, purpose: str) -> bool:
         if self._active_total >= self.capacity:
             return False
-        if purpose not in _PRIORITY_PURPOSES and self._active_bg >= self.background_capacity:
+        if purpose not in _PRIORITY_PURPOSES and (self._active_bg >= self.background_capacity or self.foreground_busy()):
             return False
         return True
 
     def _wake_waiters(self) -> None:
+        self._notify_background()
         if not self._waiters:
             return
         # Priority ascending (0 = reply/routing, 1 = background), then FIFO timestamp.
@@ -232,6 +287,14 @@ class AgentBudgetScheduler:
             open_until = time.monotonic() + cooldown
         self._circuits[provider_id] = (count, open_until, f"{type(exc).__name__}: {exc}"[:160])
 
+    async def run_topic_rerank(
+        self, fn: Callable[[], Awaitable[T]], *, provider_id: str, acquire_timeout: float,
+        confirmed: Callable[[], bool],
+    ) -> T:
+        """Keep foreground admission and preemption while deferring the quiet-period decision."""
+        return await self.run("routing", fn, provider_id=provider_id, acquire_timeout=acquire_timeout,
+                              _topic_confirmed=confirmed)
+
     async def run(
         self,
         purpose: str,
@@ -239,6 +302,7 @@ class AgentBudgetScheduler:
         *,
         provider_id: str = "default",
         acquire_timeout: float = 15.0,
+        _topic_confirmed: Callable[[], bool] | None = None,
     ) -> T:
         """Acquire concurrency budget outside session locks and run `fn` with circuit protection."""
         now = time.monotonic()
@@ -257,8 +321,11 @@ class AgentBudgetScheduler:
 
         prio = 0 if purpose in _PRIORITY_PURPOSES else 1
         fg_local_group = ""
+        topic = purpose == "routing" and _topic_confirmed is not None
+        short_grace = False
         if prio == 0:
-            self.mark_foreground_activity()
+            if not topic:
+                self.mark_foreground_activity()
             if self.preempt_local_same_origin and self._active_bg > 0:
                 fg_is_local, fg_group = self._resolve_locality(provider_id)
                 if fg_is_local and fg_group:
@@ -273,11 +340,20 @@ class AgentBudgetScheduler:
                     self._active_bg += 1
                 acquired = True
             else:
-                if prio == 0 and self._active_bg > 0:
-                    self._preempt_one_background(preferred_local_group=fg_local_group)
+                # SDK jobs wait outside this queue. A direct background request
+                # (e.g. autonomy) must also yield its queue position to a reply.
+                if prio == 0 and len(self._waiters) >= self.max_queue:
+                    for waiting in reversed(self._waiters):
+                        if waiting[0] != 0 and not waiting[2].done():
+                            self._waiters.remove(waiting)
+                            waiting[2].set_exception(BackgroundPreemptedError("Foreground needs queue position."))
+                            self._stats["preempted"] += 1
+                            break
                 if len(self._waiters) >= self.max_queue:
                     self._stats["rejected"] += 1
                     raise BudgetBusyError("Agent concurrency queue is full.")
+                if prio == 0 and self._active_bg > 0:
+                    self._preempt_one_background(preferred_local_group=fg_local_group)
                 loop = asyncio.get_running_loop()
                 fut: asyncio.Future[bool] = loop.create_future()
                 entry = (prio, time.monotonic(), fut)
@@ -286,14 +362,14 @@ class AgentBudgetScheduler:
                     await asyncio.wait_for(fut, timeout=max(0.1, float(acquire_timeout)))
                     acquired = True
                 except asyncio.TimeoutError as exc:
-                    if fut.done() and not fut.cancelled():
+                    if fut.done() and not fut.cancelled() and fut.exception() is None:
                         acquired = True
                     elif entry in self._waiters:
                         self._waiters.remove(entry)
                     self._stats["rejected"] += 1
                     raise BudgetBusyError("Timed out waiting for agent concurrency budget.") from exc
                 except asyncio.CancelledError:
-                    if fut.done() and not fut.cancelled():
+                    if fut.done() and not fut.cancelled() and fut.exception() is None:
                         acquired = True
                     elif entry in self._waiters:
                         self._waiters.remove(entry)
@@ -309,10 +385,17 @@ class AgentBudgetScheduler:
                 )
 
                 async def _run_bg() -> T:
+                    # A foreground waiter can arrive after a slot is granted and before
+                    # this child task gets its first event-loop turn.
+                    if self.foreground_busy():
+                        self._stats["preempted"] += 1
+                        raise BackgroundPreemptedError("Foreground arrived before background start.")
                     tok = _CURRENT_BG_SLOT.set(slot)
+                    fg_tok = _IN_FG_BUDGET.set(False)
                     try:
                         return await fn()
                     finally:
+                        _IN_FG_BUDGET.reset(fg_tok)
                         _CURRENT_BG_SLOT.reset(tok)
 
                 bg_task = asyncio.create_task(_run_bg())
@@ -322,17 +405,26 @@ class AgentBudgetScheduler:
                 except asyncio.CancelledError as exc:
                     if not bg_task.done():
                         bg_task.cancel()
-                    if slot.preempted:
+                    current = asyncio.current_task()
+                    if slot.preempted and not getattr(current, "cancelling", lambda: 0)():
                         raise BackgroundPreemptedError("Background task preempted by foreground reply.") from exc
                     raise
                 finally:
                     self._active_bg_tasks.pop(bg_task, None)
             else:
                 fg_tok = _IN_FG_BUDGET.set(True)
+                if fg_local_group:
+                    self._active_fg_groups[fg_local_group] = self._active_fg_groups.get(fg_local_group, 0) + 1
                 try:
                     result = await fn()
                 finally:
+                    if fg_local_group:
+                        self._active_fg_groups[fg_local_group] -= 1
+                        if not self._active_fg_groups[fg_local_group]:
+                            del self._active_fg_groups[fg_local_group]
                     _IN_FG_BUDGET.reset(fg_tok)
+            if topic and _topic_confirmed is not None:
+                short_grace = _topic_confirmed()
             self._stats["completed"] += 1
             self._record_success(provider_id)
             return result
@@ -348,9 +440,14 @@ class AgentBudgetScheduler:
                 self._active_total = max(0, self._active_total - 1)
                 if prio != 0:
                     self._active_bg = max(0, self._active_bg - 1)
+                elif short_grace:
+                    self._last_topic_rank_mono = time.monotonic()
+                    self._stats["topic_rank_short_grace"] += 1
                 else:
                     self.mark_foreground_activity()
                 self._wake_waiters()
+            elif topic:
+                self.mark_foreground_activity()
 
     def snapshot(self) -> dict[str, Any]:
         now = time.monotonic()
@@ -366,6 +463,7 @@ class AgentBudgetScheduler:
             "preempt_local_same_origin": self.preempt_local_same_origin,
             "active": self._active_total,
             "active_background": self._active_bg,
+            "waiting_background": len(self._background_waiters),
             "queued": len(self._waiters),
             "open_circuits": open_circuits,
             **self._stats,

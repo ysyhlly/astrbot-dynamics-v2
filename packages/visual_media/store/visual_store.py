@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from chat_dynamics.sdk import SQLiteStore
 
-from ..defaults import scopes_match
+from ..defaults import scopes_match, sticker_scope_matches
 from ..models import CharacterProfile, ImageJob, MediaPreference, StickerEntry
 
 
@@ -18,6 +20,15 @@ class VisualStore(SQLiteStore):
 
     def __init__(self, db_path: str | Path) -> None:
         super().__init__(db_path, schema_version=1)
+
+    @contextmanager
+    def pending_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Late image workers must never reopen a closed runtime store."""
+        with self._lock:
+            if self._conn is None:
+                raise RuntimeError("Sticker store is closed.")
+            with self.transaction() as db:
+                yield db
 
     def _apply_schema(self, conn: sqlite3.Connection, current_version: int) -> None:
         _ = current_version
@@ -272,7 +283,7 @@ class VisualStore(SQLiteStore):
         rows = self.fetchall(f"SELECT * FROM stickers{where} ORDER BY updated_at DESC", params)
         items = [self._row_to_sticker(r) for r in rows]
         if origin_scope:
-            items = [s for s in items if s.scope_mode != "group" or not s.origin_scope or scopes_match(s.origin_scope, origin_scope)]
+            items = [s for s in items if s.scope_mode != "group" or sticker_scope_matches(s.origin_scope, origin_scope)]
         return items
 
     def delete_sticker(self, sticker_id: str) -> bool:

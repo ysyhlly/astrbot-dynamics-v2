@@ -5,9 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 PLUGIN_ID = "dynamics_memory"
-PLUGIN_VERSION = "2.0.0"
+PLUGIN_VERSION = "2.5.0"
 API_PREFIX = "/api/dynamics/memory"
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 
 DEFAULT_CONFIG: dict[str, object] = {
     "db_filename": "dynamics_memory.db",

@@ -276,6 +276,8 @@ class WorldContextBuilder:
                             _add_hook(str(ev_txt)[:28])
                             break
                 for ev in self.clock.list_events(persona_id, limit=6):
+                    if str(ev.get("kind", "")).startswith(("autonomy.life_", "clock.transition")):
+                        continue
                     if (ts - float(ev.get("occurred_at") or 0.0)) > 86400.0:
                         continue
                     title = str(ev.get("title") or "").strip()
@@ -423,7 +425,7 @@ class WorldContextBuilder:
                 if occurred <= 0 or (ts - occurred) > 86400.0:
                     continue
                 kind = str(ev.get("kind") or "").strip().lower()
-                if kind in {"clock.tick", "persona.changed", "system"}:
+                if kind.startswith("autonomy.life_") or kind in {"clock.tick", "clock.transition", "persona.changed", "system"}:
                     continue
                 title = str(ev.get("title") or "").strip()
                 if not title:
