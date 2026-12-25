@@ -155,6 +155,92 @@ def test_unrelated_review_pool_cannot_evict_official_entries_or_block_manual_use
     asyncio.run(run())
 
 
+def test_explicit_public_retry_promotes_once_and_preserves_bindings(tmp_path):
+    async def run():
+        async with runtime(tmp_path) as (rt, hub):
+            lib = rt.library
+            seed(rt.store, 9, 1)
+            original, _ = await lib.collect_sticker(
+                image_bytes=png(42), scope_mode="public", character="alice", tags=["wave"]
+            )
+            sid = original.sticker_id
+            await rt.generation.save_character({"key": "alice", "references": [sid]})
+            pending = await lib.update_sticker(sid, {"scope_mode": "pending"})
+            hub.llm.embed.reset_mock()
+            assert not await lib.pending.available()
+            assert not await lib.search_stickers("wave", use_embeddings=False)
+            results = await asyncio.gather(*(
+                lib.collect_sticker(image_bytes=png(42), scope_mode="public", character="other") for _ in range(8)
+            ))
+            current = rt.store.get_sticker(sid)
+            assert all(not created and entry == current for entry, created in results)
+            assert (current.scope_mode, current.origin_scope) == ("public", "")
+            assert (current.character, current.tags, current.file_path) == ("alice", ["wave"], pending.file_path)
+            assert rt.generation.get_character("alice").references == [sid]
+            assert list(lib.stickers_dir.iterdir()) == [Path(pending.file_path)]
+            assert await lib.pending.available()
+            assert (await lib.search_stickers("wave", use_embeddings=False))[0].sticker.sticker_id == sid
+            hub.llm.embed.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+def test_late_exact_match_rechecks_capacity_and_cleans_staging(tmp_path, monkeypatch):
+    async def run():
+        async with runtime(tmp_path, max_disk_mb=16) as (rt, hub):
+            lib = rt.library
+            data = png(43)
+            pending, _ = await lib.collect_sticker(image_bytes=data, scope_mode="pending")
+            seed(rt.store, 1, 16 * MB - len(data) + 1, "public")
+            with pytest.raises(ValueError, match="容量"):
+                await lib.collect_sticker(image_bytes=data, scope_mode="public")
+            assert rt.store.get_sticker(pending.sticker_id) == pending
+            hub.llm.embed.assert_not_awaited()
+            rt.store.execute("UPDATE stickers SET byte_size=byte_size-1 WHERE scope_mode='public'")
+
+            # Simulate another writer committing the pending image just after the fast lookup.
+            lookup = rt.store.get_sticker_by_sha256
+
+            def miss_once(digest):
+                assert digest == pending.sha256
+                monkeypatch.setattr(rt.store, "get_sticker_by_sha256", lookup)
+                return None
+
+            monkeypatch.setattr(rt.store, "get_sticker_by_sha256", miss_once)
+            saved, created = await lib.collect_sticker(image_bytes=data, scope_mode="public", allow_visual_dup=True)
+            assert not created and saved.scope_mode == "public" and saved.sticker_id == pending.sticker_id
+            assert rt.store.get_sticker(pending.sticker_id) == saved
+            assert list(lib.stickers_dir.iterdir()) == [Path(pending.file_path)]
+            hub.llm.embed.assert_awaited_once()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("initial", ["pending", "group", "reference", "pick_pending"])
+def test_duplicate_does_not_bypass_review_or_change_protected_scopes(tmp_path, initial):
+    async def run():
+        async with runtime(tmp_path) as (rt, hub):
+            lib = rt.library
+            data = png(44)
+            item, _ = await lib.collect_sticker(
+                image_bytes=data, scope_mode=initial.removeprefix("pick_"), origin_scope="one"
+            )
+            if initial == "pick_pending":
+                rt.store.execute("UPDATE stickers SET sticker_id='pick_test'")
+                item = rt.store.get_sticker("pick_test")
+            hub.llm.embed.reset_mock()
+            requests = [{}, {"scope_mode": "pending", "automatic_pending": True}, {"scope_mode": "group"}]
+            if initial != "pending":
+                requests.append({"scope_mode": "public"})
+            for fields in requests:
+                duplicate, created = await lib.collect_sticker(image_bytes=data, **fields)
+                assert not created and duplicate == item
+            assert rt.store.all_stickers() == [item]
+            hub.llm.embed.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("spare", [0, 1, -1])
 def test_exact_byte_boundary_and_oversize_rollback(tmp_path, spare):
     async def run():

@@ -266,6 +266,23 @@ def test_p05_repairs_legacy_unbound_rows_only_with_a_valid_target(gallery):
     asyncio.run(run())
 
 
+def test_panel_upload_defaults_and_retries_do_not_approve_pending_images(gallery):
+    rt, post = gallery
+
+    async def run():
+        image = sheet()
+        original = (await post(image_base64=image, scope_mode="pending", origin_scope=GROUP_A))["sticker"]
+        with pytest.raises(ValueError, match="可见范围"):
+            await post(image_base64=image)
+        batch = await post("/batch_upload", items=[{"image_base64": image}], scope_mode="public")
+        assert batch["failed_count"] == 1
+        assert rt.store.get_sticker(original["sticker_id"]).to_dict() == original
+        reviewed = await post("/update", sticker_id=original["sticker_id"], scope_mode="public")
+        assert reviewed["sticker"]["scope_mode"] == "public"
+
+    asyncio.run(run())
+
+
 def test_p05_other_panel_paths_and_pending_review(gallery):
     rt, post = gallery
 
