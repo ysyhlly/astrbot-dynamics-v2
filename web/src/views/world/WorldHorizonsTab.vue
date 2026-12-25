@@ -56,6 +56,21 @@ interface ReadingNoteItem {
   digest?: string;
   reflection?: string;
   review_state?: string;
+  watch_mode?: string;
+  chapter_number?: number;
+  chapter_total?: number;
+}
+
+function readingScope(note: ReadingNoteItem): string {
+  const scopes: Record<string, string> = {
+    book_chapter: "章节正文", book_excerpt: "正文节选", full_text: "正文",
+    subtitle_only: "仅字幕", audio_transcript: "音频转写", keyframes_only: "关键帧索引",
+    keyframes_subtitle: "字幕和关键帧索引", videoshot_only: "缩略图索引",
+    videoshot_subtitle: "字幕和缩略图索引", native_video: "视频文字资料", full_video: "完整视频",
+  };
+  const scope = scopes[note.watch_mode || ""] || "仅标题或简介";
+  return note.chapter_number && note.chapter_total
+    ? `${scope} · 第 ${note.chapter_number} 章，共 ${note.chapter_total} 章` : scope;
 }
 
 interface DiscussionItem {
@@ -136,24 +151,25 @@ const candidateStatus = ref("new");
 const busyAction = ref("");
 
 function bookProgressPct(bk: BookItem): number {
+  const total = Number(bk.total_chapters ?? 0);
+  const cursor = bk.chapter_index ?? bk.current_chapter;
+  if (total > 0 && cursor != null && Number.isFinite(cursor)) {
+    return cursor >= total ? 100 : Math.max(0, Math.min(99, Math.round((cursor / total) * 100)));
+  }
   if (typeof bk.progress === "number" && Number.isFinite(bk.progress)) {
     const raw = bk.progress <= 1 ? bk.progress * 100 : bk.progress;
     return Math.max(0, Math.min(100, Math.round(raw)));
   }
-  if (bk.status === "finished") return 100;
-  const total = Number(bk.total_chapters ?? 0);
-  if (total > 0) {
-    const cur = Number(bk.chapter_index ?? bk.current_chapter ?? 0);
-    return Math.max(0, Math.min(100, Math.round((cur / total) * 100)));
-  }
-  return 0;
+  return bk.status === "finished" ? 100 : 0;
 }
 
 function bookProgressLabel(bk: BookItem): string {
   const pct = bookProgressPct(bk);
   const total = Number(bk.total_chapters ?? 0);
   const cur = Number(bk.chapter_index ?? bk.current_chapter ?? 0);
-  if (bk.status === "finished") return total > 0 ? `已读完 (${cur}/${total} 章)` : "已读完 · 100%";
+  if (pct === 100 && (bk.status === "finished" || total > 0)) {
+    return total > 0 ? `已读完 (${total}/${total} 章)` : "已读完 · 100%";
+  }
   if (total > 0) return `${cur}/${total} 章 · ${pct}%`;
   return `${pct}%`;
 }
@@ -250,6 +266,11 @@ const HORIZON_REASON_LABELS: Record<string, string> = {
   min_read_interval: "距离上次阅读间隔过短，暂未触发",
   daily_limit_reached: "今日深度阅读次数已达上限",
   candidate_persona_mismatch: "候选条目不属于当前角色",
+  candidate_unavailable: "该候选已读、已跳过或已删除",
+  candidate_changed: "精读期间候选已变更，未生成笔记或讨论",
+  reading_disabled: "自主精读已暂停",
+  book_changed: "阅读期间书籍进度已变更，已保留最新设置",
+  book_finished: "这本书已经读完",
   no_unread_items: "暂无未读候选或连载章节",
   chapter_missing: "未找到对应章节正文",
   not_worth_recording: "内容评估为暂不值得记录笔记，已跳过",
@@ -421,31 +442,47 @@ async function openBookReader(bk: BookItem) {
   if (!bid) return;
   readerBookId.value = bid;
   readerTitle.value = bk.title || bk.filename || bid;
+  readerChapters.value = [];
+  readerChapterIdx.value = 0;
+  readerText.value = "";
   readerOpen.value = true;
   try {
-    const res = await apiGet(`${props.apiPrefix}/horizons/bookshelf/chapters`, { book_id: bid });
+    const res = await apiGet(`${props.apiPrefix}/horizons/bookshelf/chapters`, { book_id: bid, persona_id: props.personaId });
+    if (readerBookId.value !== bid) return;
     const data = unwrapWorld<{
       chapters_meta?: typeof readerChapters.value;
       chapter_index?: number;
       current_chapter?: number;
     }>(res);
-    readerChapters.value = data.chapters_meta ?? [];
-    const initialIdx = data.chapter_index ?? data.current_chapter ?? bk.chapter_index ?? 0;
-    await loadChapter(initialIdx);
+    const chapters = (data.chapters_meta ?? []).filter(ch => Number.isInteger(ch.index) && ch.index >= 0);
+    readerChapters.value = chapters;
+    // The next unread cursor can be one past the last chapter.
+    const cursor = data.chapter_index ?? data.current_chapter ?? bk.chapter_index ?? bk.current_chapter ?? 0;
+    const chapter = chapters.find(ch => ch.index >= cursor) ?? chapters[chapters.length - 1];
+    if (chapter) await loadChapter(chapter.index);
+    else readerText.value = "暂无可阅读的章节。";
   } catch (err) {
+    if (readerBookId.value !== bid) return;
+    readerText.value = "未能加载章节目录。";
     pushToast(`加载章节目录失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 async function loadChapter(idx: number) {
+  if (!readerChapters.value.some(ch => ch.index === idx)) return;
+  const bid = readerBookId.value;
   readerChapterIdx.value = idx;
+  readerText.value = "";
   try {
     const res = await apiGet(`${props.apiPrefix}/horizons/bookshelf/chapter`, {
-      book_id: readerBookId.value,
+      book_id: bid,
+      persona_id: props.personaId,
       index: idx,
     });
+    if (readerBookId.value !== bid || readerChapterIdx.value !== idx) return;
     readerText.value = unwrapWorld<{ text?: string }>(res).text ?? "";
   } catch {
+    if (readerBookId.value !== bid || readerChapterIdx.value !== idx) return;
     readerText.value = "未能读取该章节正文。";
   }
 }
@@ -492,7 +529,7 @@ async function actCandidate(cid: string, action: "read_now" | "dismiss" | "resto
     const ok = await confirmAction({
       title: "删除待读候选条目",
       target: cid,
-      message: "确定永久删除这条待读候选吗？",
+      message: "删除后将撤销关联笔记的公开权限，取消仍在等待的讨论发言。",
       confirmLabel: "确认删除",
       danger: true,
     });
@@ -647,6 +684,10 @@ async function mutateDiscussion(action: "create" | "update" | "delete", item?: D
 watch(
   () => props.personaId,
   () => {
+    readerOpen.value = false;
+    readerBookId.value = "";
+    readerChapters.value = [];
+    readerText.value = "";
     candidatesOffset.value = 0;
     void loadAll();
   },
@@ -774,7 +815,7 @@ onMounted(loadAll);
             <div class="row">
               <button
                 class="btn btn-sm btn-primary"
-                :disabled="Boolean(busyAction)"
+                :disabled="Boolean(busyAction) || c.status !== 'new'"
                 @click="actCandidate(c.candidate_id, 'read_now')"
               >
                 {{ busyAction === `cand:${c.candidate_id}` ? "精读中..." : "立即精读" }}
@@ -811,6 +852,7 @@ onMounted(loadAll);
                 {{ n.review_state || "approved" }}
               </span>
             </div>
+            <small class="muted">{{readingScope(n)}}</small>
             <p class="muted" style="margin: 0; font-size: 12.5px">{{ n.reflection || n.digest }}</p>
             <div class="row">
               <button class="btn btn-sm btn-primary" @click="actNote(n.note_id, 'review', 'approved')">通过</button>
@@ -890,7 +932,8 @@ onMounted(loadAll);
             #{{ ch.index + 1 }} {{ ch.label }}（{{ ch.chars }} 字）
           </option>
         </select>
-        <button class="btn btn-sm btn-primary" @click="bookAction(readerBookId, 'update_progress', readerChapterIdx)">
+        <button class="btn btn-sm btn-primary" :disabled="!readerChapters.length"
+                @click="bookAction(readerBookId, 'update_progress', readerChapterIdx)">
           设为当前进度
         </button>
       </div>

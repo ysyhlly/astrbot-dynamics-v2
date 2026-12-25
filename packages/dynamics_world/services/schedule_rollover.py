@@ -13,6 +13,9 @@ from chat_dynamics.sdk.model_profiles import supports as supports_local
 
 from ..defaults import ACTIVITIES, DEFAULT_QUIET_HOURS, DEFAULT_TIMEZONE
 from ..models import PersonaClockState, new_uid
+from .schedule_agenda import install_plan, legacy_reservations_only, merge_agenda, reconcile_legacy_plan
+
+_merge_agenda = merge_agenda  # Compatibility for the life action service.
 
 _QUIET_RE = re.compile(r"^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$")
 _HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
@@ -273,6 +276,7 @@ def build_daily_plan_items(
         place_id = str(extra.get("place_id") if "place_id" in extra else ("" if is_outing else "home"))
         items.append({
             "id": f"plan_{date_str.replace('-', '')}_{idx:02d}",
+            "plan_source": "default",
             "date": date_str,
             "start": start_ts,
             "end": end_ts,
@@ -287,17 +291,6 @@ def build_daily_plan_items(
             "is_outing": is_outing,
         })
     return items
-
-
-def _merge_agenda(existing: list[dict[str, Any]], incoming: list[dict[str, Any]], *, max_items: int = 300) -> list[dict[str, Any]]:
-    by_id: dict[str, dict[str, Any]] = {}
-    for raw in (*existing, *incoming):
-        if not isinstance(raw, dict):
-            continue
-        item_id = str(raw.get("id") or "").strip() or new_uid("ag_")
-        by_id[item_id] = {**raw, "id": item_id}
-    ordered = sorted(by_id.values(), key=lambda x: (float(x.get("start") or 0.0), str(x.get("date") or "")))
-    return ordered[-max_items:]
 
 
 def rollover_daily_plan_if_needed(
@@ -316,12 +309,9 @@ def rollover_daily_plan_if_needed(
     """Archive yesterday's plan into `agenda` and populate a fresh plan for today if stale or forced."""
     today = today_date_str(now, clock.timezone)
     has_today_items = bool(clock.daily_plan) and clock.plan_date == today
-    if not force and has_today_items:
+    if not force and has_today_items and not legacy_reservations_only(clock.daily_plan):
+        reconcile_legacy_plan(clock, tz_of(clock.timezone))
         return False
-
-    prev_items = [x for x in clock.daily_plan if isinstance(x, dict)]
-    if prev_items and clock.plan_date and clock.plan_date != today:
-        clock.agenda = _merge_agenda(clock.agenda, prev_items, max_items=300)
 
     variant = int(clock.revision) + (1 if force else 0)
     fresh = build_daily_plan_items(
@@ -338,10 +328,7 @@ def rollover_daily_plan_if_needed(
         ecology_enabled=ecology_enabled,
         active_residents=active_residents,
     )
-    clock.plan_date = today
-    clock.daily_plan = fresh
-    clock.agenda = _merge_agenda(clock.agenda, fresh, max_items=300)
-    clock.revision += 1
+    install_plan(clock, today, fresh, tz_of(clock.timezone))
     return True
 
 
@@ -378,7 +365,7 @@ def settle_body_and_active_slot(
     energy = _normalize_meter(body.get("energy"), 80.0)
     satiety = _normalize_meter(body.get("satiety"), 65.0)
     hydration = _normalize_meter(body.get("hydration"), 70.0)
-    settled_at = float(body.get("settled_at") or clock.updated_at or now)
+    settled_at = float(body["settled_at"]) if body.get("settled_at") not in (None, "") else float(clock.updated_at or now)
     elapsed_hours = max(0.0, min(12.0, (float(now) - settled_at) / 3600.0))
     explicit_meal = float(body.get("explicit_meal_until") or 0.0)
     reasons: list[str] = []
@@ -446,10 +433,11 @@ def settle_body_and_active_slot(
     if hydration < 30.0 and "需要补充水分" not in reasons:
         reasons.append("需要补充水分")
 
+    # This is the next tick's input. Per-minute changes can be smaller than 0.05.
     clock.body = {
-        "energy": round(energy, 1),
-        "satiety": round(satiety, 1),
-        "hydration": round(hydration, 1),
+        "energy": energy,
+        "satiety": satiety,
+        "hydration": hydration,
         "settled_at": float(now),
         "basis": "live_clock_tick",
         "reasons": reasons[:4],
@@ -484,6 +472,8 @@ async def enrich_daily_plan_with_llm(
     """Optionally upgrade today's `daily_plan` using LLM in-character; returns True if applied."""
     clock = clock_service.get_state(persona_id)
     today = today_date_str(now, clock.timezone)
+    if clock.plan_date and clock.plan_date != today:
+        return False
     qw = _parse_quiet_window(clock.quiet_hours)
     quiet_desc = f"{qw[0]}-{qw[1]}（此段为夜间熟睡）" if qw else "无固定安静时段"
     poi_list = [p for p in (nearby_pois or []) if isinstance(p, dict) and str(p.get("name") or "").strip()]
@@ -543,6 +533,7 @@ async def enrich_daily_plan_with_llm(
         final_loc = str(matched_poi.get("name") or raw_loc or loc) if matched_poi else (raw_loc or loc)
         built.append({
             "id": f"plan_{today.replace('-', '')}_llm_{idx:02d}",
+            "plan_source": "llm",
             "date": today,
             "start": st,
             "end": en,
@@ -559,13 +550,13 @@ async def enrich_daily_plan_with_llm(
     if len(built) < 4:
         return False
     built.sort(key=lambda x: x["start"])
+    if any(left["end"] > right["start"] for left, right in zip(built, built[1:], strict=False)):
+        return False
     fresh_clock = clock_service.get_state(persona_id)
     # Late background generation cannot replace a plan the persona or operator just changed.
-    if fresh_clock.plan_date != clock.plan_date or fresh_clock.daily_plan != clock.daily_plan:
+    if (fresh_clock.plan_date != clock.plan_date or fresh_clock.daily_plan != clock.daily_plan
+            or fresh_clock.timezone != clock.timezone or fresh_clock.quiet_hours != clock.quiet_hours):
         return False
-    fresh_clock.plan_date = today
-    fresh_clock.daily_plan = built
-    fresh_clock.agenda = _merge_agenda(fresh_clock.agenda, built, max_items=300)
-    fresh_clock.revision += 1
+    install_plan(fresh_clock, today, built, tz)
     clock_service.store.save_clock(fresh_clock)
     return True

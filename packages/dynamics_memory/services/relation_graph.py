@@ -53,7 +53,8 @@ def _load_graph_inputs(
             names[uid] = str(r["member_name"])
         msg_counts[uid] += int(r["message_count"] or 0)
     for r in store.fetchall(
-        f"SELECT umo, sender_id, sender_name FROM evidence {where} ORDER BY timestamp DESC, id DESC LIMIT 2000",
+        "SELECT umo, sender_id, sender_name FROM evidence WHERE hidden=0 "
+        + ("AND umo=? " if umo else "") + "ORDER BY timestamp DESC, id DESC LIMIT 2000",
         params,
     ):
         ru, uid = str(r["umo"]), str(r["sender_id"])
@@ -67,11 +68,12 @@ def _load_graph_inputs(
     else:
         raw_edges = store.fetchall(
             """
-            SELECT MAX(sr.umo) AS umo, sr.member_a, sr.member_b, SUM(sr.score) AS score, SUM(sr.hits) AS hits,
+            SELECT CASE WHEN COUNT(*)=1 THEN MIN(sr.umo) ELSE '' END AS umo, COUNT(*) AS scope_count,
+                   sr.member_a, sr.member_b, SUM(sr.score) AS score, SUM(sr.hits) AS hits,
                    SUM(sr.friendly_score) AS friendly_score, SUM(sr.hostile_score) AS hostile_score,
                    SUM(sr.directed_hits) AS directed_hits, SUM(sr.reply_hits) AS reply_hits,
                    SUM(sr.at_hits) AS at_hits, MAX(sr.active_days) AS active_days,
-                   MAX(sr.reasons) AS reasons, MAX(sr.last_ts) AS last_ts
+                   CASE WHEN COUNT(*)=1 THEN MIN(sr.reasons) ELSE '' END AS reasons, MAX(sr.last_ts) AS last_ts
             FROM social_relations sr
             WHERE NOT EXISTS (
                 SELECT 1 FROM privacy_hides ph
@@ -91,7 +93,7 @@ def _load_graph_inputs(
         fr, ho = float(r["friendly_score"] or 0.0), float(r["hostile_score"] or 0.0)
         days = int(r["active_days"] or 0)
         edges.append({
-            "umo": str(r.get("umo") or umo or ""),
+            "umo": ru, "read_only": not umo, "aggregated": r.get("scope_count", 1) > 1,
             "source": a, "target": b, "source_name": names.get(a, a), "target_name": names.get(b, b),
             "score": round(score, 2), "hits": int(r["hits"] or 0),
             "friendly_score": round(fr, 2), "hostile_score": round(ho, 2),

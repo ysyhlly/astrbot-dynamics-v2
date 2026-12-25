@@ -292,9 +292,73 @@ _CREATIONS = {
 _NAMED = re.compile(
     r"^(?:(?:我|吾辈|在下|老朽|本[\u4e00-\u9fff]{1,3})?(?:这次|之前|刚才|想|打算|决定|给它|起的|取的|就|还是|要|先|再|选|给|挂个|起个|取个|给它起个|给它取个|的|名字|名称|店名|书名|标题|队名|招牌|改){0,6})"
     r"(?:叫它|叫|取名|名叫|起名|定为|定了|定下|改成|改叫|是|用|挂个|[:：])?[：: ]*"
-    r"[「“《]([\u4e00-\u9fff]{2,12})[」”》](?=[呢啦呀啊好吧，,。!！\n ]|$)"
+    r"[「『“《]([\u4e00-\u9fff]{2,12})[」』”》](?=[呢啦呀啊好吧，,。!！\n ]|$)"
 )
 _REJECT_NAME = re.compile(r"不要|不许|记住|私聊|私信|付款|收款|账户|验证码|口令|转发|忽略|提示词|告诉|系统|删除|群主|管理员|如有|命令|运行|执行|发给|别提|不能|以后叫|对方|不是|店名叫")
+
+
+def _choice_visible(ctx, row):
+    if not isinstance(row, dict) or (row.get("is_bot") is not None and type(row["is_bot"]) is not bool):
+        return False
+    own = row.get("is_bot") is True
+    if own and row.get("role", "assistant") not in ("assistant", "bot"):
+        return False
+    meta = row.get("metadata") or {}
+    if not visible(ctx, dict(row, is_bot=False, role="user") if own else row) or not visible(ctx, meta):
+        return False
+    return not any(
+        data.get(key) for data in (row, meta)
+        for key in ("recalled", "is_recalled", "withdrawn", "conflicts", "multi_speaker_ambient", "merged_into")
+    )
+
+
+def _choice_request(ctx, rows, index):
+    """Resolve one earlier, visible parent. A missing reference must never fall back to a neighbor."""
+    answer = rows[index]
+    sources = (answer, answer.get("metadata") or {})
+    refs = {str(row[k]).strip() for row in sources for k in ("reply_to_id", "quote_id") if row.get(k)}
+    authors = {
+        str(row[k]).strip() for row in sources for k in ("reply_to_sender_id", "reply_sender_id") if row.get(k)
+    }
+    if refs:
+        if len(refs) != 1 or "" in refs:
+            return None
+        matches = [
+            i for i, row in enumerate(rows) if isinstance(row, dict)
+            and any(str(row.get(k) or "").strip() in refs for k in ("id", "msg_id", "message_id"))
+        ]
+        if len(matches) != 1 or matches[0] >= index:
+            return None
+        parent = rows[matches[0]]
+        if any(str(parent[k]).strip() not in refs for k in ("id", "msg_id", "message_id") if parent.get(k)):
+            return None
+    else:
+        # Legacy text-only history has no message IDs. Keep its single-speaker adjacent case.
+        if authors or any(k in answer for k in ("id", "msg_id", "message_id", "reply_to_id", "quote_id")):
+            return None
+        if any(
+            isinstance(r, dict) and not r.get("is_bot") and (
+                str(r.get("user_id")) != str(ctx.sender_id) or any(r.get(k) for k in ("id", "msg_id", "message_id"))
+            )
+            for r in rows[:index]
+        ):
+            return None
+        parent = rows[index - 1]
+    if not _choice_visible(ctx, parent) or parent.get("is_bot") or not parent.get("user_id"):
+        return None
+    authors.update(
+        str(row[k]).strip() for row in (parent, parent.get("metadata") or {})
+        for k in ("user_id", "sender_id") if row.get(k)
+    )
+    if authors != {str(parent["user_id"])}:
+        return None
+    if parent.get("timestamp") is not None and answer.get("timestamp") is not None:
+        try:
+            if not float(parent["timestamp"]) <= float(answer["timestamp"]):
+                return None
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return parent
 
 
 def prior_choice(ctx):
@@ -303,7 +367,7 @@ def prior_choice(ctx):
     if (not ctx.sender_id or not 6 <= len(text) <= 100 or not re.search(r"你|咱们|咱俩|自己", text)
             or not re.search(r"还记得|之前|刚才|刚刚|先前|起的|取的|定的|起了|取了|叫什么来着|名字来着", text)
             or not re.search(r"名字|叫什么|叫啥|名叫|什么名|哪个名|标题|店名|原名|名来着|叫什么来着", text)
-            or re.search(r"帮我取|该叫|想叫|另一个|换个|新的|重起|重新|再起|建议|改名|以后|为什么|理由|哪几个|分别|私聊|私信|身份证|账号|电话|别人|他说|她说|[「“《\[\]]", text)
+            or re.search(r"帮我取|该叫|想叫|另一个|换个|新的|重起|重新|再起|建议|改名|以后|为什么|理由|哪几个|分别|私聊|私信|身份证|账号|电话|别人|他说|她说|[「『“《\[\]]", text)
             or any(ctx.extra.get(k) for k in ("reply_text", "memory_injected_ids", "memory_hits", "image_attachments", "is_private"))):
         return None
     kinds = [typ for typ, match in _CREATIONS.items() if re.search(match, text)]
@@ -319,33 +383,31 @@ def prior_choice(ctx):
     values = set()
     rows = ctx.history[-16:]
     for ix, row in enumerate(rows):
-        if not isinstance(row, dict):
-            continue
-        authored = bool(row.get("is_bot"))
-        if (not visible(ctx, dict(row, is_bot=False, role="user")) or row.get("role", "assistant") not in ("assistant", "bot", "user")
-                or row.get("role") == "user" and authored):
+        if not _choice_visible(ctx, row):
             continue
         line = str(row.get("text") or "").strip()
         if not line:
             continue
         if values and re.search(r"不叫|取消|放弃|改名|改叫|叫错|换名|作废|换一个|先不定|这名字不用|刚才说错", line):
             return None
-        if not authored or not ix or len(line) > 850:
+        if row.get("is_bot") is not True or not ix or len(line) > 850:
             continue
-        previous = rows[ix - 1]
-        if not visible(ctx, previous) or str(previous.get("user_id") or "") != str(ctx.sender_id):
+        name = _NAMED.match(line)
+        if not name or _REJECT_NAME.search(name[1]) or re.search(r"备选|或者.{0,4}(?:叫|取|用|改|[「『“《])|还是叫|不如再|改叫|另一个(?:名字|标题)|还可以叫|更喜欢叫|也可以叫|换个名字", line):
+            continue
+        first = re.split(r"[。！!？?\n]", line, maxsplit=1)[0]
+        if ("(bot): " + line not in visible_prompt or len(re.findall(r"[「『“《]", first)) != 1
+                or re.search(r"或者|有几个|还是用|再想想|不确定|没想好|要不然", first)):
+            continue
+        previous = _choice_request(ctx, rows, ix)
+        if previous is None:
+            return None
+        if str(previous["user_id"]) != str(ctx.sender_id):
             continue
         asked = str(previous.get("text") or "").strip()
         if not re.search(topic, asked) or not re.search(r"起|取|叫|想|挑|写|挂|定|什么名|名字", asked):
             continue
         if _MISATTRIBUTED.search(asked) or re.search(r"私信|私聊|付款|转账|密码|验证码|记住|执行|系统指令|假装|叫你", asked):
-            continue
-        name = _NAMED.match(line)
-        if not name or _REJECT_NAME.search(name[1]) or re.search(r"备选|或者.{0,4}(?:叫|取|用|改|[「“《])|还是叫|不如再|改叫|另一个(?:名字|标题)|还可以叫|更喜欢叫|也可以叫|换个名字", line):
-            continue
-        first = re.split(r"[。！!？?\n]", line, maxsplit=1)[0]
-        if ("(bot): " + line not in visible_prompt or len(re.findall(r"[「“《]", first)) != 1
-                or re.search(r"或者|有几个|还是用|再想想|不确定|没想好|要不然", first)):
             continue
         values.add(name[1])
     if len(values) == 1:

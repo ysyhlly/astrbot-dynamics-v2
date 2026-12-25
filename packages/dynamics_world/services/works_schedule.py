@@ -11,6 +11,10 @@ from ..defaults import DEFAULT_TIMEZONE
 from ..models import new_uid
 from ..store import WorldSQLiteStore
 from .persona_clock import PersonaClockService
+from .schedule_agenda import archive_legacy_day, effective_agenda, upsert_appointment
+from .schedule_rollover import infer_slot_meta
+
+_ACTIVITY_FIELDS = ("place_id", "is_outing", "location", "activity_code", "mood")
 
 
 def _tz_of(tz_name: str) -> ZoneInfo:
@@ -46,6 +50,30 @@ def _parse_hhmm_to_ts(date_str: str, hhmm: str, tz: ZoneInfo) -> float:
     minute = max(0, min(59, int(parts[1]) if len(parts) > 1 else 0))
     dt = datetime.strptime(date_str, "%Y-%m-%d").replace(hour=hour, minute=minute, tzinfo=tz)
     return dt.timestamp()
+
+
+def _edited_time(item: dict, old: dict, key: str, date: str, tz: ZoneInfo) -> float:
+    """Accept a timestamp or the drawer's local time, keeping untouched values exact."""
+    previous = old.get(key)
+    label = item.get(f"{key}_label")
+    old_label = old.get(f"{key}_label") or _fmt_hhmm(previous, tz)
+    if item.get(key) and (not previous or float(item[key]) != float(previous)):
+        return float(item[key])
+    if previous and (not label or label == old_label) and date == (old.get("date") or _fmt_date(previous, tz)):
+        return float(previous)
+    fallback = "09:00" if key == "start" else "10:00"
+    return _parse_hhmm_to_ts(date, str(label or old_label or fallback), tz)
+
+
+def _activity_fields(activity: str, nearby_pois: list[dict[str, Any]] | None) -> dict[str, Any]:
+    code, location, mood = infer_slot_meta(activity)
+    named = [p for p in nearby_pois or [] if p.get("name") and p["name"] in activity and p.get("id") != "home"]
+    if named:
+        poi = max(named, key=lambda p: len(p["name"]))
+        return {"place_id": str(poi.get("id") or ""), "is_outing": True, "location": poi["name"],
+                "activity_code": "walking", "mood": "轻快"}
+    return {"place_id": "" if code == "walking" else "home", "is_outing": code == "walking",
+            "location": location, "activity_code": code, "mood": mood}
 
 
 def _is_commitment(proj: dict[str, Any]) -> bool:
@@ -281,10 +309,11 @@ class WorksScheduleService:
                 "activity": str(raw.get("activity") or ""),
                 "fact_kind": str(raw.get("fact_kind") or "plan"),
                 "status": status,
+                **{key: raw[key] for key in _ACTIVITY_FIELDS if key in raw},
             }
 
         raw_plan = [x for x in clock.daily_plan if isinstance(x, dict)]
-        raw_agenda = [x for x in clock.agenda if isinstance(x, dict)]
+        raw_agenda = effective_agenda(clock)
         plan_items = sorted((_format_item(x, i) for i, x in enumerate(raw_plan)), key=lambda x: (x["start"], x["start_label"]))
         agenda_items = sorted((_format_item(x, i) for i, x in enumerate(raw_agenda)), key=lambda x: (x["start"], x["start_label"]))
 
@@ -323,6 +352,10 @@ class WorksScheduleService:
         keyframes = keyframes[:80]
 
         body = dict(clock.body or {})
+        if body.get("basis") == "live_clock_tick":
+            for key in ("energy", "satiety", "hydration"):
+                if isinstance(body.get(key), float):
+                    body[key] = round(body[key], 1)
         body_norm = {
             "energy": body.get("energy"),
             "satiety": body.get("satiety"),
@@ -370,6 +403,14 @@ class WorksScheduleService:
         clock = self.clock_service.get_state(persona_id)
         tz = _tz_of(clock.timezone)
         target_id = str(item.get("id") or "").strip()
+        original = next(
+            (s for s in (*clock.daily_plan, *clock.agenda)
+             if target_id and isinstance(s, dict) and s.get("id") == target_id),
+            {},
+        )
+        old_date = str(original.get("date") or _fmt_date(original.get("start"), tz))
+        if old_date and (action == "delete" or (item.get("date") and item["date"] != old_date)):
+            archive_legacy_day(clock, old_date)
 
         if action == "delete":
             clock.daily_plan = [x for x in clock.daily_plan if str(x.get("id") or "") != target_id]
@@ -378,33 +419,32 @@ class WorksScheduleService:
             self.store.save_clock(clock)
             return self.get_schedule(persona_id)
 
-        activity = str(item.get("activity") or "").strip()[:160]
+        activity = str(item.get("activity", original.get("activity")) or "").strip()
         if not activity:
             raise ValueError("日程活动内容不能为空")
-        date_str = str(item.get("date") or clock.plan_date or _fmt_date(time.time(), tz))
-        start = float(item["start"]) if item.get("start") else _parse_hhmm_to_ts(date_str, str(item.get("start_label") or "09:00"), tz)
-        end = float(item["end"]) if item.get("end") else _parse_hhmm_to_ts(date_str, str(item.get("end_label") or "10:00"), tz)
+        date_str = str(item.get("date") or old_date or clock.plan_date or _fmt_date(time.time(), tz))
+        start = _edited_time(item, original, "start", date_str, tz)
+        end = _edited_time(item, original, "end", date_str, tz)
         if end < start:
             end = start + 1800.0
+        # Only an activity change invalidates the server-owned POI and activity attributes.
+        if activity != str(original.get("activity") or "").strip():
+            activity = activity[:160]
+            original = {**original, **_activity_fields(activity, nearby_pois)}
+            original.pop("project_id", None)
         entry = {
+            **original,
             "id": target_id or new_uid("plan_"),
+            "plan_source": "appointment",
             "date": date_str,
             "start": start,
             "end": end,
             "start_label": _fmt_hhmm(start, tz),
             "end_label": _fmt_hhmm(end, tz),
             "activity": activity,
-            "fact_kind": str(item.get("fact_kind") or "plan"),
+            "fact_kind": str(item.get("fact_kind") or original.get("fact_kind") or "plan"),
         }
-        clock.plan_date = clock.plan_date or date_str
-        if date_str == clock.plan_date:
-            updated_plan = [x for x in clock.daily_plan if str(x.get("id") or "") != entry["id"]]
-            updated_plan.append(entry)
-            updated_plan.sort(key=lambda x: float(x.get("start") or 0.0))
-            clock.daily_plan = updated_plan
-        updated_agenda = [x for x in clock.agenda if str(x.get("id") or "") != entry["id"]]
-        updated_agenda.append(entry)
-        clock.agenda = updated_agenda[-400:]
+        upsert_appointment(clock, entry, tz)
         clock.revision += 1
         self.store.save_clock(clock)
         return self.get_schedule(persona_id, date=date_str)

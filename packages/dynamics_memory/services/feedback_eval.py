@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import time
+from dataclasses import replace
 from typing import Any
 
 from chat_dynamics.sdk import ExtensionHandle, ReplySentEvent
@@ -24,6 +25,7 @@ from . import feedback_quality as quality
 from .commands import normalize_persona_id
 from .feedback_emoji import compute_emoji_score_for_config
 from .feedback_lineage import FeedbackLineage, is_private_umo
+from .feedback_scoring import DOWNGRADE_NOTE, contribution, judge_input, score_reactions
 from .feedback_utils import (
     SIGNAL_BASE_REWARD as _SIGNAL_BASE_REWARD,  # noqa: F401
 )
@@ -41,16 +43,14 @@ from .feedback_utils import (
 )
 from .feedback_utils import (
     compact_user_prompt,
-    compute_reward,
     find_redline_violation,
     is_timing_miss,
-    is_timing_miss_values,
+)
+from .feedback_utils import (
+    compute_reward as compute_reward,
 )
 from .feedback_utils import (
     is_meta_advice_rewrite as _is_meta_advice_rewrite,
-)
-from .feedback_utils import (
-    is_perfunctory_followup as _is_perfunctory_followup,
 )
 from .feedback_utils import (
     safe_int as _safe_int,
@@ -69,7 +69,6 @@ _FEEDBACK_GUARDRAIL_HEADER = (
     "严禁照抄复读原话，严禁为了迎合群友而改变自身人设、立场与核心喜恶。"
 )
 _COLD_SIGNALS = frozenset({"cold_room_ignored", "topic_shift"})
-_ZERO_FOLLOWUP_DOWNGRADE_NOTE = "（无后续回应证据，已降级为中性）"
 
 
 class FeedbackEvalService:
@@ -221,9 +220,9 @@ class FeedbackEvalService:
             lineage = FeedbackLineage(self.store)
             cases = [
                 i for i in item.injected_case_ids if (case := self.store.feedback.get_feedback(i))
-                and case.umo == item.umo and case.window_status == "evaluated" and lineage.case(case, persona_id=item.persona_id)
+                and case.umo == item.umo and case.target_member_id in ("", item.target_member_id) and case.window_status == "evaluated" and lineage.case(case, persona_id=item.persona_id)
             ]
-            lessons = [i for i in item.injected_lesson_ids if lineage.lesson({"id": i}, item.umo, persona_id=item.persona_id)]
+            lessons = [i for i in item.injected_lesson_ids if lineage.lesson({"id": i}, item.umo, persona_id=item.persona_id, member_id=item.target_member_id)]
             self.store.feedback.record_injection(cases, lessons, now=item.replied_at)
             return self.store.feedback.create_pending_utterance(item, indexed_tokens=tokens)
 
@@ -291,19 +290,10 @@ class FeedbackEvalService:
         max_w = max(min_w, _cfg_float(self.config, "feedback_window_max_seconds", 300.0))
         fup_n = max(1, _cfg_int(self.config, "feedback_window_followup_count", 6))
         batch_lim = max(1, min(20, int(limit) if limit is not None else _cfg_int(self.config, "feedback_eval_batch_size", 5)))
-        fetch_lim = min(50, batch_lim * 3) if persona_id else batch_lim
-
-        def _fetch() -> list[dict[str, Any]]:
-            raw = self.store.feedback.find_matured_pending(
-                umo, now=now, min_wait_s=min_w, max_wait_s=max_w,
-                followup_trigger_count=fup_n, limit=fetch_lim, force_all=force_all,
-            )
-            if persona_id:
-                raw = [c for c in raw if not c["feedback"].persona_id or c["feedback"].persona_id == persona_id]
-            lineage = FeedbackLineage(self.store)
-            return [c for c in raw if lineage.case(c["feedback"])][:batch_lim]
-
-        candidates = await self.store.arun(_fetch)
+        candidates = await self.store.arun(lambda: self.store.feedback.find_matured_pending(
+            umo, persona_id=persona_id, now=now, min_wait_s=min_w, max_wait_s=max_w,
+            followup_trigger_count=fup_n, limit=batch_lim, force_all=force_all,
+        ))
         if not candidates:
             return {"evaluated": 0, "failed": 0, "skipped": 0, "results": []}
 
@@ -376,8 +366,6 @@ class FeedbackEvalService:
                 continue
             seen_ids.add(fid)
             cand = cand_map[fid]
-            fb: UtteranceFeedback = cand["feedback"]
-            followups, pre_ctx = cand["followups"], cand["pre_context"]
 
             sig = str(entry.get("signal_type") or "").strip().lower()
             verdict = str(entry.get("verdict") or "").strip().lower()
@@ -398,91 +386,9 @@ class FeedbackEvalService:
             diagnosis = str(entry.get("diagnosis") or "").strip()[:1000]
             rewrite = str(entry.get("suggested_rewrite") or "").strip()[:2000]
 
-            # Deterministic strict RL judge calibration guardrails (exempt positive block/cap when clear human emoji positive)
-            emoji_info = compute_emoji_score_for_config(fb.emoji_reactions, self.config)
-            if verdict == "positive" and not emoji_info["has_clear_positive"]:
-                if not followups:
-                    verdict, sig, is_cold = "neutral", "natural_closure", False
-                    conf = min(conf, 0.45)
-                    if _ZERO_FOLLOWUP_DOWNGRADE_NOTE not in diagnosis:
-                        diagnosis = (diagnosis + _ZERO_FOLLOWUP_DOWNGRADE_NOTE)[:1000]
-                elif all(_is_perfunctory_followup(f) for f in quality.attributed(followups)):
-                    conf = min(conf, 0.48)
-                    if sig == "explicit_positive":
-                        sig = "continued_engagement"
-            if is_cold:
-                conf = min(conf, 0.85)
-            verdict, sig, is_cold, conf, evidence_meta = quality.calibrate(
-                fb,followups,entry,verdict,sig,is_cold,conf,emoji_info)
-            if evidence_meta["insufficient"] or sig == "natural_closure":
-                rewrite = ""
-            if evidence_meta.get("soft_boundary"):
-                diagnosis, tags = "对方要求收住当前表达，态度未确认，暂不参与正负学习。", ["边界待确认"]
-            timing_miss = is_timing_miss_values(
-                verdict=verdict,
-                signal_type=sig,
-                is_cold_room=is_cold,
-                tags=tags,
-                emoji_reactions=fb.emoji_reactions,
-                emoji_reaction_bonus=float(emoji_info["bonus"]),
-            )
-            if timing_miss:
-                rewrite = ""
-            if verdict == "negative" and rewrite and _is_meta_advice_rewrite(rewrite):
-                logger.debug("Dropped meta-advice suggested_rewrite for feedback #%d", fid)
-                rewrite = ""
-            if rewrite and (viol := find_redline_violation(rewrite, forbidden)):
-                logger.debug("Dropped unsafe suggested_rewrite for feedback #%d (matched %r)", fid, viol)
-                rewrite = ""
-
-            reward, breakdown = compute_reward(verdict, sig, is_cold, conf)
-            breakdown.update(evidence_meta, auto_reward=reward, auto_confidence=conf)
-            breakdown["is_timing_miss"] = timing_miss
-            breakdown["feedback_layer"] = (
-                "timing_miss" if timing_miss else ("content_mistake" if verdict == "negative" else verdict)
-            )
-            emoji_bonus = 0.0 if evidence_meta.get("soft_boundary") else float(emoji_info["bonus"])
-            if fb.emoji_reactions or emoji_bonus != 0.0:
-                breakdown["base_reward_before_emoji"] = reward
-                breakdown["emoji_reaction_bonus"] = emoji_bonus
-                breakdown["emoji_summary"] = emoji_info["summary"]
-                reward = round(max(-1.0, min(1.0, reward + emoji_bonus)), 4)
-                breakdown["final"] = reward
-            react_summary = (
-                "；".join(f"+{f['dt_seconds']}s {f['sender_name'] or f['sender_id']}: {_clip(f['text'], 60)}" for f in followups[:4])[:1000]
-                if followups else ("无后续回复（冷场）" if is_cold else "无后续回复（自然收尾）")
-            )
-            ev_ids = [i for i in (fb.bot_evidence_id, *(p["evidence_id"] for p in pre_ctx), *(f["evidence_id"] for f in followups)) if i > 0]
-            idx_src = " ".join(p for p in (fb.trigger_text, fb.reply_text, fb.context_summary, diagnosis, " ".join(tags), rewrite, fb.target_member_name) if p)
-            indexed = index_text(idx_src, tokenizer=tok)
-
-            def _persist(
-                i: int = fid, f_obj: UtteranceFeedback = fb, v: str = verdict, s: str = sig, cold: bool = is_cold,
-                c_val: float = conf, rew: float = reward, brk: dict[str, Any] = breakdown, tgs: list[str] = tags,
-                diag: str = diagnosis, rw: str = rewrite, fups: list[dict[str, Any]] = followups,
-                rs: str = react_summary, eids: list[int] = ev_ids, idx: str = indexed, eb: float = emoji_bonus,
-                tm: bool = timing_miss,
-            ) -> UtteranceFeedback | None:
-                lineage = FeedbackLineage(self.store)
-                if not lineage.case(f_obj) or not lineage.visibility.evidence(f_obj.umo, f_obj.persona_id, set(eids)):
-                    return None
-                saved = self.store.feedback.save_evaluation(
-                    i, verdict=v, signal_type=s, is_cold_room=cold, confidence=c_val, reward=rew,
-                    reward_breakdown=brk, tags=tgs, diagnosis=diag, suggested_rewrite=rw,
-                    eval_model=pid or "default", followup_count=len(fups), reaction_summary=rs,
-                    reaction_window=fups, evidence_ids=eids, window_closed_at=now, indexed_tokens=idx,
-                )
-                if saved and (f_obj.emoji_reactions or eb != 0.0):
-                    saved = self.store.feedback.update_emoji_reactions(i, emoji_reactions=f_obj.emoji_reactions, emoji_reaction_bonus=eb) or saved
-                if saved and (f_obj.injected_case_ids or f_obj.injected_lesson_ids):
-                    if not tm and not brk.get("insufficient") and s != "natural_closure":
-                        self.store.feedback.apply_closed_loop_outcome(
-                            f_obj.injected_case_ids, f_obj.injected_lesson_ids,
-                            verdict=v, is_cold_room=cold,
-                        )
-                return saved
-
-            saved_fb = await self.store.arun(_persist)
+            judge = judge_input(verdict, sig, is_cold, conf, entry)
+            saved_fb = await self.store.arun(lambda c=cand, j=judge, t=tags, d=diagnosis, rw=rewrite:
+                self._save_current(c, j, t, d, rw, forbidden, tok, pid, now))
             if saved_fb is not None:
                 evaluated += 1
                 results.append(saved_fb.to_dict())
@@ -490,6 +396,56 @@ class FeedbackEvalService:
                 failed += 1
 
         return {"evaluated": evaluated, "failed": failed, "skipped": max(0, len(candidates) - evaluated - failed), "results": results}
+
+    def _save_current(self, cand, judge, tags, diagnosis, rewrite, forbidden, tokenizer, provider, now):
+        """Re-read reactions and recheck evidence under the same lock as the score and its outcomes."""
+        original = cand["feedback"]
+        followups = cand["followups"]
+        ids = [original.bot_evidence_id, *(row["evidence_id"] for row in (*cand["pre_context"], *followups))]
+        evidence = [i for i in ids if i > 0]
+        with self.store.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            fb = self.store.feedback.get_feedback(original.id)
+            lineage = FeedbackLineage(self.store)
+            if (not fb or fb.window_status != "pending" or fb.human_verdict
+                    or (fb.umo, fb.persona_id) != (original.umo, original.persona_id)
+                    or not lineage.case(fb) or not lineage.visibility.evidence(fb.umo, fb.persona_id, set(evidence))):
+                return None
+            emoji = compute_emoji_score_for_config(fb.emoji_reactions, self.config)
+            scored = score_reactions(replace(fb, tags=tags, reaction_window=followups), emoji, judge=judge)
+            bd = scored.reward_breakdown
+            if judge["verdict"] == "positive" and not followups and not emoji["has_clear_positive"]:
+                if DOWNGRADE_NOTE not in diagnosis:
+                    diagnosis = (diagnosis + DOWNGRADE_NOTE)[:1000]
+            if bd.get("rating_conflict"):
+                diagnosis, tags = "判词与原始信号矛盾，等待人工评级。", ["判词冲突"]
+            if bd.get("soft_boundary"):
+                diagnosis, tags = "对方要求收住当前表达，态度未确认，暂不参与正负学习。", ["边界待确认"]
+            if (bd["insufficient"] or scored.signal_type == "natural_closure" or bd["is_timing_miss"]
+                    or (scored.verdict == "negative" and _is_meta_advice_rewrite(rewrite))
+                    or (rewrite and find_redline_violation(rewrite, forbidden))):
+                rewrite = ""
+            summary = (
+                "；".join(f"+{f['dt_seconds']}s {f['sender_name'] or f['sender_id']}: {_clip(f['text'], 60)}"
+                         for f in followups[:4])[:1000]
+                if followups else ("无后续回复（冷场）" if scored.is_cold_room else "无后续回复（自然收尾）")
+            )
+            source = " ".join(p for p in (fb.trigger_text, fb.reply_text, fb.context_summary, diagnosis,
+                                          " ".join(tags), fb.human_rewrite or rewrite, fb.target_member_name) if p)
+            saved = self.store.feedback.save_evaluation(
+                fb.id, verdict=scored.verdict, signal_type=scored.signal_type, is_cold_room=scored.is_cold_room,
+                confidence=scored.confidence, reward=scored.reward, reward_breakdown=bd, tags=tags, diagnosis=diagnosis,
+                suggested_rewrite=rewrite, eval_model=provider or "default", followup_count=len(followups),
+                reaction_summary=summary, reaction_window=followups, evidence_ids=evidence, window_closed_at=now,
+                indexed_tokens=index_text(source, tokenizer=tokenizer), emoji_reaction_bonus=scored.emoji_reaction_bonus,
+            )
+            verdict, cold = contribution(scored)
+            if saved and verdict and (fb.injected_case_ids or fb.injected_lesson_ids):
+                self.store.feedback.apply_closed_loop_outcome(
+                    fb.injected_case_ids, fb.injected_lesson_ids, verdict=verdict, is_cold_room=cold,
+                )
+            return saved
 
     # ---- 3. Pre-Reply Zero-LLM Recall & Injection -------------------------
 
@@ -502,6 +458,7 @@ class FeedbackEvalService:
         query: str = "",
         config: dict[str, Any] | None = None,
         consume: bool = True,
+        address=None,
     ) -> tuple[str, list[int], list[int]]:
         """Recall relevant positive/negative cases and active lessons into a budgeted prompt block."""
         cfg = config if config is not None else self.config
@@ -541,7 +498,6 @@ class FeedbackEvalService:
             umo, persona_id=persona_id, include_global=include_global, member_id=sender_id, lineage=lineage,
             take=max_lessons, accept=lambda ls: (
                 not (ls.hit_count >= 3 and ls.effectiveness_score < 0.30)
-                and (sender_id or not ls.member_id)
                 and not find_redline_violation(f"{ls.situation} {ls.guidance}", forbidden)
             ),
         )
@@ -556,7 +512,7 @@ class FeedbackEvalService:
 
         def _try_add(line: str) -> bool:
             nonlocal used_chars
-            if not line or used_chars + len(line) + 1 > budget:
+            if not line or used_chars + len(line) + 1 > budget or (address and not address.allows(line)):
                 return False
             lines.append(line)
             used_chars += len(line) + 1

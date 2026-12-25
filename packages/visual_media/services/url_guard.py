@@ -32,6 +32,10 @@ class UnsafeImageURLError(ValueError):
     """Raised when a remote image URL fails SSRF validation."""
 
 
+class ImageTooLargeError(ValueError):
+    """An explicitly requested image exceeded the download limit."""
+
+
 def _is_forbidden_ip(
     ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
     *,
@@ -132,6 +136,7 @@ async def fetch_safe_image_bytes(
     timeout: float = 15.0,
     max_redirects: int = 3,
     resolve_dns: bool = True,
+    raise_on_oversize: bool = False,
 ) -> bytes | None:
     """Fetch remote image bytes with SSRF validation on the initial URL and every redirect hop."""
     import aiohttp
@@ -153,6 +158,8 @@ async def fetch_safe_image_bytes(
                 async for chunk in resp.content.iter_chunked(65536):
                     buf.extend(chunk)
                     if len(buf) > max_bytes:
+                        if raise_on_oversize:
+                            raise ImageTooLargeError("image_too_large")
                         return None
                 return bytes(buf) if buf else None
     return None

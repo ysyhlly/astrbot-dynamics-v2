@@ -26,7 +26,14 @@ const mediaLabels: Record<string,string> = {image:"图片",record:"语音",video
 const access: Record<string,string> = {read:"读取",write:"写入"};
 const costs: Record<string,string> = {low:"低", medium:"中", high:"高", free:"免费"};
 const icons: Record<Mode,string> = {light:"message",standard:"users",enhanced:"brain",local:"cpu"};
-registerDirtyGuard("launch", () => dirty.value);
+registerDirtyGuard("launch", () => dirty.value, () => {
+  const before: Inputs = JSON.parse(first.value);
+  const fields: Record<keyof Inputs, string> = {
+    mode: "接入方式", group: "接入群", chat: "聊天模型", decision: "抉择模型", rerank: "重排模型", shadow: "影子模式",
+  };
+  return "接入向导 · " + (Object.keys(fields) as (keyof Inputs)[])
+    .filter(key => before[key] !== form.value?.[key]).map(key => fields[key]).join("、");
+});
 onBeforeUnmount(() => {disposed = true; unregisterDirtyGuard("launch");});
 
 function reset(data: Launch) {

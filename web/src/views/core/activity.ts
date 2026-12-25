@@ -116,7 +116,7 @@ export const guides = [
   {
     role: "管理员",
     hint: "在管理员后台审阅正文与出处。审核可选通过或驳回，发布、修订和停用也需在群内确认。",
-    commands: ["/群资料 审核 #编号 v版本 通过 确认", "/群资料 帮助"],
+    commands: ["/群资料 待审核", "/群资料 帮助"],
   },
 ];
 
@@ -127,6 +127,19 @@ export interface Snapshot extends Omit<Reference, "status" | "expires_at"> {
   stamp: string;
   source?: string;
   body?: string;
+  review_codes?: Record<"通过" | "驳回", string>;
+}
+
+export function reviewCommands(row: Snapshot) {
+  if (row.status !== "待审核" || typeof row.body !== "string" || typeof row.source !== "string" ||
+      !Number.isSafeInteger(row.id) || row.id < 1 || !Number.isSafeInteger(row.version) || row.version < 1) return [];
+  const commands: string[] = [];
+  for (const choice of ["通过", "驳回"] as const) {
+    const code = row.review_codes?.[choice];
+    if (typeof code !== "string" || !/^[0-9]{1,12}\.[a-f0-9]{32}$/.test(code)) return [];
+    commands.push(`/群资料 审核 #${row.id} v${row.version} ${choice} 范围${code} 确认`);
+  }
+  return commands;
 }
 export interface ReviewPage {
   umo: string;

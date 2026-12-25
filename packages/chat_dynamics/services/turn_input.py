@@ -56,10 +56,11 @@ _STOP = re.compile(
     r"(?:你)?(?:可以|能不能|能否|可不可以)?(?:先|赶快|马上|赶紧|现在|直接)?(?:"
     r"停(?:一?下|一?停|住|止(?:回复|发送|说话|回答|继续|输出|生成|发言|讲述|讲解|聊天)?)?|"
     r"(?:别|不要|不用|不必|不许|无需|不想听你)(?:给我|再|接着|继续|往下|接下去|发下去|一直){0,3}"
-    r"(?:说|讲|聊|发|回|提|问|答|解释|回复|回答|继续|刷屏|发消息|念|打扰我|讲下去|补充|往下说)"
+    r"(?:说话|说|讲|聊|发|回(?:复)?(?:我)?|提|问|答|解释|回答|继续|刷屏|发消息|念|打扰我|讲下去|补充|往下说)"
     r"(?:下去|了|这个|这件事|这个话题|这事|这段|后面|剩下的|啦|了吧){0,2}|"
-    r"打住|闭嘴|到此为止|适可而止|住口|别吵了|够了|到这[里儿]?就好|"
-    r"不想(?:再)?听(?:了|下去)|后面(?:的)?(?:别|不用)(?:再)?(?:说|发|讲)了|stop"
+    r"打住|闭嘴|安静(?:点|一下)|到此为止|适可而止|住口|别吵了|够了|到这[里儿]?就好|"
+    r"不想(?:再)?听(?:了|下去)|后面(?:的)?(?:别|不用)(?:再)?(?:说|发|讲)了|"
+    r"(?:hey\s+)?(?:stop(?:\s+(?:talking|it|now))?|shut\s+up|be\s+quiet)"
     r")(?:吧|啦|啊|呀|呢|哦|了|哈|喽){0,2}(?:行吗|好吗|可以吗|好不好)?(?=$|[\s。！!？，,、?~～…；;]|我想|让我|我要|我有|我来|我先|听我|等我|换个|换一)",
     re.I,
 )
@@ -71,14 +72,29 @@ _META_STOP = re.compile(
 )
 
 
-def explicit_stop(text: str, names=()) -> bool:
-    """Recognize a direct request to stop, not a topic change, quotation, correction, or interjection."""
-    words = str(text or "").strip()[:500]
-    for name in sorted((str(n).strip() for n in names or () if n), key=len, reverse=True):
-        if name and words.startswith(name):
-            words = words[len(name) :].lstrip(" ，,。！、:：")
+def _stop_words(text: str, names) -> str:
+    words = str(text or "").strip()
+    if not words or len(words) > 500:
+        return ""
+    prefixes = {str(n).strip() for n in names or () if n} | {"机器人", "bot"}
+    for name in sorted(prefixes, key=len, reverse=True):
+        if name and words.removeprefix("@").casefold().startswith(name.casefold()):
+            words = words.removeprefix("@")[len(name) :].lstrip(" ，,。！、:：")
             break
-    return bool(words and not _META_STOP.search(words) and _STOP.match(words))
+    return "" if _META_STOP.search(words) else words
+
+
+def standalone_stop(text: str, names=()) -> bool:
+    """Only an independent imperative ends the turn. Keep new requests following an interruption."""
+    punctuation = " \t\r\n.。！!？，,、?~～…；;"
+    words = _stop_words(text, names).rstrip(punctuation)
+    words = re.sub(r"(?:谢谢你?|拜托了)$", "", words).rstrip(punctuation)
+    return bool(words and _STOP.fullmatch(words))
+
+
+def explicit_stop(text: str, names=()) -> bool:
+    """A compound request may stop the current bubbles and still introduce a new topic."""
+    return standalone_stop(text, names) or bool(_STOP.match(_stop_words(text, names)))
 
 
 _NAME = r"([\u3400-\u9fffA-Za-z·・ぁ-んァ-ヶ]{2,16}?)"

@@ -4,70 +4,58 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from chat_dynamics.sdk import SQLiteStore
 
+from ..achievement_times import achievement_time
 from ..models import AchievementEvent, ActiveSession, GroupSettings, PlayerBinding, PlaySession
+from .group_keys import merge_member_groups, resolve_group
 from .schema import (
-    STEAM_SCHEMA_SQL,
     row_to_achievement,
     row_to_binding,
     row_to_group,
     row_to_play_session,
+    upgrade_schema,
 )
+from .subscriptions import Tickets, archive_playtime, begin_write, check_capacity, prune_inactive, subscriptions
 
 
 class SteamStore(SQLiteStore):
     """Thread-safe WAL SQLite store compatible with live v1 steam_monitor.db."""
 
     def __init__(self, db_path: str | Path) -> None:
-        super().__init__(db_path, schema_version=1)
+        super().__init__(db_path, schema_version=2)
 
     def _apply_schema(self, conn: sqlite3.Connection, current_version: int) -> None:
-        _ = current_version
-        conn.executescript(STEAM_SCHEMA_SQL)
+        upgrade_schema(conn)
 
-    # ---- Group ID resolution (adapter-scoped + legacy bare IDs) ----
+    def init(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                return
+            super().init()
+            try:
+                with self.transaction() as conn:
+                    begin_write(conn)
+                    if merge_member_groups(conn):
+                        prune_inactive(conn)
+            except Exception:
+                self.close()
+                raise
 
-    @staticmethod
-    def _group_exists(conn: sqlite3.Connection, gid: str) -> bool:
-        if not gid:
-            return False
-        sql = (
-            "SELECT 1 FROM group_settings WHERE group_id = ? "
-            "UNION ALL SELECT 1 FROM group_players WHERE group_id = ? "
-            "UNION ALL SELECT 1 FROM push_routes WHERE target_group_id = ? LIMIT 1"
-        )
-        return conn.execute(sql, (gid, gid, gid)).fetchone() is not None
+    _resolve_group_id_conn = staticmethod(resolve_group)
 
-    def _resolve_group_id_conn(self, conn: sqlite3.Connection, group_id: str, preferred_adapter: str = "") -> str:
-        gid = str(group_id or "").strip()
-        if not gid or self._group_exists(conn, gid):
-            return gid
-        if ":" in gid:
-            adapter, bare = gid.split(":", 1)
-            if bare and self._group_exists(conn, bare):
-                gs = conn.execute("SELECT notify_session FROM group_settings WHERE group_id = ?", (bare,)).fetchone()
-                ns = str(gs["notify_session"] or "").strip() if gs else ""
-                if not ns or ns.startswith(f"{adapter}:"):
-                    return bare
-            return gid
-        if preferred_adapter and self._group_exists(conn, f"{preferred_adapter}:{gid}"):
-            return f"{preferred_adapter}:{gid}"
-        like_pat = f"%:{gid}"
-        rows = conn.execute(
-            "SELECT DISTINCT gid FROM ("
-            "SELECT group_id AS gid FROM group_settings WHERE group_id LIKE ? "
-            "UNION SELECT group_id AS gid FROM group_players WHERE group_id LIKE ? "
-            "UNION SELECT target_group_id AS gid FROM push_routes WHERE target_group_id LIKE ?"
-            ") ORDER BY gid ASC",
-            (like_pat, like_pat, like_pat),
-        ).fetchall()
-        matches = [str(r["gid"]) for r in rows if str(r["gid"]).endswith(f":{gid}")]
-        return matches[0] if len(matches) == 1 else gid
+    @contextmanager
+    def read_snapshot(self) -> Iterator[None]:
+        """Keep multi-query membership, counters and history on the same SQLite snapshot."""
+        with self.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
+            yield
 
     def resolve_group_id(self, group_id: str, *, preferred_adapter: str = "") -> str:
         with self._lock:
@@ -102,6 +90,7 @@ class SteamStore(SQLiteStore):
             "COALESCE(gs.achievement_enabled, 1) AS achievement_enabled, "
             "COALESCE(gs.rank_push_enabled, 0) AS rank_push_enabled, "
             "COALESCE(gs.rank_push_global, 0) AS rank_push_global, "
+            "COALESCE(gs.monitor_epoch, 0) AS monitor_epoch, "
             "COALESCE(gs.updated_at, 0) AS updated_at "
             "FROM (SELECT group_id FROM group_settings UNION SELECT group_id FROM group_players "
             "UNION SELECT target_group_id AS group_id FROM push_routes) g "
@@ -124,7 +113,8 @@ class SteamStore(SQLiteStore):
             raise ValueError("group_id cannot be empty.")
         now = time.time()
         with self.transaction() as conn:
-            resolved = self._resolve_group_id_conn(conn, gid)
+            begin_write(conn)
+            resolved = self._resolve_group_id_conn(conn, gid, notify_session=notify_session or "")
             cur = row_to_group(
                 conn.execute("SELECT * FROM group_settings WHERE group_id = ?", (resolved,)).fetchone(), resolved
             )
@@ -141,6 +131,7 @@ class SteamStore(SQLiteStore):
                 "INSERT INTO group_settings(group_id, notify_session, monitor_enabled, achievement_enabled, "
                 "rank_push_enabled, rank_push_global, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(group_id) DO UPDATE SET notify_session=excluded.notify_session, "
+                "monitor_epoch=group_settings.monitor_epoch + (group_settings.monitor_enabled != excluded.monitor_enabled), "
                 "monitor_enabled=excluded.monitor_enabled, achievement_enabled=excluded.achievement_enabled, "
                 "rank_push_enabled=excluded.rank_push_enabled, rank_push_global=excluded.rank_push_global, "
                 "updated_at=excluded.updated_at",
@@ -163,14 +154,21 @@ class SteamStore(SQLiteStore):
         last_avatar_url: str | None = None,
         group_id: str | None = None,
         notify_session: str | None = None,
+        max_group_size: int | None = None,
+        preserve_other_owners: bool = False,
     ) -> PlayerBinding:
         sid = str(steam_id or "").strip()
         if not sid:
             raise ValueError("steam_id cannot be empty.")
         now = time.time()
         with self.transaction() as conn:
+            begin_write(conn)
+            resolved_gid = self._resolve_group_id_conn(conn, group_id or "", notify_session=notify_session or "")
+            check_capacity(conn, resolved_gid, sid, max_group_size)
             row = conn.execute("SELECT * FROM player_bindings WHERE steam_id = ?", (sid,)).fetchone()
             cur = row_to_binding(row) if row else PlayerBinding(steam_id=sid)
+            if preserve_other_owners and row and (not cur.qq_id or cur.qq_id != qq_id):
+                qq_id = nickname = None
             conn.execute(
                 "INSERT INTO player_bindings(steam_id, qq_id, nickname, last_persona_name, last_avatar_url, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(steam_id) DO UPDATE SET "
@@ -185,8 +183,7 @@ class SteamStore(SQLiteStore):
                     now,
                 ),
             )
-            if group_id and str(group_id).strip():
-                resolved_gid = self._resolve_group_id_conn(conn, str(group_id).strip())
+            if resolved_gid:
                 conn.execute(
                     "INSERT OR IGNORE INTO group_players(group_id, steam_id, added_at) VALUES (?, ?, ?)",
                     (resolved_gid, sid, now),
@@ -210,16 +207,41 @@ class SteamStore(SQLiteStore):
         row = self.fetchone("SELECT * FROM player_bindings WHERE steam_id = ?", (str(steam_id).strip(),))
         return row_to_binding(row) if row else None
 
-    def find_binding_by_qq(self, qq_id: str) -> PlayerBinding | None:
+    def list_group_bindings(self, group_id: str) -> list[PlayerBinding]:
+        if not group_id.strip():
+            return []
+        rows = self.fetchall(
+            "SELECT gp.steam_id, COALESCE(pb.qq_id,'') AS qq_id, COALESCE(pb.nickname,'') AS nickname, "
+            "COALESCE(pb.last_persona_name,'') AS last_persona_name, COALESCE(pb.last_avatar_url,'') AS last_avatar_url, "
+            "COALESCE(pb.updated_at, gp.added_at) AS updated_at, COALESCE(pb.profile_synced_at,0) AS profile_synced_at "
+            "FROM group_players gp LEFT JOIN player_bindings pb ON pb.steam_id = gp.steam_id WHERE gp.group_id = ? "
+            "ORDER BY gp.added_at ASC, gp.steam_id ASC",
+            (self.resolve_group_id(group_id),),
+        )
+        return [row_to_binding(row) for row in rows]
+
+    def bindings_by_qq(self, qq_id: str, *, group_id: str = "") -> list[PlayerBinding]:
         qid = str(qq_id or "").strip()
         if not qid:
-            return None
-        row = self.fetchone("SELECT * FROM player_bindings WHERE qq_id = ? ORDER BY updated_at DESC LIMIT 1", (qid,))
-        return row_to_binding(row) if row else None
+            return []
+        if group_id:
+            rows = self.fetchall(
+                "SELECT pb.* FROM player_bindings pb JOIN group_players gp ON gp.steam_id = pb.steam_id "
+                "WHERE gp.group_id = ? AND pb.qq_id = ? ORDER BY pb.steam_id",
+                (self.resolve_group_id(group_id), qid),
+            )
+        else:
+            rows = self.fetchall("SELECT * FROM player_bindings WHERE qq_id = ? ORDER BY steam_id", (qid,))
+        return [row_to_binding(row) for row in rows]
+
+    def find_binding_by_qq(self, qq_id: str, *, group_id: str = "") -> PlayerBinding | None:
+        matches = self.bindings_by_qq(qq_id, group_id=group_id)
+        return matches[0] if len(matches) == 1 else None
 
     def remove_player_from_group(self, group_id: str, steam_id: str) -> bool:
         sid = str(steam_id or "").strip()
         with self.transaction() as conn:
+            begin_write(conn)
             resolved = self._resolve_group_id_conn(conn, group_id)
             removed = conn.execute("DELETE FROM group_players WHERE group_id = ? AND steam_id = ?", (resolved, sid)).rowcount > 0
             if removed:
@@ -233,17 +255,26 @@ class SteamStore(SQLiteStore):
                 self._prune_orphans_conn(conn)
             return removed
 
-    def delete_binding(self, steam_id: str, *, group_id: str = "") -> bool:
+    def delete_binding(self, steam_id: str, *, group_id: str = "", owner_id: str | None = None) -> bool:
         sid = str(steam_id or "").strip()
         if not sid:
             return False
-        if group_id.strip():
-            return self.remove_player_from_group(group_id, sid)
         with self.transaction() as conn:
+            begin_write(conn)
+            if group_id.strip() and sid not in self.list_group_players(group_id):
+                return False
+            if owner_id is not None:
+                binding = self.get_binding(sid)
+                if not binding or not binding.qq_id:
+                    raise PermissionError("该 Steam 账号为无归属托管账号，仅限管理员执行解绑。")
+                if not owner_id or binding.qq_id != owner_id:
+                    raise PermissionError("仅允许解绑自己绑定的 Steam 账号，或由管理员执行解绑。")
+            if group_id.strip():
+                return self.remove_player_from_group(group_id, sid)
             c1 = conn.execute("DELETE FROM group_players WHERE steam_id = ?", (sid,)).rowcount
             c2 = conn.execute("DELETE FROM push_routes WHERE steam_id = ?", (sid,)).rowcount
             c3 = conn.execute("DELETE FROM player_bindings WHERE steam_id = ?", (sid,)).rowcount
-            conn.execute("DELETE FROM active_sessions WHERE steam_id = ?", (sid,))
+            self._prune_orphans_conn(conn)
             return (c1 + c2 + c3) > 0
 
     def list_group_players(self, group_id: str) -> list[str]:
@@ -269,43 +300,29 @@ class SteamStore(SQLiteStore):
         with self._lock:
             conn = self._ensure()
             if group_id.strip():
-                resolved = self._resolve_group_id_conn(conn, group_id)
-                rows = conn.execute(
-                    "SELECT gp.steam_id, COALESCE(pb.qq_id,'') AS qq_id, COALESCE(pb.nickname,'') AS nickname, "
-                    "COALESCE(pb.last_persona_name,'') AS last_persona_name, COALESCE(pb.last_avatar_url,'') AS last_avatar_url, "
-                    "COALESCE(pb.updated_at, gp.added_at) AS updated_at FROM group_players gp "
-                    "LEFT JOIN player_bindings pb ON pb.steam_id = gp.steam_id WHERE gp.group_id = ? "
-                    "ORDER BY gp.added_at ASC, gp.steam_id ASC",
-                    (resolved,),
-                ).fetchall()
+                bindings = self.list_group_bindings(group_id)
             else:
                 rows = conn.execute(
                     "SELECT u.steam_id, COALESCE(pb.qq_id,'') AS qq_id, COALESCE(pb.nickname,'') AS nickname, "
                     "COALESCE(pb.last_persona_name,'') AS last_persona_name, COALESCE(pb.last_avatar_url,'') AS last_avatar_url, "
-                    "COALESCE(pb.updated_at, 0) AS updated_at "
+                    "COALESCE(pb.updated_at, 0) AS updated_at, COALESCE(pb.profile_synced_at, 0) AS profile_synced_at "
                     "FROM (SELECT steam_id FROM group_players UNION SELECT steam_id FROM player_bindings) u "
                     "LEFT JOIN player_bindings pb ON pb.steam_id = u.steam_id "
                     "ORDER BY COALESCE(pb.updated_at, 0) DESC, u.steam_id ASC"
                 ).fetchall()
+                bindings = [row_to_binding(row) for row in rows]
             gp_rows = conn.execute("SELECT steam_id, group_id FROM group_players ORDER BY group_id ASC").fetchall()
         groups_by_sid: dict[str, list[str]] = {}
         for r in gp_rows:
             groups_by_sid.setdefault(str(r["steam_id"]), []).append(str(r["group_id"]))
-        return [{**row_to_binding(r).to_dict(), "groups": groups_by_sid.get(str(r["steam_id"]), [])} for r in rows]
+        return [{**b.to_dict(), "groups": groups_by_sid.get(b.steam_id, [])} for b in bindings]
+
+    def poll_subscriptions(self, steam_id: str = "") -> Tickets:
+        with self._lock:
+            return subscriptions(self._ensure(), steam_id)
 
     def list_monitored_steam_ids(self) -> list[str]:
-        rows = self.fetchall(
-            "SELECT DISTINCT sid FROM ("
-            "SELECT gp.steam_id AS sid FROM group_players gp LEFT JOIN group_settings gs ON gs.group_id = gp.group_id "
-            "WHERE COALESCE(gs.monitor_enabled, 1) = 1 UNION "
-            "SELECT pr.steam_id AS sid FROM push_routes pr LEFT JOIN group_settings gs ON gs.group_id = pr.target_group_id "
-            "WHERE COALESCE(gs.monitor_enabled, 1) = 1 UNION "
-            "SELECT pb.steam_id AS sid FROM player_bindings pb "
-            "WHERE NOT EXISTS (SELECT 1 FROM group_players gp2 WHERE gp2.steam_id = pb.steam_id) "
-            "AND NOT EXISTS (SELECT 1 FROM push_routes pr2 WHERE pr2.steam_id = pb.steam_id)"
-            ") ORDER BY sid ASC"
-        )
-        return [str(r["sid"]) for r in rows]
+        return list(self.poll_subscriptions())
 
     def list_notify_targets_for_player(self, steam_id: str, *, require_achievement: bool = False) -> list[GroupSettings]:
         sid = str(steam_id or "").strip()
@@ -314,6 +331,7 @@ class SteamStore(SQLiteStore):
             f"SELECT g.group_id, COALESCE(gs.notify_session,'') AS notify_session, "
             f"COALESCE(gs.monitor_enabled,1) AS monitor_enabled, COALESCE(gs.achievement_enabled,1) AS achievement_enabled, "
             f"COALESCE(gs.rank_push_enabled,0) AS rank_push_enabled, COALESCE(gs.rank_push_global,0) AS rank_push_global, "
+            f"COALESCE(gs.monitor_epoch,0) AS monitor_epoch, "
             f"COALESCE(gs.updated_at,0) AS updated_at FROM ("
             f"SELECT group_id FROM group_players WHERE steam_id = ? UNION "
             f"SELECT target_group_id AS group_id FROM push_routes WHERE steam_id = ?) g "
@@ -325,22 +343,7 @@ class SteamStore(SQLiteStore):
 
     # ---- active_sessions ----
 
-    @staticmethod
-    def _prune_orphans_conn(conn: sqlite3.Connection) -> list[str]:
-        rows = conn.execute(
-            "SELECT steam_id FROM active_sessions WHERE steam_id NOT IN ("
-            "SELECT DISTINCT gp.steam_id FROM group_players gp LEFT JOIN group_settings gs ON gs.group_id = gp.group_id "
-            "WHERE COALESCE(gs.monitor_enabled, 1) = 1 UNION "
-            "SELECT DISTINCT pr.steam_id FROM push_routes pr LEFT JOIN group_settings gs ON gs.group_id = pr.target_group_id "
-            "WHERE COALESCE(gs.monitor_enabled, 1) = 1 UNION "
-            "SELECT pb.steam_id FROM player_bindings pb "
-            "WHERE NOT EXISTS (SELECT 1 FROM group_players gp2 WHERE gp2.steam_id = pb.steam_id) "
-            "AND NOT EXISTS (SELECT 1 FROM push_routes pr2 WHERE pr2.steam_id = pb.steam_id))"
-        ).fetchall()
-        orphans = [str(r["steam_id"]) for r in rows]
-        if orphans:
-            conn.executemany("DELETE FROM active_sessions WHERE steam_id = ?", [(s,) for s in orphans])
-        return orphans
+    _prune_orphans_conn = staticmethod(prune_inactive)
 
     def list_active_sessions(self) -> list[ActiveSession]:
         return [ActiveSession.from_dict(r) for r in self.fetchall("SELECT * FROM active_sessions ORDER BY started_at ASC")]
@@ -385,12 +388,11 @@ class SteamStore(SQLiteStore):
         dur = float(duration_sec) if duration_sec is not None else max(0.0, float(ended_at) - float(started_at))
         if dur <= 0.0:
             return False
-        cur = self.execute(
-            "INSERT OR IGNORE INTO play_sessions(steam_id, game_id, game_name, started_at, ended_at, duration_sec, source) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (str(steam_id).strip(), str(game_id).strip(), str(game_name or ""), float(started_at), float(ended_at), dur, source),
-        )
-        return cur.rowcount > 0
+        with self.transaction() as conn:
+            return archive_playtime(
+                conn, str(steam_id).strip(), str(game_id).strip(), str(game_name or ""),
+                float(started_at), float(ended_at), dur, source,
+            )
 
     def list_play_sessions(
         self,
@@ -507,7 +509,8 @@ class SteamStore(SQLiteStore):
                 str(steam_id).strip(), str(player_name or ""), str(game_id).strip(), str(game_name or ""),
                 str(a.get("apiname") or "").strip(), str(a.get("display_name") or a.get("apiname") or ""),
                 str(a.get("description") or ""), str(a.get("icon") or a.get("icon_url") or ""),
-                a.get("percent") if a.get("percent") is not None else a.get("global_percent"), ts,
+                a.get("percent") if a.get("percent") is not None else a.get("global_percent"),
+                *achievement_time(a.get("unlocktime", a.get("unlocked_at")), ts),
             )
             for a in achievements
             if str(a.get("apiname") or "").strip()
@@ -515,8 +518,9 @@ class SteamStore(SQLiteStore):
         if not rows:
             return 0
         cur = self.executemany(
-            "INSERT OR IGNORE INTO achievement_events(steam_id, player_name, game_id, game_name, apiname, "
-            "display_name, description, icon_url, global_percent, unlocked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO achievement_events(steam_id, player_name, game_id, game_name, apiname, "
+            "display_name, description, icon_url, global_percent, unlocked_at, time_source) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(steam_id, game_id, apiname) DO NOTHING",
             rows,
         )
         return max(0, cur.rowcount)

@@ -6,6 +6,7 @@ import time
 from typing import Any
 
 from .defaults import API_PREFIX
+from .services.command_helpers import normalize_persona_id
 from .services.cue_context import inspect_cue
 from .services.preference_access import proactive_allowed
 from .services.speaker_recall import is_group_umo
@@ -17,7 +18,8 @@ def register_autonomy_candidates_api(handle: Any, store: Any, *, args: Any, as_i
     async def list_autonomy_candidates(params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = args(params, body, **kwargs)
         umo = str(q.get("umo", "")).strip()
-        persona_id = str(q.get("persona_id", "") or "").strip()
+        host_persona = str(q.get("persona_id", "") or "").strip()
+        persona_id = normalize_persona_id(host_persona, config)
         limit = max(1, min(20, as_int(q.get("limit"), 8)))
         raw_id = q.get("cue_id")
         if "cue_id" in q and (type(raw_id) not in (int, str) or not str(raw_id).isascii() or not str(raw_id).isdigit()):
@@ -48,7 +50,7 @@ def register_autonomy_candidates_api(handle: Any, store: Any, *, args: Any, as_i
             for row, facts in _eligible(store, sql, sql_args, allowed, limit, ref_now, persona_id, getattr(handle, "hub", None)):
                 out.append({
                     "cue_id": int(row.get("id") or 0), "umo": str(row.get("umo") or ""),
-                    "persona_id": str(row.get("persona_id") or ""), "member_id": str(row.get("member_id") or ""),
+                    "persona_id": host_persona if row.get("persona_id") else "", "member_id": str(row.get("member_id") or ""),
                     "member_name": str(row.get("member_name") or ""), "category": str(row.get("category") or "event"),
                     "summary": str(row.get("summary") or "")[:300],
                     "source_ref": f"followup:{int(row.get('id') or 0)}",

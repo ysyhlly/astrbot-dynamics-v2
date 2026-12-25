@@ -84,39 +84,50 @@ def _role_reply(t, card, word, a):
     return _tone(card, options[0], options[pick])
 
 
+_LIKES = r"喜欢|偏爱|喜爱|爱"
+_DISLIKES = r"不喜欢|不爱|讨厌|厌恶|反感"
+_TASTE = rf"(?P<attitude>{_DISLIKES}|{_LIKES})"
+_HABIT = r"(?:平时|平常|一直|向来|一向|通常|一般|从来)?"
+_DEGREE = r"(?:真的|很|非常|最|挺|特别|超|比较|还挺|真|太|很是)?"
+_SUBJECT = r"(?P<verb>[吃喝看玩用坐去])?(?P<item>[一-龥]{2,8}?)"
+_CARD_TASTE = re.compile(rf"(?:你|我)?{_HABIT}{_DEGREE}{_TASTE}{_SUBJECT}")
+_ASK = rf"(?:你|您)?{_HABIT}(?:是不是|是否)?(?:喜不喜欢|爱不爱|{_LIKES}|{_DISLIKES})"
+_END_QUESTION = r"(?:(?:吗|嘛|么|呢|不)[呀啊]?[?？。!！ ]*|[?？]+)"
+_ASK_TASTE = re.compile(_ASK + _SUBJECT + _END_QUESTION)
+_ASK_ITEM_FIRST = re.compile(_SUBJECT + r"[，, ]*" + _ASK + _END_QUESTION)
+
+
 def _preferences(t, card, word, answer):
-    # Only a single clear, present-tense preference, never an opinion supplied by the question.
-    if not re.search("选|挑|喜欢|要不要|要吗|开一|愿意|想不想|来不|吃不吃|喝不喝|一起|还是|更爱", t) or re.search(
-        "他说|她说|推荐|帮我选|你觉得我|我喜欢|我不喜欢|假设|如果|假如|投票|评测|你说我", t
-    ):
+    """Correct only a single habitual preference contradicted by a first-person statement."""
+    # A choice or an invitation does not assert a lasting preference. Never infer a
+    # refusal from another favorite, or an obligation to accept from a favorite.
+    if re.search(r"还是|或者|或是|以及|[和与或、]|相比|更喜欢|今天|现在|这次|暂时|最近", t):
         return ""
-    relevant = [
-        p for p in re.split("[。；，,！!?？\\n]", card[:800]) if not re.search("以前|别人|有人|他|她|朋友|除非|不一定|扮演|只在|曾经|不讨厌|不介意|原来|如果|想像|例如|示范|用户", p)
-    ]
-    positive = " ".join(p for p in relevant if re.search("喜欢|爱|偏好|偏爱|最想|习惯|乐意|夜猫子|早起", p) and not re.search("怕|不|讨厌|避开|远离|拒绝|厌恶", p))
-    negative = " ".join(p for p in relevant if re.search("怕|从不|不爱|不喝|不吃|不碰|讨厌|不喜欢|避开|不看|反感|厌恶", p))
-    if re.search("日出|早晨|清晨|天亮|早上|一早", t) and re.search("夜里|深夜|晚上|半夜|夜晚", t):
-        late = bool(re.search("夜猫子|喜欢熬夜|爱熬夜|爱晚睡|喜欢深夜", positive))
-        early = bool(re.search("喜欢早起|爱早起|习惯早起|早睡早起", positive))
-        if late != early:
-            if late and re.search("选日出|日出[呀啊。吧]|^日出|早上|清晨|早晨", answer) and not re.search("太早|不想|不去|不选|看不了|起不来|选夜|还是晚", answer):
-                return "还是夜里吧，早起太难了。"
-            if early and re.search("选晚|选夜|^晚|^夜|半夜|深夜|十一点", answer) and not re.search("太晚|不想|不选|不去|还是早", answer):
-                return "早上吧，" + word + "喜欢早起。"
-    # Constrain only questions about an actual choice. Self-expression should stay open-ended.
-    if not re.search("要不要|要吗|喝不喝|吃不吃|开一|加不加|一起|喜欢|还是|愿意|来不|选|挑", t):
+    question = _ASK_TASTE.fullmatch(t) or _ASK_ITEM_FIRST.fullmatch(t)
+    if not question:
         return ""
-    yes = re.search(
-        r"^(?:好[呀的啊]?|当然|来[啊呀吧]?|行|要[啊呀的]?|加(?:点)?|喝|吃|喜欢|没问题)[，。！ !,~]?|我喜欢|我爱|我最爱|给我来|想喝|想吃|算我一个|特别喜欢|就爱|很喜欢", answer
+    item, verb = question["item"], question["verb"]
+    # A bare "喜欢" is unambiguous only for the single-object question above.
+    # An exact match leaves compound nouns, reported speech and qualifications alone.
+    statement = re.fullmatch(
+        rf"(?:当然|其实)?(?:我|{re.escape(word)})?{_HABIT}{_DEGREE}{_TASTE}"
+        rf"(?:(?P<verb>[吃喝看玩用坐去])?{re.escape(item)})?[的呀啊呢啦哦哇！!。~～ ]*",
+        answer,
     )
-    no = re.search(r"^(?:不|算了|别|免了|不了|不用|不要|不必)|怕|讨厌|不敢|不去|不来|不喜欢|不爱|不喝|不吃|不加|别放|不碰|不看|不想|别叫", answer)
-    if yes and no:
+    if not statement or (verb and statement["verb"] not in (None, verb)):
         return ""
-    for token in re.findall(r"(?:喜欢|偏爱|爱|讨厌|怕|不碰|不喝|不吃|反感|从不喝|不爱|习惯)(?:看|吃|喝|坐|玩|去|用)?([一-龥]{2,6})(?= |$)", positive + " " + negative):
-        if token not in t or (token in positive) == (token in negative):
+    verb = verb or statement["verb"]
+    attitudes = set()
+    for clause in re.split(r"[。；，,！!?？\n]", card[:800]):
+        match = _CARD_TASTE.fullmatch(clause.strip())
+        if not match or match["item"] != item or (verb and match["verb"] not in (None, verb)):
             continue
-        if token in negative and yes and not no:
-            return word + "就算啦，还是不太喜欢" + token + "。"
-        if token in positive and no and not yes and re.search("不喜欢|讨厌|不喝|不吃|不爱|不碰|最怕", answer):
-            return word + "挺喜欢" + token + "的呀。"
-    return ""
+        attitudes.add(bool(re.fullmatch(_LIKES, match["attitude"])))
+    if len(attitudes) != 1:
+        return ""
+    likes = attitudes.pop()
+    if likes == bool(re.fullmatch(_LIKES, statement["attitude"])):
+        return ""
+    if likes:
+        return word + "挺喜欢" + item + "的呀。"
+    return word + "就算啦，还是不太喜欢" + item + "。"

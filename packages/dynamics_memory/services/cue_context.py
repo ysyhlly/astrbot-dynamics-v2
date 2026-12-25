@@ -8,6 +8,8 @@ from typing import Any
 
 from chat_dynamics.sdk.followup import matches_topic
 
+from ..store.memory_conflicts import source_digest
+
 _STOP = re.compile(r"别(?:再)?(?:提|问|聊|说|催|提醒)|不要(?:再)?(?:提|问|聊|说|催)|不想(?:说|聊|谈)|别这么说|到此为止|别管我")
 _CANCEL = re.compile(r"取消|作废|不约了|不去了|来不[了成]|改期|推迟|不打了|不玩了|鸽了|散了|不考了|下次再说|不参加|不来了|延期")
 _DONE = re.compile(r"已经.{0,7}(?:结束|完成|解决|打完|考完|考过)|打完了|玩完了|考完了|办好了|修好了|结束了|通过了|搞定了|解决了|没打成|没约成")
@@ -63,6 +65,12 @@ def inspect_cue(store: Any, row: Any, now: float, *, proactive: bool, persona_id
     if not seed or not isinstance(ids, list) or len(ids) > 128:
         return None
     pid = row["persona_id"] or persona_id
+    if row.get("source_evidence_digest"):
+        try:
+            if source_digest(store, row["umo"], pid, ids) != row["source_evidence_digest"]:
+                return None
+        except ValueError:
+            return None
     sources = store.get_evidence_by_ids(row["umo"], ids) if ids else []
     owner = [s for s in sources if s.sender_id == row["member_id"] and s.role == "user"]
     if ids and (not owner or len(ids) != len(sources) or any(s.persona_id not in ("", pid) for s in sources)):

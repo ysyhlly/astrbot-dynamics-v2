@@ -35,7 +35,6 @@ from .services import (
     HorizonsService,
     PersonaClockService,
     SceneService,
-    SnapshotService,
     WorksScheduleService,
     WorldBookService,
     WorldCommandService,
@@ -44,26 +43,18 @@ from .services import (
     WorldEventBus,
     WorldSubsystemsService,
 )
-from .services.bg_tasks import WorldBackgroundTasks
-from .services.event_helpers import PersonaHeartbeats, collect_schedule_context, sync_scene_with_clock
+from .services.bg_tasks import ClockedSnapshotService, WorldBackgroundTasks
+from .services.event_helpers import PersonaHeartbeats, collect_schedule_context, derive_group_id, sync_scene_with_clock
 from .services.project_progress import finalize_progress
 from .services.reading_context import eligible as reading_eligible
 from .services.reading_context import reading_cue
+from .services.social_aftereffects import SocialAftereffects
 from .store import WorldSQLiteStore
 
 logger = logging.getLogger("dynamics_world.runtime")
 
 _SCENE = re.compile(r"场景|世界观|身世|背景设定|角色设定|你是谁|你.{0,6}(?:住哪|住在哪|在哪|的家|小屋|房间|在做什么|在干嘛|在忙什么|的日程|的故事)")
 _MEDIA = re.compile(r"视频|纪录片|见闻|看书|读书|书单|小说|漫画|动画|最近.{0,5}(?:读|看|刷)|刷到|安利|推荐看|[bB]站")
-
-
-def derive_group_id(umo: str, metadata: dict[str, Any] | None = None) -> str:
-    if isinstance(metadata, dict) and str(metadata.get("group_id") or "").strip():
-        return str(metadata["group_id"]).strip()
-    parts = str(umo or "").strip().split(":", 2)
-    if len(parts) == 3 and parts[1].lower() in {"groupmessage", "group_message", "guildmessage"}:
-        return parts[2].strip()
-    return ""
 
 
 class DynamicsWorldRuntime:
@@ -106,8 +97,9 @@ class DynamicsWorldRuntime:
         )
         self.works_schedule = WorksScheduleService(self.store, self.clock)
         self.subsystems = WorldSubsystemsService(self.store, self.bus)
-        self.snapshot = SnapshotService(
+        self.snapshot = ClockedSnapshotService(
             self.handle,
+            enabled=self._is_enabled,
             store=self.store,
             clock=self.clock,
             geo_weather=self.geo_weather,
@@ -160,6 +152,7 @@ class DynamicsWorldRuntime:
         self._last_prune: dict[str, float] = {}
         self._last_idle_tick_at: float = 0.0
         self._clock_ticks = PersonaHeartbeats()
+        self._social = SocialAftereffects()
         self._heartbeat_task: asyncio.Task[Any] | None = None
         self._bg = WorldBackgroundTasks(self)
         self._bind_hooks()
@@ -172,10 +165,13 @@ class DynamicsWorldRuntime:
 
     def _apply_live_config(self, cfg: dict[str, Any]) -> None:
         self.config = dict(cfg)
+        if not self._is_enabled():
+            self._social.clear()
         self.clock.apply_config(cfg)
         self.worldbook.apply_config(cfg)
         self.geo_weather.apply_config(cfg)
         self.horizons.apply_config(cfg)
+        self.commands.cancel_disallowed_readings()
         self.snapshot.apply_config(cfg)
         if "ecology_enabled_default" in cfg:
             self.subsystems.default_ecology_enabled = bool(cfg.get("ecology_enabled_default", False))
@@ -192,6 +188,8 @@ class DynamicsWorldRuntime:
         self.handle.use("finalize_reply_context", self._finalize_progress, priority=30)
 
     async def _finalize_progress(self, ctx: ReplyContext) -> ReplyContext:
+        if self._is_enabled() and ctx.persona_id:
+            self._social.apply(ctx, self._resolve_event_persona(ctx.persona_id), now=time.time())
         return await finalize_progress(self, ctx)
 
     def _is_enabled(self) -> bool:
@@ -371,6 +369,7 @@ class DynamicsWorldRuntime:
         if not self._is_enabled():
             return
         self._last_idle_tick_at = time.time()
+        self._social.prune(event.now)
         self.start_heartbeat()
         for persona_id, tick in self._clock_ticks.collect(self, event).items():
             event = tick
@@ -526,22 +525,19 @@ class DynamicsWorldRuntime:
         if tier != "minimal" and self.worldbook.enabled:
             # A casual exchange must not activate lore via unrelated old messages.
             scan_text = self.worldbook.build_scan_text(trigger_text, [] if light else history)
+            casual = light and not scene_request
+
+            def relevant(entry: Any) -> bool:
+                return not entry.constant or related(scan_text, " ".join([entry.name, *entry.keys, entry.content]))
+
             wb_match = self.worldbook.match(
                 scan_text, active_scenario=scenario, book_ids=self.worldbook.resolve_persona_book_ids(persona_id),
+                max_chars=min(640, self.worldbook.max_chars) if casual else None,
+                entry_filter=relevant if casual else None,
             )
-            if light and not scene_request:
+            if casual:
                 # Keep whole entries (including behavior and injection guards).
-                selected = []
-                for match in wb_match.matched:
-                    entry = match.entry
-                    if entry.constant and not related(scan_text, " ".join([entry.name, *entry.keys, entry.content])):
-                        continue
-                    candidate = replace(wb_match, matched=[*selected, match])
-                    if len(self.worldbook.format_injection(candidate)) <= min(640, self.worldbook.max_chars):
-                        selected.append(match)
-                        if len(selected) == 2:
-                            break
-                wb_match = replace(wb_match, matched=selected)
+                wb_match = replace(wb_match, matched=wb_match.matched[:2])
             if wb_text := self.worldbook.format_injection(wb_match):
                 blocks.append(("worldbook", wb_text))
 
@@ -593,6 +589,7 @@ class DynamicsWorldRuntime:
         return ctx
 
     def dispose(self) -> None:
+        self._social.clear()
         self.stop_heartbeat()
         self._bg.cancel_local_tasks()
         self.handle.dispose()

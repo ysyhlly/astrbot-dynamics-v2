@@ -19,7 +19,7 @@ class VisualStore(SQLiteStore):
     """Slim SQLite persistence layer for all visual_media domain entities."""
 
     def __init__(self, db_path: str | Path) -> None:
-        super().__init__(db_path, schema_version=1)
+        super().__init__(db_path, schema_version=2)
 
     @contextmanager
     def pending_transaction(self) -> Iterator[sqlite3.Connection]:
@@ -31,7 +31,6 @@ class VisualStore(SQLiteStore):
                 yield db
 
     def _apply_schema(self, conn: sqlite3.Connection, current_version: int) -> None:
-        _ = current_version
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS stickers (
@@ -127,6 +126,11 @@ class VisualStore(SQLiteStore):
             CREATE INDEX IF NOT EXISTS idx_receipts_scope ON media_receipts(scope_key, created_at);
             """
         )
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(generation_jobs)")}
+        if "requester_user" not in columns:
+            conn.execute("ALTER TABLE generation_jobs ADD COLUMN requester_user TEXT NOT NULL DEFAULT ''")
+        if "retry_json" not in columns:
+            conn.execute("ALTER TABLE generation_jobs ADD COLUMN retry_json TEXT")
 
     # ── Stickers ──────────────────────────────────────────────────────────
 
@@ -413,10 +417,7 @@ class VisualStore(SQLiteStore):
 
     def _row_to_job(self, row: dict[str, Any]) -> ImageJob:
         return ImageJob(
-            job_id=row["job_id"],
-            mode=row["mode"],
-            status=row["status"],
-            prompt=row["prompt"],
+            job_id=row["job_id"], mode=row["mode"], status=row["status"], prompt=row["prompt"],
             character_key=row["character_key"],
             provider_id=row["provider_id"],
             model=row["model"],
@@ -428,8 +429,9 @@ class VisualStore(SQLiteStore):
             check_result=self.loads_json(row["check_result_json"], None),
             error=row["error"],
             requester_scope=row["requester_scope"],
-            created_at=float(row["created_at"]),
-            updated_at=float(row["updated_at"]),
+            requester_user=row["requester_user"],
+            retry_snapshot=self.loads_json(row["retry_json"], None),
+            created_at=float(row["created_at"]), updated_at=float(row["updated_at"]),
         )
 
     def upsert_job(self, job: ImageJob) -> ImageJob:
@@ -438,27 +440,19 @@ class VisualStore(SQLiteStore):
             INSERT OR REPLACE INTO generation_jobs (
                 job_id, mode, status, prompt, character_key, provider_id, model,
                 aspect_ratio, resolution, reference_paths_json, output_paths_json,
-                text_response, check_result_json, error, requester_scope, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                text_response, check_result_json, error, requester_scope, created_at, updated_at,
+                requester_user, retry_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                job.job_id,
-                job.mode,
-                job.status,
-                job.prompt,
-                job.character_key,
-                job.provider_id,
-                job.model,
-                job.aspect_ratio,
-                job.resolution,
+                job.job_id, job.mode, job.status, job.prompt,
+                job.character_key, job.provider_id, job.model, job.aspect_ratio, job.resolution,
                 self.dumps_json(job.reference_paths),
                 self.dumps_json(job.output_paths),
                 job.text_response,
                 self.dumps_json(job.check_result) if job.check_result is not None else None,
-                job.error,
-                job.requester_scope,
-                job.created_at,
-                job.updated_at,
+                job.error, job.requester_scope, job.created_at, job.updated_at,
+                job.requester_user, self.dumps_json(job.retry_snapshot) if job.retry_snapshot else None,
             ),
         )
         return job
@@ -473,6 +467,7 @@ class VisualStore(SQLiteStore):
         status: str = "",
         character_key: str = "",
         requester_scope: str = "",
+        requester_user: str = "",
         limit: int = 30,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -487,6 +482,9 @@ class VisualStore(SQLiteStore):
         if requester_scope:
             clauses.append("requester_scope = ?")
             params.append(requester_scope)
+        if requester_user:
+            clauses.append("requester_user = ?")
+            params.append(requester_user)
         page = self.paginate(
             "generation_jobs",
             where=" AND ".join(clauses),

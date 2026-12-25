@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import time
+from time import monotonic
 from unicodedata import category, normalize
 
 from ..scope import actual_group, scope_keys
@@ -15,6 +16,8 @@ from . import group_affairs_input as inputs
 from . import group_affairs_rules as rules
 
 log = logging.getLogger(__name__)
+_RETRY_DELAY = 30
+_REMINDER_WINDOW = 3600
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS group_affairs(
         scope TEXT, id INTEGER, body TEXT NOT NULL, due REAL, claimed INTEGER DEFAULT 0,
@@ -211,11 +214,34 @@ async def _consent(scheduler, umo, users):
     return False
 
 
-async def _deliver(scheduler, row):
+def _retryable(result):
+    # Legacy preflight rejections contain only sent/reason. Unknown receipts,
+    # partial sends and generic no_delivery failures must retain the claim.
+    if not isinstance(result, dict) or result.get("sent") is not False:
+        return False
+    if result.get("dispatch_started", False) is not False:
+        return False
+    receipts = {"segments", "attachments", "platform_msg_ids"}
+    if result.keys() - receipts - {"sent", "reason", "dispatch_started"}:
+        return False
+    if any(result[key] != [] for key in receipts if key in result):
+        return False
+    if result.get("reason") == "no_delivery":
+        return result.get("dispatch_started") is False
+    return result.get("reason") in (
+        "delivery_interrupted", "cooldown_active", "hourly_quota_exceeded",
+        "sender_unavailable", "scope_disabled", "shadow_mode",
+    )
+
+
+async def _deliver(scheduler, row, now, started):
     scope, key = row["scope"], row["id"]
     umo, gid, persona = json.loads(scope)
     a = json.loads(row["body"])
+    if a.get("retry_at", 0) > now:
+        return
     store = scheduler.store
+    deadline = row["due"] + _REMINDER_WINDOW
 
     async def admitted():
         if not _allowed(scheduler, gid, umo) or persona != await _persona(scheduler, umo):
@@ -228,11 +254,10 @@ async def _deliver(scheduler, row):
             return False
         if not await _consent(scheduler, umo, current["reminders"]):
             return False
-        return _allowed(scheduler, gid, umo) and bool(
-            await store.afetchone(
-                "SELECT 1 FROM group_affairs WHERE scope=? AND id=? AND body=?", (scope, key, fresh["body"])
-            )
+        unchanged = await store.afetchone(
+            "SELECT 1 FROM group_affairs WHERE scope=? AND id=? AND body=?", (scope, key, fresh["body"])
         )
+        return bool(unchanged) and _allowed(scheduler, gid, umo) and now + int(monotonic() - started) <= deadline
 
     if not await admitted():
         return
@@ -248,31 +273,35 @@ async def _deliver(scheduler, row):
         reason="group_affairs",
         before_segment=admitted,
     )
-    if result.get("sent") is False and result.get("reason") in (
-        "cooldown_active",
-        "hourly_quota_exceeded",
-        "sender_unavailable",
-        "scope_disabled",
-        "shadow_mode",
-    ):
+    if _retryable(result):
+        retry_at = now
+        if result["reason"] != "hourly_quota_exceeded":
+            retry_at += int(monotonic() - started) + _RETRY_DELAY
+        if retry_at > deadline:
+            return
+        # Persist the backoff without changing the event's original due time.
+        # A stale tick cannot re-claim the previous body after this update.
         await store.aexecute(
-            """UPDATE group_affairs SET claimed=0 WHERE scope=? AND id=?
-                            AND json_extract(body,'$.version')=?""",
-            (scope, key, a["version"]),
+            """UPDATE group_affairs SET claimed=0,body=json_set(body,'$.retry_at',?)
+               WHERE scope=? AND id=? AND claimed=1 AND due=?
+                 AND json_extract(body,'$.version')=? AND json_extract(body,'$.status')='进行中'
+                 AND json_array_length(body,'$.reminders')>0""",
+            (retry_at, scope, key, row["due"], a["version"]),
         )
 
 
 async def tick_affairs(scheduler, now: float) -> None:
+    started = monotonic()
     store = scheduler.store
     if not await store.arun(lambda: _exists(store)):
         return
     rows = await store.afetchall(
         """SELECT scope,id,body,due FROM group_affairs
         WHERE claimed=0 AND due>0 AND due BETWEEN ? AND ? ORDER BY due""",
-        (now - 3600, now),
+        (now - _REMINDER_WINDOW, now),
     )
     for row in rows:
         try:
-            await _deliver(scheduler, row)
+            await _deliver(scheduler, row, now, started)
         except Exception:
             log.warning("Group affair reminder unavailable or delivery uncertain, id=%s", row["id"])

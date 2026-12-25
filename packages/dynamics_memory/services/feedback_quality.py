@@ -3,6 +3,8 @@ import re
 
 from chat_dynamics.sdk.expression import SOFT_BOUNDARY
 
+from .feedback_verdict import needs_review
+
 WEAK = {"topic_shift", "cold_room_ignored", "insufficient_evidence"}
 DIMENSIONS = ("timing", "recipient", "context", "accuracy", "persona", "naturalness", "emotion", "relationship", "engagement")
 RUBRIC = """
@@ -24,6 +26,8 @@ def soft_boundary(rows):
 
 
 def uncertain(rec):
+    if needs_review(rec) or rec.reward_breakdown.get('manual_layer') == 'discard':
+        return True
     if rec.human_verdict or rec.human_rewrite.strip():
         return False
     return (rec.signal_type in WEAK or bool(rec.reward_breakdown.get("insufficient"))
@@ -31,7 +35,7 @@ def uncertain(rec):
 
 
 def grade(rec):
-    if rec.rl_excluded or rec.status != "active" or rec.is_private or rec.window_status != "evaluated":
+    if needs_review(rec) or rec.rl_excluded or rec.status != "active" or rec.is_private or rec.window_status != "evaluated":
         return "X"
     if rec.human_rewrite.strip():
         return "S"
@@ -81,9 +85,7 @@ class FeedbackVisibility:
             )}
         return self._members[umo]
 
-    def evidence(self, umo, persona, ids, bot_id=0):
-        if any(type(i) is not int or not 0 < i < 2**63 for i in ids):
-            return False
+    def prefetch(self, ids):
         missing = list(ids.difference(self._evidence))
         for start in range(0, len(missing), 500):
             batch = missing[start:start + 500]
@@ -93,6 +95,11 @@ class FeedbackVisibility:
             )
             self._evidence.update(dict.fromkeys(batch))
             self._evidence.update((r["id"], r) for r in rows)
+
+    def evidence(self, umo, persona, ids, bot_id=0):
+        if any(type(i) is not int or not 0 < i < 2**63 for i in ids):
+            return False
+        self.prefetch(ids)
         for i in ids:
             row = self._evidence[i]
             if not row or row["hidden"] or row["umo"] != umo or row["sender_id"] in self.hidden(umo):

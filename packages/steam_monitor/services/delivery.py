@@ -2,13 +2,52 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
 from typing import Any
 
 from ..store import SteamStore
 
 _MAX_ATTEMPTS = 3
+_guard: ContextVar[Callable[[], bool] | None] = ContextVar("steam_send_guard", default=None)
+
+
+@contextmanager
+def guard_delivery(check: Callable[[], bool]) -> Iterator[None]:
+    """Carry a task-local check through the existing three-argument callback contract."""
+    active = True
+
+    def current() -> bool:
+        return active and check()
+
+    token = _guard.set(current)
+    try:
+        yield
+    finally:
+        active = False
+        _guard.reset(token)
+
+
+def capture_delivery_guard() -> Callable[[], Awaitable[bool]] | None:
+    """Bind this delivery even if a queue runs it in another task/context."""
+    check = _guard.get()
+    if check is None:
+        return None
+
+    async def current() -> bool:
+        return await asyncio.to_thread(check)
+
+    return current
+
+
+async def delivery_current() -> bool:
+    """The host may await local attachment resolution after the poller delegates."""
+    check = _guard.get()
+    return check is None or await asyncio.to_thread(check)
 
 
 class Outcome(Enum):
@@ -32,6 +71,8 @@ def outcome(result: Any) -> Outcome:
 
 async def send_direct(sender: Any, target_umo: str, message: Any) -> Any:
     try:
+        if not await delivery_current():
+            return False
         return await sender(target_umo, message)
     except Exception as exc:
         logging.getLogger(__name__).warning("Steam direct send unconfirmed (%s): %s", target_umo, type(exc).__name__)
@@ -60,11 +101,11 @@ class DailyPush:
         self.attempt = int(state)
         return self.attempt < _MAX_ATTEMPTS
 
-    def claim(self) -> bool:
+    def claim(self, allowed: Callable[[], bool] | None = None) -> bool:
         with self.store.transaction() as conn:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
-            if not self.available():
+            if not self.available() or (allowed is not None and not allowed()):
                 return False
             self.attempt += 1
             self.store.set_kv(self.state_key, f"{self.day}:pending")

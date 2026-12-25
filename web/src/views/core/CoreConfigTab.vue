@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
-import { apiGet, apiPost } from "@/api/client";
+import { computed, onMounted, onScopeDispose, onUnmounted, reactive, ref } from "vue";
+import { apiGet, apiPost, toPlainCloneable } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
-import { confirmAction } from "@/composables/useConfirm";
+import { confirmCoreChange } from "./confirmCoreChange";
+import { isRecord, parseBackup, type SlotSelections } from "./coreBackup";
+import { useCoreBackup } from "./useCoreBackup";
 import {
   computeConfigDiff,
   confirmDiscardDirty,
@@ -37,6 +39,18 @@ const saving = ref(false);
 const unlocked = ref(false);
 const presets = ref<PresetItem[]>([]);
 const warnings = ref<Array<{ code?: string; level?: string; message?: string }>>([]);
+const lifetime = new AbortController();
+const { signal } = lifetime;
+onScopeDispose(() => lifetime.abort());
+const verificationPending = ref(false);
+const readFailed = ref(false);
+const { slotReport, slotVerified, importBackup, checkImportedSlots, reloadSlotReport } = useCoreBackup(signal);
+
+interface ConfigResponse {
+  config?: Record<string, unknown>;
+  warnings?: typeof warnings.value;
+  slot_selections?: SlotSelections;
+}
 
 const FIELD_LABELS: Record<string, string> = {
   enable: "启用群间调度",
@@ -82,6 +96,8 @@ const chipInputs = reactive({ takeover: "", exclude: "", botName: "" });
 const importModalOpen = ref(false);
 const importJsonText = ref("");
 const importing = ref(false);
+const busy = computed(() => saving.value || loading.value || importing.value);
+const blocked = computed(() => busy.value || readFailed.value || verificationPending.value);
 
 const PRESENCE_OPTIONS = [
   { value: "ghost", title: "安静", icon: "moon", desc: "少插话，仅点名时回应" },
@@ -116,85 +132,87 @@ function applyBaselineToDraft(incoming: Record<string, unknown>) {
   merged.takeover_groups = asStrArray(merged.takeover_groups);
   merged.exclude_groups = asStrArray(merged.exclude_groups);
   merged.bot_names = asStrArray(merged.bot_names);
-  baseline.value = JSON.parse(JSON.stringify(merged));
-  for (const [k, v] of Object.entries(JSON.parse(JSON.stringify(merged)))) {
-    config[k] = v;
-  }
+  baseline.value = toPlainCloneable(merged);
+  for (const k of Object.keys(config)) if (!(k in merged)) delete config[k];
+  Object.assign(config, toPlainCloneable(merged));
 }
 
-async function load(skipConfirm = true) {
+async function load(skipConfirm = true, readback = false): Promise<boolean> {
+  if (signal.aborted || (!readback && busy.value)) return false;
   if (!skipConfirm && unlocked.value && diffs.value.length > 0) {
-    const ok = await confirmDiscardDirty("刷新核心配置");
-    if (!ok) return;
+    if (!await confirmDiscardDirty("刷新核心配置") || signal.aborted) return false;
   }
   loading.value = true;
   try {
     const [cfgRes, presetRes] = await Promise.all([
-      apiGet<{ config?: Record<string, unknown>; warnings?: typeof warnings.value }>(`${props.apiPrefix}/config`),
+      apiGet<ConfigResponse>(`${props.apiPrefix}/config`),
       apiGet<{ items?: PresetItem[] }>(`${props.apiPrefix}/presets`).catch(() => ({ items: [] })),
       loadProviders(true),
     ]);
-    applyBaselineToDraft(cfgRes?.config ?? {});
+    if (signal.aborted) return false;
+    if (!isRecord(cfgRes?.config)) throw Error("未收到有效的核心配置");
+    applyBaselineToDraft(cfgRes.config);
     unlocked.value = false;
-    warnings.value = cfgRes?.warnings ?? [];
+    verificationPending.value = readFailed.value = false;
+    warnings.value = cfgRes.warnings ?? [];
     presets.value = presetRes?.items ?? [];
+    if (!readback) await reloadSlotReport(props.apiPrefix);
+    return true;
   } catch (err) {
-    pushToast(`加载核心配置失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (signal.aborted) return false;
+    if (!readback) {
+      readFailed.value = !unlocked.value;
+      pushToast(`加载核心配置失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    }
+    return false;
   } finally {
     loading.value = false;
   }
 }
 
 function cancelEdit() {
+  if (busy.value) return;
   applyBaselineToDraft(baseline.value);
   unlocked.value = false;
 }
 
+// POST already acknowledged the write. Freeze its result before the independent
+// GET so that a failed refresh can only be retried as a read.
+async function finishWrite(result: ConfigResponse, label: string, checkSlots = false) {
+  if (signal.aborted) return;
+  applyBaselineToDraft(isRecord(result?.config) ? { ...baseline.value, ...result.config } : baseline.value);
+  warnings.value = result?.warnings ?? [];
+  unlocked.value = false;
+  const [verified] = await Promise.all([
+    load(true, true),
+    checkSlots ? checkImportedSlots(result?.slot_selections) : undefined,
+  ]);
+  if (signal.aborted) return;
+  verificationPending.value = !verified;
+  if (!verified) pushToast(`${label}，回读失败，当前配置待核实。请重新读取，无需再次提交。`, "error");
+  else if (checkSlots && !slotVerified.value) pushToast("已提交导入，策略槽位待核实，请重新读取。", "error");
+  else pushToast(`${label}并重新锁定`, "success");
+  emit("saved");
+}
+
 async function saveConfig() {
+  if (blocked.value || !unlocked.value) return;
   if (!diffs.value.length) {
     unlocked.value = false;
     return;
   }
-  // High-danger check when disabling global scheduler or disabling shadow mode directly
-  if (baseline.value.enable === true && config.enable === false) {
-    const ok = await confirmAction({
-      title: "关闭群间调度总开关",
-      target: "chat_dynamics 全局调度",
-      message: "关闭后，所有已接管群聊将立即停止主动参与与碎发聚合调度。",
-      warning: "请确认是否确实需要暂停全部群聊调度。",
-      confirmLabel: "确认关闭总开关",
-      danger: true,
-      highDanger: true,
-    });
-    if (!ok) return;
-  } else if (baseline.value.shadow_mode === true && config.shadow_mode === false) {
-    const ok = await confirmAction({
-      title: "关闭影子模式并正式发言",
-      target: "shadow_mode: 开启 → 关闭",
-      message: "关闭影子模式后，Bot 将立即向已接管群聊真实发送回复。",
-      confirmLabel: "确认保存并上线",
-      danger: true,
-      highDanger: true,
-    });
-    if (!ok) return;
-  }
-
+  const patch = toPlainCloneable(Object.fromEntries(diffs.value.map(d => [d.key, config[d.key]])));
+  const summary = formatAuditDiffSummary(diffs.value);
   saving.value = true;
   try {
-    const changedCount = diffs.value.length;
-    const summary = formatAuditDiffSummary(diffs.value);
-    const patch: Record<string, unknown> = {};
-    for (const d of diffs.value) {
-      patch[d.key] = JSON.parse(JSON.stringify(config[d.key]));
-    }
-    const res = await apiPost<{ warnings?: typeof warnings.value }>(`${props.apiPrefix}/config`, {
-      config: patch,
+    const ok = await confirmCoreChange({
+      prefix: props.apiPrefix, before: baseline.value, patch, trackedGroups: props.trackedGroups, signal,
     });
+    if (!ok || signal.aborted) return;
+    const result = await apiPost<ConfigResponse>(`${props.apiPrefix}/config`, { config: patch });
+    if (signal.aborted) return;
     void logAudit("core", "update_config", { changed: summary });
-    warnings.value = res?.warnings ?? [];
-    pushToast(`已保存 ${changedCount} 项核心配置并重新锁定`, "success");
-    await load(true);
-    emit("saved");
+    await finishWrite(result, `已保存 ${Object.keys(patch).length} 项核心配置`);
   } catch (err) {
     pushToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
@@ -203,21 +221,24 @@ async function saveConfig() {
 }
 
 async function applyPreset(preset: PresetItem) {
-  const ok = await confirmAction({
-    title: `应用一键场景预设：${preset.title}`,
-    target: preset.preset_id,
-    message: `${preset.description}。应用预设将覆盖对应调度参数并立即生效。`,
-    confirmLabel: "确认应用预设",
-    danger: false,
-  });
-  if (!ok) return;
+  if (blocked.value) return;
   saving.value = true;
   try {
-    await apiPost(`${props.apiPrefix}/preset/apply`, { preset_id: preset.preset_id });
+    const ok = await confirmCoreChange({
+      prefix: props.apiPrefix, before: baseline.value, patch: preset.config, trackedGroups: props.trackedGroups, signal,
+      action: {
+        title: `应用一键场景预设：${preset.title}`,
+        target: preset.preset_id,
+        message: `${preset.description}。预设会立即生效，并重新读取配置。${diffs.value.length ? "将丢弃未保存的草稿。" : ""}`,
+        confirmLabel: "确认应用预设",
+        danger: false,
+      },
+    });
+    if (!ok || signal.aborted) return;
+    const result = await apiPost<ConfigResponse>(`${props.apiPrefix}/preset/apply`, { preset_id: preset.preset_id });
+    if (signal.aborted) return;
     void logAudit("core", "apply_preset", { preset_id: preset.preset_id });
-    pushToast(`已应用预设方案：${preset.title}`, "success");
-    await load(true);
-    emit("saved");
+    await finishWrite(result, `已应用预设方案「${preset.title}」`);
   } catch (err) {
     pushToast(`应用预设失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
@@ -234,56 +255,27 @@ async function exportConfigJson() {
       JSON.stringify(res, null, 2),
       "application/json;charset=utf-8",
     );
-    pushToast("已导出核心配置与群策略 JSON 备份", "success");
+    pushToast("已导出核心配置、群覆盖与策略槽位 JSON 备份", "success");
   } catch (err) {
     pushToast(`导出失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 async function submitImportJson() {
-  let rawParsed: unknown;
-  try {
-    rawParsed = JSON.parse(importJsonText.value);
-  } catch {
-    pushToast("JSON 格式无效，请检查内容", "error");
-    return;
-  }
-  if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
-    pushToast("导入内容必须为 JSON 对象（例如 {\"config\": {...}}）", "error");
-    return;
-  }
-  const parsed = rawParsed as Record<string, unknown>;
-  if (typeof parsed.plugin === "string" && parsed.plugin.trim() && parsed.plugin.trim() !== "core") {
-    pushToast(`该备份属于「${parsed.plugin}」模块，不能导入到群间核心配置`, "error");
-    return;
-  }
-  const cfgCandidate = parsed.config !== undefined ? parsed.config : parsed;
-  if (!cfgCandidate || typeof cfgCandidate !== "object" || Array.isArray(cfgCandidate)) {
-    pushToast("导入备份中的 config 字段必须为 JSON 对象", "error");
-    return;
-  }
-  const ok = await confirmAction({
-    title: "导入并覆盖核心配置",
-    target: "CoreConfig + GroupProfiles",
-    message: "此操作将使用粘贴的 JSON 备份覆盖当前核心配置及单群覆盖策略。",
-    warning: "导入后将立即生效，建议先导出一份当前备份。",
-    confirmLabel: "确认导入覆盖",
-    danger: true,
-    highDanger: true,
-  });
-  if (!ok) return;
+  if (blocked.value) return;
   importing.value = true;
   try {
-    await apiPost(`${props.apiPrefix}/config/import`, {
-      config: cfgCandidate,
-      group_profiles: parsed.group_profiles,
+    const backup = parseBackup(importJsonText.value);
+    const result = await importBackup(
+      props.apiPrefix, backup, baseline.value, diffs.value.length ? "将丢弃未保存的草稿。" : "", props.trackedGroups,
+    );
+    if (!result || signal.aborted) return;
+    void logAudit("core", "import_config", {
+      keys: Object.keys(backup.config ?? {}).length, slots: Object.keys(backup.slot_selections ?? {}).length,
     });
-    void logAudit("core", "import_config", { keys: Object.keys(cfgCandidate as Record<string, unknown>).length });
     importModalOpen.value = false;
     importJsonText.value = "";
-    pushToast("已成功导入核心配置备份", "success");
-    await load();
-    emit("saved");
+    await finishWrite(result, "已导入核心配置备份", true);
   } catch (err) {
     pushToast(`导入失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
@@ -292,23 +284,26 @@ async function submitImportJson() {
 }
 
 async function resetDefaults() {
-  const ok = await confirmAction({
-    title: "恢复全部核心默认配置",
-    target: "全部核心配置（142 项）",
-    message: "确定将对话调度核心的全部 142 项配置恢复为出厂默认值吗？所有自定义白/黑名单、防抖窗口、提示词与模型绑定将被重置（单群覆盖策略保留）。",
-    warning: "此操作不可撤销，请确保已导出备份。",
-    confirmLabel: "确认恢复默认",
-    danger: true,
-    highDanger: true,
-  });
-  if (!ok) return;
+  if (blocked.value || !unlocked.value) return;
   saving.value = true;
   try {
-    await apiPost(`${props.apiPrefix}/config/reset`, { include_profiles: false });
+    const ok = await confirmCoreChange({
+      prefix: props.apiPrefix, before: baseline.value, patch: defaultState(), trackedGroups: props.trackedGroups, signal,
+      action: {
+        title: "恢复全部核心默认配置",
+        target: "全部核心配置",
+        message: "确定将全部核心配置恢复为出厂默认值吗？自定义白名单、排除群、防抖窗口、提示词与模型绑定将被重置，单群覆盖策略保留。",
+        warning: "此操作不可撤销，请确保已导出备份。",
+        confirmLabel: "确认恢复默认",
+        danger: true,
+        highDanger: true,
+      },
+    });
+    if (!ok || signal.aborted) return;
+    const result = await apiPost<ConfigResponse>(`${props.apiPrefix}/config/reset`, { include_profiles: false });
+    if (signal.aborted) return;
     void logAudit("core", "reset_config", { include_profiles: false });
-    pushToast("已恢复核心默认配置并重新锁定", "success");
-    await load(true);
-    emit("saved");
+    await finishWrite(result, "已恢复核心默认配置");
   } catch (err) {
     pushToast(`重置失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
@@ -342,7 +337,7 @@ onUnmounted(() => {
           :key="p.preset_id"
           type="button"
           class="seg-card"
-          :disabled="saving"
+          :disabled="blocked"
           @click="applyPreset(p)"
         >
           <strong style="font-size: 13.5px">{{ p.title }}</strong>
@@ -371,28 +366,38 @@ onUnmounted(() => {
           <button type="button" class="btn btn-sm" @click="exportConfigJson">
             <AppIcon name="download" :size="13" /> 导出 JSON
           </button>
-          <button type="button" class="btn btn-sm" @click="importModalOpen = true">
+          <button type="button" class="btn btn-sm" :disabled="blocked" @click="importModalOpen = true">
             <AppIcon name="upload" :size="13" /> 导入备份
           </button>
-          <button type="button" class="btn btn-sm btn-danger" :disabled="!unlocked || saving" @click="resetDefaults">
+          <button type="button" class="btn btn-sm btn-danger" :disabled="!unlocked || blocked" @click="resetDefaults">
             <AppIcon name="undo" :size="13" /> 恢复默认
           </button>
-          <button type="button" class="btn btn-sm" :disabled="loading" @click="load(false)">
+          <button type="button" class="btn btn-sm" :disabled="busy" @click="load(false)">
             <AppIcon name="refresh" :size="13" /> 重新读取
           </button>
         </div>
       </div>
 
+      <div v-if="verificationPending || readFailed" class="alert alert-warn" role="alert">
+        {{ verificationPending ? "写入已完成，回读失败，当前配置待核实。请重新读取，无需重复提交。" : "配置读取失败，请重新读取后再编辑。" }}
+      </div>
+      <div v-if="slotReport.length" class="stack" role="status" style="gap: 4px; overflow-wrap: anywhere">
+        <strong>策略槽位导入核对</strong>
+        <span v-for="line in slotReport" :key="line">{{ line }}</span>
+        <span v-if="!slotVerified">请重新读取，核对已保存的选择和当前生效项。</span>
+      </div>
       <SafetyLockBar
         :unlocked="unlocked"
         :diffs="diffs"
-        :saving="saving"
-        @unlock="unlocked = true"
+        :saving="busy"
+        :disabled="blocked"
+        :locked-hint="verificationPending || readFailed ? '请先重新读取并核实配置。' : undefined"
+        @unlock="!blocked && (unlocked = true)"
         @cancel="cancelEdit"
         @save="saveConfig"
       />
 
-      <fieldset :disabled="!unlocked" class="safety-fieldset">
+      <fieldset :disabled="!unlocked || blocked" class="safety-fieldset">
         <form class="stack" @submit.prevent="saveConfig">
           <div class="field">
             <span class="field-label">存在感档位</span>
@@ -659,16 +664,17 @@ onUnmounted(() => {
       :open="importModalOpen"
       title="导入核心配置 JSON 备份"
       subtitle="粘贴通过「导出 JSON」生成的备份内容，导入前需高危确认。"
-      @close="importModalOpen = false"
+      @close="!importing && (importModalOpen = false)"
     >
       <textarea
         v-model="importJsonText"
+        :disabled="importing"
         class="textarea mono"
         rows="10"
-        placeholder='{"version":"2.0","config":{...},"group_profiles":{...}}'
+        placeholder='{"version":"2.0","config":{...},"group_profiles":{...},"slot_selections":{...}}'
       />
       <template #footer>
-        <button class="btn" @click="importModalOpen = false">取消</button>
+        <button class="btn" :disabled="importing" @click="importModalOpen = false">取消</button>
         <button class="btn btn-primary" :disabled="importing || !importJsonText.trim()" @click="submitImportJson">
           {{ importing ? "导入中..." : "下一步：校验并导入" }}
         </button>

@@ -14,22 +14,12 @@ from .defaults import (
     LESSON_SCOPE_TYPES,
     PERSONA_REDLINE_FORBIDDEN_PHRASES,
 )
-from .services import LearningService, PersonaRedlineError
+from .services import LearningService, PersonaRedlineError, feedback_health
 from .services.feedback_export import FeedbackExportService
 from .store import UnifiedMemoryStore
 
 _CASE_STATUSES = frozenset({"active", "disabled"})
 _LESSON_STATUSES = frozenset({"active", "pending_review", "disabled", "rolled_back", "archived"})
-_HUMAN_REWARD_MAP = {"positive": 1.0, "neutral": 0.0, "negative": -1.0}
-_SIGNAL_BASE_REWARD = {
-    "explicit_positive": 0.90,
-    "continued_engagement": 0.55,
-    "natural_closure": 0.0,
-    "cold_room_ignored": -0.45,
-    "topic_shift": -0.40,
-    "explicit_correction": -0.80,
-    "explicit_negative": -0.95,
-}
 
 
 def resolve_feedback_services(
@@ -62,14 +52,6 @@ def resolve_feedback_services(
     return fb_eval, fb_distill, fb_export
 
 
-def _recompute_auto_reward(verdict: str, signal_type: str, is_cold_room: bool, confidence: float) -> float:
-    base = _SIGNAL_BASE_REWARD.get(signal_type)
-    if base is None:
-        base = 0.65 if verdict == "positive" else ((-0.60 if is_cold_room else -0.80) if verdict == "negative" else 0.0)
-    scale = 0.5 + 0.5 * max(0.0, min(1.0, float(confidence)))
-    return round(max(-1.0, min(1.0, base * scale)), 4)
-
-
 def register_feedback_api(
     handle: ExtensionHandle,
     store: UnifiedMemoryStore,
@@ -85,6 +67,18 @@ def register_feedback_api(
 ) -> None:
     """Register review operations and `/api/dynamics/memory/feedback/*` routes."""
     exporter = feedback_export or FeedbackExportService(store)
+    config = getattr(feedback_eval, "config", {}) or {}
+
+    def forbidden():
+        return learning.get_redlines().get("forbidden_phrases") or PERSONA_REDLINE_FORBIDDEN_PHRASES
+
+    async def lesson_health(params=None, **kwargs):
+        q = extract_args(params, **kwargs)
+        return await store.arun(lambda: feedback_health.health(store, q, config, forbidden()))
+
+    async def lesson_guard(body=None, **kwargs):
+        q = extract_args(body=body, **kwargs)
+        return await store.arun(lambda: feedback_health.change(store, q, feedback_distill, config, forbidden()))
 
     def _req_id(q: dict[str, Any], key: str) -> int:
         val = as_int(q.get(key), 0)
@@ -112,13 +106,15 @@ def register_feedback_api(
     async def get_feedback_stats(params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = extract_args(params, **kwargs)
         return await store.arun(
-            lambda: store.feedback.get_stats(str(q.get("umo", "")).strip(), persona_id=str(q.get("persona_id", "")).strip())
+            lambda: store.feedback.get_stats(
+                str(q.get("umo", "")).strip(), persona_id=str(q.get("persona_id", "")).strip(), reviewed_only=True,
+            )
         )
 
     async def list_feedback_cases(params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = extract_args(params, **kwargs)
         return await store.arun(
-            lambda: store.feedback.paginate_cases(
+            lambda: feedback_health.case_page(store, store.feedback.paginate_cases(
                 umo=str(q.get("umo", "")).strip(),
                 persona_id=str(q.get("persona_id", "")).strip(),
                 verdict=str(q.get("verdict", "")).strip(),
@@ -130,7 +126,7 @@ def register_feedback_api(
                 query=str(q.get("q", q.get("query", ""))).strip(),
                 limit=max(1, min(as_int(q.get("limit"), 30), 200)),
                 offset=max(0, as_int(q.get("offset"), 0)),
-            )
+            ))
         )
 
     async def override_feedback_case(body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
@@ -150,49 +146,20 @@ def register_feedback_api(
         def _apply() -> dict[str, Any]:
             if hr:
                 _check_redlines(hr, "human_rewrite")
-            before = store.feedback.get_feedback(feedback_id)
-            if before is None:
-                raise KeyError(f"Feedback case {feedback_id} not found.")
             layer = q.get("manual_layer")
-            if layer is not None and layer not in ("timing","content","discard",""):
-                raise ValueError("无效的审核类型")
+            review = None if layer is None else {
+                "relation": str(q.get("relation") or "")[:100],
+                "selected": [str(x)[:600] for x in (q.get("selected") or [])[:4]],
+                "provider": str(q.get("provider") or "")[:120],
+            }
             updated = store.feedback.manual_override(
-                feedback_id,
-                human_verdict=hv, human_rewrite=hr, human_note=note,
-                pinned=pinned, status=status, rl_excluded=rl_excluded,
+                feedback_id, human_verdict=hv, human_rewrite=hr, human_note=note,
+                pinned=pinned, status=status, rl_excluded=rl_excluded, manual_layer=layer,
+                review=review, config=getattr(feedback_eval, "config", None),
             )
             if updated is None:
                 raise KeyError(f"Feedback case {feedback_id} not found.")
-            if hv is not None:
-                if hv in _HUMAN_REWARD_MAP:
-                    new_r = _HUMAN_REWARD_MAP[hv]
-                    bd = {**dict(updated.reward_breakdown), "source": "human_override", "human_verdict": hv, "reward": new_r}
-                    store.execute("UPDATE utterance_feedback SET reward=?, reward_breakdown_json=? WHERE id=?", (new_r, store.dumps_json(bd), feedback_id))
-                    updated = store.feedback.get_feedback(feedback_id) or updated
-                elif not hv and before.human_verdict:
-                    raw_auto_conf = before.reward_breakdown.get("auto_confidence", before.reward_breakdown.get("confidence"))
-                    try:
-                        orig_conf = float(raw_auto_conf) if raw_auto_conf is not None else float(before.confidence)
-                    except (TypeError, ValueError):
-                        orig_conf = float(before.confidence)
-                    orig_conf = max(0.0, min(1.0, orig_conf))
-                    restored = _recompute_auto_reward(before.verdict, before.signal_type, before.is_cold_room, orig_conf)
-                    bd = {**dict(before.reward_breakdown), "source": "auto", "confidence": orig_conf, "reward": restored}
-                    bd.pop("human_verdict", None)
-                    store.execute(
-                        "UPDATE utterance_feedback SET confidence=?, reward=?, reward_breakdown_json=? WHERE id=?",
-                        (orig_conf, restored, store.dumps_json(bd), feedback_id),
-                    )
-                    updated = store.feedback.get_feedback(feedback_id) or updated
-            if layer is not None:
-                bd = dict(updated.reward_breakdown, manual_layer=layer)
-                bd["review"] = {"relation":str(q.get("relation") or "")[:100],
-                                "selected":[str(x)[:600] for x in (q.get("selected") or [])[:4]],
-                                "provider":str(q.get("provider") or "")[:120]}
-                store.execute("UPDATE utterance_feedback SET reward_breakdown_json=? WHERE id=?",
-                              (store.dumps_json(bd),feedback_id))
-                updated = store.feedback.get_feedback(feedback_id)
-            data = updated.to_dict()
+            data = feedback_health.case_data(store, updated)
             return {"item": data, "case": data}
 
         return await store.arun(_apply)
@@ -207,20 +174,25 @@ def register_feedback_api(
             raise RuntimeError("Feedback evaluation service is not configured.")
         raw_lim = q.get("limit")
         limit = max(1, min(as_int(raw_lim, 10), 100)) if raw_lim is not None and str(raw_lim).strip() != "" else None
-        return await feedback_eval.evaluate_matured_batch(
+        result = await feedback_eval.evaluate_matured_batch(
             str(q.get("umo", "")).strip(),
             persona_id=str(q.get("persona_id", "")).strip(),
             force_all=as_bool(q.get("force_all"), False),
             retry_failed=as_bool(q.get("retry_failed"), False),
             limit=limit,
         )
+        if result.get("results"):
+            result["results"] = await store.arun(
+                lambda: feedback_health.case_page(store, {"items": result["results"]})["items"]
+            )
+        return result
 
     # ---- Expression Lessons & Revisions -----------------------------------
 
     async def list_feedback_lessons(params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = extract_args(params, **kwargs)
         return await store.arun(
-            lambda: store.feedback.paginate_lessons(
+            lambda: feedback_health.lesson_page(store, store.feedback.paginate_lessons(
                 umo=str(q.get("umo", "")).strip(),
                 persona_id=str(q.get("persona_id", "")).strip(),
                 scope_type=str(q.get("scope_type", "all")).strip() or "all",
@@ -228,7 +200,7 @@ def register_feedback_api(
                 query=str(q.get("q", q.get("query", ""))).strip(),
                 limit=max(1, min(as_int(q.get("limit"), 50), 200)),
                 offset=max(0, as_int(q.get("offset"), 0)),
-            )
+            ), config, forbidden())
         )
 
     async def update_feedback_lesson(body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
@@ -254,6 +226,7 @@ def register_feedback_api(
             cur = store.feedback.get_lesson(lesson_id)
             if cur is None:
                 raise KeyError(f"Expression lesson {lesson_id} not found.")
+            feedback_health.require_readable(store, cur)
             if guidance is not None:
                 _check_redlines(guidance, "guidance")
             if situation is not None:
@@ -286,6 +259,7 @@ def register_feedback_api(
 
         def _query() -> dict[str, Any]:
             lesson = store.feedback.get_lesson(lesson_id)
+            feedback_health.require_readable(store, lesson)
             return {"lesson": lesson.to_dict() if lesson else None, "revisions": store.feedback.list_lesson_revisions(lesson_id)}
 
         return await store.arun(_query)
@@ -298,6 +272,7 @@ def register_feedback_api(
         actor = str(q.get("actor", "admin")).strip() or "admin"
 
         def _run() -> dict[str, Any]:
+            feedback_health.require_readable(store, store.feedback.get_lesson(lesson_id))
             rolled = store.feedback.rollback_lesson(lesson_id, target_revision=target_rev, actor=actor)
             if rolled is None:
                 raise KeyError(f"Expression lesson {lesson_id} not found.")
@@ -358,9 +333,17 @@ def register_feedback_api(
         return await replay(store, feedback_eval, _req_id(q,"feedback_id"),
                             str(q.get("provider") or "").strip(),str(q.get("instruction") or ""))
 
-    from .store import feedback_retry, review_board
+    from .store import feedback_retry, learning_signals, review_board
 
     operations = review_board.ReviewOperations(store)
+
+    async def signal_status(params=None, **kwargs):
+        q = extract_args(params, **kwargs)
+        return await store.arun(lambda: learning_signals.status(store, q))
+
+    async def signal_submit(body=None, **kwargs):
+        q = extract_args(body=body, **kwargs)
+        return await store.arun(lambda: learning_signals.submit(store, q))
 
     async def review_workbench(params=None, **kwargs):
         q = extract_args(params, **kwargs)
@@ -382,6 +365,10 @@ def register_feedback_api(
             store, str(q.get("umo") or "").strip(), str(q.get("batch") or "")))
 
     routes = (
+        ("GET", f"{API_PREFIX}/reviews/signals", signal_status, "群内学习候选聚合状态"),
+        ("POST", f"{API_PREFIX}/reviews/signals/submit", signal_submit, "逐条提交人工复核"),
+        ("GET", f"{API_PREFIX}/feedback/health", lesson_health, "只读策略来源检查"),
+        ("POST", f"{API_PREFIX}/feedback/guard", lesson_guard, "逐条隔离、解除或调整本群策略适用范围"),
         ("GET", f"{API_PREFIX}/reviews/board", review_workbench, "学习审核工作台"),
         ("POST", f"{API_PREFIX}/reviews/change", review_change, "预览或确认归档与恢复"),
         ("GET", f"{API_PREFIX}/feedback/retries", retry_status, "提炼失败批次"),

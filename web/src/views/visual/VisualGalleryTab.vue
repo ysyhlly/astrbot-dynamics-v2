@@ -8,6 +8,8 @@ import AppIcon from "@/components/AppIcon.vue";
 import BaseDrawer from "@/components/BaseDrawer.vue";
 import BaseModal from "@/components/BaseModal.vue";
 import ImageLightbox from "@/components/ImageLightbox.vue";
+import GalleryGroupField from "./GalleryGroupField.vue";
+import { galleryScope } from "./galleryScope";
 
 export interface StickerItem {
   sticker_id: string;
@@ -19,6 +21,7 @@ export interface StickerItem {
   emotions?: string[];
   character?: string;
   scope_mode?: string;
+  origin_scope?: string;
   is_favorite?: boolean;
   use_count?: number;
   score?: number;
@@ -33,6 +36,7 @@ interface UploadQueueItem {
   previewUrl: string;
   image_base64: string;
   description: string;
+  uploadError?: string;
 }
 
 interface DuplicateCluster {
@@ -50,6 +54,8 @@ const emit = defineEmits<{ changed: [] }>();
 const PAGE_SIZE = 24;
 const loading = ref(false);
 const searchQuery = ref("");
+const appliedQuery = ref("");
+let loadSequence = 0;
 const activeCategory = ref("");
 const favoriteOnly = ref(false);
 const pageOffset = ref(0);
@@ -69,6 +75,7 @@ const lightbox = reactive({ open: false, src: "", title: "", caption: "" });
 // Inline Metadata Edit Drawer
 const editDrawerOpen = ref(false);
 const editSaving = ref(false);
+const editingPending = ref(false);
 const editForm = reactive({
   sticker_id: "",
   description: "",
@@ -79,6 +86,7 @@ const editForm = reactive({
   emotions: "",
   character: "",
   scope_mode: "public",
+  origin_scope: "",
   is_favorite: false,
 });
 
@@ -99,6 +107,7 @@ const uploadForm = reactive({
   tags: "",
   character: "",
   scope_mode: "public",
+  origin_scope: "",
 });
 let queueSeq = 1;
 
@@ -218,53 +227,46 @@ async function hydratePreviews(ids: string[]) {
   await Promise.all(workers);
 }
 
-async function loadStickers(resetPage = false, allowClampRetry = true) {
-  if (resetPage) pageOffset.value = 0;
+async function loadStickers(resetPage = false, offset = pageOffset.value, allowClampRetry = true) {
+  if (resetPage) {
+    offset = 0;
+    appliedQuery.value = searchQuery.value.trim();
+  }
+  const sequence = ++loadSequence;
   loading.value = true;
   try {
-    if (searchQuery.value.trim()) {
-      const hasClientFilter = Boolean(activeCategory.value || favoriteOnly.value);
-      const res = await apiPost<{ items?: StickerItem[]; count?: number }>(
-        `${props.apiPrefix}/stickers/search`,
-        { query: searchQuery.value.trim(), limit: hasClientFilter ? Math.max(PAGE_SIZE * 3, 60) : PAGE_SIZE },
-      );
-      let items = res?.items ?? [];
-      if (activeCategory.value) {
-        items = items.filter((s) => (s.category || "") === activeCategory.value);
-      }
-      if (favoriteOnly.value) {
-        items = items.filter((s) => Boolean(s.is_favorite));
-      }
-      stickers.value = items.slice(0, PAGE_SIZE);
-      totalStickers.value = hasClientFilter ? items.length : (res?.count ?? stickers.value.length);
-    } else {
-      const res = await apiGet<{ items?: StickerItem[]; total?: number }>(
-        `${props.apiPrefix}/stickers`,
-        {
-          category: activeCategory.value || undefined,
-          favorite: favoriteOnly.value || undefined,
-          limit: PAGE_SIZE,
-          offset: pageOffset.value,
-        },
-      );
-      const items = res?.items ?? [];
-      const total = res?.total ?? items.length;
-      stickers.value = items;
-      totalStickers.value = total;
-      const clamped = resolveClampedPageOffset(pageOffset.value, items.length, total, PAGE_SIZE);
-      if (clamped.nextOffset !== pageOffset.value) {
-        pageOffset.value = clamped.nextOffset;
-        if (clamped.shouldReload && allowClampRetry) {
-          await loadStickers(false, false);
-          return;
-        }
-      }
+    const params = {
+      category: activeCategory.value || undefined,
+      favorite: favoriteOnly.value || undefined,
+      limit: PAGE_SIZE,
+      offset,
+    };
+    type Page = { items?: StickerItem[]; total?: number; count?: number };
+    const res = appliedQuery.value
+      ? await apiPost<Page>(`${props.apiPrefix}/stickers/search`, { ...params, query: appliedQuery.value })
+      : await apiGet<Page>(`${props.apiPrefix}/stickers`, params);
+    if (sequence !== loadSequence) return;
+    const items = res?.items ?? [];
+    const total = res?.total ?? res?.count ?? items.length;
+    const clamped = resolveClampedPageOffset(params.offset, items.length, total, PAGE_SIZE);
+    if (clamped.shouldReload && allowClampRetry) {
+      await loadStickers(false, clamped.nextOffset, false);
+      return;
     }
+    pageOffset.value = clamped.nextOffset;
+    stickers.value = items;
+    totalStickers.value = total;
     void hydratePreviews(stickers.value.map((s) => s.sticker_id));
   } catch (err) {
+    if (sequence !== loadSequence) return;
+    if (resetPage) {
+      stickers.value = [];
+      totalStickers.value = 0;
+      pageOffset.value = 0;
+    }
     pushToast(`加载表情库失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    loading.value = false;
+    if (sequence === loadSequence) loading.value = false;
   }
 }
 
@@ -301,6 +303,8 @@ function openEditDrawer(stk: StickerItem) {
   editForm.emotions = (stk.emotions || []).join(", ");
   editForm.character = stk.character || "";
   editForm.scope_mode = stk.scope_mode || "public";
+  editingPending.value = editForm.scope_mode === "pending";
+  editForm.origin_scope = ["group", "pending"].includes(editForm.scope_mode) ? stk.origin_scope || "" : "";
   editForm.is_favorite = Boolean(stk.is_favorite);
   editDrawerOpen.value = true;
 }
@@ -317,7 +321,7 @@ async function saveEditDrawer() {
       scenes: parseList(editForm.scenes),
       emotions: parseList(editForm.emotions),
       character: editForm.character.trim(),
-      scope_mode: editForm.scope_mode,
+      ...galleryScope(editForm),
       is_favorite: editForm.is_favorite,
     });
     editDrawerOpen.value = false;
@@ -339,6 +343,7 @@ async function toggleFavorite(stk: StickerItem) {
       is_favorite: next,
     });
     stk.is_favorite = next;
+    if (favoriteOnly.value || appliedQuery.value) await loadStickers();
   } catch (err) {
     pushToast(`收藏操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
@@ -478,38 +483,52 @@ async function reindexEmbeddings() {
 }
 
 async function submitBatchUpload() {
+  if (uploadBusy.value) return;
   if (!uploadQueue.value.length) {
     pushToast("请先拖拽、选择或 Ctrl+V 粘贴图片到上传队列", "error");
     return;
   }
   uploadBusy.value = true;
   try {
+    const sent = uploadQueue.value.slice();
     const res = await apiPost<{
       created_count?: number;
       duplicate_count?: number;
-      failed_count?: number;
+      items?: { index: number; ok: boolean; error?: string }[];
     }>(`${props.apiPrefix}/stickers/batch_upload`, {
       category: uploadForm.category,
       tags: parseList(uploadForm.tags),
       character: uploadForm.character.trim(),
-      scope_mode: uploadForm.scope_mode,
-      items: uploadQueue.value.map((q) => ({
+      ...galleryScope(uploadForm),
+      items: sent.map((q) => ({
         image_base64: q.image_base64,
         description: q.description.trim() || q.fileName,
       })),
     });
-    void logAudit("visual", "batch_upload_stickers", { count: uploadQueue.value.length });
+    void logAudit("visual", "batch_upload_stickers", { count: sent.length });
+    const completed = new Set<string>();
+    sent.forEach((item, index) => {
+      const receipt = res?.items?.find((r) => r.index === index);
+      if (receipt?.ok === true) completed.add(item.localId);
+      else item.uploadError = receipt?.error || "未收到有效回执，请重试";
+    });
+    const failed = sent.length - completed.size;
     pushToast(
-      `批量上传完成：新增 ${res?.created_count ?? uploadQueue.value.length} 张` +
+      `批量上传完成：新增 ${res?.created_count ?? 0} 张` +
         (res?.duplicate_count ? `，跳过重复 ${res.duplicate_count} 张` : "") +
-        (res?.failed_count ? `，失败 ${res.failed_count} 张` : ""),
-      "success",
+        (failed ? `，${failed} 张未确认，请检查后重试` : ""),
+      failed ? "error" : "success",
     );
-    uploadQueue.value = [];
-    uploadForm.tags = "";
-    uploadModalOpen.value = false;
-    await loadStickers(true);
-    emit("changed");
+    uploadQueue.value = uploadQueue.value.filter((item) => !completed.has(item.localId));
+    if (!uploadQueue.value.length) {
+      uploadForm.tags = "";
+      uploadForm.origin_scope = "";
+      uploadModalOpen.value = false;
+    }
+    if (completed.size) {
+      await loadStickers(true);
+      emit("changed");
+    }
   } catch (err) {
     pushToast(`批量上传失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
@@ -544,7 +563,7 @@ onUnmounted(() => {
             <AppIcon name="search" :size="14" /> 检索
           </button>
           <button
-            v-if="searchQuery"
+            v-if="searchQuery || appliedQuery"
             type="button"
             class="btn"
             @click="
@@ -613,11 +632,8 @@ onUnmounted(() => {
         <div class="row">
           <button
             class="btn btn-sm"
-            :disabled="pageOffset === 0 || Boolean(searchQuery)"
-            @click="
-              pageOffset = Math.max(0, pageOffset - PAGE_SIZE);
-              loadStickers();
-            "
+            :disabled="loading || pageOffset === 0"
+            @click="loadStickers(false, Math.max(0, pageOffset - PAGE_SIZE))"
           >
             上一页
           </button>
@@ -630,11 +646,8 @@ onUnmounted(() => {
           </span>
           <button
             class="btn btn-sm"
-            :disabled="pageOffset + PAGE_SIZE >= totalStickers || Boolean(searchQuery)"
-            @click="
-              pageOffset += PAGE_SIZE;
-              loadStickers();
-            "
+            :disabled="loading || pageOffset + PAGE_SIZE >= totalStickers"
+            @click="loadStickers(false, pageOffset + PAGE_SIZE)"
           >
             下一页
           </button>
@@ -790,6 +803,7 @@ onUnmounted(() => {
             </button>
           </div>
           <input v-model="item.description" class="input" style="padding: 5px 8px; font-size: 12px" placeholder="画面描述（可选）" />
+          <span v-if="item.uploadError" style="color: var(--ds-danger); overflow-wrap: anywhere">{{ item.uploadError }}</span>
         </article>
       </div>
 
@@ -805,6 +819,7 @@ onUnmounted(() => {
           <option value="reference">角色参考</option>
         </select>
       </div>
+      <GalleryGroupField v-if="uploadForm.scope_mode === 'group'" v-model="uploadForm.origin_scope" />
 
       <template #footer>
         <button v-if="uploadQueue.length" type="button" class="btn btn-sm" @click="uploadQueue = []">清空队列</button>
@@ -858,12 +873,14 @@ onUnmounted(() => {
           <label class="field">
             <span class="field-label">可见范围</span>
             <select v-model="editForm.scope_mode" class="select">
+              <option v-if="editingPending" value="pending">待审核</option>
               <option value="public">公共</option>
               <option value="group">群聊限定</option>
               <option value="reference">角色参考</option>
             </select>
           </label>
         </div>
+        <GalleryGroupField v-if="editForm.scope_mode === 'group'" v-model="editForm.origin_scope" />
         <label class="field">
           <span class="field-label">标签（逗号分隔）</span>
           <input v-model="editForm.tags" class="input" />

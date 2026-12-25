@@ -59,7 +59,24 @@ def match_unread(store: Any, persona_id: str, threads: list[dict[str, Any]]) -> 
         terms = _tokens(title)
         if not terms:
             continue
-        anchors = _tokens(str(thread.get("note") or "")[:180])
+        anchor = str(thread.get("note") or "")
+        if thread.get("origin") == "horizons":
+            refs = list(thread.get("source_refs") or [])
+            refs.extend(
+                e["evidence_ref"] for e in (thread.get("progress") or {}).get("entries", [])
+                if isinstance(e, dict) and e.get("evidence_ref") and str(e.get("stage")).startswith(("reading:", "pursue"))
+            )
+            if refs:
+                # Historical thread text may be from a withdrawn first note.
+                approved = store.fetchone(
+                    "SELECT digest FROM reading_notes WHERE persona_id=? AND review_state='approved' "
+                    f"AND note_id IN ({','.join('?' for _ in refs)}) ORDER BY created_at DESC LIMIT 1",
+                    (persona_id, *refs),
+                )
+                if not approved:
+                    continue
+                anchor = str(approved["digest"])
+        anchors = _tokens(anchor[:180])
         best_score = 0.0
         for row in rows:
             score = _score(terms, title, row, anchors)
@@ -69,18 +86,20 @@ def match_unread(store: Any, persona_id: str, threads: list[dict[str, Any]]) -> 
     return matches
 
 
-def reading_block(horizons: Any, persona_id: str, *, now: float | None = None) -> str:
+def reading_block(horizons: Any, persona_id: str, *, now: float | None = None, idle_only: bool = False) -> str:
+    if not horizons.autonomous_reading_enabled:
+        return "reading_disabled"
     ts = time.time() if now is None else float(now)
     clock = horizons.clock_service.get_state(persona_id)
-    if not horizons.idle_reading_enabled:
-        return "reading_disabled"
+    if idle_only and clock.state != "idle":
+        return f"clock_state={clock.state}"
     if clock.state not in {"awake", "idle"}:
         return "clock_unavailable"
     if persona_id in horizons._inflight:
         return "inflight"
     if clock.last_idle_read_at and ts - clock.last_idle_read_at < horizons.min_read_interval_seconds:
         return "min_read_interval"
-    if horizons.store.count_notes_since(persona_id, day_start_ts(ts, clock.timezone)) >= horizons.daily_read_limit:
+    if horizons.store.count_reads_since(persona_id, day_start_ts(ts, clock.timezone)) >= horizons.daily_read_limit:
         return "daily_limit_reached"
     return ""
 

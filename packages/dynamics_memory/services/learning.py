@@ -14,6 +14,11 @@ from ..defaults import (
 )
 from ..models import EvidenceTurn, LearningTrait, ReviewItem
 from ..store import UnifiedMemoryStore
+from ..store.learning_signals import collect
+from .address_preferences import current, impression_head
+from .learning_reviews import locked_review, undo_approval
+from .member_identity import PREVIEW_USER
+from .speaker_recall import is_group_umo
 from .text_utils import jargon_matches
 
 _EXPRESSION_PREFIX = "仅在轻松闲聊且意思已说清楚时，可参考："
@@ -199,7 +204,7 @@ def _validate_impression_value(cleaned: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def format_impression_compact(trait: LearningTrait, *, title: str = "") -> str:
+def format_impression_compact(trait: LearningTrait, *, title: str = "", address=None) -> str:
     """Format an impression trait into concise natural text for prompt injection."""
     val = _unwrap_trait_value(trait.value)
     if not isinstance(val, dict):
@@ -210,12 +215,14 @@ def format_impression_compact(trait: LearningTrait, *, title: str = "") -> str:
         for h in (val.get("highlights") or ())
         if isinstance(h, dict) and str(h.get("tag") or "").strip() and str(h.get("detail") or "").strip()
     ][:5]
+    if address:
+        aliases = [val.get("member_name") or "", *(val.get("aliases") or ())]
+        summary = summary if address.allows(summary, aliases) else ""
+        hls = [h for h in hls if address.allows(h, aliases)]
     if not summary and not hls:
         return ""
-    aliases = [str(a).strip() for a in (val.get("aliases") or ()) if str(a).strip()][:4]
-    head = title or str(val.get("member_name") or trait.member_id)
-    alias_s = f"（又称：{'/'.join(aliases)}）" if aliases else ""
-    parts = [f"- {head}{alias_s}：{summary}" if summary else f"- {head}{alias_s}"]
+    head = impression_head(trait, val, title, address)
+    parts = [f"- {head}：{summary}" if summary else f"- {head}"]
     if hls:
         parts.append("  特点：" + "；".join(hls))
     return "\n".join(parts)
@@ -295,8 +302,9 @@ def compute_member_balanced_stats(turns: list[EvidenceTurn]) -> dict[str, Any]:
 class LearningService:
     """Manages redline-checked social/expression traits, unified review submission, and rollback."""
 
-    def __init__(self, store: UnifiedMemoryStore) -> None:
+    def __init__(self, store: UnifiedMemoryStore, config: dict[str, Any] | None = None) -> None:
         self.store = store
+        self.config = config if config is not None else {}
         self.impression_service: Any = None
 
     def get_redlines(self) -> dict[str, Any]:
@@ -354,6 +362,7 @@ class LearningService:
         reason: str = "admin_manual",
         auto_approve: bool = True,
         actor: str = "admin",
+        insert_only: bool = False,
     ) -> dict[str, Any]:
         """Admin-facing trait creation enforcing persona redlines while allowing optional evidence_ids."""
         checked_value = validate_persona_redlines(category, trait_key, value, extra_forbidden=self._extra_forbidden())
@@ -365,27 +374,26 @@ class LearningService:
             trait_key=trait_key.strip(), value=checked_value, evidence_ids=clean_eids,
         )
         if auto_approve:
-            saved, _ = self.store.upsert_trait(trait, reason=reason, actor=actor)
+            saved, _ = self.store.upsert_trait(trait, reason=reason, actor=actor, insert_only=insert_only)
             return {"status": "active", "trait": saved.to_dict()}
         return self._enqueue_trait_review(trait, reason=reason or self.get_redlines()["policy"])
 
     def update_trait(
-        self,
-        trait_id: int,
-        *,
+        self, trait_id: int, *,
         value: dict[str, Any] | None = None,
         status: str | None = None,
-        reason: str = "manual_edit",
-        actor: str = "admin",
+        reason: str = "manual_edit", actor: str = "admin", **expected: Any,
     ) -> dict[str, Any]:
         existing = self.store.get_trait(trait_id)
         if existing is None:
+            if expected:
+                raise ValueError("学习特质冲突：特质已删除，请刷新后重试。")
             raise KeyError(f"Learning trait {trait_id} not found.")
         checked_value = (
             validate_persona_redlines(existing.category, existing.trait_key, value, extra_forbidden=self._extra_forbidden())
             if value is not None else None
         )
-        updated = self.store.traits.update_trait(trait_id, value=checked_value, status=status, reason=reason, actor=actor)
+        updated = self.store.traits.update_trait(trait_id, value=checked_value, status=status, reason=reason, actor=actor, **expected)
         if updated is None:
             raise KeyError(f"Learning trait {trait_id} not found.")
         return {"trait": updated.to_dict(), "revisions": self.store.list_trait_revisions(trait_id)}
@@ -403,64 +411,60 @@ class LearningService:
         reason: str = "",
         auto_approve: bool = False,
     ) -> dict[str, Any]:
-        """Validate persona redlines + evidence traceability, then enqueue review or apply directly."""
-        clean_eids = [int(i) for i in dict.fromkeys(evidence_ids) if int(i) > 0]
-        if not clean_eids:
-            raise ValueError("Learning trait proposal requires at least one evidence_id.")
+        if self.config.get("learning_enabled") is False:
+            return {"status": "skipped", "reason": "learning_disabled"}
+        clean_eids = list(dict.fromkeys(evidence_ids))
+        if any(type(i) is not int or not 0 < i < 2**63 for i in clean_eids):
+            raise ValueError("Invalid evidence reference")
         valid_turns = self.store.get_evidence_by_ids(umo, clean_eids)
-        if not valid_turns:
-            raise ValueError("None of the cited evidence_ids exist in this UMO.")
+        if any(t.metadata.get("social_learning_disabled") for t in valid_turns):
+            return {"status": "skipped", "reason": "learning_disabled"}
+        if not clean_eids or len(valid_turns) != len(clean_eids) or any(t.persona_id not in ("", persona_id) for t in valid_turns):
+            raise ValueError("Missing or out-of-scope learning evidence.")
         checked_value = validate_persona_redlines(category, trait_key, value, extra_forbidden=self._extra_forbidden())
         if category in {"typing_habit", "preference", "relationship", "impression"} and not member_id:
             member_id = valid_turns[0].sender_id
-        if category in {"slang", "expression_style"}:
-            member_id = ""  # Group-level traits are never bound to one member
-            if category == "expression_style":
-                checked_value["statistics"] = compute_member_balanced_stats(valid_turns)
+        if category in {"slang", "expression_style"} and member_id:
+            raise ValueError("Member proposals cannot become group traits")
+        if category == "expression_style":
+            checked_value["statistics"] = compute_member_balanced_stats(valid_turns)
 
         trait = LearningTrait(
             umo=umo, persona_id=persona_id, member_id=member_id, category=category,
-            trait_key=trait_key.strip(), value=checked_value, evidence_ids=[t.id for t in valid_turns],
-        )
+            trait_key=trait_key.strip(), value=checked_value, evidence_ids=[t.id for t in valid_turns])
+        if category in {"slang", "expression_style"} and is_group_umo(umo):
+            return collect(self.store, trait, reason)
         if auto_approve:
             saved, _ = self.store.upsert_trait(trait, reason=reason or "auto", actor="system")
             return {"status": "active", "trait": saved.to_dict()}
         return self._enqueue_trait_review(trait, reason=reason or PERSONA_REDLINE_POLICY)
 
     def apply_review(self, review: ReviewItem, *, actor: str = "admin") -> LearningTrait:
-        """Apply an approved learning_trait review item and record pre-state for rollback."""
-        payload = review.payload
-        checked_value = validate_persona_redlines(
-            str(payload["category"]),
-            str(payload["trait_key"]),
-            dict(payload["value"]),
-            extra_forbidden=self._extra_forbidden(),
-        )
-        trait = LearningTrait(
-            umo=review.umo,
-            persona_id=review.persona_id,
-            member_id=str(payload.get("member_id", "")),
-            category=str(payload["category"]),
-            trait_key=str(payload["trait_key"]),
-            value=checked_value,
-            evidence_ids=[int(i) for i in payload.get("evidence_ids", review.evidence_ids)],
-        )
-        saved, before = self.store.upsert_trait(trait, reason=review.reason, actor=actor)
-        self.store.set_review_status(review.id, "approved", actor=actor, before=before, target_id=str(saved.id))
-        return saved
+        with locked_review(self.store, review, "pending"):
+            payload = review.payload
+            checked_value = validate_persona_redlines(
+                str(payload["category"]), str(payload["trait_key"]), dict(payload["value"]),
+                extra_forbidden=self._extra_forbidden(),
+            )
+            trait = LearningTrait(
+                umo=review.umo,
+                persona_id=review.persona_id,
+                member_id=str(payload.get("member_id", "")),
+                category=str(payload["category"]),
+                trait_key=str(payload["trait_key"]),
+                value=checked_value,
+                evidence_ids=[int(i) for i in payload.get("evidence_ids", review.evidence_ids)],
+            )
+            saved, before = self.store.upsert_trait(trait, reason=review.reason, actor=actor)
+            self.store.set_review_status(review.id, "approved", actor=actor, before=before, target_id=str(saved.id))
+            return saved
 
     def rollback_review(self, review: ReviewItem, *, actor: str = "admin") -> dict[str, Any]:
         """Roll back an approved learning_trait review using its recorded trait_id/revision."""
-        if not str(review.target_id).isdigit():
-            raise ValueError("Review has no applied trait target_id to roll back.")
-        trait_id = int(review.target_id)
-        prev_rev = review.before.get("revision") if isinstance(review.before, dict) else None
-        rolled = self.store.rollback_trait(trait_id, target_revision=prev_rev, actor=actor)
-        self.store.set_review_status(review.id, "rolled_back", actor=actor)
-        return {"review_id": review.id, "trait": rolled.to_dict() if rolled else None}
+        return undo_approval(self.store, review, actor)
 
-    def rollback_trait(self, trait_id: int, *, target_revision: int | None = None, actor: str = "admin") -> dict[str, Any]:
-        rolled = self.store.rollback_trait(trait_id, target_revision=target_revision, actor=actor)
+    def rollback_trait(self, trait_id: int, *, target_revision: int | None = None, actor: str = "admin", **expected: Any) -> dict[str, Any]:
+        rolled = self.store.rollback_trait(trait_id, target_revision=target_revision, actor=actor, **expected)
         if rolled is None:
             raise KeyError(f"Learning trait {trait_id} not found.")
         return rolled.to_dict()
@@ -474,9 +478,10 @@ class LearningService:
         query: str = "",
         config: dict[str, Any] | None = None,
         include_impression: bool = True,
+        address=...,
     ) -> str:
         """Project active redline-safe learning traits into ReplyContext respecting runtime config."""
-        cfg = config or {}
+        cfg = config if config is not None else getattr(self.impression_service, "config", self.config)
         if cfg.get("learning_enabled") is False:
             return ""
         allow_jargon = cfg.get("learning_jargon_enabled", True) is not False
@@ -485,7 +490,9 @@ class LearningService:
         max_jargon = max(0, 4 if raw_max_jargon is None or raw_max_jargon == "" else int(raw_max_jargon))
         budget = max(200, int(cfg.get("learning_reply_projection_budget", 4000) or 4000))
         traits = self.store.list_traits(umo, persona_id=persona_id, status="active")
-        if not traits:
+        if address is ...:
+            address = current(self.store, umo, persona_id, sender_id, cfg, getattr(self.impression_service, "handle", None))
+        if not traits and not address:
             return ""
         hidden_members = {
             str(r["target_id"])
@@ -503,12 +510,13 @@ class LearningService:
             used_chars += len(line) + 1
             return True
 
-        # 1. Prioritize the current speaker's impression & profile traits so they are never crowded out
-        if sender_id and sender_id not in hidden_members:
+        if sender_id and sender_id != PREVIEW_USER and sender_id not in hidden_members:
+            if address and include_impression:
+                _append(address.guidance(sender_id))
             if include_impression:
                 for t in traits:
                     if t.member_id == sender_id and str(t.category or "").strip().lower() == "impression":
-                        imp_line = format_impression_compact(t, title=f"成员({sender_id})核心印象")
+                        imp_line = format_impression_compact(t, title=f"成员({sender_id})核心印象", address=address)
                         if imp_line:
                             _append(imp_line)
                         break
@@ -533,7 +541,7 @@ class LearningService:
                     if speaker_lines >= 6 or added_cat >= cap:
                         break
                     line = _format_member_trait_line(t)
-                    if line and _append(line):
+                    if line and (not address or address.allows(line)) and _append(line):
                         speaker_lines += 1
                         added_cat += 1
 
@@ -580,7 +588,7 @@ class LearningService:
             for t in traits:
                 if len(lines) >= max_lines:
                     break
-                if not t.member_id or t.member_id in hidden_members:
+                if not t.member_id or t.member_id == PREVIEW_USER or t.member_id in hidden_members:
                     continue
                 dedup_k = (t.member_id, str(t.category or "").strip().lower(), str(t.trait_key or "").strip())
                 if dedup_k in seen_any:

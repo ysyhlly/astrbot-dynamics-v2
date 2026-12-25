@@ -67,7 +67,16 @@ def transition(store, review_id, action, actor):
         if item is None or item.kind not in kinds or item.status != expected or item.domain != "memory":
             raise ValueError("Memory review is no longer actionable")
         result = {"review_id": item.id, "domain": "memory", "status": action}
+        draft = item.kind == "memory_conflict" and item.payload.get("ownership_unverified") is True
         if action == "rejected":
+            if draft:
+                # Stale reviews can be closed, but must not change a repurposed draft.
+                baseline = item.before.get("memory_version") if isinstance(item.before, dict) else None
+                if isinstance(baseline, list) and len(baseline) == 5 and baseline[3] == item.payload.get("new_memory_id"):
+                    store.execute("""
+                        UPDATE memories SET status='rejected' WHERE id=? AND review_revision=?
+                          AND status='pending' AND umo=? AND persona_id=? AND superseded_by IS NULL
+                    """, (baseline[3], baseline[1], item.umo, item.persona_id))
             store.set_review_status(review_id, action, actor=actor)
             return result
 
@@ -89,18 +98,21 @@ def transition(store, review_id, action, actor):
         for key, mem in (("old_content", old), ("new_content", new)):
             if item.payload.get(key, mem.content) != mem.content:
                 raise ValueError("Memory content changed")
-        if new.status != "active" or new.superseded_by is not None:
-            raise ValueError("Replacement is no longer active")
+        expected_status = "pending" if draft and not rollback else "active"
+        if new.status != expected_status or new.superseded_by is not None:
+            raise ValueError("Replacement status changed")
         if rollback:
             if old.status != "superseded" or old.superseded_by != new.id:
                 raise ValueError("Replacement chain has changed")
             store.update_memory_status(old.id, "active", clear_superseded=True)
-            if item.kind == "memory_self_correction":
+            if item.kind == "memory_self_correction" or draft:
                 store.update_memory_status(new.id, "rolled_back")
             result["restored_memory_id"] = old.id
         else:
             if old.status != "active" or old.superseded_by is not None:
                 raise ValueError("Original memory is no longer active")
+            if draft:
+                store.update_memory_status(new.id, "active")
             store.update_memory_status(old.id, "superseded", superseded_by=new.id)
             before = {**before, "status": old.status, "superseded_by": None,
                       "memory_version": _version(store, item, pair)}

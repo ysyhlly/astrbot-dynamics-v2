@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 
+from .command_helpers import normalize_persona_id
 from .preference_access import _sdk, contributors
 
 
@@ -19,6 +20,7 @@ def bind(rt):
         rt._recent_injected_memories.pop(umo, None)
 
     def summary(umo, member, persona):
+        persona = normalize_persona_id(persona, rt.config)
         if not rt._is_umo_allowed(umo, sender_id=member) or rt.chronicle_store.is_hidden(umo, "member", member):
             return "当前会话的记忆不可见。"
         rows = rt.store.fetchall(

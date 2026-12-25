@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 import time
 from typing import Any
+
+logger = logging.getLogger("chat_dynamics.autonomy.store")
 
 _CYCLES_SQL = (
     "SELECT c.*,o.outcome AS observed_outcome,o.detail_json AS observed_detail "
@@ -15,12 +19,30 @@ _FINISH_FIELDS = (
     "finished_at", "state_json", "candidates_json", "decision_json",
 )
 
+_NEEDS_ACK = (
+    "json_valid(detail_json) AND (json_extract(detail_json,'$.intent_settled')=0 "
+    "OR json_extract(detail_json,'$.stop_settled')=0)"
+)
+_LEGACY_FEEDBACK = (
+    "outcome IN ('replied','ignored') AND intent_id<>'' AND json_valid(detail_json) "
+    "AND json_extract(detail_json,'$.work_sent')=1 AND json_extract(detail_json,'$.intent_settled')=1 "
+    "AND json_extract(detail_json,'$.feedback_settled') IS NULL "
+    "AND json_extract(detail_json,'$.signal') IN "
+    "('quoted_id','quoted_text','direct_topic','no_activity','no_direct_response') "
+    "AND json_type(detail_json,'$.last_activity') IS NULL"
+)
+
+# Count actual attempts across restarts, not time since delivery. The service
+# can be offline for days before it first sees a receipt.
+MAX_RECEIPT_ATTEMPTS = 60
+
 
 class AutonomyRepository:
     """Thin SQL layer over CoreSessionStore (shares the chat_dynamics.db connection)."""
 
     def __init__(self, store: Any) -> None:
         self.store = store
+        self._receipt_indexes_ready = False
 
     # ---- cycles ---------------------------------------------------------
 
@@ -57,6 +79,8 @@ class AutonomyRepository:
         out = dict(row)
         for col in ("state_json", "candidates_json", "decision_json"):
             out[col[:-5] if col.endswith("_json") else col] = self.store.loads_json(out.pop(col, "{}"), {} if col != "candidates_json" else [])
+        if isinstance(out["decision"], dict):
+            out["decision"].pop("_pending_receipt", None)
         outcome = out.pop("observed_outcome", None)
         detail = self.store.loads_json(out.pop("observed_detail", None) or "{}", {})
         if outcome:
@@ -101,6 +125,7 @@ class AutonomyRepository:
     def prune_cycles(self, *, retention_days: int = 30, now: float | None = None) -> int:
         ts = time.time() if now is None else float(now)
         cutoff = ts - max(1, int(retention_days)) * 86400.0
+        self.adopt_legacy_receipts(pruning_before=cutoff)
         cur = self.store.execute("DELETE FROM autonomy_cycles WHERE created_at < ?", (cutoff,))
         return int(cur.rowcount or 0)
 
@@ -109,6 +134,12 @@ class AutonomyRepository:
     def last_send_at(self, umo: str) -> float:
         row = self.store.fetchone("SELECT MAX(last_attempt_at) AS ts FROM autonomy_quota WHERE umo = ?", (umo,))
         return float((row or {}).get("ts") or 0.0)
+
+    def refused_on(self, umo: str, day: str) -> bool:
+        return bool(self.store.fetchone(
+            "SELECT 1 FROM autonomy_outcomes WHERE umo=? AND outcome='negative' AND json_valid(detail_json) "
+            "AND json_extract(detail_json,'$.day')=? LIMIT 1", (umo, day),
+        ))
 
     def quota(self, umo: str, day: str) -> dict[str, Any]:
         row = self.store.fetchone("SELECT * FROM autonomy_quota WHERE umo = ? AND day = ?", (str(umo), str(day)))
@@ -173,6 +204,215 @@ class AutonomyRepository:
 
     # ---- outcomes -------------------------------------------------------
 
+    def _restore_local_receipts(self, pruning_before: float | None) -> None:
+        rows = self.store.fetchall(
+            "SELECT cycle_id,umo,intent_id,persona_id,draft_text,decision_json FROM autonomy_cycles "
+            "WHERE mode='live' AND action='speak' AND json_valid(decision_json) "
+            "AND json_type(decision_json,'$._pending_receipt')='object' AND (? IS NULL OR created_at<?)",
+            (pruning_before, pruning_before),
+        )
+        for row in rows:
+            decision = self.store.loads_json(row["decision_json"], {})
+            pending = decision.pop("_pending_receipt")
+            decision.pop("local_receipt_missing", None)
+            detail = pending.get("detail") or {}
+            if (not row["intent_id"] or not row["umo"] or detail.get("persona_id") != row["persona_id"]
+                    or not detail.get("day") or not pending.get("sent_at") or not pending.get("end")):
+                continue
+            try:
+                with self.store.transaction() as conn:
+                    if not conn.in_transaction:
+                        conn.execute("BEGIN IMMEDIATE")
+                    self.record_delivery(
+                        row["cycle_id"], row["umo"], row["intent_id"], pending["sent_at"], pending["end"],
+                        detail=detail, decision=decision, draft_text=row["draft_text"],
+                    )
+                    conn.execute(
+                        "UPDATE autonomy_cycles SET decision_json=json_remove(decision_json,'$._pending_receipt',"
+                        "'$.local_receipt_missing') WHERE cycle_id=?", (row["cycle_id"],),
+                    )
+                    if decision.get("intent_settled") is True:
+                        self.confirm_intent(row["cycle_id"])
+            except sqlite3.Error as exc:
+                logger.warning("Autonomy receipt recovery deferred for %s: %s", row["cycle_id"], type(exc).__name__)
+
+    def adopt_legacy_receipts(self, *, pruning_before: float | None = None) -> None:
+        """Copy only unconfirmed operations out of the short-lived pre-fix cycle journal."""
+        if not self._receipt_indexes_ready:
+            self.store.execute("CREATE INDEX IF NOT EXISTS idx_autonomy_delivery_id ON autonomy_outcomes(intent_id)")
+            self.store.execute("CREATE INDEX IF NOT EXISTS idx_autonomy_awaiting_ack "
+                               "ON autonomy_outcomes(sent_at) WHERE " + _NEEDS_ACK)
+            self.store.execute("CREATE INDEX IF NOT EXISTS idx_autonomy_unverified_work "
+                               "ON autonomy_outcomes(sent_at) WHERE " + _LEGACY_FEEDBACK)
+            self.store.execute("CREATE INDEX IF NOT EXISTS idx_autonomy_local_recovery ON autonomy_cycles(intent_id) "
+                               "WHERE mode='live' AND action='speak' AND json_valid(decision_json) "
+                               "AND json_type(decision_json,'$._pending_receipt')='object'")
+            self._receipt_indexes_ready = True
+        self._restore_local_receipts(pruning_before)
+        # Start from the bounded live journal, never scan all historical outcomes each minute.
+        legacy = self.store.fetchall(
+            "SELECT c.cycle_id,c.persona_id,json_extract(c.decision_json,'$.intent_settled')=0 AS unmarked,"
+            "json_extract(c.decision_json,'$.work_sent')=1 AS work_sent,o.outcome "
+            "FROM autonomy_cycles c JOIN autonomy_outcomes o USING(cycle_id) "
+            "WHERE c.mode='live' AND c.action='speak' AND c.intent_id<>'' AND (? IS NULL OR c.created_at<?) "
+            "AND c.intent_id=o.intent_id AND c.umo=o.umo AND json_valid(c.decision_json) AND json_valid(o.detail_json) "
+            "AND ((json_extract(c.decision_json,'$.intent_settled')=0 "
+            "AND json_extract(o.detail_json,'$.intent_settled') IS NULL) OR "
+            "(json_extract(c.decision_json,'$.work_sent')=1 AND "
+            "((o.outcome='negative' AND json_extract(o.detail_json,'$.stop_settled') IS NULL) OR "
+            "(o.outcome='pending' AND json_extract(o.detail_json,'$.work_sent') IS NULL))))",
+            (pruning_before, pruning_before),
+        )
+        for row in legacy:
+            patch = {"persona_id": row["persona_id"]}
+            if row["unmarked"]:
+                patch["intent_settled"] = False
+            if row["work_sent"]:
+                patch["work_sent"] = True
+                if row["outcome"] == "negative":
+                    patch["stop_settled"] = False
+            self.store.execute(
+                "UPDATE autonomy_outcomes SET detail_json=json_patch(?,detail_json) WHERE cycle_id=?",
+                (self.store.dumps_json(patch), row["cycle_id"]),
+            )
+
+    def delivered_intents(self, ids: list[str]) -> set[str]:
+        """An outcome is created only after delivery. Its feedback and journal may change later."""
+        if not ids:
+            return set()
+        rows = self.store.fetchall(
+            "WITH wanted AS (SELECT value FROM json_each(?)) "
+            "SELECT intent_id FROM autonomy_outcomes WHERE intent_id<>'' AND intent_id IN wanted UNION "
+            "SELECT intent_id FROM autonomy_cycles WHERE mode='live' AND action='speak' AND json_valid(decision_json) "
+            "AND json_type(decision_json,'$._pending_receipt')='object' AND intent_id IN wanted",
+            (self.store.dumps_json(ids),),
+        )
+        return {row["intent_id"] for row in rows}
+
+    def record_delivery(self, cycle_id: str, umo: str, intent_id: str, sent_at: float, window_ends_at: float,
+                        *, detail: dict[str, Any], decision: dict[str, Any], draft_text: str) -> None:
+        """Persist the receipt, quota and live cycle identity before the first post-send await."""
+        with self.store.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM autonomy_outcomes WHERE cycle_id=?", (cycle_id,)).fetchone():
+                # Retrying after a lost transaction acknowledgement must not
+                # double-charge the room or overwrite an already settled result.
+                return
+            self.add_outcome(cycle_id, umo, intent_id, sent_at, window_ends_at,
+                             detail={**detail, "intent_settled": False, "work_sent": bool(decision.get("work_sent"))})
+            conn.execute("UPDATE autonomy_group_profile SET updated_at=0 WHERE umo=?", (umo,))
+            self.bump_quota(umo, detail["day"], sent=1, attempts=1, now=sent_at, last_attempt_at=sent_at)
+            self.finish_cycle(cycle_id, action="speak", umo=umo, intent_id=intent_id, draft_text=draft_text,
+                              decision_json={**decision, "intent_settled": False}, finished_at=sent_at)
+
+    def unsettled_intents(self) -> list[dict[str, Any]]:
+        return self.store.fetchall(
+            "SELECT cycle_id,intent_id,umo,sent_at,json_extract(detail_json,'$.persona_id') AS persona_id "
+            f"FROM autonomy_outcomes WHERE {_NEEDS_ACK} AND json_extract(detail_json,'$.intent_settled')=0 "
+            "ORDER BY sent_at"
+        )
+
+    def confirm_intent(self, cycle_id: str) -> None:
+        with self.store.transaction() as conn:
+            conn.execute(
+                "UPDATE autonomy_outcomes SET detail_json=json_set(detail_json,'$.intent_settled',json('true')) "
+                "WHERE cycle_id=?", (cycle_id,),
+            )
+            conn.execute(
+                "UPDATE autonomy_cycles SET decision_json=json_set(decision_json,'$.intent_settled',json('true')) "
+                "WHERE cycle_id=? AND json_valid(decision_json)", (cycle_id,),
+            )
+
+    def receipt_failure(self, cycle_id: str, kind: str, *, permanent: bool = False) -> None:
+        """Close only the failed operation. Never erase proof of platform delivery."""
+        if kind not in {"intent", "stop", "feedback"}:
+            raise ValueError("unknown receipt")
+        with self.store.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            row = self.store.fetchone("SELECT * FROM autonomy_outcomes WHERE cycle_id=?", (cycle_id,))
+            if not row:
+                return
+            detail = self.store.loads_json(row["detail_json"], {})
+            if kind == "feedback":
+                if row["outcome"] == "negative" or detail.get("feedback_settled") is not None:
+                    return
+            elif detail.get(kind + "_settled") not in (False, 0):
+                return
+            key = kind + "_attempts"
+            detail[key] = int(detail.get(key) or 0) + 1
+            if permanent or detail[key] >= MAX_RECEIPT_ATTEMPTS:
+                reason = "invalid" if permanent else "exhausted"
+                detail[kind + "_settled"] = reason
+                if kind == "intent":
+                    conn.execute(
+                        "UPDATE autonomy_cycles SET decision_json=json_set(decision_json,'$.intent_settled',?) "
+                        "WHERE cycle_id=? AND json_valid(decision_json)", (reason, cycle_id),
+                    )
+                if kind == "feedback" or (kind == "intent" and detail.get("work_sent")):
+                    if row["outcome"] == "pending":
+                        conn.execute("UPDATE autonomy_outcomes SET outcome='invalid',outcome_at=? WHERE cycle_id=?",
+                                     (time.time(), cycle_id))
+                        conn.execute("UPDATE autonomy_group_profile SET updated_at=0 WHERE umo=?", (row["umo"],))
+                    if detail.get("stop_settled") is False:
+                        detail["stop_settled"] = reason
+                    detail.pop("pending_feedback", None)
+            conn.execute("UPDATE autonomy_outcomes SET detail_json=? WHERE cycle_id=?",
+                         (self.store.dumps_json(detail), cycle_id))
+
+    def unverified_work(self) -> list[dict[str, Any]]:
+        """Older Core versions could count a reply before World accepted the delivery."""
+        return self.store.fetchall(
+            f"SELECT * FROM autonomy_outcomes WHERE {_LEGACY_FEEDBACK} ORDER BY sent_at DESC LIMIT 20"
+        )
+
+    def confirm_feedback(self, cycle_id: str) -> None:
+        self.store.execute(
+            "UPDATE autonomy_outcomes SET detail_json=json_set(detail_json,'$.feedback_settled',json('true')) "
+            "WHERE cycle_id=? AND outcome IN ('replied','ignored')", (cycle_id,),
+        )
+
+    def stage_feedback(self, cycle_id: str, feedback: dict) -> bool:
+        """Keep attribution without chat text when snapshots or cycles expire before an ack."""
+        return bool(self.store.execute(
+            "UPDATE autonomy_outcomes SET detail_json=json_set(detail_json,'$.pending_feedback',json(?)) "
+            "WHERE cycle_id=? AND outcome='pending' AND json_type(detail_json,'$.pending_feedback') IS NULL",
+            (self.store.dumps_json(feedback), cycle_id),
+        ).rowcount)
+
+    def record_refusal(self, row: dict[str, Any], *, now: float, day: str, limit: int,
+                       evidence: dict[str, Any], work_persona: str = "") -> bool:
+        """Record the refusal and its backoff once, even when World cannot yet acknowledge it."""
+        patch = {"day": day, "signal": evidence["signal"], "delay_seconds": evidence["delay_seconds"]}
+        if work_persona:
+            patch.update(persona_id=work_persona, stop_settled=False, pending_feedback=None)
+        with self.store.transaction() as conn:
+            changed = conn.execute(
+                "UPDATE autonomy_outcomes SET outcome='negative',outcome_at=?,detail_json=json_patch(detail_json,?) "
+                "WHERE cycle_id=? AND outcome!='negative'",
+                (now, self.store.dumps_json(patch), row["cycle_id"]),
+            )
+            if not changed.rowcount:
+                return False
+            umo = row["umo"]
+            self.bump_quota(umo, day, now=now, ignore_streak=max(limit, self.quota(umo, day)["ignore_streak"]))
+            conn.execute("UPDATE autonomy_group_profile SET updated_at=0 WHERE umo=?", (umo,))
+        return True
+
+    def unsettled_stops(self) -> list[dict[str, Any]]:
+        return self.store.fetchall(
+            "SELECT cycle_id,umo,intent_id,detail_json,json_extract(detail_json,'$.persona_id') AS persona_id "
+            f"FROM autonomy_outcomes WHERE {_NEEDS_ACK} AND outcome='negative' "
+            "AND json_extract(detail_json,'$.stop_settled')=0 ORDER BY sent_at"
+        )
+
+    def confirm_stop(self, cycle_id: str) -> None:
+        self.store.execute(
+            "UPDATE autonomy_outcomes SET detail_json=json_set(detail_json,'$.stop_settled',json('true')) "
+            "WHERE cycle_id=? AND outcome='negative'", (cycle_id,),
+        )
+
     def add_outcome(self, cycle_id: str, umo: str, intent_id: str, sent_at: float, window_ends_at: float, *,
                     detail: dict[str, Any] | None = None) -> None:
         self.store.execute(
@@ -195,8 +435,11 @@ class AutonomyRepository:
 
     def finish_outcome(self, cycle_id: str, outcome: str, *, now: float | None = None, detail: dict[str, Any] | None = None) -> bool:
         ts = time.time() if now is None else float(now)
+        updates = {k: v for k, v in (detail or {}).items() if k not in {"intent_settled", "stop_settled"}}
+        updates["pending_feedback"] = None
         cur = self.store.execute(
-            "UPDATE autonomy_outcomes SET outcome = ?, outcome_at = ?, detail_json = ? WHERE cycle_id = ? AND outcome = 'pending'",
-            (str(outcome), ts, self.store.dumps_json(detail or {}), str(cycle_id)),
+            "UPDATE autonomy_outcomes SET outcome = ?, outcome_at = ?, detail_json = json_patch(detail_json, ?) "
+            "WHERE cycle_id = ? AND outcome = 'pending'",
+            (str(outcome), ts, self.store.dumps_json(updates), str(cycle_id)),
         )
         return bool(cur.rowcount)

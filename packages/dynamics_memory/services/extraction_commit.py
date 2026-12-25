@@ -1,7 +1,35 @@
 """Atomic extraction and bounded local-model batch selection."""
 from __future__ import annotations
 
+import math
 import time
+
+from chat_dynamics.sdk.followup import matches_topic
+
+from .cue_context import event_window
+
+
+def source_time(turns, atom_type, content):
+    """Anchor age to the cited statement, never the extraction run or a model timestamp."""
+    now = time.time()
+    authors = [t for t in turns if t.role == "user"] or turns
+    if any(not math.isfinite(t.timestamp) or t.timestamp <= 0 for t in authors):
+        raise ValueError("Invalid source time")
+    topical = [t for t in authors if matches_topic(content, t.text)] or authors
+    if atom_type == "planned":
+        # A later acknowledgement can share a topic but supplies no new date.
+        dated = [t for t in topical if event_window(t.text, min(t.timestamp, now), now)[1]]
+        topical = dated or topical
+    source = max(topical, key=lambda t: (t.timestamp, t.id))
+    anchor = min(source.timestamp, now)
+    metadata = {}
+    if atom_type == "planned":
+        _, day = event_window(source.text, anchor, now)
+        if day:
+            metadata["event_day"] = day
+    # add_memory records insertion separately. Later touches change neither
+    # the statement timestamp nor the event date.
+    return anchor, metadata
 
 
 def validate_local_payload(extracted, turns):

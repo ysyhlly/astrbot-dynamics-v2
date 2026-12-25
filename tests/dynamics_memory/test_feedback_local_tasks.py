@@ -27,7 +27,7 @@ def plugin(tmp_path):
 
 def seed(p, n=2, *, umo=UMO, persona='anan', one=False, excluded=False):
     return [p.store.feedback.create_pending_utterance(UtteranceFeedback(
-        umo=umo, persona_id=persona, is_private=':FriendMessage:' in umo, target_member_id='u1' if one else f'u{i}',
+        umo=umo, persona_id=persona, replied_at=1000 + i * 3600, is_private=':FriendMessage:' in umo, target_member_id='u1' if one else f'u{i}',
         trigger_text=f'今天没睡好{i}', reply_text='先把闹钟关了吧。', window_status='evaluated', signal_type='explicit_positive',
         target_member_name='小陈', verdict='positive', confidence=.9, reward=.6, rl_excluded=excluded)) for i in range(n)]
 
@@ -84,7 +84,12 @@ def test_private_or_single_member_lessons_cannot_transfer(plugin, private, singl
     origin = 'test:FriendMessage:xx' if private else UMO
     cases = seed(plugin, umo=origin, one=single)
     result = run(plugin, example(cases, cross=True), umo=origin)
-    assert result['global_lessons'] == global_count and result['group_lessons'] == 1 - global_count
+    assert result['global_lessons'] == 0 and result['group_lessons'] == 1 - global_count
+    assert result['queued_reviews'] == global_count
+    if global_count:
+        pending_review, = plugin.store.list_reviews(origin)["items"]
+        result = plugin.runtime.extraction_service.approve_review(pending_review["id"])
+        assert result["lesson"]["scope_type"] == "persona_global"
     assert not pending(plugin, origin)
 
 

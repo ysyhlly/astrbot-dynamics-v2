@@ -9,7 +9,7 @@ import { useModelCenter } from "./useModelCenter";
 const props = defineProps<{apiPrefix:string}>();
 const emit = defineEmits<{saved:[]}>();
 const {info, form, report, changes, errorBox, error, busy, dirty, named, title, selectedName, acknowledge,
-       refresh, loadForm, loadOriginal, invalidate, preview, apply, save} = useModelCenter(props.apiPrefix, () => emit("saved"));
+       patterns, choosePattern, refresh, loadForm, loadOriginal, invalidate, preview, apply, save} = useModelCenter(props.apiPrefix, () => emit("saved"));
 const editing = ref(false);
 const current = computed(() => info.value?.tasks.find(t => t.key === primary)?.before);
 const vision = computed(() => info.value ? choices(info.value,"vision") : []);
@@ -65,8 +65,8 @@ const short = (id:string) => modelLabel(info.value!, id);
     <template v-if="info && form">
       <fieldset class="selection" :disabled="busy">
         <div class="patterns" aria-label="内置方案">
-          <button v-for="item in info.templates" :key="item.id" type="button" :aria-pressed="title===item.id" :disabled="!!item.missing.length"
-                  @click="loadForm(item.form, item.id)">
+          <button v-for="item in patterns" :key="item.id" type="button" :aria-pressed="title===item.id" :disabled="!!item.missing.length"
+                  @click="choosePattern(item.id)">
             <span><AppIcon :name="item.id==='quality'?'brain':item.id==='local'?'shield':'zap'" :size="17"/>
               {{item.title}}</span>
             <small>{{item.missing[0] || templates[item.id]}}</small>

@@ -9,6 +9,7 @@ from typing import Any
 
 from ..models import MemoryRecord, compute_ttl
 from ..store import ChronicleStore, UnifiedMemoryStore
+from ..store.source_checks import LABELS, source_kind
 from .avatar_cache import fetch_qq_avatars
 from .chronicle import ChronicleService
 from .command_helpers import (  # noqa: F401 - re-exported for backward compatibility
@@ -98,7 +99,8 @@ class MemoryCommandSuite:
         lines = [f"【记忆检索：{clean_q}】（命中 {len(hits)} 条）"]
         for idx, h in enumerate(hits, 1):
             ev_info = f" [ev:{','.join(str(i) for i in h.evidence_ids[:3])}]" if h.evidence_ids else ""
-            lines.append(f"{idx}. #{h.memory_id} ({h.atom_type} | {h.score:.2f}) {h.content[:120]}{ev_info}")
+            provenance = LABELS[source_kind(h.metadata, h.evidence_ids)]
+            lines.append(f"{idx}. #{h.memory_id} ({h.atom_type} | {h.score:.2f}) {h.content[:120]}{ev_info} [{provenance}]")
         return "\n".join(lines)
 
     async def cmd_forget_memory(self, umo: str, memory_id_raw: str, *, is_admin: bool = True) -> str:
@@ -109,12 +111,16 @@ class MemoryCommandSuite:
         except ValueError:
             return "请提供有效记忆 ID，例如：/遗忘 42"
 
+        if not 0 < mid < 2**63:
+            return "请提供有效记忆 ID，例如：/遗忘 42"
+
         def _forget() -> str:
             rec = self.store.get_memory(mid)
             if rec is None or rec.umo != umo:
                 return f"本会话未找到记忆 #{mid}。"
-            self.store.update_memory_status(mid, "forgotten")
-            return f"已遗忘记忆 #{mid}：{rec.content[:80]}"
+            if rec.status != "forgotten":
+                self.store.update_memory_status(mid, "forgotten")
+            return f"已遗忘记忆 #{mid}，本会话不再使用该条记忆。"
 
         return await self.store.arun(_forget)
 
@@ -367,6 +373,8 @@ class MemoryCommandSuite:
             hits = grounded_hits(hits, query, sender_id)
 
         def _collect_impressions() -> list[dict[str, Any]]:
+            if self.config.get("learning_enabled") is False:
+                return []
             out: list[dict[str, Any]] = []
             seen: set[str] = set()
             if sender_id and (spk := self.impression.get_member_impression(umo, sender_id, persona_id=persona_id, config=self.config)) is not None:
@@ -421,6 +429,9 @@ class MemoryCommandSuite:
 
     async def tool_query_group_social(self, umo: str, member_id: str = "", *, persona_id: str = "") -> dict[str, Any]:
         def _query() -> dict[str, Any]:
+            if self.config.get("learning_enabled") is False:
+                return {"ok": False, "error": "群间学习已关闭。", "relations_total": 0, "relations": [],
+                        "top_members": [], "traits": [], "impression": None, "impressions": []}
             mid = member_id.strip()
             rel = self.store.relations.paginate_relations(umo, member_id=mid, limit=10, offset=0)
             hidden_ids = {

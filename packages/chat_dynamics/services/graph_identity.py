@@ -7,11 +7,12 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
-from ..models import ConversationNode
+from ..models import ConversationNode, RoutingResult
 from ..sdk.project_progress import progress_question
 
+ALL = frozenset({"all", "@all", "全体成员", "所有人"})
 _PREFIX = re.compile(
-    r"^(?:你|您|帮(?:我|忙)|给我|麻烦|请|能否|能不能|可不可以|来一下|快来|快看|在干|吃饭了|吃了吗|听我|看(?:一下|看)|在不在|在吗|在不|怎么样|怎么看|觉得|说说|讲讲|早安|晚安|你好|早[呀啊]?|晚上好|怎么了|干嘛|干什么|还在|醒了|睡了吗|忙吗|今天想|有空|要不要|出来|救命|救我)"
+    r"^(?:会(?:不会)?(?:玩|用|写|做|看|画|唱|读)[^，。！？“”「」\n]{0,30}(?:吗|嘛|么|[?？])[啊呀~～?？。！!]*$|你|您|帮(?:我|忙)|给我|麻烦|请|能否|能不能|可不可以|来一下|快来|快看|在干|吃饭了|吃了吗|听我|看(?:一下|看)|在不在|在吗|在不|怎么样|怎么看|觉得|说说|讲讲|早安|晚安|你好|早[呀啊]?|晚上好|怎么了|干嘛|干什么|还在|醒了|睡了吗|忙吗|今天想|有空|要不要|出来|救命|救我)"
 )
 _SUFFIX = re.compile(r"^[呀啊呢嘛～~!！?？。…]*$")
 _REPORT = re.compile(
@@ -56,6 +57,35 @@ def match_bot_call(text: str, bot_names: Iterable[str]) -> str:
         if _PREFIX.match(rest) or progress_question(rest, after_name=True):
             return name
     return ""
+
+
+def explicit_direction(
+    *, mentions: Iterable[str], at_all: bool, author: str, has_ref: bool, bot: str, text: str, names: Iterable[str],
+    quoted_bot: bool = False,
+) -> RoutingResult | None:
+    """Use the same platform priority for live routing and reconstructed replay inputs."""
+    mentions = tuple(dict.fromkeys(uid for uid in mentions if uid))
+    people = tuple(uid for uid in mentions if uid.casefold() not in ALL)
+    reply_bot = quoted_bot or bool(bot and author == bot)
+    if people:
+        called = bool(bot and bot in people)
+        return RoutingResult(
+            addressee_ids=people, addressee_confidence=1.0, reason="rule_explicit_mention",
+            explicit_mention=called, bot_is_addressee=called, explicit_reply_to_bot=called and reply_bot,
+        )
+    if at_all or mentions:
+        return RoutingResult(reason="recipient_room", trace={"at_all": True})
+    if author:
+        return RoutingResult(
+            addressee_ids=(author,), addressee_confidence=0.95, reason="rule_explicit_quote",
+            bot_is_addressee=reply_bot, explicit_reply_to_bot=reply_bot,
+        )
+    if not has_ref and bot and match_bot_call(text, names):
+        return RoutingResult(
+            addressee_ids=(bot,), addressee_confidence=0.72, reason="rule_bot_vocative",
+            bot_is_addressee=True, vocative_mention=True,
+        )
+    return None
 
 
 class ReceiptIndex:
@@ -145,10 +175,16 @@ def bind_delivery(dag: Any, node: ConversationNode, ids: list[str], segments: li
 
 
 def switched(node: ConversationNode, author: str, bot: str) -> bool:
-    """A corroborated move to a peer stops an older bot exchange."""
+    """An explicit change of audience ends an older one-to-one exchange."""
+    if node.user_id != author:
+        return False
+    if node.metadata.get("_audience_switch") or (node.metadata.get("at_all") and bot not in node.mentioned_users):
+        return True
     edge = node.metadata.get("recipient_edge")
-    return bool(isinstance(edge, dict) and edge.get("active") and node.user_id == author
-                and any(uid not in (author, bot) for uid in edge.get("to", ())))
+    return bool(isinstance(edge, dict) and (
+        edge.get("source") in ("public", "at_all")
+        or (edge.get("active") and any(uid not in (author, bot) for uid in edge.get("to", ())))
+    ))
 
 
 def quote_author(meta: dict[str, Any]) -> str:

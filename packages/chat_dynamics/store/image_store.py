@@ -25,6 +25,9 @@ from ..sdk import SQLiteStore
 
 logger = logging.getLogger("chat_dynamics.image_store")
 
+# Consumers take a newest-first slice, then reverse it for chronological display.
+_RECENT_ORDER = "created_at DESC, msg_id DESC, attachment_index DESC, rowid DESC"
+
 _MAGIC_EXT: tuple[tuple[bytes, str], ...] = (
     (b"\x89PNG\r\n\x1a\n", ".png"),
     (b"\xff\xd8\xff", ".jpg"),
@@ -170,7 +173,8 @@ class RecentImageStore:
                     source_url TEXT NOT NULL DEFAULT '',
                     file_path TEXT NOT NULL DEFAULT '',
                     sha256 TEXT NOT NULL DEFAULT '',
-                    created_at REAL NOT NULL
+                    created_at REAL NOT NULL,
+                    attachment_index INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_recent_images_umo_ts
                     ON recent_images (umo, created_at DESC);
@@ -178,6 +182,21 @@ class RecentImageStore:
                     ON recent_images (umo, msg_id);
                 """
             )
+            if "attachment_index" not in {r["name"] for r in conn.execute("PRAGMA table_info(recent_images)")}:
+                # Old captures were inserted in component order in one executemany.
+                conn.execute("ALTER TABLE recent_images ADD COLUMN attachment_index INTEGER NOT NULL DEFAULT 0")
+                conn.execute(
+                    """
+                    WITH positions AS (
+                        SELECT rowid AS id, ROW_NUMBER() OVER (
+                            PARTITION BY umo, msg_id, created_at ORDER BY rowid
+                        ) - 1 AS position FROM recent_images
+                    )
+                    UPDATE recent_images SET attachment_index = (
+                        SELECT position FROM positions WHERE id = recent_images.rowid
+                    )
+                    """
+                )
 
     def record_message_images(
         self,
@@ -221,17 +240,18 @@ class RecentImageStore:
                 "user_id": user_id,
                 "sender_name": sender_name or user_id,
                 "timestamp": now,
+                "attachment_index": idx,
             }
             enriched.append(item)
-            rows.append((img_id, umo, msg_id, user_id, sender_name or user_id, topic_id, url, local_fp or fp, "", now))
+            rows.append((img_id, umo, msg_id, user_id, sender_name or user_id, topic_id, url, local_fp or fp, "", now, idx))
         if not rows:
             return []
         with self._store.transaction() as conn:
             conn.executemany(
                 """
                 INSERT OR REPLACE INTO recent_images
-                (image_id, umo, msg_id, user_id, sender_name, topic_id, source_url, file_path, sha256, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (image_id, umo, msg_id, user_id, sender_name, topic_id, source_url, file_path, sha256, created_at, attachment_index)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows,
             )
@@ -278,7 +298,7 @@ class RecentImageStore:
         if not umo or not msg_id:
             return []
         rows = self._store.fetchall(
-            "SELECT * FROM recent_images WHERE umo = ? AND msg_id = ? ORDER BY created_at ASC",
+            "SELECT * FROM recent_images WHERE umo = ? AND msg_id = ? ORDER BY created_at, attachment_index, rowid",
             (umo, msg_id),
         )
         return [self._row_to_dict(r) for r in rows]
@@ -304,7 +324,7 @@ class RecentImageStore:
         if sname := (sender_name or "").strip():
             clauses.append("(sender_name LIKE ? OR user_id = ?)")
             params.extend([f"%{sname}%", sname])
-        sql = f"SELECT * FROM recent_images WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?"
+        sql = f"SELECT * FROM recent_images WHERE {' AND '.join(clauses)} ORDER BY {_RECENT_ORDER} LIMIT ?"
         params.append(lim)
         rows = self._store.fetchall(sql, tuple(params))
         return [self._row_to_dict(r) for r in rows]
@@ -352,10 +372,10 @@ class RecentImageStore:
         cutoff = now - self._retention_seconds
         conn.execute("DELETE FROM recent_images WHERE created_at < ?", (cutoff,))
         conn.execute(
-            """
+            f"""
             DELETE FROM recent_images
             WHERE umo = ? AND image_id NOT IN (
-                SELECT image_id FROM recent_images WHERE umo = ? ORDER BY created_at DESC LIMIT ?
+                SELECT image_id FROM recent_images WHERE umo = ? ORDER BY {_RECENT_ORDER} LIMIT ?
             )
             """,
             (umo, umo, self._max_rows_per_umo),
@@ -397,6 +417,7 @@ class RecentImageStore:
             "file_path": str(row["file_path"]),
             "sha256": str(row["sha256"]),
             "timestamp": float(row["created_at"]),
+            "attachment_index": int(row["attachment_index"]),
         }
 
     async def aclose(self) -> None:

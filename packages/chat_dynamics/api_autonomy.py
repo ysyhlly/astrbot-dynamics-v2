@@ -6,7 +6,7 @@ import json
 import time
 from typing import Any
 
-from .services import autonomy_life
+from .services import autonomy_life, growth_context
 from .services.autonomy_group_profile import feedback_counts, profile_for, profile_view
 from .services.console_ops import save_full_core_config
 
@@ -40,13 +40,14 @@ def register_autonomy_routes(host: Any) -> None:
                 latest = (repo.list_cycles(pid, limit=1).get("items") or [None])[0]
                 life = autonomy_life.overview(await autonomy_life.load(service, pid))
                 life.update(sharing=autonomy_life.sharing(service), gap=autonomy_life.policy(service)["gap"])
-                personas.append({"persona_id": pid, "life": life, "next_due_at": rt.get("next_due_at", 0.0),
+                personas.append({"persona_id": pid, "life": life, "rooms": sorted(growth_context.rooms(service, pid)),
+                                 "next_due_at": rt.get("next_due_at", 0.0),
                                  "last_cycle_at": rt.get("last_cycle_at", 0.0), "latest_cycle": latest})
         stats = {f"outcomes_{kind}": count for kind, count in feedback_counts(store).items()}
+        stats["speak_live"] = stats["outcomes_sent"]
         for name, sql in (
             ("cycles", "SELECT COUNT(*) AS c FROM autonomy_cycles"),
             ("cycles_24h", "SELECT COUNT(*) AS c FROM autonomy_cycles WHERE created_at >= ?"),
-            ("speak_live", "SELECT COUNT(*) AS c FROM autonomy_cycles WHERE action = 'speak' AND mode = 'live'"),
             ("speak_shadow", "SELECT COUNT(*) AS c FROM autonomy_cycles WHERE action = 'speak' AND mode = 'shadow'"),
             ("labelled", "SELECT COUNT(*) AS c FROM autonomy_cycles WHERE label != ''"),
             ("invalid_24h", "SELECT COUNT(*) AS c FROM autonomy_cycles WHERE created_at>=? AND reason IN ('invalid_decision','invalid_growth_json','invalid_choice','unsupported_operation')"),
@@ -135,9 +136,16 @@ def register_autonomy_routes(host: Any) -> None:
         if service is None:
             raise ValueError("Autonomy service is not available.")
         pid = str(a.get("persona_id") or "").strip()
+        if not pid:
+            raise ValueError("请选择要运行的角色")
+        if "mode" in a and a["mode"] != service.mode():
+            raise ValueError("运行模式已变更，请刷新后重试")
+        if "rooms" in a and a["rooms"] != sorted(growth_context.rooms(service, pid)):
+            raise ValueError("角色可参与的群聊已变更，请刷新后重试")
         res = await service.step(force=True, only_persona=pid)
         if getattr(host, "record_audit", None):
-            host.record_audit("admin", "autonomy", "run_now", {"persona_id": pid, "ran": res.get("ran", [])})
+            host.record_audit("admin", "autonomy", "run_now", {"persona_id": pid, "ran": res.get("ran", []),
+                                                                "postscripts": res.get("postscripts", [])})
         latest = repo.list_cycles(pid, limit=1).get("items", []) if res.get("ran") else []
         return {"result": res, "latest_cycle": latest[0] if latest else None}
 

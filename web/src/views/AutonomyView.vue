@@ -40,6 +40,10 @@ interface AutonomyStats {
   speak_shadow?: number;
   labelled?: number;
   outcomes_pending?: number;
+  outcomes_invalid?: number;
+  outcomes_scored?: number;
+  outcomes_no_activity?: number;
+  outcomes_no_direct_response?: number;
   outcomes_replied?: number;
   outcomes_ignored?: number;
   outcomes_negative?: number;
@@ -52,6 +56,9 @@ interface GroupProfile {
   umo: string;
   reply_rate?: number;
   sent_14d?: number;
+  scored_14d?: number;
+  no_activity_14d?: number;
+  no_direct_response_14d?: number;
   replied_14d?: number;
   ignored_14d?: number;
   negative_14d?: number;
@@ -71,7 +78,7 @@ interface AutonomyOverview {
   mode?: string;
   stats?: AutonomyStats;
   labels?: string[];
-  personas?: Array<{ persona_id: string; life?: LifeState; next_due_at?: number; last_cycle_at?: number }>;
+  personas?: Array<{ persona_id: string; rooms?: string[]; life?: LifeState; next_due_at?: number; last_cycle_at?: number }>;
   life_settings?: LifeSettings;
   recent_cycles?: AutonomyCycle[];
   group_profiles?: GroupProfile[];
@@ -185,6 +192,7 @@ const REASONS: Record<string, string> = {
   "pursue_skipped:no_related_material": "暂时没有相关的新材料",
 };
 const OUTCOMES: Record<string, string> = {
+  invalid: "反馈已失效", no_activity: "群内无活动", no_direct_response: "有活动，未接话",
   pending: "观察中", replied: "有人接话", ignored: "未确认接话", negative: "明确拒绝", legacy: "旧版记录，未核实",
 };
 const SIGNALS: Record<string, string> = {
@@ -219,6 +227,15 @@ function meterPct(value?: number): number {
   return Math.max(0, Math.min(100, Math.round(value || 0)));
 }
 
+function responseRate(replied?: number, scored?: number): string {
+  if (scored == null || replied == null) return "—";
+  return scored > 0 ? Math.round(100 * replied / scored) + "%" : "暂无有效样本";
+}
+
+function feedbackLabel(feedback: NonNullable<AutonomyCycle["feedback"]>) {
+  const key = feedback.outcome === "ignored" ? feedback.signal : feedback.outcome;
+  return OUTCOMES[key] || OUTCOMES[feedback.outcome] || feedback.outcome;
+}
 
 const sections = [
   { id:"overview", label:"运行总览", icon:"grid" },
@@ -379,11 +396,19 @@ async function setMode(next:string) {
 }
 async function runNow(){
   if(!personaId.value || running.value || mode.value==="off" || loading.value)return;
-  if(mode.value==="live" && !await confirmAction({title:"立即考虑一次？",target:profileName.value,message:"本次会按正式配置执行，可能发送群消息或保存行动。现有额度和冷却时间仍生效。",confirmLabel:"确认执行",danger:false}))return;
+  const pid = personaId.value, selectedMode = mode.value;
+  const rooms = activePersona.value?.rooms ?? [];
+  const audience = rooms.length ? "可能发送消息的群聊有 " + rooms.join("、") + "。" : "当前没有可参与的群聊。";
   running.value=true;
   try{
-    const res=await apiPost<{latest_cycle?:AutonomyCycle}>(props.apiPrefix+"/autonomy/run_now",{persona_id:personaId.value});
-    pushToast(res.latest_cycle?"本轮结果 · "+explain(res.latest_cycle):"本轮暂无可执行的任务","info");
+    if(selectedMode==="live" && !await confirmAction({title:"立即考虑一次？",target:profileName.value,
+      message:audience+"本次也会处理该角色到期的补充，仍受作息、额度和冷却时间限制。",confirmLabel:"确认执行",danger:false}))return;
+    if(pid!==personaId.value || selectedMode!==mode.value)return;
+    const res=await apiPost<{latest_cycle?:AutonomyCycle; result?: {postscripts?:AutonomyCycle[]}}>(
+      props.apiPrefix+"/autonomy/run_now",{persona_id:pid, mode:selectedMode, rooms});
+    const parts = (res.result?.postscripts || []).map(c => shortRoom(c.umo)+" 补充 · "+explain(c));
+    if(res.latest_cycle && res.latest_cycle.trigger !== "postscript") parts.push("本轮结果 · "+explain(res.latest_cycle));
+    pushToast(parts.join("。") || "本轮暂无可执行的任务","info");
     await loadAll();
   }catch(e){pushToast(e instanceof Error?e.message:String(e),"error");}
   finally{running.value=false;}
@@ -475,9 +500,9 @@ async function exportCycles(): Promise<void> {
         :settings="overview.life_settings" :growth-only="!!overview.growth?.limited" :mode="mode" :now="now"
         :prefix="apiPrefix" :reload="loadAll" :busy="loading || running || modeBusy || !!error"/>
       <div class="ds-kpi">
-        <div><span class="label"><AppIcon name="activity" :size="15"/>检查次数</span><strong>{{ stats.cycles_24h ?? '—' }}</strong><small>全局近 24 小时 · 累计 {{ stats.cycles ?? '—' }}</small></div>
-        <div><span class="label"><AppIcon name="message" :size="15"/>主动发言</span><strong>{{stats.speak_live??'—'}}</strong><small>全局累计 · 影子预演 {{stats.speak_shadow??'—'}}</small></div>
-        <div><span class="label"><AppIcon name="users" :size="15"/>确认接话</span><strong>{{stats.outcomes_replied??'—'}}</strong><small>全局累计 · 未确认 {{stats.outcomes_ignored??'—'}} · 拒绝 {{stats.outcomes_negative??'—'}}</small></div>
+      <div><span class="label"><AppIcon name="activity" :size="15"/>检查次数</span><strong>{{ stats.cycles_24h ?? '—' }}</strong><small>全局近 24 小时 · 保留日志 {{stats.cycles??'—'}} 条，含预演发言 {{stats.speak_shadow??'—'}} 条</small></div>
+      <div><span class="label"><AppIcon name="message" :size="15"/>主动发出</span><strong>{{stats.speak_live??'—'}}</strong><small>全局回执 · 可评分 {{stats.outcomes_scored??'—'}} · 无活动 {{stats.outcomes_no_activity??'—'}}</small></div>
+      <div><span class="label"><AppIcon name="users" :size="15"/>确认接话</span><strong>{{stats.outcomes_replied??'—'}}</strong><small>{{responseRate(stats.outcomes_replied,stats.outcomes_scored)}} · 有活动未接话 {{stats.outcomes_no_direct_response??'—'}} · 明确拒绝 {{stats.outcomes_negative??'—'}}</small></div>
         <button @click="changeSection('records')"><span class="label"><AppIcon name="alert" :size="15"/>运行异常</span><strong :class="{'warn-text':stats.errors_24h}">{{stats.errors_24h??'—'}}</strong><small>全局近 24 小时 · 无效选择 {{stats.invalid_24h??'—'}}</small></button>
       </div>
     </template>
@@ -503,7 +528,7 @@ async function exportCycles(): Promise<void> {
               <span class="event-icon" :class="c.action"><AppIcon :name="c.action==='speak'?'message':c.action==='grow'?'sparkles':c.action==='stay'?'moon':c.action==='observe'?'eye':'book'" :size="16"/></span>
               <span class="event-copy"><b>{{ c.finished_at===0?'考虑中':displayName(c.action) }}</b>
                 <span v-if="c.mode==='shadow'" class="badge badge-info">影子</span>
-                <span v-if="c.feedback" class="badge">{{ OUTCOMES[c.feedback.outcome]||c.feedback.outcome }}</span>
+                <span v-if="c.feedback" class="badge">{{feedbackLabel(c.feedback)}}</span>
                 <small>{{explain(c)}}{{c.umo?' · '+shortRoom(c.umo):''}}</small></span>
               <time>{{ prettyMoment(c.created_at,now) }}</time>
               <span class="disclosure">›</span>
@@ -546,7 +571,7 @@ async function exportCycles(): Promise<void> {
           <button class="btn btn-sm" :disabled="cyclePage===pages" @click="cyclePage++">下一页</button>
         </div>
         <details class="ds-meta" v-if="current==='records'"><summary>如何统计与标注</summary>
-          <p>发出后观察 30 分钟。明确引用或紧接着点名回应同一话题，才计作接话。未确认不等于被拒绝。旧版未核实 {{stats.outcomes_legacy??0}} 条，观察中 {{stats.outcomes_pending??0}} 条，全局已标注 {{stats.labelled??0}} 条。</p>
+      <p>发出后观察 30 分钟。回应率按确认接话数除以可评分数计算。无活动、旧版未核实 {{stats.outcomes_legacy??0}} 条、观察中 {{stats.outcomes_pending??0}} 条和已失效 {{stats.outcomes_invalid??0}} 条均不参与评分。保留日志中已标注 {{stats.labelled??0}} 条。</p>
           <p>可对主动发言、时机、内容或合适的沉默分别标注。展开记录可查看详情。</p>
         </details>
       </article>
@@ -573,11 +598,12 @@ async function exportCycles(): Promise<void> {
         <label class="ds-lookup"><AppIcon name="search" :size="15"/><input v-model="roomFilter" type="search" placeholder="搜索群号" aria-label="搜索群号"/></label>
       </div>
       <div v-if="!profiles.length" class="ds-empty">没有对应的群聊数据。</div>
-      <div class="ds-table-scroll" v-else><table class="ds-table"><thead><tr><th>群聊</th><th>当前状态</th><th>近 15 分钟</th><th>主动 / 接话</th><th>未确认 / 拒绝</th><th>回应率</th><th>常活跃时段</th></tr></thead>
+      <div class="ds-table-scroll" v-else><table class="ds-table"><thead><tr><th>群聊</th><th>当前状态</th><th>近 15 分钟</th><th>发出 / 可评分</th><th>确认接话</th><th>无活动</th><th>有活动未接话</th><th>明确拒绝</th><th>回应率</th><th>常活跃时段</th></tr></thead>
         <tbody><tr v-for="g in profiles" :key="g.umo"><td :title="g.umo"><b>{{shortRoom(g.umo)}}</b></td>
           <td><span class="badge" :class="g.fatigued?'badge-warn':'badge-accent'">{{g.fatigued?'暂缓打扰':'适合度 '+(g.score??'—')}}</span></td>
-          <td>{{g.recent_15m??0}} 条</td><td>{{g.sent_14d??0}} / {{g.replied_14d??0}}</td><td>{{g.ignored_14d??0}} / {{g.negative_14d??0}}</td>
-          <td>{{g.sent_14d?Math.round(100*(g.reply_rate||0))+'%':'—'}}</td>
+          <td>{{g.recent_15m??0}} 条</td><td>{{g.sent_14d??0}} / {{g.scored_14d??'—'}}</td><td>{{g.replied_14d??0}}</td>
+          <td>{{g.no_activity_14d??'—'}}</td><td>{{g.no_direct_response_14d??'—'}}</td><td>{{g.negative_14d??0}}</td>
+          <td>{{responseRate(g.replied_14d,g.scored_14d)}}</td>
           <td>{{g.active_hours?.map(h=>h+'时').join(' · ')||'—'}}</td></tr></tbody></table></div>
     </article>
     <article v-if="current==='reading'" class="card stack">
@@ -605,3 +631,5 @@ async function exportCycles(): Promise<void> {
   </section>
 </template>
 <style scoped src="./autonomy/overview.css"></style>
+
+

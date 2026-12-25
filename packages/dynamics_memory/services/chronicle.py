@@ -26,7 +26,7 @@ from ..models import (
     EvidenceTurn,
     ReviewItem,
 )
-from ..store import ChronicleStore, UnifiedMemoryStore, culture_reviews
+from ..store import ChronicleStore, UnifiedMemoryStore, chronicle_sources, culture_reviews, event_reviews
 from .preference_access import contributors
 
 logger = logging.getLogger("dynamics_memory.chronicle")
@@ -143,7 +143,8 @@ class ChronicleService:
                 evidence_ids=[t.id for t in cited_turns],
                 status="admitted" if admitted_directly else "pending",
                 event_at=min(t.timestamp for t in cited_turns),
-            )
+            ),
+            expected_digest=chronicle_sources.digest(self.cstore, cited_turns),
         )
         if admitted_directly:
             return {"status": "admitted", "event": event.to_dict()}
@@ -230,31 +231,17 @@ class ChronicleService:
     def apply_review(self, review: ReviewItem, *, actor: str = "admin") -> dict[str, Any]:
         if review.kind == "chronicle_culture":
             return culture_reviews.decide(self.cstore, review, "approved", actor)
-        tid = int(review.target_id)
-        if review.kind == "chronicle_event":
-            self.cstore.set_event_status(tid, "admitted")
-        self.store.set_review_status(review.id, "approved", actor=actor)
-        return {"review_id": review.id, "target_id": tid, "status": "approved"}
+        return event_reviews.decide(self.cstore, review, "approved", actor)
 
     def reject_review(self, review: ReviewItem, *, actor: str = "admin") -> dict[str, Any]:
         if review.kind == "chronicle_culture":
             return culture_reviews.decide(self.cstore, review, "rejected", actor)
-        tid = _to_int(review.target_id, 0) or 0
-        if tid > 0:
-            if review.kind == "chronicle_event":
-                self.cstore.set_event_status(tid, "rejected")
-        self.store.set_review_status(review.id, "rejected", actor=actor)
-        return {"review_id": review.id, "domain": review.domain, "target_id": tid, "status": "rejected"}
+        return event_reviews.decide(self.cstore, review, "rejected", actor)
 
     def rollback_review(self, review: ReviewItem, *, actor: str = "admin") -> dict[str, Any]:
         if review.kind == "chronicle_culture":
             return culture_reviews.decide(self.cstore, review, "rolled_back", actor)
-        tid = int(review.target_id)
-        prev = str(review.before.get("status", "pending")) if isinstance(review.before, dict) else "pending"
-        if review.kind == "chronicle_event":
-            self.cstore.set_event_status(tid, prev)
-        self.store.set_review_status(review.id, "rolled_back", actor=actor)
-        return {"review_id": review.id, "target_id": tid, "status": "rolled_back"}
+        return event_reviews.decide(self.cstore, review, "rolled_back", actor)
 
     # ---- Member Biography Tiers (小记 / 小传 / 列传) ------------------------
 
@@ -317,9 +304,10 @@ class ChronicleService:
                 if cached_bio is not None:
                     return rev_val, False, cached_bio, [], None
             turns_page = self.store.list_evidence(umo, sender_id=member_id, limit=20)
-            excluded = self.cstore.excluded(umo)
+            excluded = self.cstore.excluded(umo) | self.cstore.hidden_ids(umo, "member")
             turns_page["items"] = [t for t in turns_page["items"]
-                                   if not excluded & contributors(t["sender_id"], t.get("metadata"))]
+                                   if not chronicle_sources.revoked(t.get("metadata"))
+                                   and not excluded & contributors(t["sender_id"], t.get("metadata"))]
             grade_info = self.evaluate_member_tier(umo, member_id)
             return rev_val, False, None, turns_page["items"], grade_info
 

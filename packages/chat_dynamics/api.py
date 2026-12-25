@@ -100,7 +100,14 @@ class CoreWebHost:
 
     def _register_routes(self) -> None:
         from .services.operations_api import bind_operations
+        from .services.profile_copy import bind as bind_profile_copy
+
+        bind_profile_copy(self)
         bind_graph_review(self)
+        from .services.snapshot_privacy import export_full
+
+        self.handle.register_api("POST", "/api/dynamics/core/decision-snapshots/export-content",
+                                 lambda body=None, **_: export_full(self, body), summary="单会话确认导出带原文的决策快照")
         bind_operations(self)
         self.handle.register_official_tab(
             "core", "群间核心", icon="activity", order=10, api_prefix="/api/dynamics/core"
@@ -162,9 +169,12 @@ class CoreWebHost:
             raise ValueError("'slot_id' must be a non-empty string.")
         if "active" not in payload:
             raise ValueError("'active' is required.")
-        result = self.hub.update_slot(slot_id.strip(), payload["active"])
-        self.store.save_slot_selection(slot_id.strip(), result["slot"]["active"])
-        self.record_audit("admin", "slots", "update_slot", {"slot_id": slot_id.strip(), "active": result["slot"]["active"]})
+        with self.hub.slots.selection_change(), self.store.transaction() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+            result = self.hub.update_slot(slot_id.strip(), payload["active"])
+            self.store.save_slot_selection(slot_id.strip(), result["slot"]["active"])
+            self.record_audit("admin", "slots", "update_slot", {"slot_id": slot_id.strip(), "active": result["slot"]["active"]})
         return result
 
     def record_audit(self, actor: str, domain: str, action: str, detail: Any = None) -> dict[str, Any]:
@@ -388,8 +398,10 @@ class CoreWebHost:
     def get_commands(self, **_kwargs: Any) -> dict[str, Any]:
         return build_commands_catalog(self.hub, self.context)
 
-    async def post_outreach_dispatch(self, body: dict[str, Any] | None = None, *, before_segment: Any = None,
-                                     **_kwargs: Any) -> dict[str, Any]:
+    async def post_outreach_dispatch(
+        self, body: dict[str, Any] | None = None, *, before_segment: Any = None,
+        before_group_segment: Any = None, **_kwargs: Any,
+    ) -> dict[str, Any]:
         payload = body if isinstance(body, dict) else {}
         umo = str(payload.get("umo") or "").strip()
         if not umo:
@@ -410,6 +422,19 @@ class CoreWebHost:
                 return self.scheduler.config.is_scope_enabled("", is_private=True) and not self.scheduler.is_shadow_mode_for("")
 
             guard["before_segment"] = still_current
+        elif callable(before_group_segment):
+            # Keep group subscriptions separate from private follow-up admission.
+            # Core also rechecks takeover and shadow mode using the full UMO.
+            gid = str(payload.get("group_id") or "")
+
+            async def group_current() -> bool:
+                if not gid or not await before_group_segment():
+                    return False
+                session = self.scheduler._sessions.get(umo)
+                return bool(session and not session.is_private and session.group_id == gid
+                            and session.umo == umo and self.scheduler._segment_sender is not None)
+
+            guard["before_segment"] = group_current
         res = await self.scheduler.send_proactive_outreach(
             umo=umo,
             text=str(payload.get("text") or ""),
@@ -435,9 +460,11 @@ class CoreWebHost:
     def post_config(self, body: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
         payload = body if isinstance(body, dict) else {}
         raw = payload.get("config") if isinstance(payload.get("config"), dict) else payload
-        updated = save_full_core_config(self.scheduler, raw)
+        updated = save_full_core_config(
+            self.scheduler, raw,
+            audit=lambda: self.record_audit("admin", "core", "update_config", {"keys": sorted(raw.keys())}),
+        )
         mgr = get_config_schema_manager()
-        self.record_audit("admin", "core", "update_config", {"keys": sorted(raw.keys())})
         return {
             **mgr.to_api_payload(updated),
             "warnings": compute_config_warnings(self.scheduler.config),
@@ -447,8 +474,12 @@ class CoreWebHost:
         payload = body if isinstance(body, dict) else {}
         group_id = str(payload.get("group_id") or "").strip() or None
         include_profiles = _coerce_bool(payload.get("include_profiles", False), False)
-        res = reset_full_core_config(self.scheduler, group_id=group_id, include_profiles=include_profiles)
-        self.record_audit("admin", "core", "reset_config", {"group_id": group_id or "all", "include_profiles": include_profiles})
+        res = reset_full_core_config(
+            self.scheduler, group_id=group_id, include_profiles=include_profiles,
+            audit=lambda: self.record_audit("admin", "core", "reset_config", {
+                "group_id": group_id or "all", "include_profiles": include_profiles,
+            }),
+        )
         return res
 
     def get_config_export(self, **_kwargs: Any) -> dict[str, Any]:
@@ -460,15 +491,12 @@ class CoreWebHost:
         payload = body if isinstance(body, dict) else {}
         if isinstance(payload.get("config"), dict):
             self.model_center.protect(payload["config"])
-        res = import_core_config(self.scheduler, payload)
-        mgr = get_config_schema_manager()
-        if isinstance(payload.get("config"), dict):
-            updated = save_full_core_config(self.scheduler, payload["config"])
-            res.update(mgr.to_api_payload(updated))
-            res["warnings"] = compute_config_warnings(self.scheduler.config)
-        else:
-            res.update(mgr.to_api_payload(load_full_core_config(self.scheduler)))
-        self.record_audit("admin", "core", "import_config", {"profile_count": len(res["group_profiles"])})
+        def audit():
+            count = len(self.store.get_kv("group_profiles", {}))
+            self.record_audit("admin", "core", "import_config", {"profile_count": count})
+
+        res = import_core_config(self.scheduler, payload, audit=audit)
+        res.update(get_config_schema_manager().to_api_payload(load_full_core_config(self.scheduler)))
         return res
 
     # ---- HTTP Dispatch & Standalone Static Serving ----

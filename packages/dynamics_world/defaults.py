@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 PLUGIN_ID = "dynamics_world"
-PLUGIN_VERSION = "2.5.0"
+PLUGIN_VERSION = "2.5.2+local.20261226.1"
 API_PREFIX = "/api/dynamics/world"
 
 # Persona Clock states (Single Unified Narrative State Machine)
@@ -73,6 +73,10 @@ REVIEW_MODES = ("llm", "llm_then_human", "human")
 PROPOSAL_STATES = ("pending_review", "approved", "rejected", "held", "revoked")
 BOOK_STATUSES = ("reading", "finished", "dropped")
 WATCH_MODES = (
+    "book_chapter",
+    "book_excerpt",
+    "full_text",
+    "full_video",
     "native_video",
     "keyframes_subtitle",
     "keyframes_only",

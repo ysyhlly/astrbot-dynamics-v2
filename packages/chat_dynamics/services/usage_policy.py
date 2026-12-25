@@ -70,6 +70,9 @@ def _window(now):
 
 
 def _price(rec, prices):
+    reported = getattr(rec, "reported_total_tokens", None)
+    if getattr(rec, "total_source", "") == "inconsistent" or (reported is not None and reported != rec.total_tokens):
+        return None
     if rec.cached_tokens is not None and not 0 <= rec.cached_tokens <= rec.prompt_tokens:
         return None
     if not rec.total_tokens or rec.total_tokens != rec.prompt_tokens + rec.completion_tokens:
@@ -136,6 +139,7 @@ _AGG = _BG + """,
     COUNT(*) calls, COUNT(CASE WHEN ok=1 THEN 1 END) success_calls, COUNT(CASE WHEN ok=0 THEN 1 END) error_calls,
     COUNT(CASE WHEN estimated=1 THEN 1 END) estimated_calls,
     COUNT(CASE WHEN usage_source='legacy' THEN 1 END) legacy_calls,
+    COUNT(CASE WHEN total_source='inconsistent' THEN 1 END) inconsistent_total_calls,
     COUNT(CASE WHEN usage_source='unknown' OR total_tokens=0 THEN 1 END) unknown_usage_calls,
     COALESCE(SUM(prompt_tokens),0) prompt_tokens, COALESCE(SUM(completion_tokens),0) completion_tokens,
     COALESCE(SUM(total_tokens),0) total_tokens, COALESCE(SUM(cached_tokens),0) cached_tokens,
@@ -276,11 +280,13 @@ class UsagePolicy:
             counts = dict(conn.execute("SELECT umo,COUNT(*) FROM usage_messages WHERE day=?" +
                                        (" AND umo=?" if umo else "") + " GROUP BY umo", (day, umo) if umo else (day,)))
             summary = dict(conn.execute("SELECT " + _AGG + where, args).fetchone())
-            groups = {r["umo"]: dict(r) for r in conn.execute("SELECT umo," + _AGG + where + " GROUP BY umo", args)}
+            scope_sql = "CASE WHEN TRIM(COALESCE(umo,''))<>'' THEN 'session' WHEN usage_scope='public' THEN 'public' ELSE 'unknown' END"
+            groups = {(r["umo"], r["scope"]): dict(r) for r in conn.execute(
+                "SELECT COALESCE(umo,'') umo," + scope_sql + " scope," + _AGG + where + " GROUP BY COALESCE(umo,''),scope", args)}
             empty = dict(conn.execute("SELECT " + _AGG + " FROM token_usage_log WHERE 0").fetchone())
             for key in counts:
-                groups.setdefault(key, {"umo": key, **empty})
-            for key, row in groups.items():
+                groups.setdefault((key, "session"), {"umo": key, "scope": "session", **empty})
+            for (key, _), row in groups.items():
                 _messages(row, counts.get(key, 0))
                 row["budget"] = _budget(cfg, row, key) if key else None
             keys = "provider_id,model,call_type,locality,background"

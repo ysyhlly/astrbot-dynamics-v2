@@ -64,15 +64,20 @@ def on_reply_sent(service: Any, event: Any) -> None:
         logger.debug("Postscript scheduling skipped: %s", exc)
 
 
-async def run_due(service: Any, now: float) -> int:
+async def run_due(service: Any, now: float, *, only_persona: str = "", results: list[dict] | None = None) -> int:
     if service.mode() == "off":
-        service._postscripts.clear()
+        if not only_persona:
+            service._postscripts.clear()
         return 0
     did = 0
     for umo, item in list(service._postscripts.items()):
+        pid = str(item.get("persona_id") or "").strip() or "default"
+        if only_persona and pid != only_persona:
+            continue
+        if service._postscripts.get(umo) is not item:
+            continue
         if float(item.get("due_at") or 0.0) > now:
             continue
-        pid = str(item.get("persona_id") or "default")
         lock = service._locks.setdefault(pid, asyncio.Lock())
         if lock.locked():
             continue
@@ -83,14 +88,17 @@ async def run_due(service: Any, now: float) -> int:
             continue
         try:
             async with lock:
-                await _run_postscript(service, item, now)
+                result = await _run_postscript(service, item, now)
             did += 1
         except Exception as exc:
             logger.warning("Postscript cycle failed for %s: %s", umo, exc)
+            result = {"action": "stay", "reason": "cycle_error"}
+        if results is not None:
+            results.append({"persona_id": pid, "umo": umo, **(result or {"action": "stay", "reason": "context_changed"})})
     return did
 
 
-async def _run_postscript(service: Any, item: dict[str, Any], now: float) -> None:
+async def _run_postscript(service: Any, item: dict[str, Any], now: float) -> dict | None:
     pid = str(item.get("persona_id") or "").strip() or "default"
     umo = str(item.get("umo") or "")
     gid = str(item.get("group_id") or "")
@@ -120,3 +128,4 @@ async def _run_postscript(service: Any, item: dict[str, Any], now: float) -> Non
                               latency_ms=round((time.monotonic() - started) * 1000, 1), **result)
     if result["action"] == "speak":
         service._schedule_next(pid, now, ran=True)
+    return {"cycle_id": cycle_id, "action": result["action"], "reason": result["reason"], "mode": mode}

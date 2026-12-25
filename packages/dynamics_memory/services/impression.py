@@ -15,6 +15,8 @@ from chat_dynamics.sdk.model_profiles import supports as supports_local
 from ..defaults import DEFAULT_CONFIG, DEFAULT_STOPWORDS, IMPRESSION_SYSTEM_PROMPT, IMPRESSION_TRAIT_KEY
 from ..models import LearningTrait
 from ..store import UnifiedMemoryStore
+from .address_preferences import current
+from .impression_memories import _loads_list, select_memories
 from .learning import (
     LearningService,
     PersonaRedlineError,
@@ -24,19 +26,18 @@ from .learning import (
     validate_persona_redlines,
 )
 from .member_exchanges import filter_memories, member_turns
-from .speaker_recall import detect_speaker_recall_intent, resolve_recall_umos, resolve_speaker_identities
-from .text_utils import build_fts_query, has_substantive_signal, jargon_matches, parse_json_object, scoring_excerpt
+from .member_identity import PREVIEW_USER, directory, matched_members, usable_name
+from .speaker_recall import detect_speaker_recall_intent, resolve_recall_umos
+from .text_utils import build_fts_query, has_substantive_signal, parse_json_object
 
 logger = logging.getLogger("dynamics_memory.impression")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-_CROWD_CUES = ("群里", "大家", "众人", "群友们", "讨论起", "聊起", "话题", "全员", "集体", "热议", "刷屏", "大讨论")
 _MENTION_STOP = frozenset({
     "bot", "assistant", "system", "admin", "user", "unknown", "none", "null", "all", "everyone",
     "管理员", "群主", "群友", "大家", "各位", "有人", "没人", "朋友", "大佬", "萌新", "自己", "别人", "人家",
     "老师", "同学", "兄弟", "姐妹", "宝宝", "宝贝", "老婆", "老公", "小姐", "先生", "前辈", "后辈", "孩子",
     "人类", "今天", "昨天", "明天", "现在", "以前", "之后",
 })
-_ATOM_PRIORITY = {"relational": 3.2, "preference": 3.0, "factual": 2.4, "episodic": 1.0, "unknown": 0.7, "planned": 0.4}
 _IMPRESSION_CHAT_TIMEOUT_S = 40.0
 
 
@@ -47,16 +48,6 @@ def _cfg_num(cfg: dict[str, Any], key: str, default: float, *, as_int: bool = Fa
     except (TypeError, ValueError):
         val = float(default)
     return int(val) if as_int else val
-
-
-def _loads_list(raw: Any, *, as_int: bool = False) -> list[Any]:
-    try:
-        data = json.loads(raw or "[]")
-        if not isinstance(data, list):
-            return []
-        return [int(i) for i in data if int(i) > 0] if as_int else [str(x).strip() for x in data if str(x).strip()]
-    except Exception:
-        return []
 
 
 def _is_valid_mention_alias(alias: str, exclude_cf: set[str]) -> bool:
@@ -84,37 +75,32 @@ def _collect_bot_stop_names(store: UnifiedMemoryStore, umos: Sequence[str], pers
     return stops
 
 
-def _score_member_memory(
-    row: dict[str, Any], *, name_idents: list[str], ident_cf_set: set[str], member_ev_ids: set[int]
-) -> tuple[float, str, list[int]] | None:
-    """Score memory for personal impression relevance; return None to filter crowd-recap bystander logs."""
-    content = str(row.get("content") or "").strip()
-    if not content:
-        return None
-    entities, ev_ids = _loads_list(row.get("entities_json")), _loads_list(row.get("evidence_ids_json"), as_int=True)
-    content_cf = content.casefold()
-    by_ev = bool(member_ev_ids and (set(ev_ids) & member_ev_ids))
-    in_entities = any(e.casefold() in ident_cf_set for e in entities)
-    mentions = sum(content_cf.count(nm.casefold()) for nm in name_idents)
-    if not by_ev and not in_entities and mentions == 0:
-        return None
+def _direct_kin_terms(rows):
+    """Only direct calls to the bot count, not quoted names or questions about a peer."""
+    terms = set()
+    for row in rows:
+        if not row["interaction"] or row.get("to_peer"):
+            continue
+        body = re.sub(r"\[引用消息.*?\]|@[^\n]{1,48}?\(\d+\)|\[图片\]", "", row["text"]).strip()
+        m = re.fullmatch(r"(?:抱抱|摸摸|蹭蹭|亲亲)?(妈妈|麻麻|妈咪|爸爸|爹爹)(?:抱抱|摸摸|蹭蹭|早安|晚安|亲亲)?[啊呀哦啦~～！!。]*", body)
+        if m:
+            terms.add(m[1])
+    return sorted(terms)
 
-    atom_type = str(row.get("atom_type") or "unknown").strip().lower()
-    crowd_hits = sum(1 for cue in _CROWD_CUES if cue in content)
-    is_lead = any(nm.casefold() in content[:45].casefold() for nm in name_idents)
-    if (len(content) >= 280 and mentions <= 1 and not is_lead and (not by_ev or crowd_hits >= 2)) or (
-        atom_type == "episodic" and len(content) >= 240 and crowd_hits >= 2 and mentions <= 1 and not is_lead
-    ):
-        return None
 
-    score = (
-        _ATOM_PRIORITY.get(atom_type, 0.7) + float(row.get("importance") or 0.5)
-        + (1.2 if is_lead else 0.0) + (0.8 if in_entities else 0.0) + (0.7 if by_ev else 0.0)
-        + min(1.2, mentions * 0.4) - 0.5 * crowd_hits
-        + (0.6 if len(content) <= 140 else (-0.8 if len(content) >= 260 else 0.0))
-    )
-    excerpt = scoring_excerpt(" ".join(name_idents[:3]), content, target_chars=180) if (len(content) > 200 and name_idents) else _clip(content, 200)
-    return score, excerpt, ev_ids
+def _unsupported_address(parsed, supported, umo):
+    """A kinship term used with peers does not establish a way of addressing this bot."""
+    platform = umo.split(":", 1)[0].strip()
+    names = ["bot", "机器人"]
+    if len(platform) >= 2 and re.search(r"[\u4e00-\u9fff]", platform):
+        names.extend((re.escape(platform), re.escape(platform[-2:])))
+    who = "(?:" + "|".join(names) + ")"
+    kin = "(?:妈妈|麻麻|妈咪|爸爸|爹爹)"
+    claim = rf"(?:{who}.{{0,18}}?(?:叫|喊|称呼).{{0,8}}?{kin}|(?:喊|叫|称呼){who}.{{0,8}}?{kin})"
+    texts = [parsed.get("summary", "")]
+    texts += [h.get("detail", "") if isinstance(h, dict) else h for h in (parsed.get("highlights") or [])]
+    return any(t not in supported for text in texts for m in re.finditer(claim, str(text), re.I)
+               for t in re.findall(kin, m[0]))
 
 
 def _refresh_result(
@@ -156,6 +142,8 @@ class ImpressionService:
     def _find_impression_in_umo(
         self, umo: str, member_id: str, *, persona_id: str = "", include_inactive: bool = False
     ) -> LearningTrait | None:
+        if not member_id or member_id == PREVIEW_USER:
+            return None
         traits = self.store.list_traits(umo, persona_id=persona_id, member_id=str(member_id), category="impression", status="all" if include_inactive else "active")
         return next((t for t in traits if t.trait_key == IMPRESSION_TRAIT_KEY), traits[0] if traits else None)
 
@@ -230,11 +218,9 @@ class ImpressionService:
         return filter_memories(self.store, umo, persona_id, list(by_id.values()))
 
     def _count_member_interactions(self, umo: str, member_id: str, member_name: str, *, persona_id: str = "") -> int:
-        idents = resolve_speaker_identities(self.store, [umo], sender_id=member_id, sender_name=member_name, config=self.config, max_identities=6)
         rows = member_turns(self.store, umo, member_id, persona_id, _collect_bot_stop_names(self.store, [umo], persona_id))
-        ev_ids = {int(r["id"]) for r in rows[:80]}
-        mem_hits = len(self._fetch_member_candidate_memories(umo, idents, ev_ids, persona_id=persona_id, limit=30))
-        return mem_hits + sum(row["interaction"] for row in rows[:40])
+        # A group recap mentioning a name is not an interaction with its owner.
+        return sum(row["interaction"] for row in rows[:40])
 
     def check_member_eligibility(
         self, umo: str, member_id: str, *, persona_id: str = "", min_messages: int | None = None,
@@ -248,7 +234,8 @@ class ImpressionService:
         if self._is_member_hidden(umo, mid):
             return {"eligible": False, "needs_create": False, "needs_refresh": False, "reason": "hidden", "hidden": True, "has_impression": existing is not None, "interaction_count": 0, "delta_msgs": 0, "last_refresh": 0.0, **stats}
         inter_cnt = self._count_member_interactions(umo, mid, stats["member_name"], persona_id=persona_id) if stats["message_count"] < req_msgs else 0
-        eligible = (stats["message_count"] >= req_msgs) or (inter_cnt >= req_ints)
+        eligible = bool(mid and mid != PREVIEW_USER and stats["message_count"] > 0 and
+                        (stats["message_count"] >= req_msgs or inter_cnt >= req_ints))
         if existing is None:
             return {"eligible": eligible, "needs_create": eligible, "needs_refresh": eligible, "reason": "eligible_new" if eligible else "below_threshold", "hidden": False, "has_impression": False, "interaction_count": inter_cnt, "delta_msgs": stats["message_count"], "last_refresh": 0.0, **stats}
 
@@ -290,7 +277,7 @@ class ImpressionService:
             agg AS (
                 SELECT umo, member_id, MAX(CASE WHEN member_name != '' THEN member_name ELSE NULL END) AS member_name,
                        MAX(msg_cnt) AS msg_cnt, MAX(last_seen) AS last_seen
-                FROM combined WHERE member_id NOT IN ('', 'bot', 'system') GROUP BY umo, member_id
+                FROM combined WHERE member_id NOT IN ('', 'bot', 'system', 'peek_admin') GROUP BY umo, member_id
             )
             SELECT a.* FROM agg a
             LEFT JOIN privacy_hides ph ON ph.umo = a.umo AND ph.target_type = 'member' AND ph.target_id = a.member_id
@@ -323,18 +310,19 @@ class ImpressionService:
         mid = str(member_id or "").strip()
         stats = self._member_stats(umo, mid)
         eff_name = str(member_name or "").strip() or stats["member_name"]
-        identities = resolve_speaker_identities(self.store, [umo], sender_id=mid, sender_name=eff_name, config=self.config, max_identities=8)
         existing = self._find_impression_in_umo(umo, mid, persona_id=persona_id)
-        if existing and isinstance(existing.value, dict):
-            seen_i = {x.casefold() for x in identities}
-            for al in existing.value.get("aliases") or ():
-                if (s := str(al).strip()) and s.casefold() not in seen_i:
-                    seen_i.add(s.casefold())
-                    identities.append(s)
+        persona_id = persona_id or (existing.persona_id if existing else "")
+        sources = {}
+        record = directory(self.store, [umo], persona_id, include_evidence=True, nickname_sources=sources).get(mid, {})
+        names = [x for x in record.get("aliases", []) if usable_name(x)]
+        address = current(self.store, umo, persona_id, mid, self.config, self.handle)
+        if address:
+            names = [address.preferred] if address.preferred else []
+        # Historical display names help search, but never become preferred forms automatically.
+        identities = list(dict.fromkeys([mid, *names]))
         name_idents = [x for x in identities if x != mid and len(x) >= 2] or ([eff_name] if eff_name else [])
         ident_cf_set = {x.casefold() for x in identities if x}
 
-        persona_id = persona_id or (existing.persona_id if existing else "")
         u_turns = member_turns(self.store, umo, mid, persona_id, _collect_bot_stop_names(self.store, [umo], persona_id))
         member_ev_ids = {int(r["id"]) for r in u_turns}
         interactions, utterances, sample_ev_ids, seen_utt = [], [], [], set()
@@ -348,40 +336,29 @@ class ImpressionService:
                 sample_ev_ids.append(eid)
             elif len(utterances) < 12 and txt.casefold() not in seen_utt:
                 seen_utt.add(txt.casefold())
-                utterances.append(txt)
+                utterances.append(("对其他群友说（非对 Bot）：" if ur.get("to_peer") else "群内发言：") + txt)
                 sample_ev_ids.append(eid)
 
         mem_rows = self._fetch_member_candidate_memories(umo, identities, member_ev_ids, persona_id=persona_id, limit=180)
-        scored_mems = [
-            (res[0], float(r["created_at"] or 0.0), str(r["atom_type"]), res[1], res[2])
-            for r in mem_rows
-            if (res := _score_member_memory(r, name_idents=name_idents, ident_cf_set=ident_cf_set, member_ev_ids=member_ev_ids)) is not None
-        ]
-        scored_mems.sort(key=lambda x: (-x[0], -x[1]))
-        chosen_mems, seen_mem, old_cutoff = [], set(), time.time() - 14.0 * 86400.0
-        for _, _, atype, ex, m_eids in scored_mems:
-            if len(chosen_mems) >= 10:
-                break
-            if ex.casefold() not in seen_mem:
-                seen_mem.add(ex.casefold())
-                chosen_mems.append(f"[{atype}] {ex}")
-                sample_ev_ids.extend(m_eids[:2])
-        for _, cts, atype, ex, m_eids in scored_mems:
-            if len(chosen_mems) >= 14:
-                break
-            if 0 < cts < old_cutoff and ex.casefold() not in seen_mem:
-                seen_mem.add(ex.casefold())
-                chosen_mems.append(f"[{atype}·历史] {ex}")
-                sample_ev_ids.extend(m_eids[:2])
+        chosen_mems, memory_ev_ids = select_memories(
+            self.store, umo, mid, mem_rows, name_idents, ident_cf_set, names,
+        )
+        sample_ev_ids.extend(memory_ev_ids)
 
         trait_lines = [line for t in self.store.list_traits(umo, persona_id=persona_id, member_id=mid, status="active") if t.category != "impression" and (line := _format_member_trait_line(t))][:8]
         rel_lines = [
             f"与 {r['member_b_name'] if r['member_a'] == mid else r['member_a_name']}（{r['intimacy_level']}·{r['tone']}，互动{r['hits']}次）"
             for r in (self.store.relations.paginate_relations(umo, member_id=mid, limit=3, offset=0).get("items") or ())
         ]
-        aliases = [x for x in identities if x != mid and x.casefold() != eff_name.casefold()][:6]
+        # Keep the primary alias even when it happens to match today's display name.
+        aliases = [x for x in names if x != mid and (x.casefold() != eff_name.casefold()
+                   or (address and x == address.preferred))][:6]
         return {
             "umo": umo, "member_id": mid, "member_name": eff_name, "aliases": aliases, "stats": stats,
+            "nickname_sources": {a: sources[mid, a] for a in aliases if not address and (mid, a) in sources},
+            "preferred_name": address.preferred if address else "",
+            "bot_terms": _direct_kin_terms(u_turns),
+            "rejected_name": address.rejected if address else "",
             "memories": chosen_mems, "interactions": interactions, "utterances": utterances,
             "traits": trait_lines, "relations": rel_lines,
             "evidence_ids": list(dict.fromkeys(i for i in sample_ev_ids if i > 0))[:20],
@@ -397,6 +374,11 @@ class ImpressionService:
             f"已知昵称/别名：{'、'.join(materials.get('aliases') or []) or '无'}",
             f"本群活跃度：累计发言约 {stats.get('message_count', 0)} 条，存档样本 {stats.get('evidence_count', 0)} 条",
         ]
+        parts.append("发言人和被称呼者要分清。只把本人说过或做过的事写给本人。"
+                     "对别人的称呼、Bot 的错称、转述、接梗和角色台词均不能作为本人的姓名、性别、亲属或恋爱关系证据。"
+                     "只使用上面已经核实的别名。群名片会变化，有本人更正时优先使用更正后的称呼。")
+        if materials.get("preferred_name"):
+            parts.append(f"本人明确要求被称为「{materials['preferred_name']}」。不要使用旧称。")
         if existing is not None and isinstance(existing.value, dict) and (old_card := format_impression_compact(existing, title=materials["member_name"])):
             parts.append("【已有核心印象卡（请以此为主干，仅按新增稳定证据微调补充，勿被单次玩笑洗掉长期印象）】\n" + old_card)
         if materials.get("traits"):
@@ -415,13 +397,21 @@ class ImpressionService:
     def save_impression(
         self, umo: str, member_id: str, value: dict[str, Any], *, persona_id: str = "",
         evidence_ids: list[int] | None = None, reason: str = "impression_refresh", actor: str = "system",
+        nickname_sources: dict[str, list[int]] | None = None,
     ) -> LearningTrait:
         """Validate persona redlines and persist impression card (short transaction + revision history)."""
         mid = str(member_id or "").strip()
-        if not umo or not mid:
+        if not umo or not mid or mid == PREVIEW_USER:
             raise ValueError("'umo' and 'member_id' are required.")
+        if nickname_sources is not None:
+            # Separate origins before validation can shorten an alias.
+            value = {**value, "aliases": [a for a in value.get("aliases", ()) if a not in nickname_sources]}
         checked = validate_persona_redlines("impression", IMPRESSION_TRAIT_KEY, value, extra_forbidden=self.learning._extra_forbidden())
         checked.setdefault("updated_at", time.time())
+        if nickname_sources is not None:
+            # Never let a reviewed name become an independent card alias on
+            # the next refresh, including when the LLM echoes it in prose.
+            checked["nickname_sources"] = nickname_sources
         existing = self._find_impression_in_umo(umo, mid, persona_id=persona_id, include_inactive=True)
         eff_persona = existing.persona_id if existing is not None else persona_id
         trait = LearningTrait(
@@ -429,7 +419,7 @@ class ImpressionService:
             value=checked, evidence_ids=[int(i) for i in dict.fromkeys(evidence_ids or []) if int(i) > 0][:20],
         )
         saved, _ = self.store.upsert_trait(trait, reason=reason, actor=actor)
-        return saved
+        return self.store.get_trait(saved.id) if nickname_sources is not None else saved
 
     async def _invoke_llm(
         self, umo: str, system_prompt: str, user_prompt: str, *, llm_chat: Callable[..., Awaitable[str]] | None = None
@@ -449,6 +439,10 @@ class ImpressionService:
     ) -> dict[str, Any]:
         """Build or incrementally evolve a member's core impression card."""
         mid = str(member_id or "").strip()
+        if self.config.get("learning_enabled") is False:
+            return _refresh_result(True, "skipped", "learning_disabled", umo, mid, member_name)
+        if not mid or mid == PREVIEW_USER:
+            return _refresh_result(False, "skipped", "invalid_member", umo, mid, "")
         if not persona_id:
             old = await self.store.arun(lambda: self._find_impression_in_umo(umo, mid))
             if old:
@@ -467,6 +461,8 @@ class ImpressionService:
         existing = await self.store.arun(lambda: self._find_impression_in_umo(umo, mid, persona_id=persona_id))
         materials = await self.store.arun(lambda: self.collect_member_materials(umo, mid, persona_id=persona_id, member_name=member_name))
         mat_sum = {k: len(materials[k]) for k in ("memories", "interactions", "utterances", "traits")} | {"message_count": materials["stats"]["message_count"]}
+        if not materials["evidence_ids"] and not force:
+            return _refresh_result(True, "skipped", "no_member_sources", umo, mid, materials["member_name"], materials_summary=mat_sum)
         if not (materials["memories"] or materials["interactions"] or materials["utterances"] or materials["traits"]):
             return _refresh_result(True, "skipped", "no_materials", umo, mid, materials["member_name"], materials_summary=mat_sum)
 
@@ -476,19 +472,29 @@ class ImpressionService:
 
         try:
             parsed = parse_json_object(await self._invoke_llm(umo, sys_prompt, user_prompt, llm_chat=llm_chat))
+            if self.config.get("learning_enabled") is False:
+                return _refresh_result(True, "skipped", "learning_disabled", umo, mid, member_name)
             if isinstance(parsed.get("highlights"), list):
                 parsed["highlights"] = parsed["highlights"][:5]
-            raw_al = parsed.get("aliases") if isinstance(parsed.get("aliases"), list) else []
+            # A generated nickname is a suggestion, never an identity link.
+            rejected = materials.get("rejected_name")
+            if rejected and rejected in str((parsed.get("summary"), parsed.get("highlights"))):
+                return _refresh_result(False, "skipped", "rejected_address", umo, mid, materials["member_name"])
             payload = {
                 "highlights": parsed.get("highlights"), "summary": parsed.get("summary"),
-                "aliases": list(dict.fromkeys([*(str(a).strip() for a in raw_al if str(a).strip()), *materials["aliases"]]))[:6],
+                "aliases": materials["aliases"][:6],
                 "member_name": materials["member_name"], "evidence_count": materials["stats"]["evidence_count"],
                 "source_msg_count": materials["stats"]["message_count"],
                 "last_msg_count_at_refresh": materials["stats"]["message_count"], "updated_at": time.time(),
             }
+            if _unsupported_address(parsed, materials.get("bot_terms", []), umo):
+                return _refresh_result(False, "skipped", "unsupported_bot_address", umo, mid, materials["member_name"])
             eff_reason = reason or ("impression_evolve" if existing else "impression_init")
             saved = await self.store.arun(
-                lambda: self.save_impression(umo, mid, payload, persona_id=persona_id, evidence_ids=materials["evidence_ids"], reason=eff_reason, actor=actor)
+                lambda: self.save_impression(
+                    umo, mid, payload, persona_id=persona_id, evidence_ids=materials["evidence_ids"],
+                    reason=eff_reason, actor=actor, nickname_sources=materials["nickname_sources"],
+                )
             )
             if self.followup_queue is not None:
                 await self.store.arun(
@@ -514,79 +520,58 @@ class ImpressionService:
             return []
 
         exclude_ids = {str(x).strip() for x in exclude_member_ids if str(x).strip()} | {"", "bot", "system"}
-        umo_sql, umo_params = self.store._umo_clause(umos)
-        hidden_pairs = {(str(r["umo"]), str(r["target_id"])) for r in self.store.fetchall(f"SELECT umo, target_id FROM privacy_hides WHERE {umo_sql} AND target_type = 'member'", umo_params)}
         bot_stops = _collect_bot_stop_names(self.store, umos, persona_id)
-        candidates: dict[str, dict[str, Any]] = {}
-        name_to_mid: dict[str, str] = {}
-
-        def _ensure(mid: str, src_umo: str, name: str = "", msgs: int = 0) -> dict[str, Any] | None:
-            if mid in exclude_ids or (umo, mid) in hidden_pairs or (src_umo, mid) in hidden_pairs:
-                return None
-            rec = candidates.setdefault(mid, {"member_id": mid, "member_name": name or mid, "aliases": set(), "msg_count": 0, "has_impression": False})
-            if name and rec["member_name"] == mid:
-                rec["member_name"] = name
-            rec["msg_count"] = max(rec["msg_count"], int(msgs or 0))
-            if name:
-                rec["aliases"].add(name)
-                name_to_mid.setdefault(name.casefold(), mid)
-            return rec
-
-        for r in self.store.fetchall(f"SELECT umo, member_id, member_name, message_count FROM social_members WHERE {umo_sql} ORDER BY message_count DESC LIMIT 400", umo_params):
-            _ensure(str(r["member_id"]), str(r["umo"]), str(r["member_name"] or "").strip(), int(r["message_count"] or 0))
-        if len(candidates) < 200:
-            for r in self.store.fetchall(f"SELECT umo, sender_id, MAX(sender_name) AS sname, COUNT(*) AS cnt FROM evidence WHERE {umo_sql} AND role = 'user' AND hidden = 0 GROUP BY umo, sender_id ORDER BY cnt DESC LIMIT 200", umo_params):
-                _ensure(str(r["sender_id"]), str(r["umo"]), str(r["sname"] or "").strip(), int(r["cnt"] or 0))
-        for u in umos:
-            for t in self.store.list_traits(u, persona_id=persona_id, category="impression", status="active"):
-                val = t.value if isinstance(t.value, dict) else {}
-                if (rec := _ensure(t.member_id, u, str(val.get("member_name") or "").strip())) is not None:
-                    rec["has_impression"] = True
-                    rec["aliases"].update(str(a).strip() for a in (val.get("aliases") or ()) if str(a).strip())
-        for r in self.store.fetchall(f"SELECT name, aliases_json, subjects_json, meaning FROM chronicle_culture WHERE {umo_sql} AND kind = 'nickname' AND status NOT IN ('hidden', 'rejected') ORDER BY updated_at DESC LIMIT 200", umo_params):
-            cname, meaning = str(r["name"] or "").strip(), str(r["meaning"] or "")
-            subjects, aliases = _loads_list(r["subjects_json"]), _loads_list(r["aliases_json"])
-            target_mid = next((s if s in candidates else name_to_mid[s.casefold()] for s in (*subjects, *aliases) if s in candidates or s.casefold() in name_to_mid), "")
-            target_mid = target_mid or next((m for m in candidates if len(m) >= 5 and m in meaning), "")
-            if target_mid and target_mid in candidates:
-                candidates[target_mid]["aliases"].update(x for x in (cname, *aliases) if x)
-
-        matches = []
-        for mid, rec in candidates.items():
-            best = max((a for a in rec["aliases"] if _is_valid_mention_alias(a, bot_stops) and jargon_matches(a, clean_q)), key=len, default="")
-            if best:
-                matches.append((1 if rec["has_impression"] else 0, len(best), rec["msg_count"], {"member_id": mid, "member_name": rec["member_name"], "matched_alias": best, "aliases": sorted(rec["aliases"])[:6], "has_impression": rec["has_impression"]}))
-        matches.sort(key=lambda x: (-x[0], -x[1], -x[2], x[3]["member_id"]))
-        return [m[3] for m in matches[:cap]]
+        members = directory(self.store, umos, persona_id, include_evidence=True)
+        return matched_members(members, clean_q, exclude_ids, lambda a: _is_valid_mention_alias(a, bot_stops), cap)
 
     def build_reply_impression_block(
         self, umo: str, *, persona_id: str = "", sender_id: str = "", sender_name: str = "",
-        query: str = "", config: dict[str, Any] | None = None, max_chars: int = 1600,
+        query: str = "", config: dict[str, Any] | None = None, max_chars: int = 1600, address=...,
     ) -> tuple[str, list[str]]:
         """Render concise [member_impression] block for current speaker + mentioned group members."""
         cfg = config if config is not None else self.config
+        if address is ...:
+            address = current(self.store, umo, persona_id, sender_id, cfg, self.handle)
         if cfg.get("impression_enabled", True) is False or cfg.get("learning_enabled", True) is False:
-            return "", []
+            return (address.guidance(sender_id) if address else ""), []
         budget, sections, focus_terms, used = max(240, int(max_chars or 1600)), [], [], 0
 
         def _push(block: str) -> None:
             nonlocal used
-            if block and used + len(block) <= budget:
-                sections.append(block)
-                used += len(block) + 1
+            if not block:
+                return
+            space = budget - used
+            if len(block) > space:
+                summary, _, tags = block.partition("\n  特点：")
+                if len(summary) > space:
+                    return
+                block = summary
+                for idx, tag in enumerate(tags.split("；") if tags else []):
+                    extra = ("\n  特点：" if not idx else "；") + tag
+                    if len(block) + len(extra) > space:
+                        break
+                    block += extra
+            sections.append(block)
+            used += len(block) + 1
 
         sid = str(sender_id or "").strip()
+        if address:
+            _push(address.guidance(sid))
         mentioned = self.resolve_mentioned_members(umo, query, exclude_member_ids=(sid,) if sid else (), persona_id=persona_id, config=cfg) if query else []
         if sid and (spk := self.get_member_impression(umo, sid, persona_id=persona_id, config=cfg)) is not None:
             val = spk.value if isinstance(spk.value, dict) else {}
             label = str(sender_name or val.get("member_name") or sid).strip()
-            _push(format_impression_compact(spk, title=f"当前发言人 {label}({sid})"))
+            title = f"当前发言人 ({sid})" if address else f"当前发言人 {label}({sid})"
+            _push(format_impression_compact(spk, title=title, address=address))
             if query and not mentioned and detect_speaker_recall_intent(query, sender_id=sid, sender_name=label) != "none":
                 focus_terms.extend(str(t).strip() for t in (label, *(val.get("aliases") or ())) if str(t or "").strip())
 
         for m in mentioned:
             focus_terms.extend(str(t).strip() for t in (m.get("matched_alias"), m.get("member_name")) if str(t or "").strip())
             if (mt := self.get_member_impression(umo, m["member_id"], persona_id=persona_id, config=cfg)) is not None:
-                _push(format_impression_compact(mt, title=f"被提及群友 {m['member_name']}({m['member_id']})"))
+                other = current(self.store, umo, persona_id, m["member_id"], cfg, self.handle)
+                display = other.preferred if other else m["member_name"]
+                title = f"被提及群友 {display}({m['member_id']})"
+                _push(format_impression_compact(mt, title=title, address=other))
 
         return "\n".join(sections), list(dict.fromkeys(focus_terms))[:8]

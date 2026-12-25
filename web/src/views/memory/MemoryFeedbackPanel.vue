@@ -8,6 +8,7 @@ import AppIcon from "@/components/AppIcon.vue";
 import BaseModal from "@/components/BaseModal.vue";
 import BaseDrawer from "@/components/BaseDrawer.vue";
 import FeedbackRetries from "./FeedbackRetries.vue";
+import FeedbackHealth from "./FeedbackHealth.vue";
 import FeedbackReview from "./FeedbackReview.vue";
 const reviewedOnly = ref(true);
 const split = ref("all");
@@ -16,6 +17,8 @@ export interface FeedbackStats {
   total?: number;
   pending?: number;
   evaluated?: number;
+  eligible_evaluated?: number;
+  timing_miss?: number;
   failed?: number;
   positive?: number;
   neutral?: number;
@@ -32,6 +35,7 @@ export interface FeedbackStats {
   rl_dpo_ready?: number;
   rl_kto_ready?: number;
   rl_sft_ready?: number;
+  rl_decision_ready?: number;
 }
 
 export interface ReactionEntry {
@@ -75,6 +79,9 @@ export interface EmojiReactionGroup {
 }
 
 export interface UtteranceFeedback {
+  redacted?: boolean;
+  rating_conflict?: boolean;
+  effective_signal?: string;
   id: number;
   umo: string;
   group_id?: string;
@@ -138,6 +145,12 @@ export interface UtteranceFeedback {
 }
 
 export interface ExpressionLesson {
+  redacted?: boolean;
+  injectable?: boolean;
+  restricted?: boolean;
+  quarantined?: boolean;
+  source_members?: number;
+  span_hours?: number;
   id: number;
   scope_type: string;
   umo?: string;
@@ -202,7 +215,8 @@ type CaseFilterChip =
   | "has_emoji"
   | "pending";
 
-type ExportFormat = "dpo" | "kto" | "sft" | "rl_trajectory";
+type ExportFormat = "dpo" | "kto" | "sft" | "rl_trajectory" | "decision_timing";
+const DEFAULT_EXPORT_LIMIT = 5000;
 
 const props = defineProps<{
   apiPrefix: string;
@@ -235,7 +249,7 @@ const LESSON_KIND_META: Record<string, { label: string; cls: string }> = {
 };
 
 const LESSON_STATUS_META: Record<string, { label: string; cls: string }> = {
-  active: { label: "生效中", cls: "badge-accent" },
+  active: { label: "已启用", cls: "badge-accent" },
   pending_review: { label: "待审核", cls: "badge-warn" },
   disabled: { label: "已禁用", cls: "badge-danger" },
   rolled_back: { label: "已回滚", cls: "badge-warn" },
@@ -245,6 +259,7 @@ const EXPORT_FORMATS: Array<{ value: ExportFormat; title: string; desc: string }
   { value: "dpo", title: "DPO 偏好对", desc: "prompt / chosen / rejected 对比样本，适合 DPO / SimPO 微调" },
   { value: "kto", title: "KTO 二元反馈", desc: "prompt / completion / label + reward，全量覆盖真实正负回复" },
   { value: "sft", title: "SFT 精调对话", desc: "标准 messages 格式，收录高分正向回复与人工改进示范" },
+  { value: "decision_timing", title: "接话时机", desc: "收录应当沉默的案例，用于调整接话决策" },
   { value: "rl_trajectory", title: "RL 完整轨迹", desc: "无损上下文、反应窗口、Reward 细项，适合 GRPO / RM / 离线重标" },
 ];
 
@@ -347,7 +362,7 @@ const exportForm = reactive<{
   allow_synthetic_rewrite: false,
   anonymize: true,
   dedup: true,
-  limit: 1000,
+  limit: DEFAULT_EXPORT_LIMIT,
 });
 
 const skippedReasonEntries = computed(() => {
@@ -523,21 +538,27 @@ function summarizeJson(obj: unknown): string {
   }
 }
 
+let statsRequest = 0;
+let casesRequest = 0;
+let lessonsRequest = 0;
+let revisionRequest = 0;
 async function loadStats() {
+  const ticket = ++statsRequest;
   statsLoading.value = true;
   try {
     const res = await apiGet<FeedbackStats>(`${props.apiPrefix}/feedback/stats`, {
       umo: props.umo || undefined,
     });
-    stats.value = res ?? {};
+    if (ticket === statsRequest) stats.value = res ?? {};
   } catch (err) {
     pushToast(`加载发言效果统计失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    statsLoading.value = false;
+    if (ticket === statsRequest) statsLoading.value = false;
   }
 }
 
 async function loadCases(resetOffset = false, allowClampRetry = true) {
+  const ticket = ++casesRequest;
   if (resetOffset) casesOffset.value = 0;
   casesLoading.value = true;
   try {
@@ -565,6 +586,7 @@ async function loadCases(resetOffset = false, allowClampRetry = true) {
     );
     const items = res?.items ?? [];
     const total = res?.total ?? items.length;
+    if (ticket !== casesRequest) return;
     cases.value = items;
     casesTotal.value = total;
     const clamped = resolveClampedPageOffset(casesOffset.value, items.length, total, PAGE_SIZE);
@@ -577,7 +599,7 @@ async function loadCases(resetOffset = false, allowClampRetry = true) {
   } catch (err) {
     pushToast(`加载发言效果案例失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    casesLoading.value = false;
+    if (ticket === casesRequest) casesLoading.value = false;
   }
 }
 
@@ -690,6 +712,7 @@ async function deleteCase(item: UtteranceFeedback) {
 }
 
 async function loadLessons(resetOffset = false, allowClampRetry = true) {
+  const ticket = ++lessonsRequest;
   if (resetOffset) lessonsOffset.value = 0;
   lessonsLoading.value = true;
   try {
@@ -706,6 +729,7 @@ async function loadLessons(resetOffset = false, allowClampRetry = true) {
     );
     const items = res?.items ?? [];
     const total = res?.total ?? items.length;
+    if (ticket !== lessonsRequest) return;
     lessons.value = items;
     lessonsTotal.value = total;
     const clamped = resolveClampedPageOffset(lessonsOffset.value, items.length, total, PAGE_SIZE);
@@ -718,7 +742,7 @@ async function loadLessons(resetOffset = false, allowClampRetry = true) {
   } catch (err) {
     pushToast(`加载表达策略失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    lessonsLoading.value = false;
+    if (ticket === lessonsRequest) lessonsLoading.value = false;
   }
 }
 
@@ -800,6 +824,7 @@ async function toggleLessonStatus(lesson: ExpressionLesson) {
 }
 
 async function openLessonRevisions(lesson: ExpressionLesson) {
+  const ticket = ++revisionRequest;
   revDrawerLesson.value = lesson;
   revDrawerList.value = [];
   revDrawerOpen.value = true;
@@ -809,6 +834,7 @@ async function openLessonRevisions(lesson: ExpressionLesson) {
       `${props.apiPrefix}/feedback/lessons/revisions`,
       { lesson_id: lesson.id },
     );
+    if (ticket !== revisionRequest) return;
     if (res?.lesson) revDrawerLesson.value = res.lesson;
     revDrawerList.value = res?.revisions ?? [];
   } catch (err) {
@@ -983,7 +1009,7 @@ async function runExport() {
       allow_synthetic_rewrite: !reviewedOnly.value && exportForm.allow_synthetic_rewrite,
       anonymize: exportForm.anonymize,
       dedup: exportForm.dedup,
-      limit: Math.max(1, Math.round(Number(exportForm.limit) || 1000)),
+      limit: Math.max(1, Math.round(Number(exportForm.limit) || DEFAULT_EXPORT_LIMIT)),
     });
     exportResult.value = res;
     void logAudit("memory", "feedback_rl_export", {
@@ -1014,8 +1040,16 @@ async function refreshAll(resetOffset = false) {
 watch(
   () => props.umo,
   () => {
+    revisionRequest++;
+    revDrawerOpen.value = overrideModalOpen.value = lessonModalOpen.value = false;
+    revDrawerLesson.value = overrideTarget.value = editingLessonId.value = null;
+    revDrawerList.value = [];
+    cases.value = [];
+    lessons.value = [];
+    stats.value = {};
     void refreshAll(true);
   },
+  { flush: "sync" },
 );
 
 onMounted(() => {
@@ -1027,6 +1061,7 @@ defineExpose({ refresh: () => refreshAll(false) });
 
 <template>
   <div class="stack">
+    <FeedbackHealth v-if="umo" :umo="umo" :api-prefix="apiPrefix" :refresh="retryRefresh" @changed="refreshAll(false)" />
     <FeedbackRetries v-if="umo" :umo="umo" :api-prefix="apiPrefix" :refresh="retryRefresh" />
     <!-- Top Header & Actions -->
     <section class="card stack" style="gap: 14px">
@@ -1034,7 +1069,7 @@ defineExpose({ refresh: () => refreshAll(false) });
         <div>
           <h3 class="card-title">发言效果反馈与 RL 训练素材</h3>
           <p class="card-desc">
-            追踪 Bot 发言后的群聊反应窗口与冷场归因，沉淀本群/跨群表达避坑策略，并一键脱敏导出 DPO / KTO / SFT / RL Trajectory 数据集。
+            查看发言后的群聊反应、冷场归因和表达策略，按审核结果导出回复与接话时机样本。
           </p>
         </div>
         <div class="row" style="flex-wrap: wrap">
@@ -1060,7 +1095,7 @@ defineExpose({ refresh: () => refreshAll(false) });
       <div class="kpi-strip cols-5">
         <div class="kpi-cell">
           <div class="kpi-cell-label">
-            <span>好评率</span>
+            <span :title="`基于 ${stats.eligible_evaluated ?? 0} 条有效评价，含 ${stats.timing_miss ?? 0} 条误插话`">好评率</span>
             <AppIcon name="check-circle" :size="13" />
           </div>
           <div class="kpi-cell-value" style="color: var(--ds-accent)">
@@ -1101,7 +1136,7 @@ defineExpose({ refresh: () => refreshAll(false) });
 
         <div class="kpi-cell">
           <div class="kpi-cell-label">
-            <span>已生效策略</span>
+            <span>已保存且启用的策略</span>
             <AppIcon name="sparkles" :size="13" />
           </div>
           <div class="kpi-cell-value">{{ stats.lessons_active ?? 0 }}</div>
@@ -1112,14 +1147,14 @@ defineExpose({ refresh: () => refreshAll(false) });
 
         <div class="kpi-cell">
           <div class="kpi-cell-label">
-            <span>RL 可导出素材</span>
+            <span :title="`仅人工审核的群聊样本，按默认配置脱敏去重，最多扫描 ${DEFAULT_EXPORT_LIMIT} 条`">默认可导出素材</span>
             <AppIcon name="box" :size="13" />
           </div>
-          <div class="kpi-cell-value">
-            {{ stats.rl_dpo_ready ?? 0 }} <span class="muted" style="font-size: 13px; font-weight: 500">/ {{ stats.rl_kto_ready ?? 0 }}</span>
+          <div class="kpi-cell-sub mono" style="white-space: normal">
+            DPO {{ stats.rl_dpo_ready ?? 0 }} · KTO {{ stats.rl_kto_ready ?? 0 }}
           </div>
-          <div class="kpi-cell-sub">
-            DPO {{ stats.rl_dpo_ready ?? 0 }} · KTO {{ stats.rl_kto_ready ?? 0 }} · SFT {{ stats.rl_sft_ready ?? 0 }}
+          <div class="kpi-cell-sub mono" style="white-space: normal">
+            SFT {{ stats.rl_sft_ready ?? 0 }} · 决策 {{ stats.rl_decision_ready ?? 0 }}
           </div>
         </div>
       </div>
@@ -1216,7 +1251,10 @@ defineExpose({ refresh: () => refreshAll(false) });
                 <span v-if="c.confidence != null" class="badge mono">
                   置信 {{ formatRate(c.confidence) }}
                 </span>
-                <span v-if="c.signal_type" class="badge mono muted">{{ c.signal_type }}</span>
+                <span v-if="c.redacted" class="badge badge-warn">来源受限，正文已隐藏</span>
+                <span v-if="c.rating_conflict" class="badge badge-danger">判词冲突，等待人工评级 · 不参与学习或导出</span>
+                <span v-if="c.rating_conflict" class="badge mono">{{ c.reward_breakdown?.original_verdict || c.verdict }} / {{ c.reward_breakdown?.original_signal || c.signal_type }}</span>
+                <span v-else-if="c.effective_signal || c.signal_type" class="badge mono muted">{{ c.effective_signal || c.signal_type }}</span>
                 <span
                   v-for="grp in aggregateEmojiReactions(c.emoji_reactions)"
                   :key="grp.key"
@@ -1251,6 +1289,7 @@ defineExpose({ refresh: () => refreshAll(false) });
               </div>
             </div>
 
+            <template v-if="!c.redacted">
             <!-- Compact Preview (Always Visible) -->
             <div class="fb-preview-block">
               <div v-if="c.trigger_text || c.target_member_name || c.target_member_id" class="fb-trigger-line muted">
@@ -1511,6 +1550,7 @@ defineExpose({ refresh: () => refreshAll(false) });
                 </button>
               </div>
             </div>
+            </template>
           </article>
         </div>
 
@@ -1582,7 +1622,7 @@ defineExpose({ refresh: () => refreshAll(false) });
               style="width: 125px"
               @change="loadLessons(true)"
             >
-              <option value="active">生效中</option>
+              <option value="active">已启用</option>
               <option value="pending_review">待审核</option>
               <option value="disabled">已禁用</option>
               <option value="all">全部状态</option>
@@ -1623,12 +1663,18 @@ defineExpose({ refresh: () => refreshAll(false) });
                   {{ LESSON_KIND_META[l.kind]?.label || l.kind }}
                 </span>
                 <span class="badge mono">v{{ l.revision }}</span>
+                <span class="badge" :class="l.injectable ? 'badge-accent' : 'badge-warn'">
+                  {{ l.injectable ? l.restricted ? "仅限适用成员" : "允许注入" : l.quarantined ? "已隔离" : "禁止注入" }}
+                </span>
               </div>
               <span class="badge" :class="LESSON_STATUS_META[l.status]?.cls || ''">
                 {{ LESSON_STATUS_META[l.status]?.label || l.status }}
               </span>
             </div>
 
+            <p v-if="l.redacted" class="muted">来源受限，正文和历史已隐藏。可在来源检查中查看原因。</p>
+            <template v-else>
+            <span v-if="l.source_members != null" class="muted">来源 {{ l.source_members }} 人 · 时间跨度 {{ l.span_hours }} 小时</span>
             <div class="stack" style="gap: 6px">
               <div>
                 <div class="field-label" style="font-size: 11.5px; color: var(--ds-muted)">适用场景</div>
@@ -1689,6 +1735,7 @@ defineExpose({ refresh: () => refreshAll(false) });
                 </button>
               </div>
             </div>
+            </template>
           </article>
         </div>
 
@@ -1731,7 +1778,7 @@ defineExpose({ refresh: () => refreshAll(false) });
     <BaseModal
       :open="overrideModalOpen"
       :title="`人工改判与示范标注 #${overrideTarget?.id ?? ''}`"
-      subtitle="人工改判结果置信度自动置为 100%，填写改进示范后将作为 DPO / SFT 的高质量黄金样本。"
+      subtitle="人工评级会结束观察并将置信度设为 100%。只填示范时，待评案例仍会完成自动评估。"
       width="640px"
       @close="overrideModalOpen = false"
     >
@@ -1777,7 +1824,7 @@ defineExpose({ refresh: () => refreshAll(false) });
               :class="{ active: overrideForm.human_verdict === '' }"
               @click="overrideForm.human_verdict = ''"
             >
-              保持原判定
+              {{ overrideTarget.human_verdict ? "恢复自动判定" : "保持自动判定" }}
             </button>
           </div>
         </div>
@@ -1876,7 +1923,7 @@ defineExpose({ refresh: () => refreshAll(false) });
           <div class="field">
             <label class="field-label">状态 (status)</label>
             <select v-model="lessonForm.status" class="select">
-              <option value="active">生效中 (active)</option>
+              <option value="active">已启用 (active)</option>
               <option value="pending_review">待审核 (pending_review)</option>
               <option value="disabled">已禁用 (disabled)</option>
             </select>
@@ -2073,7 +2120,7 @@ defineExpose({ refresh: () => refreshAll(false) });
       @close="exportModalOpen = false"
     >
       <div class="stack" style="gap: 14px">
-        <!-- Format 2x2 Picker -->
+        <!-- Export format -->
         <div class="field">
           <label class="field-label">导出格式 (format)</label>
           <div class="grid-2" style="gap: 10px">
@@ -2111,12 +2158,12 @@ defineExpose({ refresh: () => refreshAll(false) });
             />
           </div>
           <div class="field">
-            <label class="field-label">最大导出条数 (limit)</label>
+            <label class="field-label">最多扫描条数 (limit)</label>
             <input
               v-model.number="exportForm.limit"
               type="number"
               min="1"
-              max="50000"
+              max="20000"
               step="100"
               class="input mono"
             />

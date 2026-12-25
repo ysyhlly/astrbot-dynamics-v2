@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import time
 from pathlib import Path
@@ -22,6 +23,10 @@ ALLOWED_DECISION_LABELS: tuple[str, ...] = (
 )
 DEFAULT_SNAPSHOT_TTL_SECONDS = 14 * 86400
 DEFAULT_SNAPSHOT_MAX_ROWS = 2000
+
+
+def _inbound_scope(umo: str) -> bytes:
+    return hashlib.blake2s(umo.encode("utf-8"), digest_size=16).digest()
 
 
 class CoreSessionStore(SQLiteStore):
@@ -54,6 +59,11 @@ class CoreSessionStore(SQLiteStore):
                         conn.execute("BEGIN IMMEDIATE")
                     participation_archive.install(conn)
                     group_activity.install(conn)
+                    conn.execute("""CREATE TABLE IF NOT EXISTS inbound_seen (
+                        scope BLOB NOT NULL, digest BLOB NOT NULL, seen_at REAL NOT NULL,
+                        PRIMARY KEY (scope, digest)) WITHOUT ROWID""")
+                    conn.execute("CREATE INDEX IF NOT EXISTS idx_inbound_seen_age ON inbound_seen(seen_at)")
+                    conn.execute("DELETE FROM inbound_seen WHERE seen_at <= ?", (time.time() - group_activity.DEDUPE,))
             except BaseException:
                 self.close()
                 raise
@@ -157,6 +167,18 @@ class CoreSessionStore(SQLiteStore):
         if current_version < 6:
             ensure_schema(conn)
 
+    def claim_inbound(self, umo: str, message_id: str) -> bool:
+        """Reserve a platform ID across reconnects before any turn side effects. Never store the text or member."""
+        now = time.time()
+        scope = _inbound_scope(umo)
+        digest = hashlib.blake2s(message_id.encode("utf-8"), key=scope, digest_size=16).digest()
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM inbound_seen WHERE seen_at <= ?", (now - group_activity.DEDUPE,))
+            return bool(conn.execute(
+                "INSERT INTO inbound_seen(scope, digest, seen_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                (scope, digest, now),
+            ).rowcount)
+
     def upsert_session(
         self,
         umo: str,
@@ -216,6 +238,7 @@ class CoreSessionStore(SQLiteStore):
     def delete_session(self, umo: str) -> None:
         with self.transaction() as conn:
             conn.execute("DELETE FROM sessions WHERE umo = ?", (umo,))
+            conn.execute("DELETE FROM inbound_seen WHERE scope = ?", (_inbound_scope(umo),))
             conn.execute("DELETE FROM decision_log WHERE umo = ?", (umo,))
             conn.execute("DELETE FROM decision_snapshots WHERE umo = ?", (umo,))
             conn.execute("DELETE FROM graph_reviews WHERE umo = ?", (umo,))

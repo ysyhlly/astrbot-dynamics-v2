@@ -52,7 +52,12 @@ def _decode(cls: type[Any], row: dict[str, Any], loads: Any) -> Any:
         n = f.name
         if n in _JSON_DEFAULTS:
             v = loads(row.get(f"{n}_json"), _JSON_DEFAULTS[n])
-            kw[n] = [int(i) for i in v] if n in _INT_LISTS else (list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else _JSON_DEFAULTS[n])
+            if n in _INT_LISTS:
+                # The lineage checker always validates the raw JSON. Do not let
+                # a broken historic reference abort the rest of a panel page.
+                kw[n] = v if isinstance(v, list) and all(type(i) is int and 0 < i < 2**63 for i in v) else []
+            else:
+                kw[n] = v if isinstance(v, type(_JSON_DEFAULTS[n])) else _JSON_DEFAULTS[n].copy()
         else:
             kw[n] = bool(row.get(n)) if n in _BOOLS else int(row.get(n) or 0) if n in _INTS else float(row.get(n) or 0.0) if n in _FLOATS else str(row.get(n) or "")
     return cls(**kw)

@@ -6,6 +6,7 @@ import asyncio
 import logging
 import re
 from collections.abc import Sequence
+from contextvars import ContextVar
 from dataclasses import replace
 from typing import Any
 
@@ -53,6 +54,7 @@ from .text_utils import (
 from .vector_cache import MemoryVectorCache
 
 logger = logging.getLogger("dynamics_memory.recall")
+_RERANK_UMO = ContextVar("memory_rerank_umo", default="")
 
 _has_negation_polarity = has_negation_polarity
 
@@ -190,7 +192,7 @@ class HybridRecallService:
         async def _run_vec() -> list[tuple[MemoryRecord, float]]:
             if not (vectors_enabled and clean_q):
                 return []
-            return await self._vector_search(umos, clean_q, persona_id=persona_id, limit=fetch_k)
+            return await self._vector_search(umos, clean_q, persona_id=persona_id, limit=fetch_k, request_umo=umo)
 
         bm25_hits, vec_hits = await asyncio.gather(_run_bm25(), _run_vec())
 
@@ -234,12 +236,14 @@ class HybridRecallService:
         return hits
 
     async def _vector_search(
-        self, umo: str | Sequence[str], query: str, *, persona_id: str = "", limit: int = 24
+        self, umo: str | Sequence[str], query: str, *, persona_id: str = "", limit: int = 24, request_umo: str = "",
     ) -> list[tuple[MemoryRecord, float]]:
         self.vector_cache.configure(max_mb=self.config.get("memory_vector_cache_max_mb", 64))
         provider_id = str(self.config.get("embedding_provider_id", "")).strip()
         try:
-            vectors = await self.handle.llm.embed([query], provider_id=provider_id)
+            vectors = await self.handle.llm.embed([query], provider_id=provider_id,
+                                                  umo=request_umo or (umo if isinstance(umo, str) else ""))
+            self._embed_warned = False
         except Exception as exc:
             if not self._embed_warned:
                 self._embed_warned = True
@@ -281,7 +285,7 @@ class HybridRecallService:
             rerank_pid = str(self.config.get("rerank_provider_id", "")).strip()
             try:
                 ranked = await self.handle.llm.rerank(
-                    query, docs, top_n=min(limit, len(hits)), provider_id=rerank_pid, timeout=1.2
+                    query, docs, top_n=min(limit, len(hits)), provider_id=rerank_pid, timeout=1.2, umo=_RERANK_UMO.get()
                 )
                 if isinstance(ranked, list) and ranked:
                     reordered: list[RecallHit] = []
@@ -339,18 +343,20 @@ class HybridRecallService:
         if use_vector is not None:
             ret_kwargs["use_vector"] = use_vector
 
+        scopes = resolve_recall_umos(umo, persona_id=persona_id, config=self.config)
+        start_revision = await self.store.arun(lambda: self.store.get_privacy_revision(scopes))
         raw_hits = await self.handle.slots.invoke("memory.retriever", umo, query, **ret_kwargs)
         hits = [h if isinstance(h, RecallHit) else RecallHit(**h) for h in (raw_hits or [])]
         rerank_query = query
         focus_terms: list[str] = []
         focus_sender_id = ""
-        umos = resolve_recall_umos(umo, persona_id=persona_id, config=self.config)
+        umos = scopes
 
         intent = detect_speaker_recall_intent(query, sender_id=sender_id, sender_name=sender_name)
         if intent != "none":
             identities = await self.store.arun(
                 lambda: resolve_speaker_identities(
-                    self.store, umos, sender_id=sender_id, sender_name=sender_name, config=self.config
+                    self.store, umos, sender_id=sender_id, sender_name=sender_name, config=self.config, persona_id=persona_id
                 )
             )
             if intent == "check_alias":
@@ -381,10 +387,10 @@ class HybridRecallService:
                 focus_terms = list(identities)
                 focus_sender_id = sender_id
 
-        if intent == "none" and hits and umos:
+        if intent == "none" and hits and umos and self.config.get("learning_enabled", True):
             mentioned = await self.store.arun(
                 lambda: resolve_mentioned_members(
-                    self.store, umos, query, exclude_member_ids=[sender_id] if sender_id else ()
+                    self.store, umos, query, exclude_member_ids=[sender_id] if sender_id else (), persona_id=persona_id
                 )
             )
             if mentioned:
@@ -410,7 +416,12 @@ class HybridRecallService:
             if self.handle.slots.get_active("memory.reranker") == BUILTIN_PROVIDER_ID:
                 rerank_kw["fast_skip"] = eff_fast_skip
                 rerank_kw["force_full"] = force_full
-            reranked = await self.handle.slots.invoke("memory.reranker", rerank_query, hits, **rerank_kw)
+            # Preserve the external slot signature even when a custom reranker fails over to builtin.
+            token = _RERANK_UMO.set(umo)
+            try:
+                reranked = await self.handle.slots.invoke("memory.reranker", rerank_query, hits, **rerank_kw)
+            finally:
+                _RERANK_UMO.reset(token)
             hits = [h if isinstance(h, RecallHit) else RecallHit(**h) for h in (reranked or hits)]
             if focus_terms:
                 hits = apply_protagonist_weighting(hits, focus_terms, sender_id=focus_sender_id, strength=0.5)
@@ -424,6 +435,8 @@ class HybridRecallService:
                 # Preserve the speaker's verbatim match before near-duplicate suppression.
                 hits.sort(key=lambda h: not direct_self_match(h, query, sender_id))
         hits = self._assemble_final_hits(hits, query=query, limit=limit)
+        if hits and start_revision != await self.store.arun(lambda: self.store.get_privacy_revision(scopes)):
+            return []
         if touch and hits:
             ids = [h.memory_id for h in hits[:limit] if h.memory_id > 0]
             self._schedule_touch(ids)

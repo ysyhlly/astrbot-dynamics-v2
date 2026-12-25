@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import logging
 import time
+from itertools import islice
 from typing import Any
 
 from ..defaults import IMPRESSION_TRAIT_KEY
 from ..store import UnifiedMemoryStore
-from .feedback_utils import is_timing_miss_values
+from ..store.feedback_candidates import visible_cases
+from .feedback_utils import is_timing_miss
 
 logger = logging.getLogger("dynamics_memory.decision_context")
 
@@ -45,7 +47,7 @@ def compute_speaker_familiarity(
 
     imp_row = store.fetchone(
         """
-        SELECT value_json FROM learning_traits
+        SELECT id FROM learning_traits
         WHERE umo = ? AND member_id = ? AND category = 'impression' AND status = 'active'
           AND (? = '' OR persona_id = '' OR persona_id = ?)
         ORDER BY CASE WHEN trait_key = ? THEN 0 ELSE 1 END, updated_at DESC
@@ -56,7 +58,8 @@ def compute_speaker_familiarity(
     has_imp = imp_row is not None
     imp_summary = ""
     if imp_row is not None:
-        val = store.loads_json(imp_row["value_json"], {})
+        trait = store.get_trait(imp_row["id"])
+        val = trait.value if trait else {}
         if isinstance(val, dict):
             imp_summary = str(val.get("summary") or "").strip()[:120]
 
@@ -105,42 +108,20 @@ def compute_recent_timing_stats(
     if persona_id:
         p_sql = " AND (persona_id = '' OR persona_id = ?)"
         params.append(persona_id)
-    params.append(max(1, min(int(limit), 50)))
-    rows = store.fetchall(
-        f"""
-        SELECT is_cold_room,human_verdict,verdict,signal_type,human_rewrite,reward_breakdown_json,
-               tags_json,emoji_reactions_json,emoji_reaction_bonus FROM utterance_feedback
-        WHERE umo = ? AND window_status = 'evaluated' AND status = 'active' AND replied_at >= ?{p_sql}
-        ORDER BY replied_at DESC, id DESC
-        LIMIT ?
-        """,
-        params,
+    rows = visible_cases(
+        store, f"umo=? AND window_status='evaluated' AND status='active' AND replied_at>=?{p_sql}",
+        params, descending=True,
     )
-    if not rows:
-        return {"evaluated_count": 0, "timing_miss_count": 0, "cold_room_count": 0, "timing_miss_rate": 0.0, "cold_room_rate": 0.0}
-
-    ev_cnt = len(rows)
-    cold_cnt = sum(bool(r["is_cold_room"]) for r in rows)
-    tm_cnt = 0
-    for r in rows:
-        info = store.loads_json(r["reward_breakdown_json"], {})
-        manual = info.get("manual_layer") if isinstance(info, dict) else None
-        if manual == "timing":
-            tm_cnt += 1
-        elif not (manual == "content" or str(r["human_rewrite"] or "").strip()):
-            verdict = r["human_verdict"] or r["verdict"]
-            if str(verdict).strip().lower() == "negative":
-                tm_cnt += is_timing_miss_values(
-                    verdict=verdict, signal_type=r["signal_type"], is_cold_room=bool(r["is_cold_room"]),
-                    tags=store.loads_json(r["tags_json"], []), emoji_reactions=store.loads_json(r["emoji_reactions_json"], []),
-                    emoji_reaction_bonus=r["emoji_reaction_bonus"],
-                )
+    cases = list(islice(rows, max(1, min(int(limit), 50))))
+    ev_cnt = len(cases)
+    cold_cnt = sum(f.is_cold_room for f in cases)
+    tm_cnt = sum(is_timing_miss(f) for f in cases)
     return {
         "evaluated_count": ev_cnt,
         "timing_miss_count": tm_cnt,
         "cold_room_count": cold_cnt,
-        "timing_miss_rate": round(tm_cnt / ev_cnt, 4),
-        "cold_room_rate": round(cold_cnt / ev_cnt, 4),
+        "timing_miss_rate": round(tm_cnt / ev_cnt, 4) if ev_cnt else 0.0,
+        "cold_room_rate": round(cold_cnt / ev_cnt, 4) if ev_cnt else 0.0,
     }
 
 
@@ -153,7 +134,8 @@ class DecisionContextService:
 
     def build_signals(self, umo: str, *, user_id: str = "", persona_id: str = "", now: float | None = None) -> dict[str, Any]:
         timing = compute_recent_timing_stats(self.store, umo, persona_id=persona_id, now=now)
-        familiarity = compute_speaker_familiarity(self.store, umo, user_id, persona_id=persona_id)
+        member = user_id if self.config.get("learning_enabled", True) else ""
+        familiarity = compute_speaker_familiarity(self.store, umo, member, persona_id=persona_id)
         summary_parts: list[str] = []
         if timing["evaluated_count"] > 0:
             summary_parts.append(

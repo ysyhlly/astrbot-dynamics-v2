@@ -13,7 +13,7 @@ class Flights:
         self.limit = limit
         self.tasks: dict[tuple, asyncio.Task] = {}
 
-    async def run(self, key: tuple, factory):
+    async def run(self, key: tuple, factory, *, copy_result: bool = True):
         task = self.tasks.get(key)
         if task is None:
             if len(self.tasks) >= self.limit:
@@ -29,7 +29,7 @@ class Flights:
 
             task.add_done_callback(finished)
         result = await asyncio.shield(task)
-        return deepcopy(result)
+        return deepcopy(result) if copy_result else result
 
     async def close(self):
         tasks = list(self.tasks.values())

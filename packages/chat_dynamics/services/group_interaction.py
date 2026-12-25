@@ -8,7 +8,7 @@ from ..sdk import model_profiles as profiles
 from ..sdk.expression import SOFT_BOUNDARY
 
 # Store only fixed, public expressions, never free-form quotes, personal facts or names.
-BITS = ("反向上分", "保底人", "非酋", "欧皇", "再来亿把", "下次一定", "电子榨菜",
+BITS = ("最后一把", "反向上分", "保底人", "非酋", "欧皇", "再来亿把", "下次一定", "电子榨菜",
         "玄学抽卡", "奶茶续命", "真香", "逃课流", "摸鱼大师", "人体闹钟", "一发入魂")
 STOP = re.compile(r"别(?:再)?(?:拿我|叫我|提(?:这个|那个|了)|玩(?:这个)?梗|开玩笑|说了|喊我|用这个梗|cue我)|不喜欢这样|不好笑|适可而止|到此为止|别闹|^够了[。！!]*$")
 PLAY = re.compile(r"哈哈|笑死|绷不住|好耶|乐死|玩梗|狗头")
@@ -143,6 +143,12 @@ def focused_history(history, dag, routing, msg_id, uid, limit=8):
     return [r for r in history if r.get("id") in keep]
 
 
+_OWN_LAST_ROUND = re.compile(
+    r"(?:(?:我|咱们?|今晚|今天|这次|真的?|再来|打完|再打|就|这是|绝对|保证|真的是)[，, ]*){0,5}"
+    r"最后一把(?:[，, ]*(?:了|啦|啊|嗷|真(?:的|是)|就睡(?:了)?|就下(?:线)?|就收手|真的最后一把)){0,3}[。！!~～…]*"
+)
+
+
 def learn_member(state, who, trigger, reply, now):
     members = state.setdefault("members", {})
     old = members.pop(who, {})
@@ -159,7 +165,7 @@ def learn_member(state, who, trigger, reply, now):
         style = "play" if PLAY.search(trigger) else "short" if len(trigger) <= 8 else "detail" if len(trigger) >= 36 else "other"
         old["habits"] = (old.get("habits", []) + [style])[-12:]
         for bit in BITS:
-            if bit not in trigger:
+            if bit not in trigger or (bit == "最后一把" and not _OWN_LAST_ROUND.fullmatch(trigger.strip())):
                 continue
             signals = old.setdefault("bits", {}).setdefault(bit, [0, 0, 0])
             if not signals[0] or now - signals[1] >= 600:
@@ -180,6 +186,10 @@ def member_hint(state, who, text, now):
         return ""
     for bit, (count, last, used) in member.get("bits", {}).items():
         if bit in BITS and count >= 2 and used and 21600 <= now-used <= 7*86400 and now-last <= 7*86400:
+            if bit == "最后一把":
+                if _OWN_LAST_ROUND.fullmatch(text.strip()):
+                    return "你俩之前都说过「最后一把」。真觉得好笑才接这个梗，不编次数、输赢或作息，不劝人继续玩。"
+                continue
             if bit in text or (bit in ("欧皇","非酋","一发入魂","保底人","玄学抽卡") and re.search("抽卡|出货|又歪了",text)):
                 return f"你们都用过「{bit}」，贴切才接。对方没说次数和结果细节，别补数字，别下结论。"
     habits = member.get("habits", [])

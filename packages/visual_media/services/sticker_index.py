@@ -190,8 +190,10 @@ class StickerSearchIndex:
 
     def score_snapshot(
         self, snapshot: StickerIndexSnapshot, *, query: str, query_vec: list[float] | None,
-        cfg: dict[str, Any], recent_ids: set[str], recent_phashes: list[str], limit: int,
+        cfg: dict[str, Any], recent_ids: set[str], recent_phashes: list[str], limit: int | None,
+        category: str = "", favorite_only: bool = False,
     ) -> list[StickerSearchResult]:
+        """Rank eligible hits. A page needs the full filtered count before slicing."""
         if not snapshot.entries:
             return []
         q_clean = str(query or "").strip()
@@ -206,6 +208,8 @@ class StickerSearchIndex:
         )
         results: list[StickerSearchResult] = []
         for idx, entry in enumerate(snapshot.entries):
+            if (category and entry.category != category) or (favorite_only and not entry.is_favorite):
+                continue
             doc_set = snapshot.doc_sets[idx]
             overlap = sorted(q_set & doc_set)
             jaccard = len(overlap) / max(1, len(q_set | doc_set)) if q_set else 0.0
@@ -228,6 +232,8 @@ class StickerSearchIndex:
                     sticker=entry, score=score, lexical_score=lexical, embedding_score=emb_score, matched_terms=overlap[:6],
                 ))
         results.sort(key=lambda r: (r.score, r.sticker.is_favorite, -r.sticker.use_count), reverse=True)
+        if limit is None:
+            return results
         return results[: max(1, min(int(limit), 50))]
 
 

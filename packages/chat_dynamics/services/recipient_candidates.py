@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ..models import ConversationNode, RoutingResult
-from .graph_identity import match_bot_call, quote_author
+from .graph_identity import ALL, match_bot_call, quote_author
 from .topic_state import ending, text_keys, usable
 
 if TYPE_CHECKING:
@@ -21,7 +21,6 @@ LIMIT = 3
 LIFETIME = 900.0
 ACTIVE = 120.0
 EDGE = "recipient_edge"
-ALL = frozenset({"all", "@all", "全体成员", "所有人"})
 _NOISE = re.compile(
     r"^(?:[哈呵嗯哦啊噢草艹唉笑诶哎呃嘻好]+|6+|[+＋]1|ok|确实|是的|没错|笑死我?了?|牛[逼批]|收到|可以|对+)[呀啊吧~～。!！?？]*$",
     re.I,
@@ -42,10 +41,12 @@ _QUESTION = re.compile(
 _PRICE = re.compile(r"多少[钱元块]|多少钱|多贵|价[钱格位]|花了多少|买了多少|多少买|几块|多[少小]米|什么价|预算多少")
 _TIME = re.compile(r"几点|何时|什么时候|哪天|啥时候|多久|晚上.*(?:来|上|约|开|玩|打).*吗")
 _AMOUNT = re.compile(
-    r"(?:\d+(?:\.\d+)?|[零〇一两二三四五六七八九十百千万]+)(?:[块元圆刀]|人民币|[kKwW](?![a-zA-Z])|[，, ]*(?:二手|包邮|入的|买的))|[一两二三四五六七八九][百千万][零〇一两二三四五六七八九十百千]*|\d{2,5}$"
+    r"(?:\d+(?:\.\d+)?|[零〇一两二三四五六七八九十百千万]+)(?:[块元圆刀]|人民币|[kKwW](?![a-zA-Z])|[，, ]*(?:二手|包邮|入的|买的))|[一两二三四五六七八九][百千万][零〇一两二三四五六七八九十百千]*"
+    r"|(?<!\d)(?<![零〇一两二三四五六七八九十\d][:：点时])\d{2,5}$"
 )
+CLOCK_HM = r"(?<!\d)(?:[01]?\d|2[0-3])[:：][0-5]\d(?!\d)"
 _CLOCK = re.compile(
-    r"(?:[零〇一两二三四五六七八九十百\d]+(?:点|时|分钟|小时|周|天后)|\d{1,2}[:：]\d{2}|今晚|明早|明天|后天|周[一二三四五六日天])"
+    rf"(?:[零〇一两二三四五六七八九十百\d]+(?:点|时|分钟|小时|周|天后)|{CLOCK_HM}|今晚|明早|明天|后天|周[一二三四五六日天])"
 )
 _MEDIA = re.compile(r"\[(?:图片|语音|视频|表情|动画表情|文件|合并转发|引用|转发消息|CQ:)[^]]*]", re.I)
 _NAME = re.compile(r"[\w\u3400-\u9fff·\-]{2,20}")
@@ -140,10 +141,11 @@ def directed(dag, n: ConversationNode) -> tuple[str, ...]:
 def answer_shape(question: str, reply: str) -> bool:
     if _QUESTION.search(reply):
         return False
+    clock = _CLOCK.search(reply)
     if _PRICE.search(question):
-        return bool(_AMOUNT.search(reply) and not _CLOCK.search(reply))
+        return bool(not clock and _AMOUNT.search(reply))
     if _TIME.search(question):
-        return bool(_CLOCK.search(reply) and not _AMOUNT.search(reply))
+        return bool(clock and not _AMOUNT.search(reply))
     return False
 
 
@@ -201,6 +203,18 @@ class Result:
     targets: tuple[str, ...] = ()
     confidence: float = 0.0
     evidence: tuple[str, ...] = ()
+
+
+def speech_direction(
+    node: ConversationNode, prior: list[ConversationNode], bot: str, names: tuple[str, ...],
+) -> Result | None:
+    """Clear textual changes of audience, after platform anchors and bot vocatives."""
+    text = node.text.strip()
+    if peer := called_peer(text, [node, *prior], node.user_id, bot, names):
+        return Result("single", "peer_call", (peer,), 0.93)
+    if _ROOM.search(text) or _SHIFT.search(text):
+        return Result("room", "public")
+    return None
 
 
 @dataclass(slots=True)
@@ -263,8 +277,8 @@ def prepare(
         return plan.freeze("unknown", "excluded")
     parent = dag.quoted(node) if node.reply_to_id else None
     plan.quoted = quote_author(node.metadata) or (parent.user_id if parent else "")
-    if node.mentioned_users:
-        people = tuple(dict.fromkeys(u for u in node.mentioned_users if u and u not in ALL))
+    if node.mentioned_users or node.metadata.get("at_all"):
+        people = tuple(dict.fromkeys(u for u in node.mentioned_users if u and u.casefold() not in ALL))
         if not people:
             return plan.freeze("room", "at_all")
         kind = "multi" if len(people) > 1 else "self" if people == (node.user_id,) else "single"
@@ -285,10 +299,9 @@ def prepare(
         return plan.freeze("unknown", "mixed" if node.metadata.get("multi_speaker_ambient") else "media")
     prior = recent(dag, node, excluded or set())
     plan.limit = len(prior)
-    if peer := called_peer(text, [node, *prior], node.user_id, bot, names):
-        return plan.freeze("single", "peer_call", (peer,), 0.93)
-    if _ROOM.search(text) or _SHIFT.search(text):
-        return plan.freeze("room", "public")
+    if direction := speech_direction(node, prior, bot, names):
+        plan.fixed = plan.result = direction
+        return plan
     plan.ongoing = bool(route.ongoing_bot_thread and route.bot_is_addressee and bot)
     if ending(text) or _NOISE.fullmatch(text) or not re.search(r"[\w\u3400-\u9fff]", text):
         return (

@@ -406,3 +406,46 @@ CREATE TABLE IF NOT EXISTS autonomy_life (
 CREATE INDEX IF NOT EXISTS idx_life_persona_time ON autonomy_life(persona_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_life_operation_time ON autonomy_life(persona_id,operation,created_at DESC);
 """
+
+# A completed chapter or article consumes one read, even without a retained note.
+SCHEMA_V12_SQL = """
+CREATE TABLE IF NOT EXISTS horizon_read_receipts (
+    read_id TEXT PRIMARY KEY,
+    persona_id TEXT NOT NULL,
+    completed_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hread_persona_time ON horizon_read_receipts(persona_id,completed_at);
+INSERT OR IGNORE INTO horizon_read_receipts(read_id,persona_id,completed_at)
+    SELECT note_id,persona_id,created_at FROM reading_notes;
+-- The offline importer writes directly to reading_notes. Editing or reviewing
+-- a note via INSERT OR REPLACE must not change the original completion time.
+CREATE TRIGGER IF NOT EXISTS horizon_note_receipt AFTER INSERT ON reading_notes
+WHEN NOT EXISTS (SELECT 1 FROM horizon_read_receipts WHERE read_id=NEW.note_id)
+BEGIN
+    INSERT INTO horizon_read_receipts(read_id,persona_id,completed_at)
+        VALUES (NEW.note_id,NEW.persona_id,NEW.created_at);
+END;
+
+CREATE TABLE IF NOT EXISTS horizon_book_continuity (
+    book_id TEXT NOT NULL REFERENCES horizon_books(book_id) ON DELETE CASCADE,
+    note_id TEXT NOT NULL,
+    chapter_index INTEGER NOT NULL,
+    continuity_json TEXT NOT NULL,
+    PRIMARY KEY(book_id,note_id)
+);
+CREATE INDEX IF NOT EXISTS idx_book_continuity_note ON horizon_book_continuity(note_id);
+CREATE INDEX IF NOT EXISTS idx_book_continuity_chapter ON horizon_book_continuity(book_id,chapter_index DESC);
+
+-- Preserve the order of contributions while a topic depends on reading.
+-- NULL note_id is manual. NULL summary is a boost, never independent evidence.
+CREATE TABLE IF NOT EXISTS horizon_interest_sources (
+    seq INTEGER PRIMARY KEY,
+    interest_id TEXT NOT NULL REFERENCES staged_interests(interest_id) ON DELETE CASCADE,
+    note_id TEXT,
+    summary TEXT,
+    heat REAL NOT NULL,
+    reinforced_at REAL NOT NULL,
+    UNIQUE(interest_id,note_id)
+);
+CREATE INDEX IF NOT EXISTS idx_hinterest_note ON horizon_interest_sources(note_id);
+"""

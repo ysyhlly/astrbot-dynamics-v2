@@ -184,7 +184,8 @@ def test_retry_rechecks_room_evidence_and_budget(tmp_path: Path, event: str, rea
             result = await s.run()
             assert result["reason"] == reason and result["llm_calls"] == calls, result
             assert not s.captured and not s.svc.repo.pending_outcomes_for_umo(UMO)
-            assert s.ledger.get(result["intent_id"])["status"] == "pending"
+            expected = "cancelled" if event in {"revoked", "edited", "revoked_on_retry"} else "pending"
+            assert s.ledger.get(result["intent_id"])["status"] == expected
         finally:
             await s.close()
     asyncio.run(run())

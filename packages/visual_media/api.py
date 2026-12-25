@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -17,8 +16,8 @@ from .defaults import (
     DEFAULT_CATEGORIES,
     OFFICIAL_TAB_ID,
     OFFICIAL_TAB_ORDER,
-    PHASH_HAMMING_THRESHOLD,
 )
+from .models import StickerEntry
 from .services import (
     GenerationService,
     PromptTemplateService,
@@ -26,6 +25,8 @@ from .services import (
     StickerLibraryService,
     StickerSplitter,
 )
+from .services.gallery_pools import inventory, pending_page
+from .services.gallery_scope import check_duplicate_group, upload_scope
 from .services.sticker_utils import sniff_image_mime
 from .store import VisualStore
 
@@ -101,12 +102,6 @@ def register_visual_api(
         api_prefix=API_PREFIX,
     )
 
-    dup_cache: dict[str, Any] = {"count": 0, "ts": 0.0, "stickers": -1, "threshold": -1}
-
-    def _default_phash_threshold() -> int:
-        raw = library._cfg().get("phash_hamming_threshold")
-        return max(0, min(128, PHASH_HAMMING_THRESHOLD if raw is None or raw == "" else _as_int(raw, PHASH_HAMMING_THRESHOLD)))
-
     async def get_overview(
         query: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
@@ -117,18 +112,13 @@ def register_visual_api(
         counts["templates"] = len(templates.list_templates()) if templates is not None else 0
         counts["quota_rules"] = len(limits.list_state()["rules"]) if limits is not None else 0
         facets = store.facet_counts()
-        now = time.monotonic()
-        th = _default_phash_threshold()
-        if dup_cache["stickers"] != counts["stickers"] or dup_cache["threshold"] != th or (now - dup_cache["ts"]) > 60.0:
-            dup_count = len(await asyncio.to_thread(library.find_duplicate_clusters, threshold=th))
-            dup_cache.update({"count": dup_count, "ts": now, "stickers": counts["stickers"], "threshold": th})
         return {
             "status": "ok",
             "counts": counts,
             "facets": facets,
             "active_image_backend": handle.slots.get_active("visual.image_backend"),
             "categories": list(DEFAULT_CATEGORIES),
-            "duplicate_clusters": int(dup_cache["count"]),
+            **await asyncio.to_thread(inventory, library),
         }
 
     async def list_stickers(
@@ -148,6 +138,14 @@ def register_visual_api(
         )
         return {"status": "ok", **page}
 
+    async def _collect_gallery_sticker(*, scope_mode: str, origin_scope: str, **fields: Any) -> tuple[StickerEntry, bool]:
+        entry, created = await library.collect_sticker(scope_mode=scope_mode, origin_scope=origin_scope, **fields)
+        if not created and scope_mode == "group":
+            check_duplicate_group(entry, origin_scope)
+        elif not created and entry.scope_mode != scope_mode:
+            raise ValueError("重复图片的可见范围不同，请在图库中核对原图。")
+        return entry, created
+
     async def upload_sticker(
         query: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
@@ -156,7 +154,7 @@ def register_visual_api(
         p = _merge_params(query, body, kwargs)
         if p.get("file_path"):
             raise ValueError("REST API does not accept raw file_path; send image_base64.")
-        entry, created = await library.collect_sticker(
+        entry, created = await _collect_gallery_sticker(
             image_bytes=_validate_image_bytes_param(p.get("image_bytes")),
             image_base64=str(p.get("image_base64") or ""),
             category=str(p.get("category") or "general"),
@@ -166,8 +164,7 @@ def register_visual_api(
             scenes=p.get("scenes"),
             emotions=p.get("emotions"),
             character=str(p.get("character") or ""),
-            scope_mode=str(p.get("scope_mode") or "public"),
-            origin_scope=str(p.get("origin_scope") or ""),
+            **upload_scope(p),
             allow_visual_dup=_as_bool(p.get("allow_visual_dup"), False),
         )
         return {"status": "ok", "created": created, "sticker": entry.to_dict()}
@@ -180,16 +177,24 @@ def register_visual_api(
         p = _merge_params(query, body, kwargs)
         scope_raw = str(p.get("scope_mode") or "").strip()
         scope_modes = (scope_raw,) if scope_raw else ("public", "group")
-        hits = await library.search_stickers(
+        limit = max(1, min(50, _as_int(p.get("limit"), 12)))
+        offset = max(0, _as_int(p.get("offset"), 0))
+        hits, total = await library.search_stickers_page(
             str(p.get("query") or p.get("q") or ""),
             character=str(p.get("character") or "").strip(),
+            category=str(p.get("category") or "").strip(),
+            favorite_only=_as_bool(p.get("favorite"), False),
             scope_modes=scope_modes,
             scope_key=str(p.get("scope_key") or "").strip(),
             persona_id=str(p.get("persona_id") or "").strip(),
-            limit=_as_int(p.get("limit"), 12),
+            limit=limit,
+            offset=offset,
             use_embeddings=_as_bool(p.get("use_embeddings"), True),
         )
-        return {"status": "ok", "count": len(hits), "items": [h.to_dict() for h in hits]}
+        return {
+            "status": "ok", "count": len(hits), "total": total, "limit": limit, "offset": offset,
+            "items": [h.to_dict() for h in hits],
+        }
 
     async def update_sticker(
         query: dict[str, Any] | None = None,
@@ -200,7 +205,7 @@ def register_visual_api(
         sticker_id = str(p.get("sticker_id") or "").strip()
         if not sticker_id:
             raise ValueError("sticker_id is required.")
-        entry = await library.update_sticker(sticker_id, p)
+        entry = await library.update_sticker(sticker_id, p, gallery=True)
         return {"status": "ok", "sticker": entry.to_dict()}
 
     async def delete_sticker(
@@ -230,7 +235,6 @@ def register_visual_api(
         default_cat = str(p.get("category") or "general")
         default_tags = p.get("tags")
         default_char = str(p.get("character") or "")
-        default_scope = str(p.get("scope_mode") or "public")
         default_dup = _as_bool(p.get("allow_visual_dup"), False)
 
         results: list[dict[str, Any]] = []
@@ -247,7 +251,7 @@ def register_visual_api(
                 results.append({"index": idx, "ok": False, "error": "raw_file_path_not_allowed"})
                 continue
             try:
-                entry, created = await library.collect_sticker(
+                entry, created = await _collect_gallery_sticker(
                     image_bytes=_validate_image_bytes_param(raw.get("image_bytes")),
                     image_base64=str(raw.get("image_base64") or ""),
                     category=str(raw.get("category") or default_cat),
@@ -257,8 +261,7 @@ def register_visual_api(
                     scenes=raw.get("scenes"),
                     emotions=raw.get("emotions"),
                     character=str(raw.get("character") or default_char),
-                    scope_mode=str(raw.get("scope_mode") or default_scope),
-                    origin_scope=str(raw.get("origin_scope") or ""),
+                    **upload_scope(raw, p),
                     allow_visual_dup=_as_bool(raw.get("allow_visual_dup"), default_dup),
                 )
                 if created:
@@ -268,7 +271,8 @@ def register_visual_api(
                 results.append({"index": idx, "ok": True, "created": created, "sticker": entry.to_dict()})
             except Exception as exc:
                 failed_count += 1
-                results.append({"index": idx, "ok": False, "error": str(exc)[:200]})
+                message = str(exc)[:200] if isinstance(exc, ValueError) else "上传失败，请重试"
+                results.append({"index": idx, "ok": False, "error": message})
         return {
             "status": "ok",
             "uploaded_count": created_count + duplicate_count,
@@ -290,7 +294,7 @@ def register_visual_api(
         action = str(p.get("action") or "").strip()
         changes = {
             k: p[k]
-            for k in ("category", "tags", "add_tags", "scenes", "emotions", "character", "scope_mode", "is_favorite")
+            for k in ("category", "tags", "add_tags", "scenes", "emotions", "character", "scope_mode", "origin_scope", "is_favorite")
             if k in p
         }
         result = await library.batch_operate(
@@ -308,7 +312,7 @@ def register_visual_api(
     ) -> dict[str, Any]:
         p = _merge_params(query, body, kwargs)
         raw_th = p.get("threshold")
-        default_th = _default_phash_threshold()
+        default_th = library.duplicate_threshold()
         threshold = max(0, min(128, default_th if raw_th is None or raw_th == "" else _as_int(raw_th, default_th)))
         clusters = await asyncio.to_thread(library.duplicate_clusters_detailed, threshold=threshold)
         return {"status": "ok", "threshold": threshold, "count": len(clusters), "clusters": clusters}
@@ -323,13 +327,44 @@ def register_visual_api(
         remove_ids = p.get("remove_ids")
         if not keeper_id or not isinstance(remove_ids, list):
             raise ValueError("keeper_id and remove_ids list are required.")
+        if _as_bool(p.get("preview"), False):
+            plan = await asyncio.to_thread(library.archive.preview, keeper_id, remove_ids, _as_bool(p.get("merge_tags"), True))
+            return {"status": "ok", **plan}
         res = await library.merge_duplicates(
             keeper_id,
             remove_ids,
             merge_tags=_as_bool(p.get("merge_tags"), True),
             remove_file=_as_bool(p.get("remove_file"), True),
+            preview_token=str(p["preview_token"]) if "preview_token" in p else None,
         )
         return {"status": "ok", **res}
+
+    async def list_pending(query=None, body=None, **kwargs: Any) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        page = await asyncio.to_thread(
+            pending_page, library, str(p.get("source") or ""), str(p.get("age") or ""),
+            _as_bool(p.get("duplicates")), _as_int(p.get("limit"), 24), _as_int(p.get("offset"), 0),
+        )
+        return {"status": "ok", **page}
+
+    async def archive_pending(query=None, body=None, **kwargs: Any) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        if _as_bool(p.get("preview")):
+            res = await asyncio.to_thread(library.archive.preview, "", p.get("sticker_ids"), False)
+        else:
+            res = await asyncio.to_thread(
+                library.archive.commit, "", p.get("sticker_ids"), False, str(p.get("preview_token") or "")
+            )
+        return {"status": "ok", **res}
+
+    async def list_archives(query=None, body=None, **kwargs: Any) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        page = await asyncio.to_thread(library.archive.list_archives, _as_int(p.get("limit"), 20), _as_int(p.get("offset"), 0))
+        return {"status": "ok", **page}
+
+    async def restore_archive(query=None, body=None, **kwargs: Any) -> dict[str, Any]:
+        p = _merge_params(query, body, kwargs)
+        return {"status": "ok", **await asyncio.to_thread(library.archive.restore, str(p.get("archive_id") or ""))}
 
     async def reindex_stickers(
         query: dict[str, Any] | None = None,
@@ -358,6 +393,7 @@ def register_visual_api(
         cfg = library._cfg()
         transparent = _as_bool(p.get("transparent"), bool(cfg.get("split_transparent_default", True)))
         save_to_lib = _as_bool(p.get("save_to_library"), False)
+        target = upload_scope(p) if save_to_lib else {}
         include_preview = _as_bool(p.get("include_preview_base64"), not save_to_lib)
         raw_tol = p.get("tolerance")
         raw_pad = p.get("padding")
@@ -382,12 +418,12 @@ def register_visual_api(
         items: list[dict[str, Any]] = []
         for piece in pieces:
             if save_to_lib:
-                entry, _ = await library.collect_sticker(
+                entry, _ = await _collect_gallery_sticker(
                     image_bytes=piece.image_bytes,
                     category=str(p.get("category") or "general"),
                     character=str(p.get("character") or ""),
                     tags=p.get("tags"),
-                    scope_mode=str(p.get("scope_mode") or "public"),
+                    **target,
                     allow_visual_dup=True,
                 )
                 piece.sticker_id = entry.sticker_id
@@ -407,25 +443,44 @@ def register_visual_api(
         raw_items = p.get("items")
         if not isinstance(raw_items, list) or not raw_items:
             raise ValueError("items must be a non-empty list of selected split pieces.")
+        if len(raw_items) > 64:
+            raise ValueError("每次最多保存 64 张切片，请分批提交。")
+        # Keep the original successful sticker list. Only receipts are positional,
+        # including malformed inputs, failed writes and exact duplicates.
         saved: list[dict[str, Any]] = []
-        for raw in raw_items[:64]:
+        receipts: list[dict[str, Any]] = []
+        for idx, raw in enumerate(raw_items):
             if not isinstance(raw, dict):
+                receipts.append({"index": idx, "ok": False, "error": "切片格式无效"})
                 continue
             b64 = str(raw.get("image_base64") or raw.get("preview_base64") or "").strip()
             if not b64:
+                receipts.append({"index": idx, "ok": False, "error": "缺少切片图片"})
                 continue
-            entry, _ = await library.collect_sticker(
-                image_base64=b64,
-                category=str(raw.get("category") or p.get("category") or "general"),
-                description=str(raw.get("description") or ""),
-                overlay_text=str(raw.get("overlay_text") or ""),
-                tags=raw.get("tags") if raw.get("tags") is not None else p.get("tags"),
-                character=str(raw.get("character") or p.get("character") or ""),
-                scope_mode=str(raw.get("scope_mode") or p.get("scope_mode") or "public"),
-                allow_visual_dup=True,
-            )
+            try:
+                entry, created = await _collect_gallery_sticker(
+                    image_base64=b64,
+                    category=str(raw.get("category") or p.get("category") or "general"),
+                    description=str(raw.get("description") or ""),
+                    overlay_text=str(raw.get("overlay_text") or ""),
+                    tags=raw.get("tags") if raw.get("tags") is not None else p.get("tags"),
+                    character=str(raw.get("character") or p.get("character") or ""),
+                    **upload_scope(raw, p),
+                    allow_visual_dup=True,
+                )
+            except ValueError as exc:
+                receipts.append({"index": idx, "ok": False, "error": str(exc)[:160]})
+                continue
+            except Exception:
+                # Do not expose file paths or database details in a per-piece error.
+                receipts.append({"index": idx, "ok": False, "error": "保存失败，请重试"})
+                continue
             saved.append(entry.to_dict())
-        return {"status": "ok", "saved_count": len(saved), "items": saved}
+            receipts.append({"index": idx, "ok": True, "created": created, "sticker_id": entry.sticker_id})
+        return {
+            "status": "ok", "saved_count": len(saved), "failed_count": len(raw_items) - len(saved),
+            "items": saved, "receipts": receipts,
+        }
 
     async def get_sticker_preview(
         query: dict[str, Any] | None = None,
@@ -466,7 +521,11 @@ def register_visual_api(
         ("POST", f"{API_PREFIX}/stickers/batch_upload", batch_upload_stickers, "批量上传表情包（拖拽/粘贴队列，单次最多 20 张）"),
         ("POST", f"{API_PREFIX}/stickers/batch", batch_stickers, "批量删除或批量修改表情包标签分类"),
         ("GET", f"{API_PREFIX}/stickers/duplicates", list_duplicates, "扫描视觉重复表情包簇"),
-        ("POST", f"{API_PREFIX}/stickers/duplicates/merge", merge_duplicates, "一键合并视觉重复表情包"),
+        ("POST", f"{API_PREFIX}/stickers/duplicates/merge", merge_duplicates, "预览或合并所选相似表情包"),
+        ("GET", f"{API_PREFIX}/stickers/pending", list_pending, "按来源、库龄及相似候选筛选待审图"),
+        ("POST", f"{API_PREFIX}/stickers/pending/archive", archive_pending, "预览或隔离待审图"),
+        ("GET", f"{API_PREFIX}/stickers/archives", list_archives, "查询图库隔离记录"),
+        ("POST", f"{API_PREFIX}/stickers/archives/restore", restore_archive, "恢复图片与角色绑定"),
         ("POST", f"{API_PREFIX}/stickers/reindex", reindex_stickers, "重建表情包语义向量索引"),
         ("POST", f"{API_PREFIX}/stickers/split", split_sheet, "切分表情包合图（自动/网格/轮廓，返回单张预览）"),
         ("POST", f"{API_PREFIX}/stickers/split/commit", commit_split_pieces, "选择性保存切分后的表情包入库"),

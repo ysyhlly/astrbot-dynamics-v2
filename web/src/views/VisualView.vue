@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import { apiGet } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
+import { navigate } from "@/composables/consoleNavigation";
 import { confirmDiscardDirty } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import VisualGalleryTab from "@/views/visual/VisualGalleryTab.vue";
@@ -23,9 +24,7 @@ const subtab = ref<VisualSubtab>("stickers");
 
 async function selectSubtab(next: VisualSubtab) {
   if (next === subtab.value) return;
-  const ok = await confirmDiscardDirty("切换子标签页");
-  if (!ok) return;
-  subtab.value = next;
+  if (typeof navigate === "function" ? await navigate({tab:"visual", sub:next}) : await confirmDiscardDirty("切换子标签页")) subtab.value = next;
 }
 const overview = ref<VisualOverview>({});
 const categories = computed(() => overview.value.categories ?? ["general", "reaction", "cute"]);
@@ -34,7 +33,7 @@ async function loadOverview() {
   try {
     overview.value = await apiGet<VisualOverview>(`${props.apiPrefix}/overview`);
   } catch (err) {
-    pushToast(`加载视觉工坊概览失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    pushToast(`加载群间视觉概览失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
@@ -45,7 +44,7 @@ onMounted(loadOverview);
   <div class="stack">
     <div class="row-between">
       <div>
-        <h2 class="section-heading">视觉工坊 · 表情画廊、智能切图与多模态创作</h2>
+        <h2 class="section-heading">群间视觉 · 表情画廊、智能切图与多模态创作</h2>
         <p class="card-desc">
           实景表情缩略图画廊（支持灯箱预览、行内编辑、批量管理与重复合并）、交互切图、角色参考与生图策略。
         </p>
@@ -146,3 +145,6 @@ onMounted(loadOverview);
     />
   </div>
 </template>
+
+
+

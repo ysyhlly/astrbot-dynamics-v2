@@ -103,6 +103,9 @@ class MemoryRecord:
     metadata: dict[str, Any] = field(default_factory=dict)
     id: int = 0
 
+    # created_at anchors the statement's age. Zero means legacy insertion time unknown.
+    stored_at: float = 0.0
+
     def temporal_score(self, now: float | None = None) -> float:
         """Gentle created_at-anchored decay that breaks the last_accessed_at Matthew Effect."""
         ref = time.time() if now is None else float(now)

@@ -40,7 +40,8 @@ export const confirmState = reactive<ConfirmState>({
 
 let activeResolver: ((ok: boolean) => void) | null = null;
 
-export function confirmAction(options: ConfirmOptions): Promise<boolean> {
+export function confirmAction(options: ConfirmOptions, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
   if (activeResolver) {
     activeResolver(false);
     activeResolver = null;
@@ -57,12 +58,22 @@ export function confirmAction(options: ConfirmOptions): Promise<boolean> {
   confirmState.open = true;
 
   return new Promise<boolean>((resolve) => {
-    activeResolver = resolve;
+    const cancel = () => {
+      if (activeResolver === finish) resolveConfirm(false);
+    };
+    const finish = (ok: boolean) => {
+      signal?.removeEventListener("abort", cancel);
+      resolve(ok);
+    };
+    activeResolver = finish;
+    signal?.addEventListener("abort", cancel, { once: true });
   });
 }
 
 export function resolveConfirm(accepted: boolean) {
   confirmState.open = false;
+  // A cancelled prompt may contain a memory excerpt from the previous room.
+  confirmState.target = confirmState.message = confirmState.warning = "";
   const resolver = activeResolver;
   activeResolver = null;
   if (resolver) resolver(accepted);

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, onMounted, onScopeDispose, reactive, ref, watch } from "vue";
 import { apiGet, apiPost } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
@@ -41,6 +41,8 @@ export interface BiographyRow {
   tier?: string;
   points?: number;
   event_count?: number;
+  privacy_revision?: number;
+  updated_at?: number;
   style?: string;
   content?: string;
   hidden?: boolean;
@@ -154,7 +156,14 @@ const bioCompileForm = reactive({ umo: "", member_id: "", member_name: "", style
 
 const bioEditorOpen = ref(false);
 const bioEditorBusy = ref(false);
-const bioEditForm = reactive({ umo: "", member_id: "", member_name: "", tier: "小记", style: "official", content: "" });
+const bioOriginal = ref<BiographyRow | null>(null);
+const bioEditForm = reactive({ member_name: "", tier: "小记", style: "official", content: "" });
+const bioStyleConflict = computed(() => {
+  const source = bioOriginal.value;
+  if (!source || (source.style || "official") === bioEditForm.style) return false;
+  return biographies.value.some((row) => row.umo === source.umo && row.member_id === source.member_id
+    && row.id !== source.id && (row.style || "official") === bioEditForm.style);
+});
 
 // Culture create/edit modal
 const cultureModalOpen = ref(false);
@@ -172,13 +181,28 @@ const cultureForm = reactive({
   status: "approved",
 });
 
-// Privacy manual hide form
+// Only the top-level selector can choose the privacy scope.
 const privacyForm = reactive({
-  umo: "",
   target_type: "member" as "member" | "event" | "culture",
   target_id: "",
   note: "",
 });
+const privacyBusy = ref(false);
+const privacyReady = ref(false);
+const privacyGroup = computed(() => {
+  const [instance, kind, ...room] = props.umo.split(":");
+  return instance?.trim() && /^(groupmessage|group_message|guildmessage|group)$/i.test(kind)
+    && room.join(":").trim() && props.availableUmos.includes(props.umo) ? props.umo : "";
+});
+const canWritePrivacy = computed(() => !!privacyGroup.value && privacyReady.value && !privacyBusy.value);
+let scopeController = new AbortController();
+onScopeDispose(() => scopeController.abort(), true);
+const requests = { volumes: 0, events: 0, biographies: 0, culture: 0, privacy: 0 };
+function beginRead(list: keyof typeof requests) {
+  const signal = scopeController.signal;
+  const id = ++requests[list];
+  return () => !signal.aborted && requests[list] === id;
+}
 
 function defaultUmo(): string {
   return props.umo.trim() || props.availableUmos[0] || "";
@@ -204,42 +228,52 @@ function formatTs(ts?: number): string {
 }
 
 async function loadVolumes() {
+  const current = beginRead("volumes");
   try {
     const res = await apiGet<{ items?: ChronicleVolume[] }>(`${props.apiPrefix}/chronicle/volumes`, {
       umo: props.umo || "",
       limit: 30,
     });
-    volumes.value = res?.items ?? [];
+    if (!current()) return;
+    volumes.value = (res?.items ?? []).filter(row => !props.umo || row.umo === props.umo);
   } catch (err) {
+    if (!current()) return;
     pushToast(`加载卷宗失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 async function loadEvents() {
+  const current = beginRead("events");
   try {
     const res = await apiGet<{ items?: ChronicleEvent[] }>(`${props.apiPrefix}/chronicle/events`, {
       umo: props.umo || "",
       status: eventStatusFilter.value || "all",
       limit: 100,
     });
-    events.value = res?.items ?? [];
+    if (!current()) return;
+    events.value = (res?.items ?? []).filter(row => !props.umo || row.umo === props.umo);
   } catch (err) {
+    if (!current()) return;
     pushToast(`加载群史事件失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 async function loadBiographies() {
+  const current = beginRead("biographies");
   try {
     const res = await apiGet<{ items?: BiographyRow[] }>(`${props.apiPrefix}/chronicle/biographies`, {
       umo: props.umo || "",
     });
-    biographies.value = res?.items ?? [];
+    if (!current()) return;
+    biographies.value = (res?.items ?? []).filter(row => !props.umo || row.umo === props.umo);
   } catch (err) {
+    if (!current()) return;
     pushToast(`加载成员传记失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 async function loadCulture() {
+  const current = beginRead("culture");
   try {
     const res = await apiGet<{ items?: CultureEntry[] }>(`${props.apiPrefix}/chronicle/culture`, {
       umo: props.umo || "",
@@ -247,21 +281,32 @@ async function loadCulture() {
       kind: cultureKindFilter.value || undefined,
       limit: 100,
     });
-    culture.value = res?.items ?? [];
+    if (!current()) return;
+    culture.value = (res?.items ?? []).filter(row => !props.umo || row.umo === props.umo);
   } catch (err) {
+    if (!current()) return;
     pushToast(`加载群文化词典失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 async function loadPrivacy() {
+  const current = beginRead("privacy");
+  privacyReady.value = false;
   try {
-    const res = await apiGet<{ privacy_revision?: number; items?: PrivacyHideRow[] }>(
-      `${props.apiPrefix}/chronicle/privacy`,
-      { umo: props.umo || "" }
+    const res = await apiGet<{ umo?: string; privacy_revision: number; items?: PrivacyHideRow[] }>(
+      `${props.apiPrefix}/chronicle/privacy`, { umo: props.umo }
     );
-    privacyRevision.value = res?.privacy_revision ?? 0;
-    privacyItems.value = res?.items ?? [];
+    if (!current()) return;
+    if ((res?.umo != null && res.umo !== props.umo) ||
+        !Number.isSafeInteger(res?.privacy_revision) || res.privacy_revision < 0) {
+      throw Error("会话或隐私版本不匹配，请刷新");
+    }
+    privacyRevision.value = res.privacy_revision;
+    privacyItems.value = (res.items ?? []).filter(row => !props.umo || row.umo === props.umo);
+    privacyReady.value = true;
   } catch (err) {
+    if (!current()) return;
+    privacyItems.value = [];
     pushToast(`加载隐私名单失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
@@ -444,6 +489,7 @@ async function saveEvent() {
         importance: Number(eventForm.importance),
         positive: eventForm.positive,
         risk: eventForm.risk,
+        corroborated: eventForm.corroborated,
         status: eventForm.status,
       });
       pushToast(`已更新群史事件 #${editingEventId.value}`, "success");
@@ -525,8 +571,7 @@ async function submitCompileBio() {
 }
 
 function openBioEditor(b: BiographyRow) {
-  bioEditForm.umo = b.umo || defaultUmo();
-  bioEditForm.member_id = b.member_id;
+  bioOriginal.value = { ...b };
   bioEditForm.member_name = b.member_name || b.member_id;
   bioEditForm.tier = b.tier || "小记";
   bioEditForm.style = b.style || "official";
@@ -535,6 +580,15 @@ function openBioEditor(b: BiographyRow) {
 }
 
 async function saveBioEdit() {
+  const original = bioOriginal.value;
+  if (!original?.id || !original.umo || original.hidden) {
+    pushToast("原传记标识缺失或不可见，请刷新列表。", "error");
+    return;
+  }
+  if (bioStyleConflict.value) {
+    pushToast("目标文风已有独立传记，请打开该版本单独编辑。", "error");
+    return;
+  }
   if (!bioEditForm.content.trim()) {
     pushToast("传记正文不能为空", "error");
     return;
@@ -542,8 +596,12 @@ async function saveBioEdit() {
   bioEditorBusy.value = true;
   try {
     await apiPost(`${props.apiPrefix}/chronicle/biographies/update`, {
-      umo: bioEditForm.umo,
-      member_id: bioEditForm.member_id,
+      biography_id: original.id,
+      original_style: original.style || "official",
+      updated_at: original.updated_at,
+      privacy_revision: original.privacy_revision,
+      umo: original.umo,
+      member_id: original.member_id,
       member_name: bioEditForm.member_name,
       tier: bioEditForm.tier,
       style: bioEditForm.style,
@@ -683,59 +741,92 @@ async function setPrivacyHidden(
   hidden: boolean,
   note = ""
 ) {
-  const realUmo = umo || defaultUmo();
-  if (!realUmo) {
-    pushToast("请先选择具体会话 UMO", "error");
-    return;
+  if (!canWritePrivacy.value || !umo || umo !== privacyGroup.value || !targetId.trim()) {
+    pushToast("请在顶部选定目标所在的群，等待隐私名单加载完成", "error");
+    return false;
   }
-  const ok = await confirmAction({
-    title: hidden ? "加入群史隐私盾隐藏名单" : "从隐私盾恢复显示",
-    target: `${TARGET_TYPE_LABELS[targetType] || targetType} · ${note || targetId}`,
-    message: hidden
-      ? "加入隐私盾后，该对象将立即在传记、卷宗与记忆召回中被屏蔽。"
-      : "恢复后，该对象将重新参与群史展示与召回。",
-    confirmLabel: hidden ? "确认隐藏" : "确认恢复",
-    danger: hidden,
-  });
-  if (!ok) return;
+  const signal = scopeController.signal;
+  const revision = privacyRevision.value;
+  const [instance, , ...group] = umo.split(":");
+  const label = TARGET_TYPE_LABELS[targetType];
+  privacyBusy.value = true;
   try {
-    await apiPost(`${props.apiPrefix}/chronicle/privacy`, {
-      umo: realUmo,
-      target_type: targetType,
-      target_id: targetId,
-      hidden,
-      actor: "admin",
-      note,
-    });
+    const ok = await confirmAction({
+      title: hidden ? "加入群史隐私盾隐藏名单" : "从隐私盾恢复显示",
+      target: `${umo} · ${label}编号 ${targetId} · 备注 ${note || "无"}`,
+      message: `实例 ${instance} · 群 ${group.join(":")}\n` + (hidden
+        ? "隐藏会立即生效，同时清理该群旧版传记和卷宗。"
+        : "解除后将按当前权限恢复展示与召回，已清理的传记和卷宗需重新编纂。"),
+      confirmLabel: hidden ? "确认隐藏" : "确认恢复",
+      danger: hidden,
+    }, signal);
+    if (!ok || signal.aborted || privacyGroup.value !== umo || !privacyReady.value ||
+        revision !== privacyRevision.value) return false;
+    const result = await apiPost<{ umo: string; target_type: string; target_id: string; hidden: boolean }>(
+      `${props.apiPrefix}/chronicle/privacy`, {
+        umo, expected_umo: privacyGroup.value, expected_revision: revision,
+        target_type: targetType, target_id: targetId, hidden, actor: "admin", note,
+      }
+    );
+    if (result?.umo !== umo || result.target_type !== targetType || result.target_id !== targetId ||
+        result.hidden !== hidden) throw Error("未收到目标的确认结果，请刷新核对");
     void logAudit("memory", hidden ? "privacy_hide" : "privacy_unhide", {
-      umo: realUmo,
-      target_type: targetType,
-      target_id: targetId,
+      umo, target_type: targetType, target_id: targetId,
     });
+    if (signal.aborted) return false;
     pushToast(hidden ? "已加入隐私盾隐藏名单" : "已从隐私盾恢复显示", "success");
+    volumes.value = [];
+    biographies.value = [];
+    events.value = [];
+    culture.value = [];
     await Promise.all([loadPrivacy(), loadVolumes(), loadBiographies(), loadEvents(), loadCulture()]);
+    if (signal.aborted) return false;
     emit("changed");
+    return true;
   } catch (err) {
-    pushToast(`隐私设置失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) {
+      pushToast(`隐私设置失败：${err instanceof Error ? err.message : String(err)}`, "error");
+      void loadPrivacy();
+    }
+    return false;
+  } finally {
+    if (!signal.aborted) privacyBusy.value = false;
   }
 }
 
 async function submitManualPrivacy() {
-  const umo = privacyForm.umo.trim() || defaultUmo();
-  if (!umo || !privacyForm.target_id.trim()) {
-    pushToast("请填写会话 UMO 和目标 ID", "error");
+  const { target_type, target_id, note } = privacyForm;
+  if (!target_id.trim()) {
+    pushToast("请填写目标 ID", "error");
     return;
   }
-  await setPrivacyHidden(umo, privacyForm.target_type, privacyForm.target_id.trim(), true, privacyForm.note.trim());
-  privacyForm.target_id = "";
-  privacyForm.note = "";
+  const signal = scopeController.signal;
+  const saved = await setPrivacyHidden(privacyGroup.value, target_type, target_id.trim(), true, note.trim());
+  if (saved && !signal.aborted && privacyForm.target_type === target_type &&
+      privacyForm.target_id === target_id && privacyForm.note === note) {
+    privacyForm.target_id = "";
+    privacyForm.note = "";
+  }
 }
 
 watch(
-  () => props.umo,
+  [() => props.umo, () => props.apiPrefix],
   () => {
+    scopeController.abort();
+    scopeController = new AbortController();
+    privacyBusy.value = false;
+    privacyRevision.value = 0;
+    privacyItems.value = [];
+    Object.assign(privacyForm, { target_type: "member", target_id: "", note: "" });
+    volumes.value = [];
+    biographies.value = [];
+    events.value = [];
+    culture.value = [];
+    bioEditorOpen.value = false;
+    bioOriginal.value = null;
     void refreshAll();
-  }
+  },
+  { flush: "sync" }
 );
 
 onMounted(() => {
@@ -898,7 +989,7 @@ defineExpose({ refresh: refreshAll, openBiographiesFor });
                 归档
               </button>
               <button class="btn btn-sm" @click="openEditEvent(e)">编辑</button>
-              <button class="btn btn-sm" title="加入隐私盾隐藏" @click="setPrivacyHidden(e.umo, 'event', String(e.id), true, e.title)">
+              <button class="btn btn-sm" title="加入隐私盾隐藏" :disabled="!canWritePrivacy || e.umo !== umo" @click="setPrivacyHidden(e.umo, 'event', String(e.id), true, e.title)">
                 <AppIcon name="eye-off" :size="12" />
               </button>
               <button class="btn btn-sm btn-danger" title="永久删除" @click="deleteEvent(e)">
@@ -980,6 +1071,7 @@ defineExpose({ refresh: refreshAll, openBiographiesFor });
               <button class="btn btn-sm" @click="openBioEditor(b)">阅读 / 编辑</button>
               <button
                 class="btn btn-sm"
+                :disabled="!canWritePrivacy || b.umo !== umo"
                 @click="setPrivacyHidden(b.umo || '', 'member', b.member_id, !b.hidden, b.member_name || b.member_id)"
               >
                 <AppIcon :name="b.hidden ? 'eye' : 'eye-off'" :size="12" />
@@ -1042,7 +1134,7 @@ defineExpose({ refresh: refreshAll, openBiographiesFor });
                 驳回
               </button>
               <button class="btn btn-sm" @click="openEditCulture(c)">编辑</button>
-              <button class="btn btn-sm" title="加入隐私盾" @click="setPrivacyHidden(c.umo, 'culture', String(c.id), true, c.name)">
+              <button class="btn btn-sm" title="加入隐私盾" :disabled="!canWritePrivacy || c.umo !== umo" @click="setPrivacyHidden(c.umo, 'culture', String(c.id), true, c.name)">
                 <AppIcon name="eye-off" :size="12" />
               </button>
               <button class="btn btn-sm btn-danger" title="删除词条" @click="deleteCulture(c)">
@@ -1071,26 +1163,21 @@ defineExpose({ refresh: refreshAll, openBiographiesFor });
           <h3 class="card-title">群史隐私盾管理</h3>
           <p class="card-desc">即时隐藏指定成员、事件或文化词条并递增隐私版本号，被屏蔽对象不会再出现在传记、卷宗与召回结果中。</p>
         </div>
-        <span class="badge badge-info mono">隐私版本 rev.{{ privacyRevision }}</span>
+        <span v-if="privacyReady && privacyGroup" class="badge badge-info mono">隐私版本 rev.{{ privacyRevision }}</span>
       </div>
 
+      <p v-if="!privacyGroup" class="muted">当前范围只读。请在顶部选择具体实例和群，再添加或解除隐藏。</p>
+      <p v-else-if="!privacyReady" class="muted">隐私名单尚未就绪。如加载失败，请刷新后重试。</p>
       <form class="row" style="flex-wrap: wrap" @submit.prevent="submitManualPrivacy">
-        <input
-          v-model="privacyForm.umo"
-          list="chronicle-umo-list"
-          type="text"
-          class="input mono"
-          style="width: 210px"
-          :placeholder="defaultUmo() || '会话 UMO'"
-        />
-        <select v-model="privacyForm.target_type" class="select" style="width: 125px">
+        <strong class="mono" style="overflow-wrap: anywhere">{{ privacyGroup || "未选择具体群" }}</strong>
+        <select v-model="privacyForm.target_type" :disabled="!canWritePrivacy" class="select" style="width: 125px">
           <option value="member">成员 (member)</option>
           <option value="event">事件 (event)</option>
           <option value="culture">词条 (culture)</option>
         </select>
-        <input v-model="privacyForm.target_id" type="text" class="input mono" style="width: 150px" placeholder="目标 ID" />
-        <input v-model="privacyForm.note" type="text" class="input" style="flex: 1; min-width: 160px" placeholder="隐藏原因备注（可选）" />
-        <button type="submit" class="btn btn-primary">
+        <input v-model="privacyForm.target_id" :disabled="!canWritePrivacy" type="text" class="input mono" style="width: 150px" placeholder="目标 ID" />
+        <input v-model="privacyForm.note" :disabled="!canWritePrivacy" type="text" class="input" style="flex: 1; min-width: 160px" placeholder="隐藏原因备注（可选）" />
+        <button type="submit" class="btn btn-primary" :disabled="!canWritePrivacy || !privacyForm.target_id.trim()">
           <AppIcon name="eye-off" :size="13" /> 添加隐藏
         </button>
       </form>
@@ -1104,12 +1191,12 @@ defineExpose({ refresh: refreshAll, openBiographiesFor });
             <span v-if="p.note" class="muted" style="font-size: 12.5px">{{ p.note }}</span>
             <span v-if="p.created_at" class="muted" style="font-size: 11.5px">{{ formatTs(p.created_at) }}</span>
           </div>
-          <button class="btn btn-sm" @click="setPrivacyHidden(p.umo, p.target_type, p.target_id, false)">
+          <button class="btn btn-sm" :disabled="!canWritePrivacy || p.umo !== umo" @click="setPrivacyHidden(p.umo, p.target_type, p.target_id, false, p.note)">
             <AppIcon name="eye" :size="12" /> 解除隐藏
           </button>
         </article>
       </div>
-      <div v-else class="empty-state">
+      <div v-else-if="privacyReady" class="empty-state">
         <AppIcon name="shield" :size="24" />
         <span>当前没有处于隐私隐藏状态的对象。</span>
       </div>
@@ -1297,13 +1384,16 @@ defineExpose({ refresh: refreshAll, openBiographiesFor });
           </div>
         </div>
         <div class="field">
+          <p v-if="bioStyleConflict" class="badge badge-danger" role="alert">
+            目标文风已有独立传记。请切回原文风，或打开目标版本单独编辑。
+          </p>
           <label class="field-label">传记正文</label>
           <textarea v-model="bioEditForm.content" class="textarea" rows="12" style="line-height: 1.7" />
         </div>
       </div>
       <template #footer>
         <button class="btn" @click="bioEditorOpen = false">关闭</button>
-        <button class="btn btn-primary" :disabled="bioEditorBusy" @click="saveBioEdit">
+        <button class="btn btn-primary" :disabled="bioEditorBusy || bioStyleConflict" @click="saveBioEdit">
           {{ bioEditorBusy ? "保存中..." : "保存传记" }}
         </button>
       </template>

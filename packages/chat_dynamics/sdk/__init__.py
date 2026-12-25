@@ -14,8 +14,8 @@ from typing import Any
 # public package for the lifetime of the shared v2 hub.
 _PUBLIC = "chat_dynamics.sdk"
 _SUBMODULES = (
-    "types", "bus", "slots", "store", "gateway", "embed_cache", "io_runner", "panel", "hub",
-    "config_schema", "qq_sticker", "turn_context", "games", "growth", "member_preferences",
+    "types", "bus", "callbacks", "slots", "store", "gateway", "gateway_scope", "embed_cache", "io_runner", "panel", "hub",
+    "config_schema", "qq_sticker", "turn_context", "snapshot_turn", "games", "growth", "member_preferences",
     "model_profiles", "model_routes", "tool_capabilities", "usage", "agency", "expression", "followup", "project_progress",
 )
 
@@ -105,6 +105,11 @@ def is_in_active_turn(umo: str = "") -> bool:
     return get_hub().has_active_turn(umo)
 
 
+def turn_staging_status(umo: str = "") -> str:
+    """Return active, inactive or expired. Never directly deliver expired tool output."""
+    return get_hub().turn_staging_status(umo)
+
+
 def stage_turn_attachment(umo: str, attachment: dict[str, Any]) -> bool:
     """Stage a sticker/image attachment for Core Pacer delivery during an active reply turn."""
     return get_hub().stage_turn_attachment(umo, attachment)
@@ -119,5 +124,5 @@ __all__ = [
     "SlotSpec", "TabSpec", "TokenUsageRecord", "TurnEvent", "TurnStagingRegistry", "build_qq_sticker_segments",
     "estimate_tokens", "extract_or_estimate_usage", "games", "get_hub", "growth", "member_preferences", "is_in_active_turn", "is_sticker_attachment",
     "parse_aiocqhttp_umo", "register_extension", "reset_hub", "resolve_aiocqhttp_client",
-    "resolve_sticker_file_value", "stage_turn_attachment", "try_send_qq_sticker", "try_send_qq_sticker_for_event",
+    "resolve_sticker_file_value", "stage_turn_attachment", "turn_staging_status", "try_send_qq_sticker", "try_send_qq_sticker_for_event",
 ]

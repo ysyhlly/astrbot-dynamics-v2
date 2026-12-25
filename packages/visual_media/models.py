@@ -134,9 +134,26 @@ class ImageJob:
     requester_scope: str = ""
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    requester_user: str = field(default="", repr=False)
+    retry_snapshot: dict[str, Any] | None = field(default=None, repr=False)
+
+    @property
+    def retry_reason(self) -> str:
+        if not self.retry_snapshot:
+            return "旧任务缺少完整参数或请求人信息，请重新提交。"
+        return str(self.retry_snapshot.get("unavailable") or "")
+
+    @property
+    def character_references(self) -> list[str]:
+        # Inputs supplied for editing never become identity-check material.
+        offset = (self.retry_snapshot or {}).get("character_start", len(self.reference_paths))
+        return self.reference_paths[offset:]
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data.pop("requester_user")
+        data.pop("retry_snapshot")
+        return {**data, "retryable": not self.retry_reason, "retry_reason": self.retry_reason}
 
 
 @dataclass(slots=True)

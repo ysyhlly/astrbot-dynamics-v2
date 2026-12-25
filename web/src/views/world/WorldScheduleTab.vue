@@ -15,6 +15,11 @@ interface ScheduleSlot {
   end_label?: string;
   activity: string;
   fact_kind?: string;
+  location?: string;
+  place_id?: string;
+  is_outing?: boolean;
+  activity_code?: string;
+  mood?: string;
   status?: "past" | "current" | "upcoming" | string;
   date?: string;
   original?: string;
@@ -73,6 +78,7 @@ const payload = ref<SchedulePayload>({});
 // Add/Edit Schedule Slot Drawer
 const drawerOpen = ref(false);
 const saving = ref(false);
+const editingSlot = ref<ScheduleSlot | null>(null);
 const slotForm = reactive({
   id: "",
   start: "09:00",
@@ -255,6 +261,7 @@ async function regenerateTodaySchedule() {
 }
 
 function openSlotDrawer(slot?: ScheduleSlot) {
+  editingSlot.value = slot ?? null;
   slotForm.id = slot?.id || "";
   slotForm.start = slot?.start_label || (typeof slot?.start === "string" ? slot.start : "09:00");
   slotForm.end = slot?.end_label || (typeof slot?.end === "string" ? slot.end : "10:30");
@@ -270,20 +277,22 @@ async function saveSlot() {
   }
   saving.value = true;
   try {
+    // Keep the original date and ID. The server merges only editable fields into this slot.
+    const date = editingSlot.value?.date || selectedDate.value || payload.value.plan_date || undefined;
     await apiPost(`${props.apiPrefix}/schedule`, {
       persona_id: props.personaId,
       action: "upsert",
-      date: selectedDate.value || payload.value.plan_date || undefined,
+      date,
       item: {
         id: slotForm.id || undefined,
-        date: selectedDate.value || payload.value.plan_date || undefined,
+        date,
         start_label: slotForm.start.trim(),
         end_label: slotForm.end.trim(),
         activity: slotForm.activity.trim(),
         fact_kind: slotForm.fact_kind.trim() || "routine",
       },
     });
-    void logAudit("world", "upsert_schedule_slot", { persona_id: props.personaId, activity: slotForm.activity.trim() });
+    void logAudit("world", "upsert_schedule_slot", { persona_id: props.personaId, id: slotForm.id, date });
     drawerOpen.value = false;
     pushToast("日程项已保存", "success");
     await loadSchedule();
@@ -324,6 +333,8 @@ async function deleteSlot(slot: ScheduleSlot) {
 watch(
   () => props.personaId,
   () => {
+    drawerOpen.value = false;
+    editingSlot.value = null;
     selectedDate.value = "";
     lastPlanDate.value = "";
     void loadSchedule("");
@@ -455,6 +466,7 @@ onMounted(() => {
               </span>
               <strong style="font-size: 13.5px">{{ slot.activity }}</strong>
               <span v-if="slot.fact_kind" class="badge">{{ slot.fact_kind }}</span>
+              <span v-if="slot.location" class="muted">{{ slot.is_outing ? "外出 · " : "" }}{{ slot.location }}</span>
               <span class="badge" :class="statusMeta(slot.status).cls">
                 {{ statusMeta(slot.status).label }}
               </span>
@@ -561,10 +573,16 @@ onMounted(() => {
         <label class="field">
           <span class="field-label">日程活动内容</span>
           <input v-model="slotForm.activity" class="input" placeholder="如：在窗边整理随身素描本、散步买咖啡" />
+          <span v-if="editingSlot?.location" class="muted">
+            {{ slotForm.activity.trim() === editingSlot.activity.trim()
+              ? `保留原地点「${editingSlot.location}」和出行状态`
+              : "活动内容已改变，保存时会重新判断地点和出行状态。" }}
+          </span>
         </label>
         <label class="field">
           <span class="field-label">分类标签</span>
           <select v-model="slotForm.fact_kind" class="select">
+            <option value="plan">计划 (plan)</option>
             <option value="routine">日常作息 (routine)</option>
             <option value="writing">创作写作 (writing)</option>
             <option value="reading">阅读见闻 (reading)</option>

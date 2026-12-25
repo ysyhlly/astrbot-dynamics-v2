@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, reactive, ref, watch } from "vue";
 import { apiGet, apiPost } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
+import { confirmAction } from "@/composables/useConfirm";
 import { downloadTextFile } from "@/composables/useSafety";
 import {
   buildSnapshotReplayPayload,
@@ -48,6 +49,7 @@ interface DecisionsResponse {
 }
 
 interface SnapshotsListResponse {
+  content_hidden?: boolean;
   items?: DecisionSnapshot[];
   total?: number;
   label_counts?: Record<string, number>;
@@ -86,6 +88,8 @@ const labelFilter = ref("");
 const listMode = ref<"snapshots" | "trace">("snapshots");
 const loading = ref(false);
 const exporting = ref(false);
+const canViewContent = ref(false);
+let replayRequest = 0;
 const decisions = ref<DecisionsResponse>({});
 const snapshots = ref<DecisionSnapshot[]>([]);
 const snapshotsTotal = ref(0);
@@ -190,6 +194,8 @@ function syncCounterfactualFromSnapshot(snap: DecisionSnapshot | null) {
 
 let snapshotRequest = 0;
 async function selectSnapshot(snap: DecisionSnapshot) {
+  replayRequest++;
+  replayBusy.value = false;
   const current = ++snapshotRequest;
   activeSnapshot.value = snap;
   syncCounterfactualFromSnapshot(snap);
@@ -219,6 +225,8 @@ async function selectSnapshot(snap: DecisionSnapshot) {
 }
 
 function clearActiveSnapshot() {
+  replayRequest++;
+  replayBusy.value = false;
   snapshotRequest++;
   snapshotDetailBusy.value = false;
   activeSnapshot.value = null;
@@ -228,6 +236,12 @@ function clearActiveSnapshot() {
 
 function resetCounterfactual() {
   syncCounterfactualFromSnapshot(activeSnapshot.value);
+}
+
+function editQuoteAuthor() {
+  // A manual ID replaces the name and bot flag that came from a quick preset.
+  counterfactual.replyToSenderName = "";
+  counterfactual.enableExplicitReplyToBot = false;
 }
 
 function applyQuickReplyTarget(mode: "bot" | "other" | "none") {
@@ -264,7 +278,7 @@ async function saveSnapshotLabel(nextLabel: DecisionLabelValue) {
     const res = await apiPost<Record<string, unknown>>(`${props.apiPrefix}/decision-snapshots/label`, {
       decision_id: snap.decision_id,
       label: nextLabel,
-      label_note: labelNoteDraft.value.trim(),
+      label_note: snap.content_hidden ? undefined : labelNoteDraft.value.trim(),
     });
     const returnedSnap =
       res && typeof res === "object" && res.snapshot && typeof res.snapshot === "object"
@@ -292,21 +306,46 @@ async function saveSnapshotLabel(nextLabel: DecisionLabelValue) {
   }
 }
 
+async function exportFullSnapshot() {
+  const room = selectedUmo.value;
+  if (!room || !canViewContent.value || exporting.value) return;
+  const action = actionFilter.value, label = labelFilter.value;
+  const current = () => room === selectedUmo.value && canViewContent.value &&
+    action === actionFilter.value && label === labelFilter.value;
+  exporting.value = true;
+  try {
+    if (!(await confirmAction({
+      title: "导出本会话原文？", target: room,
+      message: "按当前筛选导出最多 500 条快照，包括聊天原文、引用、历史、插件上下文和标注。请妥善保管文件。",
+      confirmLabel: "确认导出原文",
+    })) || !current()) return;
+    const res = await apiPost<SnapshotsListResponse>(props.apiPrefix + "/decision-snapshots/export-content",
+      { umo: room, confirmed_umo: room, include_content: true, action, label });
+    if (!current() || res?.content_hidden !== false || !Array.isArray(res.items) ||
+      res.items.some(row => row.umo !== room)) return;
+    downloadTextFile("decision-private-" + Date.now() + ".json", JSON.stringify(res, null, 2), "application/json;charset=utf-8");
+    pushToast("已导出本会话的原文快照", "success");
+  } catch {
+    if (current()) pushToast("原文导出失败，请检查正文开关和所选会话", "error");
+  } finally { exporting.value = false; }
+}
+
 async function exportSnapshots() {
   exporting.value = true;
   try {
-    const res = await apiGet<unknown>(`${props.apiPrefix}/decision-snapshots/export`, {
+    const res = await apiGet<SnapshotsListResponse>(`${props.apiPrefix}/decision-snapshots/export`, {
       umo: selectedUmo.value || undefined,
       action: actionFilter.value || undefined,
       label: labelFilter.value || undefined,
       limit: 500,
     });
+    if (res?.content_hidden !== true) throw new Error("后端没有确认已隐藏正文，已停止导出");
     downloadTextFile(
       `decision-snapshots-${new Date().toISOString().slice(0, 10)}.json`,
       JSON.stringify(res, null, 2),
       "application/json;charset=utf-8",
     );
-    pushToast("已导出决策快照与人工标注数据集 JSON", "success");
+    pushToast("已导出不含正文的决策快照，仍含会话与成员编号", "success");
   } catch (err) {
     pushToast(`导出快照失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
@@ -348,6 +387,11 @@ async function loadSnapshots() {
       limit: 80,
     });
     if (request !== snapshotListRequest || room !== selectedUmo.value) return;
+    canViewContent.value = res?.content_hidden === false;
+    if (res?.content_hidden === true) {
+      if (activeSnapshot.value && !activeSnapshot.value.content_hidden) clearActiveSnapshot();
+      graphRecords.value = graphRecords.value.filter(row => row.content_hidden);
+    }
     archiveTotal.value = Number(res?.participation_archive?.total || 0);
     const list = (res?.items ?? []).map((item) => normalizeSnapshot(item as unknown as Record<string, unknown>))
       .filter(item => !room || item.umo === room);
@@ -433,6 +477,7 @@ async function loadGraph() {
 }
 
 async function runReplayAB() {
+  const request = ++replayRequest;
   replayBusy.value = true;
   try {
     if (activeSnapshot.value) {
@@ -448,7 +493,9 @@ async function runReplayAB() {
             }
           : undefined,
       });
-      replayResult.value = await apiPost<ReplayResponse>(`${props.apiPrefix}/replay`, payload);
+      const data = await apiPost<ReplayResponse>(`${props.apiPrefix}/replay`, payload);
+      if (request !== replayRequest || !activeSnapshot.value) return;
+      replayResult.value = data;
       pushToast(
         activeOverrideCount.value > 0
           ? `快照 #${activeSnapshot.value.decision_id} 反事实对比回放完成（已覆写 ${activeOverrideCount.value} 项变量）`
@@ -457,7 +504,7 @@ async function runReplayAB() {
       );
     } else {
       if (!replayForm.text.trim()) return;
-      replayResult.value = await apiPost<ReplayResponse>(`${props.apiPrefix}/replay`, {
+      const data = await apiPost<ReplayResponse>(`${props.apiPrefix}/replay`, {
         text: replayForm.text.trim(),
         umo: selectedUmo.value || undefined,
         vibe_mode: replayForm.vibe_mode,
@@ -470,12 +517,15 @@ async function runReplayAB() {
           shadow_mode: replayForm.shadow_mode,
         },
       });
+      if (request !== replayRequest) return;
+      replayResult.value = data;
       pushToast("A/B 决策回放完成（未修改线上状态）", "success");
     }
   } catch (err) {
+    if (request !== replayRequest) return;
     pushToast(`回放失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    replayBusy.value = false;
+    if (request === replayRequest) replayBusy.value = false;
   }
 }
 
@@ -491,6 +541,7 @@ watch(() => props.umos[0], (next, prev) => {
 });
 watch(selectedUmo, () => {
   clearActiveSnapshot();
+  canViewContent.value = false;
   archiveTotal.value = 0;
   snapshots.value = [];
   graphRecords.value = [];
@@ -540,8 +591,11 @@ onMounted(reloadAll);
           title="仅含所选群和动作的人工标签及匿名特征，含已轮换的快照，最多 2000 条" @click="exportAnonymous">
           导出匿名标注 · {{ archiveTotal }}
         </button>
-        <button class="btn btn-sm" :disabled="exporting" title="包含聊天原文与标注，请妥善保管" @click="exportSnapshots">
-          <AppIcon name="download" :size="13" /> {{ exporting ? "导出中..." : "导出快照" }}
+        <button class="btn btn-sm" :disabled="exporting" title="隐藏消息、引用和备注正文，仍保留会话与成员编号" @click="exportSnapshots">
+          <AppIcon name="download" :size="13" /> {{ exporting ? "导出中..." : "导出无正文快照" }}
+        </button>
+        <button v-if="canViewContent && selectedUmo" class="btn btn-sm" :disabled="exporting" @click="exportFullSnapshot">
+          导出本会话原文
         </button>
         <button class="btn btn-sm" :disabled="loading || graphBusy" @click="reloadAll">
           <AppIcon name="refresh" :size="13" /> 刷新
@@ -722,7 +776,7 @@ onMounted(reloadAll);
                   uid={{ activeSnapshot.reply_to_sender_id }}
                 </span>
               </div>
-              <div>{{ activeSnapshot.reply_to_text || "（仅记录引用 ID，无原文）" }}</div>
+              <div>{{ activeSnapshot.content_hidden ? "引用正文已隐藏" : activeSnapshot.reply_to_text || "（仅记录引用 ID，无原文）" }}</div>
             </div>
             <div v-else class="muted" style="font-size: 12px">
               捕获引用目标：无引用消息（explicit_reply_to_bot={{ activeSnapshot.explicit_reply_to_bot ? "true" : "false" }} · explicit_mention={{ activeSnapshot.explicit_mention ? "true" : "false" }}）
@@ -813,12 +867,14 @@ onMounted(reloadAll);
               </button>
             </div>
             <input
+              v-if="!activeSnapshot.content_hidden"
               v-model="labelNoteDraft"
               type="text"
               class="input"
               style="padding: 6px 10px; font-size: 12px"
               placeholder="可选：补充简短标注备注（点击上方任一标签按钮一并保存）..."
             />
+            <p v-else class="muted">正文与备注已隐藏，切换标注时会保留原备注。</p>
           </div>
 
           <!-- Single-Variable Counterfactual Overrides -->
@@ -859,6 +915,7 @@ onMounted(reloadAll);
                   </label>
                   <input
                     v-model="counterfactual.replyToSenderId"
+                    @input="editQuoteAuthor"
                     type="text"
                     class="input mono"
                     style="padding: 5px 8px; font-size: 12px"
@@ -1010,7 +1067,7 @@ onMounted(reloadAll);
         <!-- Side-by-Side Replay Result -->
         <div v-if="replayResult" class="stack" style="gap: 10px">
           <div class="row-between" style="flex-wrap: wrap; gap: 6px">
-            <span class="field-label">{{ activeSnapshot ? "历史基准 vs 反事实/草稿推演" : "A/B 对比结果" }}</span>
+            <span class="field-label">{{ activeSnapshot ? "同一快照的当前配置与草稿对比" : "A/B 对比结果" }}</span>
             <div class="row" style="gap: 6px; flex-wrap: wrap">
               <span
                 v-if="replayResult.counterfactual_overrides && Object.keys(replayResult.counterfactual_overrides).length"
@@ -1026,7 +1083,8 @@ onMounted(reloadAll);
           </div>
           <div class="grid-2" style="gap: 10px">
             <div class="diff-pane is-before stack" style="gap: 6px">
-              <strong>{{ activeSnapshot ? "原始历史基准" : "当前线上" }}</strong>
+              <strong>当前会话配置</strong>
+              <span v-if="replayResult.current?.shadow_blocked" class="badge badge-warn">影子模式，不发送</span>
               <div>
                 结论：{{ formatDecisionAction(replayResult.current?.decision?.action, replayResult.current?.decision?.should_reply).text }}
                 （p={{ Number(replayResult.current?.decision?.join_probability ?? 0).toFixed(2) }}）
@@ -1036,6 +1094,7 @@ onMounted(reloadAll);
             </div>
             <div class="diff-pane is-after stack" style="gap: 6px">
               <strong>{{ activeSnapshot ? (activeOverrideCount > 0 ? "反事实推演" : "复现草稿") : "草稿配置" }}</strong>
+              <span v-if="replayResult.draft?.shadow_blocked" class="badge badge-warn">影子模式，不发送</span>
               <div>
                 结论：{{ formatDecisionAction(replayResult.draft?.decision?.action, replayResult.draft?.decision?.should_reply).text }}
                 （p={{ Number(replayResult.draft?.decision?.join_probability ?? 0).toFixed(2) }}）

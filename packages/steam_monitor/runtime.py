@@ -21,8 +21,9 @@ from .defaults import (
     load_config_overrides,
     normalize_base_steam_config,
 )
+from .group_scope import transport_group
 from .services import SteamApiClient, SteamCardRenderer, SteamCommandService, SteamLibraryService, SteamPollerService
-from .services.delivery import Outcome, outcome
+from .services.delivery import Outcome, capture_delivery_guard, outcome
 from .services.html_renderer import is_http_url
 from .services.poller import SendCallback, derive_scoped_group_id
 from .store import SteamStore
@@ -62,15 +63,7 @@ def _resolve_local_image_path(ref: str) -> str:
     return str(p.resolve()) if p.is_file() else ""
 
 
-def _extract_outreach_group_id(target_umo: str) -> str:
-    raw = str(target_umo or "").strip()
-    parts = raw.split(":", 2)
-    if len(parts) == 3:
-        msg_type = parts[1].strip().lower()
-        if any(tok in msg_type for tok in ("friend", "private", "direct", "dm", "c2c")):
-            return ""
-        return parts[2].strip()
-    return raw
+_extract_outreach_group_id = transport_group
 
 
 class SteamMonitorRuntime:
@@ -122,6 +115,7 @@ class SteamMonitorRuntime:
         if _is_truthy_clear(patch.get("clear_cache")) or any(
             prev_cfg.get(k) != self.config.get(k) for k in _CACHE_SENSITIVE_KEYS
         ):
+            self.library.clear_cache()
             self.client.clear_caches()
         return build_steam_config_payload(self.config)
 
@@ -169,6 +163,9 @@ class SteamMonitorRuntime:
         clean_text = str(text or "").strip()
         if not clean_text and not attachments:
             return Outcome.STOP
+        check = capture_delivery_guard()
+        if check is not None and not await check():
+            return Outcome.STOP
         result = await panel.dispatch(
             "POST",
             CORE_OUTREACH_DISPATCH_PATH,
@@ -179,6 +176,7 @@ class SteamMonitorRuntime:
                 "reason": reason,
                 "attachments": attachments,
             },
+            **({"before_group_segment": check} if check is not None else {}),
         )
         return outcome(result) if isinstance(result, dict) else Outcome.STOP
 
@@ -209,10 +207,7 @@ class SteamMonitorRuntime:
         scoped = derive_scoped_group_id(umo, group_id)
         if not scoped:
             return []
-        players = self.poller.get_active_players_view(group_id=scoped)
-        if not players and group_id and group_id != scoped:
-            players = self.poller.get_active_players_view(group_id=group_id)
-        return players
+        return self.poller.get_active_players_view(group_id=scoped)
 
     async def before_decision_context(self, ctx: Any) -> Any:
         """Inject lightweight in-memory/SQLite active-playing signal into Core's decision stage (<500ms, zero HTTP)."""

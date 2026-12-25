@@ -113,6 +113,11 @@ def shield_incoming(tuning, text: str, meta: dict[str, Any], quoted) -> bool:
     if not (declined or meta.get("image_attachments") or meta.get("reply_image_attachments")):
         return False
     quote = str(meta.get("reply_text") or meta.get("reply_to_text") or getattr(quoted, "text", "") or "")
+    from . import astra_vision
+    if tuning.get("vision_provider") == astra_vision.PROVIDER:
+        declined = declined or any(astra_vision.keep_local(words) for words in (
+            text, quote, meta.get("reply_to_text"), getattr(quoted, "text", "")
+        ))
     if (declined or tuning.get("media_privacy_strict", True) or not tuning.get("media_understand_reply_enabled")
             or sensitive_image(text) or sensitive_image(quote)):
         meta.pop("image_attachments", None)

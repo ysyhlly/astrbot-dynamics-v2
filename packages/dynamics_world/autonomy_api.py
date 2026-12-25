@@ -7,15 +7,18 @@ from typing import Any
 
 from chat_dynamics.sdk import ExtensionHandle
 from chat_dynamics.sdk.expression import preferred_self
+from chat_dynamics.sdk.growth import SCHEDULER_RECEIPT, stamp
 
 from .api_goals import register_goals
 from .defaults import API_PREFIX
 from .services.autonomy_reading import match_unread, reading_block
 from .services.autonomy_state import apply_deltas, clock_summary, default_state, normalize_state, settle_state
 from .services.goal_book import GoalBook
-from .services.intent_manager import IntentManager
+from .services.intent_manager import STALE_CLAIM_SECONDS, IntentManager
+from .services.intent_reading import ReadingPermissions
 from .services.life_book import LifeBook
 from .services.life_threads import LifeThreadService
+from .store.reading_sources import cancel_intent, valid_reading
 
 _STATE_SETTLE_PERSIST_SECONDS = 300.0
 
@@ -129,10 +132,13 @@ class WorldAutonomyAPI:
         limit = max(1, min(500, int(q.get("limit") or 100)))
         items = self.intents.list(pid, statuses=statuses, limit=limit, include_expired=bool(q.get("include_expired")), now=time.time())
         if q.get("for_autonomy"):
-            items = [it for it in items if self._with_evidence(it, pid)]
+            permissions = ReadingPermissions(self.store, self.horizons)
+            revoke = kwargs.get("receipt") is SCHEDULER_RECEIPT
+            items = [it for it in items if self._with_evidence(it, pid, permissions=permissions, revoke=revoke)]
         return {"ok": True, "data": {"items": items, "persona_id": pid}}
 
-    def _with_evidence(self, intent: dict[str, Any], pid: str) -> bool:
+    def _with_evidence(self, intent: dict[str, Any], pid: str, *, permissions: ReadingPermissions | None = None,
+                       umo: str = "", gid: str = "", revoke: bool = False) -> bool:
         if intent.get("source") == "life_action":
             return bool(self.life and self.life.valid_offer(pid, intent))
         if intent.get("source") == "goal":
@@ -143,11 +149,19 @@ class WorldAutonomyAPI:
             return True
         if intent.get("source") != "reading":
             return True
+        if intent.get("status") and intent["status"] not in {"pending", "deferred", "claimed"}:
+            return False
         ref = str(intent.get("source_ref") or intent.get("source_event_id") or "")
         note = self.store.get_note(pid, ref) if ref else None
-        if not note or note.review_state != "approved":
+        permissions = permissions or ReadingPermissions(self.store, self.horizons)
+        if not permissions.allows(intent, note, umo=umo, gid=gid, revoke=revoke):
+            return False
+        if not valid_reading(self.store, intent, note, gid):
+            if revoke:
+                cancel_intent(self.store, pid, intent["intent_id"])
             return False
         intent["reading"] = {"watch_mode": note.watch_mode, "digest": note.digest, "reflection": note.reflection,
+                             "chapter_number": note.chapter_number, "chapter_total": note.chapter_total,
                              "source_kind": note.source_kind, "title": note.title}
         return True
 
@@ -157,10 +171,15 @@ class WorldAutonomyAPI:
         now = time.time()
         action = str(b.get("action") or "create").strip().lower()
         intent_id = str(b.get("intent_id") or "").strip()
-        if action == "expire_due":
-            return {"ok": True, "data": {"expired": self.intents.expire_due(pid, now=now)}}
-        if action == "recover_stale":
-            return {"ok": True, "data": {"recovered": self.intents.recover_stale_claims(now=now)}}
+        if action in {"expire_due", "recover_stale"}:
+            delivered = ()
+            if kwargs.get("receipt") is SCHEDULER_RECEIPT:
+                delivered = tuple(i for i in b.get("delivered", ()) if isinstance(i, str) and i)
+            if action == "expire_due":
+                return {"ok": True, "data": {"expired": self.intents.expire_due(pid, now=now, delivered=delivered)}}
+            scope = pid if b.get("persona_id") or q.get("persona_id") else ""
+            count = self.intents.recover_stale_claims(now=now, persona_id=scope, delivered=delivered)
+            return {"ok": True, "data": {"recovered": count}}
         if action == "create":
             if str(b.get("source") or "").strip() in {"goal", "life_action"}:
                 raise ValueError("Reserved source")
@@ -181,18 +200,60 @@ class WorldAutonomyAPI:
                 now=now,
             )
             return {"ok": True, "data": {"intent": intent}}
+        # No await in this transaction. A revocation cannot be interleaved between
+        # reading the evidence and acquiring or validating the lease.
+        with self.store.reading_transaction():
+            return self._mutate_existing(pid, intent_id, action, b, now, kwargs)
+
+    def _mutate_existing(self, pid: str, intent_id: str, action: str, b: dict, now: float, kwargs: dict) -> dict:
         current = self.intents.get(intent_id)
         if not current or current["persona_id"] != pid:
-            return {"ok": False, "error": "unknown_intent"}
-        if action in {"claim", "check"} and b.get("for_autonomy") and not self._with_evidence(current, pid):
+            return {"ok": False, "error": "unknown_intent", "status": "invalid"}
+        if action == "check_stop":
+            # GoalBook.response rejects duplicates. Let a scheduler whose first
+            # response was lost verify the existing stop without applying it twice.
+            umo = str(b.get("umo") or "")
+            if (kwargs.get("receipt") is not SCHEDULER_RECEIPT or not umo or current["source"] != "goal"
+                    or current["status"] != "sent" or current["sent_umo"] != umo or current["target_umo"] != umo):
+                return {"ok": False}
+            event = self.store.fetchone(
+                "SELECT 1 FROM autonomy_events e JOIN autonomy_goals g USING(thread_id,persona_id,umo) "
+                "WHERE e.event_id=? AND e.persona_id=? AND e.thread_id=? AND e.operation='feedback' "
+                "AND e.signature=? AND e.work_revision=? AND e.umo IN ('',?) AND g.share_blocked=1 "
+                "AND g.visibility='private'",
+                ("stop_" + intent_id, pid, current["source_ref"], stamp(intent_id),
+                 current["payload"].get("work_revision"), umo),
+            )
+            return {"ok": True, "data": {"applied": bool(event)}}
+        if action == "mark_sent" and kwargs.get("receipt") is SCHEDULER_RECEIPT:
+            if current["source"] == "goal" and current["status"] != "sent" and not self.goals.check_offer(pid, current):
+                return {"ok": False, "status": "invalid"}
+            got = self.intents.mark_sent(
+                intent_id, str(b.get("umo") or ""), now=now, claimed_by=str(b.get("claimed_by") or ""),
+                sent_at=float(b.get("sent_at") or 0),
+            )
+            if not got:
+                competing = (current["status"] == "claimed" and current["claimed_by"] != b.get("claimed_by")
+                             and current["claimed_at"] > now - STALE_CLAIM_SECONDS)
+                return {"ok": False, "status": "retry" if competing else "invalid"}
+            return {"ok": True, "data": {"intent": got}}
+        bound_discussion = current["source"] == "reading" and (
+            current["payload"].get("topic_id") or current["dedupe_key"].startswith("reading:") and current["dedupe_key"].endswith(":0")
+        )
+        if action in {"claim", "check"} and (b.get("for_autonomy") or bound_discussion) and not self._with_evidence(
+            current, pid, umo=str(b.get("umo") or ""), gid=str(b.get("group_id") or ""), revoke=True,
+        ):
             return {"ok": False, "error": "source_unavailable"}
         if action in {"release", "check", "mark_sent"} and b.get("claimed_by") and current.get("claimed_by") != b["claimed_by"]:
             return {"ok": False, "error": "claim_changed"}
         if action == "check":
-            valid = current["status"] == "claimed" and (not current["expires_at"] or current["expires_at"] > now)
+            valid = (current["status"] == "claimed" and (not current["expires_at"] or current["expires_at"] > now)
+                     and (not current.get("claimed_umo") or not b.get("umo") or current["claimed_umo"] == b["umo"])
+                     and (not b.get("for_autonomy") or current["claimed_at"] > now - STALE_CLAIM_SECONDS))
             return {"ok": valid, "data": {"intent": current} if valid else {}}
         if action == "claim":
-            got = self.intents.claim(intent_id, str(b.get("claimed_by") or "manual"), now=now)
+            room = str(b.get("umo") or "") if current["source"] == "reading" and b.get("for_autonomy") else ""
+            got = self.intents.claim(intent_id, str(b.get("claimed_by") or "manual"), now=now, claimed_umo=room)
             if got is None:
                 return {"ok": False, "error": "not_claimable"}
             return {"ok": True, "data": {"intent": got}}
@@ -209,7 +270,8 @@ class WorldAutonomyAPI:
             dropped = self.intents.drop(intent_id, str(b.get("reason") or "dropped"), now=now)
             return {"ok": bool(dropped), "data": {"intent": dropped}}
         if action == "mark_sent":
-            got = self.intents.mark_sent(intent_id, str(b.get("umo") or ""), now=now)
+            got = self.intents.mark_sent(intent_id, str(b.get("umo") or ""), now=now,
+                                         claimed_by=str(b.get("claimed_by") or ""))
             if got is None:
                 return {"ok": False, "error": "intent_not_claimed"}
             return {"ok": True, "data": {"intent": got}}

@@ -1,9 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from "vue";
-import { apiGet, apiPost, unwrapWorld } from "@/api/client";
+import { computed, onMounted, onScopeDispose, onUnmounted, reactive, ref, watch } from "vue";
+import { apiGet, apiPost, toPlainCloneable, unwrapWorld } from "@/api/client";
 import { isMaskedPlaceholder } from "@/api/urls";
 import { pushToast, useDynamics } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
+import { confirmCoreChange } from "./core/confirmCoreChange";
+import { isRecord, parseBackup } from "./core/coreBackup";
+import { useCoreBackup } from "./core/useCoreBackup";
+import { captureFields, reconcileFields, type SubmittedFields } from "./console/configChanges";
 import {
   computeConfigDiff,
   confirmDiscardDirty,
@@ -151,6 +155,11 @@ const visiblePluginSpecs = computed(() =>
 interface PluginConfigState {
   loaded: boolean;
   loading: boolean;
+  version: number;
+  saving: boolean;
+  unlocked: boolean;
+  pending: SubmittedFields;
+  notice: string;
   groups: SchemaGroup[];
   baseline: Record<string, unknown>;
   draft: Record<string, unknown>;
@@ -166,6 +175,11 @@ for (const p of PLUGIN_SPECS) {
   states[p.id] = {
     loaded: false,
     loading: false,
+    version: 0,
+    saving: false,
+    unlocked: false,
+    pending: [],
+    notice: "",
     groups: [],
     baseline: {},
     draft: {},
@@ -180,6 +194,11 @@ for (const p of PLUGIN_SPECS) {
 const listBuffers = reactive<Record<string, string>>({});
 const jsonBuffers = reactive<Record<string, string>>({});
 const jsonErrors = reactive<Record<string, string>>({});
+const buffers = { listBuffers, jsonBuffers, jsonErrors };
+const lifetime = new AbortController();
+const { signal } = lifetime;
+const { slotReport, slotVerified, importBackup, checkImportedSlots, reloadSlotReport } = useCoreBackup(signal);
+onScopeDispose(() => lifetime.abort());
 const CONSOLE_DIRTY_GUARD_ID = "config-console";
 
 const activePluginId = ref<ConsolePluginId>("core");
@@ -187,8 +206,6 @@ const activeGroupId = ref<string>("__all__");
 const searchQuery = ref("");
 const filterMode = ref<"basic" | "all" | "modified">("basic");
 const showPlanned = ref(false);
-const unlocked = ref(false);
-const saving = ref(false);
 
 const importModalOpen = ref(false);
 const importJsonText = ref("");
@@ -196,6 +213,12 @@ const importing = ref(false);
 
 const activeSpec = computed(() => PLUGIN_SPECS.find((p) => p.id === activePluginId.value) ?? PLUGIN_SPECS[0]);
 const activeState = computed(() => states[activePluginId.value]);
+const unlocked = computed({
+  get: () => activeState.value.unlocked,
+  set: (value: boolean) => { activeState.value.unlocked = value; },
+});
+const saving = computed(() => activeState.value.saving);
+const blocked = computed(() => saving.value || activeState.value.loading || activeState.value.pending.length > 0 || !activeState.value.loaded);
 
 const allItemsMap = computed(() => {
   const map: Record<string, SchemaItem> = {};
@@ -213,15 +236,22 @@ const labelMap = computed(() => {
   return out;
 });
 
-const secretKeySet = computed(() => {
+function secretKeysFor(state: PluginConfigState) {
   const set = new Set<string>();
-  for (const [k, item] of Object.entries(allItemsMap.value)) {
-    if (item.secret || isSecretKey(k)) set.add(k);
+  for (const group of state.groups) {
+    for (const item of group.items) if (item.secret || isSecretKey(item.key)) set.add(item.key);
   }
-  for (const k of Object.keys(activeState.value.secretSetFlags)) set.add(k);
-  for (const k of Object.keys(activeState.value.secretMaskedMap)) set.add(k);
+  for (const k of Object.keys(state.secretSetFlags)) set.add(k);
+  for (const k of Object.keys(state.secretMaskedMap)) set.add(k);
   return set;
-});
+}
+const secretKeySet = computed(() => secretKeysFor(activeState.value));
+
+function hasEdits(id: ConsolePluginId) {
+  const st = states[id];
+  return Object.keys(jsonErrors).some(k => k.startsWith(id + ":") && jsonErrors[k])
+    || computeConfigDiff(st.baseline, st.draft, {}, secretKeysFor(st)).length > 0;
+}
 
 const diffs = computed(() =>
   computeConfigDiff(
@@ -365,19 +395,22 @@ function normalizeGroupsFromResponse(data: Record<string, unknown>): {
   return { groups, config: cleanCfg, defaults, modifiedKeys, totalKeys, secretSetFlags, secretMaskedMap };
 }
 
-function clearEditBuffers() {
-  for (const k of Object.keys(listBuffers)) delete listBuffers[k];
-  for (const k of Object.keys(jsonBuffers)) delete jsonBuffers[k];
-  for (const k of Object.keys(jsonErrors)) delete jsonErrors[k];
+function clearEditBuffers(id: ConsolePluginId) {
+  for (const buffer of Object.values(buffers)) {
+    for (const key of Object.keys(buffer)) if (key.startsWith(id + ":")) delete buffer[key];
+  }
 }
 
 async function loadPluginConfig(pluginId: PluginConsoleSpec["id"]) {
   const spec = PLUGIN_SPECS.find((p) => p.id === pluginId);
   if (!spec) return;
   const st = states[pluginId];
+  if (st.saving || st.pending.length || signal.aborted) return;
+  const version = ++st.version;
   st.loading = true;
   try {
     const raw = await apiGet(`${resolveSpecApiPrefix(spec)}/config`);
+    if (signal.aborted || version !== st.version) return;
     const unwrapped = unwrapWorld<Record<string, unknown>>(raw);
     const parsed = normalizeGroupsFromResponse(unwrapped);
     st.groups = parsed.groups;
@@ -389,26 +422,39 @@ async function loadPluginConfig(pluginId: PluginConsoleSpec["id"]) {
     st.secretSetFlags = parsed.secretSetFlags;
     st.secretMaskedMap = parsed.secretMaskedMap;
     st.loaded = true;
-    if (pluginId === activePluginId.value) {
-      clearEditBuffers();
-    }
+    st.unlocked = false;
+    st.notice = "";
+    clearEditBuffers(pluginId);
+    if (pluginId === "core") await reloadSlotReport(resolveSpecApiPrefix(spec));
   } catch (err) {
-    if (!spec.optional) {
+    if (signal.aborted || version !== st.version) return;
+    if (!spec.optional || pluginId === activePluginId.value) {
       pushToast(`加载 ${spec.title} 配置失败：${err instanceof Error ? err.message : String(err)}`, "error");
     }
   } finally {
-    st.loading = false;
+    if (version === st.version) st.loading = false;
   }
 }
 
 async function refreshActivePlugin() {
+  const spec = activeSpec.value;
+  const st = states[spec.id];
+  if (st.saving || st.loading) return;
+  if (st.pending.length) {
+    st.saving = true;
+    try {
+      await verifyWrite(spec, resolveSpecApiPrefix(spec), ++st.version, st.pending, "已重新核对配置");
+    } finally {
+      st.saving = false;
+    }
+    return;
+  }
   if (unlocked.value && (diffs.value.length > 0 || invalidJsonCount.value > 0)) {
     const ok = await confirmDiscardDirty("刷新配置");
-    if (!ok) return;
+    if (!ok || activeSpec.value !== spec) return;
   }
   void loadProviders(true);
-  await loadPluginConfig(activePluginId.value);
-  unlocked.value = false;
+  await loadPluginConfig(spec.id);
 }
 
 function itemMatches(item: SchemaItem): boolean {
@@ -527,10 +573,7 @@ function setObjFromText(key: string, text: string) {
 
 function listAsText(key: string): string {
   const bk = bufferKey(key);
-  if (!(bk in listBuffers)) {
-    listBuffers[bk] = formatListText(activeState.value.draft[key]);
-  }
-  return listBuffers[bk];
+  return listBuffers[bk] ?? formatListText(activeState.value.draft[key]);
 }
 
 function setListFromText(key: string, text: string) {
@@ -574,12 +617,31 @@ function toggleClearSecret(key: string) {
 }
 
 function cancelEdit() {
+  if (blocked.value) return;
   activeState.value.draft = cloneObj(activeState.value.baseline);
-  clearEditBuffers();
+  clearEditBuffers(activePluginId.value);
   unlocked.value = false;
 }
 
+async function verifyWrite(
+  spec: PluginConsoleSpec, prefix: string, version: number, fields: SubmittedFields, label: string, receipt?: unknown,
+  verifySlots = false,
+) {
+  const st = states[spec.id];
+  const fresh = await apiGet(`${prefix}/config`).catch(() => null);
+  if (signal.aborted || version !== st.version) return;
+  const { missing, readFailed } = reconcileFields(st, fields, buffers, fresh, receipt);
+  st.pending = missing;
+  st.unlocked = hasEdits(spec.id);
+  st.notice = missing.length ? "写入结果待核实，请点击刷新核对，无需重复提交。"
+    : readFailed ? "回读失败，当前显示写入接口返回的配置。" : "";
+  const status = st.unlocked ? "其他编辑仍未保存" : "已重新锁定";
+  const issue = st.notice || (verifySlots && !slotVerified.value ? "策略槽位待核实，请重新读取。" : "");
+  pushToast(`${label}。${issue || status}`, issue ? "error" : "success");
+}
+
 async function saveCurrentPlugin() {
+  if (blocked.value || !unlocked.value) return;
   if (invalidJsonCount.value > 0) {
     pushToast("存在语法错误的 JSON 对象字段，请先修正后再保存", "error");
     return;
@@ -589,87 +651,62 @@ async function saveCurrentPlugin() {
     return;
   }
   const spec = activeSpec.value;
-  if (
-    spec.id === "core" &&
-    activeState.value.baseline.enable === true &&
-    activeState.value.draft.enable === false
-  ) {
-    const ok = await confirmAction({
-      title: "关闭核心调度总开关",
-      target: "chat_dynamics.enable: 开启 → 关闭",
-      message: "关闭后所有已接管群聊将立即停止主动参与调度。",
-      confirmLabel: "确认关闭总开关",
-      danger: true,
-      highDanger: true,
-    });
-    if (!ok) return;
-  }
-  saving.value = true;
+  const st = states[spec.id];
+  const prefix = resolveSpecApiPrefix(spec);
+  const keys = diffs.value.map(d => d.key);
+  const patch = toPlainCloneable(Object.fromEntries(keys.map(key => [key, st.draft[key]])));
+  const fields = captureFields(spec.id, st, keys, secretKeySet.value, buffers);
+  const version = ++st.version;
+  st.saving = true;
   try {
-    const changedCount = diffs.value.length;
-    const changedKeys = diffs.value.map((d) => d.key);
-    const patch: Record<string, unknown> = {};
-    for (const d of diffs.value) {
-      patch[d.key] = activeState.value.draft[d.key];
-    }
-    await apiPost(`${resolveSpecApiPrefix(spec)}/config`, { config: patch, ...patch });
-    void logAudit(spec.id, "console_update_config", {
-      changed_count: changedCount,
-      keys: changedKeys,
-    });
-    // Immediately clear transient __clear markers & secret inputs so reload failure cannot re-clear keys later
-    for (const k of Object.keys(activeState.value.draft)) {
-      if (k.endsWith("__clear")) {
-        const baseKey = k.slice(0, -7);
-        delete activeState.value.draft[k];
-        activeState.value.draft[baseKey] = "";
-        activeState.value.secretSetFlags[baseKey] = false;
-        delete activeState.value.secretMaskedMap[baseKey];
-      } else if (secretKeySet.value.has(k) && String(activeState.value.draft[k] ?? "").trim()) {
-        activeState.value.draft[k] = "";
-        activeState.value.secretSetFlags[k] = true;
-      }
-    }
-    activeState.value.baseline = cloneObj(activeState.value.draft);
-    clearEditBuffers();
-    pushToast(`已保存「${spec.title}」${changedCount} 项变更并重新锁定`, "success");
-    unlocked.value = false;
-    await loadPluginConfig(spec.id);
+    if (spec.id === "core" && !await confirmCoreChange({ prefix, before: st.baseline, patch, signal })) return;
+    if (signal.aborted || st.version !== version) return;
+    const receipt = await apiPost(`${prefix}/config`, { config: patch, ...patch });
+    if (signal.aborted || st.version !== version) return;
+    void logAudit(spec.id, "console_update_config", { changed_count: keys.length, keys });
+    await verifyWrite(spec, prefix, version, fields, `已保存「${spec.title}」${keys.length} 项变更`, receipt);
   } catch (err) {
-    pushToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) pushToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    saving.value = false;
+    if (version === st.version) st.saving = false;
   }
 }
 
 async function resetGroup(group?: SchemaGroup) {
+  if (blocked.value || !unlocked.value) return;
   const spec = activeSpec.value;
+  const st = states[spec.id];
+  const prefix = resolveSpecApiPrefix(spec);
   const targetName = group ? `${spec.title} · ${group.title}` : `${spec.title} · 全部参数`;
-  const ok = await confirmAction({
+  const keys = group ? group.items.map(item => item.key) : Object.keys(st.baseline);
+  const fields = captureFields(spec.id, st, keys, secretKeySet.value, buffers);
+  const action = {
     title: group ? `重置参数组：${group.title}` : `重置模块全部参数：${spec.title}`,
     target: targetName,
     message: group
-      ? `确定将「${group.title}」分组下的 ${group.items.length} 项配置恢复为默认值吗？`
+      ? `确定将「${group.title}」分组下的 ${keys.length} 项配置恢复为默认值吗？其他组的草稿会保留。`
       : `确定将「${spec.title}」的全部配置恢复为出厂默认值吗？`,
-    warning: "重置将立即持久化并热更新至运行中服务。",
+    warning: "重置会立即生效，所选范围内的现有草稿会被替换。",
     confirmLabel: "确认重置",
     danger: true,
     highDanger: true,
-  });
-  if (!ok) return;
-  saving.value = true;
+  };
+  const version = ++st.version;
+  st.saving = true;
   try {
-    const prefix = resolveSpecApiPrefix(spec);
+    const patch = Object.fromEntries(keys.filter(k => k in st.defaults).map(k => [k, st.defaults[k]]));
+    const ok = spec.id === "core" ? await confirmCoreChange({ prefix, before: st.baseline, patch, action, signal })
+      : await confirmAction(action, signal);
+    if (!ok || signal.aborted || st.version !== version) return;
     const endpoint = spec.resetEndpointSuffix ? `${prefix}${spec.resetEndpointSuffix}` : `${prefix}/config`;
-    await apiPost(endpoint, spec.resetPayload(group?.id));
+    const receipt = await apiPost(endpoint, spec.resetPayload(group?.id));
+    if (signal.aborted || st.version !== version) return;
     void logAudit(spec.id, "console_reset_config", { group_id: group?.id || "all" });
-    pushToast(`已重置 ${targetName}`, "success");
-    unlocked.value = false;
-    await loadPluginConfig(spec.id);
+    await verifyWrite(spec, prefix, version, fields, `已重置 ${targetName}`, receipt);
   } catch (err) {
-    pushToast(`重置失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) pushToast(`重置失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    saving.value = false;
+    if (version === st.version) st.saving = false;
   }
 }
 
@@ -695,64 +732,76 @@ function exportPluginJson() {
 }
 
 async function submitImportJson() {
-  let rawParsed: unknown;
-  try {
-    rawParsed = JSON.parse(importJsonText.value);
-  } catch {
-    pushToast("JSON 格式无效，请检查内容", "error");
-    return;
-  }
-  if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
-    pushToast("导入内容必须为 JSON 对象（例如 {\"config\": {...}}）", "error");
-    return;
-  }
-  const parsed = rawParsed as Record<string, unknown>;
+  if (blocked.value || importing.value) return;
   const spec = activeSpec.value;
-  if (typeof parsed.plugin === "string" && parsed.plugin.trim() && parsed.plugin.trim() !== spec.id) {
-    pushToast(`该配置快照属于「${parsed.plugin}」模块，请先切换到对应模块再导入`, "error");
-    return;
-  }
-  const rawCandidate = parsed.config !== undefined ? parsed.config : parsed;
-  if (!rawCandidate || typeof rawCandidate !== "object" || Array.isArray(rawCandidate)) {
-    pushToast("导入快照中的 config 字段必须为 JSON 对象", "error");
-    return;
-  }
-  const ok = await confirmAction({
-    title: `导入覆盖「${spec.title}」配置`,
-    target: spec.apiPrefix,
-    message: "确定用此 JSON 快照覆盖当前模块配置吗？",
-    warning: "建议导入前先导出一份当前备份。",
-    confirmLabel: "确认导入覆盖",
-    danger: true,
-    highDanger: true,
-  });
-  if (!ok) return;
-  importing.value = true;
+  const st = states[spec.id];
+  const prefix = resolveSpecApiPrefix(spec);
+  const secrets = secretKeySet.value;
+  const version = ++st.version;
+  st.saving = importing.value = true;
   try {
-    const rawObj = rawCandidate as Record<string, unknown>;
-    const { config: metaStripped } = stripConfigMetaKeys(rawObj, new Set());
-    const cfgObj: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(metaStripped)) {
-      if (k.endsWith("__clear")) continue;
-      if (isSecretKey(k, secretKeySet.value) && (v === "" || isMaskedPlaceholder(v))) continue;
-      cfgObj[k] = v;
+    const text = importJsonText.value;
+    const parsed: unknown = JSON.parse(text);
+    if (!isRecord(parsed)) throw Error("导入内容必须为 JSON 对象");
+    if (typeof parsed.plugin === "string" && parsed.plugin.trim() && parsed.plugin.trim() !== spec.id) {
+      throw Error("请先切换到快照所属模块再导入");
     }
-    await apiPost(`${resolveSpecApiPrefix(spec)}/config`, { config: cfgObj, ...cfgObj });
-    void logAudit(spec.id, "console_import_config", { keys: Object.keys(cfgObj).length });
+    const fullBackup = "slot_selections" in parsed || "group_profiles" in parsed;
+    if (fullBackup && spec.id !== "core") throw Error("请切换至群间核心后再导入核心备份");
+    const backup = fullBackup ? parseBackup(text) : undefined;
+    const candidate = backup ? backup.config ?? {} : ("config" in parsed ? parsed.config : parsed);
+    if (!isRecord(candidate)) throw Error("导入快照中的 config 字段必须为 JSON 对象");
+    const { config } = stripConfigMetaKeys(candidate);
+    const patch: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(config)) {
+      if (key.endsWith("__clear")) continue;
+      if (isSecretKey(key, secrets) && (value === "" || isMaskedPlaceholder(value))) continue;
+      patch[key] = value;
+    }
+    const keys = Object.keys(patch).filter(key => key in st.baseline);
+    const fields = captureFields(spec.id, st, keys, secrets, buffers);
+    const warning = hasEdits(spec.id) ? "同名字段的现有草稿会被覆盖，其余草稿保留。" : "";
+    let receipt: unknown;
+    if (backup) {
+      if (backup.config) backup.config = patch;
+      const result = await importBackup(prefix, backup, st.baseline, warning);
+      if (!result || signal.aborted) return;
+      receipt = result;
+      await checkImportedSlots(result.slot_selections);
+    } else {
+      const action = {
+        title: `导入覆盖「${spec.title}」配置`,
+        target: prefix,
+        message: "确定用此 JSON 快照覆盖当前模块配置吗？",
+        warning: "建议导入前先导出一份当前备份。" + warning,
+        confirmLabel: "确认导入覆盖",
+        danger: true,
+        highDanger: true,
+      };
+      const ok = spec.id === "core" ? await confirmCoreChange({ prefix, before: st.baseline, patch, action, signal })
+        : await confirmAction(action, signal);
+      if (!ok || signal.aborted || st.version !== version) return;
+      receipt = await apiPost(`${prefix}/config`, { config: patch, ...patch });
+    }
+    if (signal.aborted || st.version !== version) return;
+    void logAudit(spec.id, "console_import_config", { keys: Object.keys(patch).length });
     importModalOpen.value = false;
     importJsonText.value = "";
-    pushToast(`已导入「${spec.title}」配置`, "success");
-    await loadPluginConfig(spec.id);
+    await verifyWrite(spec, prefix, version, fields, `已导入「${spec.title}」配置`, receipt, fullBackup);
   } catch (err) {
-    pushToast(`导入失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    const message = err instanceof SyntaxError ? "JSON 格式无效，请检查内容" : err instanceof Error ? err.message : String(err);
+    if (!signal.aborted) pushToast(`导入失败：${message}`, "error");
   } finally {
     importing.value = false;
+    if (version === st.version) st.saving = false;
   }
 }
 
 async function switchPlugin(id: PluginConsoleSpec["id"]) {
-  if (id === activePluginId.value) return;
-  if (diffs.value.length > 0 || invalidJsonCount.value > 0) {
+  if (id === activePluginId.value || importing.value) return;
+  const previous = activePluginId.value;
+  const st = states[previous];
+  if (!st.saving && !st.pending.length && (diffs.value.length > 0 || invalidJsonCount.value > 0)) {
     const reasonText =
       invalidJsonCount.value > 0 && diffs.value.length === 0
         ? `${activeSpec.value.title} (${invalidJsonCount.value} 项未修复的 JSON 语法错误)`
@@ -764,15 +813,15 @@ async function switchPlugin(id: PluginConsoleSpec["id"]) {
       confirmLabel: "丢弃并切换",
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || activePluginId.value !== previous) return;
     cancelEdit();
-  } else {
-    clearEditBuffers();
+  } else if (!st.saving && !st.pending.length) {
+    clearEditBuffers(previous);
+    st.unlocked = false;
   }
   activePluginId.value = id;
   activeGroupId.value = "__all__";
-  unlocked.value = false;
-  if (!states[id].loaded) {
+  if (!states[id].loaded && !states[id].loading) {
     await loadPluginConfig(id);
   }
 }
@@ -792,7 +841,7 @@ watch(visiblePluginSpecs, (specs) => {
 });
 
 onMounted(async () => {
-  registerDirtyGuard(CONSOLE_DIRTY_GUARD_ID, () => unlocked.value && (diffs.value.length > 0 || invalidJsonCount.value > 0));
+  registerDirtyGuard(CONSOLE_DIRTY_GUARD_ID, () => PLUGIN_SPECS.some(p => states[p.id].unlocked && hasEdits(p.id)));
   void loadProviders(true);
   await Promise.all(visiblePluginSpecs.value.map((p) => loadPluginConfig(p.id)));
 });
@@ -867,6 +916,9 @@ onUnmounted(() => {
             <span class="row" style="gap: 7px; min-width: 0">
               <AppIcon :name="p.icon" :size="14" style="flex: none" />
               <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ p.title }}</span>
+              <small v-if="states[p.id].saving">提交中</small>
+              <small v-else-if="states[p.id].pending.length">待核实</small>
+              <small v-else-if="states[p.id].unlocked && hasEdits(p.id)">未保存</small>
             </span>
             <span
               class="badge mono"
@@ -972,16 +1024,17 @@ onUnmounted(() => {
             <button type="button" class="btn btn-sm" @click="exportPluginJson">
               <AppIcon name="download" :size="13" /> 导出 JSON
             </button>
-            <button type="button" class="btn btn-sm" @click="importModalOpen = true">
+            <button type="button" class="btn btn-sm" :disabled="blocked" @click="importModalOpen = true">
               <AppIcon name="upload" :size="13" /> 导入
             </button>
-            <button type="button" class="btn btn-sm btn-danger" :disabled="!unlocked || saving" @click="resetGroup()">
+            <button type="button" class="btn btn-sm btn-danger" :disabled="!unlocked || blocked" @click="resetGroup()">
               <AppIcon name="undo" :size="13" /> 重置全模块
             </button>
             <button
               type="button"
               class="btn btn-sm"
-              :disabled="activeState.loading"
+              :disabled="activeState.loading || saving"
+              aria-label="重新读取模块配置"
               @click="refreshActivePlugin"
             >
               <AppIcon name="refresh" :size="13" />
@@ -989,11 +1042,18 @@ onUnmounted(() => {
           </div>
         </div>
 
+        <div v-if="activeState.notice" role="alert" class="alert alert-warn">{{ activeState.notice }}</div>
+        <div v-if="activePluginId === 'core' && slotReport.length" class="stack" role="status" style="gap: 4px; overflow-wrap: anywhere">
+          <strong>策略槽位导入核对</strong>
+          <span v-for="line in slotReport" :key="line">{{ line }}</span>
+          <span v-if="!slotVerified">请重新读取，核对已保存的选择和当前生效项。</span>
+        </div>
         <SafetyLockBar
           :unlocked="unlocked"
           :diffs="diffs"
           :saving="saving"
-          @unlock="unlocked = true"
+          :disabled="blocked"
+          @unlock="!blocked && (unlocked = true)"
           @cancel="cancelEdit"
           @save="saveCurrentPlugin"
         />
@@ -1002,7 +1062,7 @@ onUnmounted(() => {
           <div v-for="n in 6" :key="n" class="skeleton" style="height: 62px" />
         </div>
 
-        <fieldset v-else-if="visibleGroups.length" :disabled="!unlocked" class="safety-fieldset">
+        <fieldset v-else-if="visibleGroups.length" :disabled="!unlocked || activeState.loading" class="safety-fieldset">
           <div class="stack" style="gap: 18px">
             <div v-for="grp in visibleGroups" :key="grp.id" class="card-subtle stack" style="gap: 12px">
               <div class="row-between">
@@ -1013,7 +1073,7 @@ onUnmounted(() => {
                 <button
                   type="button"
                   class="btn btn-sm btn-ghost"
-                  :disabled="!unlocked || saving"
+                  :disabled="!unlocked || blocked"
                   @click="resetGroup(grp)"
                 >
                   <AppIcon name="undo" :size="12" /> 重置本组
@@ -1325,11 +1385,11 @@ onUnmounted(() => {
       :open="importModalOpen"
       :title="`导入「${activeSpec.title}」配置 JSON`"
       subtitle="粘贴导出的 JSON 配置快照，导入前需高危二次确认。"
-      @close="importModalOpen = false"
+      @close="!importing && (importModalOpen = false)"
     >
-      <textarea v-model="importJsonText" class="textarea mono" rows="10" placeholder='{"config": {...}}' />
+      <textarea v-model="importJsonText" :disabled="importing" class="textarea mono" rows="10" placeholder='{"config": {...}}' />
       <template #footer>
-        <button class="btn" @click="importModalOpen = false">取消</button>
+        <button class="btn" :disabled="importing" @click="importModalOpen = false">取消</button>
         <button class="btn btn-primary" :disabled="importing || !importJsonText.trim()" @click="submitImportJson">
           {{ importing ? "导入中..." : "校验并导入" }}
         </button>
@@ -1337,3 +1397,5 @@ onUnmounted(() => {
     </BaseModal>
   </div>
 </template>
+
+

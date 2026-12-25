@@ -94,6 +94,7 @@ class GovernanceStore:
                     created_at REAL NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_quota_usage_scope ON quota_usage(scope_type, scope_id, created_at);
+                CREATE INDEX IF NOT EXISTS idx_quota_usage_job ON quota_usage(job_id, scope_type);
                 """
             )
         now = time.time()
@@ -255,6 +256,7 @@ class GovernanceStore:
         scope_id: str = "",
         scope_ids: set[str] | list[str] | tuple[str, ...] | None = None,
         since_ts: float = 0.0,
+        session_only: bool = False,
     ) -> int:
         clauses = ["created_at >= ?"]
         params: list[Any] = [since_ts]
@@ -267,12 +269,18 @@ class GovernanceStore:
             else ({scope_id.strip()} if scope_id and scope_id.strip() else set())
         )
         if targets:
-            matched = self._matching_usage_scopes(targets)
+            # Session windows use the complete UMO, never the last component of another UMO.
+            matched = list(targets) if session_only else self._matching_usage_scopes(targets)
             if not matched:
                 return 0
             ph = ",".join("?" for _ in matched)
             clauses.append(f"scope_id IN ({ph})")
             params.extend(matched)
+        if session_only and scope_type == "user":
+            # With no UMO, only standalone user requests represent this session.
+            clauses.append("""NOT EXISTS (SELECT 1 FROM quota_usage AS session
+                               WHERE session.scope_type = 'group' AND session.job_id != ''
+                                 AND session.job_id = quota_usage.job_id)""")
         expr = "COUNT(DISTINCT CASE WHEN job_id != '' THEN job_id ELSE CAST(id AS TEXT) END)"
         row = self.store.fetchone(f"SELECT {expr} AS cnt FROM quota_usage WHERE {' AND '.join(clauses)}", params)
         return int(row["cnt"]) if row else 0

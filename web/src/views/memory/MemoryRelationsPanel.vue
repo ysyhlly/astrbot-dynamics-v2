@@ -147,6 +147,7 @@ async function loadRelations(resetOffset = false, allowClampRetry = true) {
       items?: SocialRelation[];
       total?: number;
       top_members?: SocialTopMember[];
+      partial_update?: boolean;
     }>(`${props.apiPrefix}/relations`, {
       umo: props.umo || undefined,
       member_id: memberFilter.value.trim() || undefined,
@@ -157,6 +158,7 @@ async function loadRelations(resetOffset = false, allowClampRetry = true) {
     const items = res?.items ?? [];
     const totalCount = res?.total ?? items.length;
     relations.value = items;
+    supportsPatch = res?.partial_update === true;
     total.value = totalCount;
     topMembers.value = res?.top_members ?? [];
     const clamped = resolveClampedPageOffset(offset.value, items.length, totalCount, PAGE_SIZE);
@@ -198,10 +200,29 @@ function pageRelations(delta: number) {
 }
 
 const edgeUmoLocked = ref(false);
+let editRequest = 0;
+let supportsPatch = false;
+let originalValues: Record<string, number | string> | null = null;
+
+function relationValues(): Record<string, number | string> {
+  return {
+    score: Number(form.score),
+    hits: Math.max(0, Math.round(Number(form.hits))),
+    friendly_score: Number(form.friendly_score),
+    hostile_score: Number(form.hostile_score),
+    directed_hits: Math.max(0, Math.round(Number(form.directed_hits))),
+    reply_hits: Math.max(0, Math.round(Number(form.reply_hits))),
+    at_hits: Math.max(0, Math.round(Number(form.at_hits))),
+    active_days: Math.max(0, Math.round(Number(form.active_days))),
+    reasons: form.reasons.trim(),
+  };
+}
 
 function openCreateDrawer() {
+  ++editRequest;
   isEditing.value = false;
   edgeUmoLocked.value = false;
+  originalValues = null;
   form.umo = defaultUmo();
   form.member_a = memberFilter.value || "";
   form.member_b = "";
@@ -217,31 +238,32 @@ function openCreateDrawer() {
   drawerOpen.value = true;
 }
 
-function openEditEdgeDrawer(e: GraphEdge) {
-  isEditing.value = true;
-  const matchedRel = relations.value.find(
-    (r) =>
-      (r.member_a === e.source && r.member_b === e.target) ||
-      (r.member_a === e.target && r.member_b === e.source),
-  );
-  const resolvedUmo = String(e.umo || matchedRel?.umo || props.umo || "").trim();
-  form.umo = resolvedUmo;
-  edgeUmoLocked.value = Boolean(resolvedUmo);
-  form.member_a = e.source;
-  form.member_b = e.target;
-  form.score = Number(e.score ?? 0);
-  form.hits = Number(e.hits ?? 0);
-  form.friendly_score = Number(e.friendly_score ?? 0);
-  form.hostile_score = Number(e.hostile_score ?? 0);
-  form.directed_hits = Number(e.directed_hits ?? matchedRel?.directed_hits ?? 0);
-  form.reply_hits = Number(e.reply_hits ?? matchedRel?.reply_hits ?? 0);
-  form.at_hits = Number(e.at_hits ?? matchedRel?.at_hits ?? 0);
-  form.active_days = Number(e.active_days ?? 0);
-  form.reasons = formatReasons(e.reasons);
-  if (!resolvedUmo) {
-    pushToast("当前处于「全部会话」视图，请先确认该关系所属的目标群聊 UMO 后再保存", "info");
+async function openEditEdgeDrawer(e: GraphEdge & { read_only?: boolean; aggregated?: boolean }) {
+  const umo = props.umo.trim();
+  const request = ++editRequest;
+  if (!umo || e.read_only || e.aggregated || (e.umo && e.umo !== umo)) {
+    pushToast("全部会话的合计关系只读。请先在页面顶部选择具体会话，再调整该群关系。", "info");
+    return;
   }
-  drawerOpen.value = true;
+  try {
+    const page = await apiGet<{ items?: SocialRelation[]; partial_update?: boolean }>(
+      `${props.apiPrefix}/relations`, { umo, member_a: e.source, member_b: e.target, limit: 1 },
+    );
+    if (request !== editRequest || props.umo.trim() !== umo) return;
+    const row = page?.items?.find((r) => r.umo === umo && (
+      (r.member_a === e.source && r.member_b === e.target) ||
+      (r.member_a === e.target && r.member_b === e.source)
+    ));
+    if (!row) {
+      pushToast("当前会话中没有可编辑的对应关系，请刷新后重试。", "error");
+      return;
+    }
+    openEditDrawer(row, page.partial_update === true);
+  } catch (err) {
+    if (request === editRequest) {
+      pushToast(`读取该群关系失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    }
+  }
 }
 
 function handleGraphFocusMember(memberId: string, memberName?: string) {
@@ -254,7 +276,12 @@ function handleGraphClearFocus() {
   memberFilterName.value = "";
 }
 
-function openEditDrawer(r: SocialRelation) {
+function openEditDrawer(r: SocialRelation, partialUpdate = supportsPatch) {
+  ++editRequest;
+  if (!r.umo || (props.umo && r.umo !== props.umo)) {
+    pushToast("会话已变更，请重新载入关系。", "error");
+    return;
+  }
   isEditing.value = true;
   edgeUmoLocked.value = true;
   form.umo = r.umo;
@@ -269,10 +296,13 @@ function openEditDrawer(r: SocialRelation) {
   form.at_hits = Number(r.at_hits ?? 0);
   form.active_days = Number(r.active_days ?? 0);
   form.reasons = formatReasons(r.reasons);
+  // Legacy endpoints require a complete row. Never populate this form from a graph summary.
+  originalValues = partialUpdate ? relationValues() : null;
   drawerOpen.value = true;
 }
 
 async function saveRelation() {
+  if (!drawerOpen.value || drawerSaving.value) return;
   if (!form.umo.trim() || !form.member_a.trim() || !form.member_b.trim()) {
     pushToast("请填写所属会话 (UMO) 及双方成员 ID", "error");
     return;
@@ -283,19 +313,16 @@ async function saveRelation() {
   }
   drawerSaving.value = true;
   try {
+    const values = relationValues();
+    const changes = Object.fromEntries(Object.entries(values).filter(([key, value]) =>
+      !originalValues || originalValues[key] !== value,
+    ));
     await apiPost(`${props.apiPrefix}/relations/upsert`, {
       umo: form.umo.trim(),
       member_a: form.member_a.trim(),
       member_b: form.member_b.trim(),
-      score: Number(form.score),
-      hits: Math.max(0, Math.round(Number(form.hits))),
-      friendly_score: Number(form.friendly_score),
-      hostile_score: Number(form.hostile_score),
-      directed_hits: Math.max(0, Math.round(Number(form.directed_hits ?? 0))),
-      reply_hits: Math.max(0, Math.round(Number(form.reply_hits ?? 0))),
-      at_hits: Math.max(0, Math.round(Number(form.at_hits ?? 0))),
-      active_days: Math.max(0, Math.round(Number(form.active_days))),
-      reasons: form.reasons.trim() || undefined,
+      update_only: isEditing.value,
+      ...changes,
     });
     void logAudit("memory", "upsert_social_relation", {
       umo: form.umo.trim(),
@@ -318,6 +345,8 @@ async function saveRelation() {
 watch(
   () => props.umo,
   () => {
+    ++editRequest;
+    drawerOpen.value = false;
     memberFilter.value = "";
     memberFilterName.value = "";
     void loadRelations(true);
@@ -404,6 +433,9 @@ defineExpose({
     </div>
 
     <!-- Graph Mode (Default) -->
+    <p v-if="viewMode === 'graph' && !umo" class="muted">
+      全部会话的关系合计只读。请在页面顶部选择具体会话后再调整亲密度。
+    </p>
     <SocialRelationGraph
       v-if="viewMode === 'graph'"
       ref="graphRef"
@@ -560,7 +592,7 @@ defineExpose({
             list="rel-umo-list"
             type="text"
             class="input mono"
-            :disabled="isEditing && edgeUmoLocked"
+            :disabled="edgeUmoLocked"
             placeholder="请选择或输入目标群聊 UMO"
           />
           <datalist id="rel-umo-list">

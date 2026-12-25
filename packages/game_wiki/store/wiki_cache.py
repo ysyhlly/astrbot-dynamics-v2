@@ -10,6 +10,8 @@ from typing import Any
 
 from chat_dynamics.sdk import SQLiteStore
 
+from .cache_keys import CacheKey, SourceKeys
+
 STALE_GRACE_SECONDS = 2 * 3600
 
 WIKI_CACHE_SCHEMA_SQL = """
@@ -49,16 +51,24 @@ class WikiCacheStore(SQLiteStore):
         _ = current_version
         conn.executescript(WIKI_CACHE_SCHEMA_SQL)
 
-    def get_json(self, cache_key: str, *, allow_stale: bool = False) -> tuple[Any | None, bool]:
+    def get_json(self, cache_key: str | CacheKey, *, allow_stale: bool = False) -> tuple[Any | None, bool]:
         """Return ``(payload, is_fresh)`` for ``cache_key``."""
+        if isinstance(cache_key, CacheKey):
+            payload, fresh = self._read_json(cache_key.value, allow_stale)
+            if payload is not None or not cache_key.legacy:
+                return payload, fresh
+            return self._read_json(cache_key.legacy, allow_stale, cache_key)
+        return self._read_json(cache_key, allow_stale)
+
+    def _read_json(self, cache_key: str, allow_stale: bool, owner: CacheKey | None = None) -> tuple[Any | None, bool]:
         now = time.time()
         with self._lock:
             conn = self._ensure()
             row = conn.execute(
-                "SELECT payload_json, expires_at FROM wiki_cache WHERE cache_key = ?",
+                "SELECT payload_json, expires_at, game_id, source_id FROM wiki_cache WHERE cache_key = ?",
                 (cache_key,),
             ).fetchone()
-            if row is None:
+            if row is None or (owner and (row["game_id"], row["source_id"]) != (owner.game_id, owner.source_id)):
                 return None, False
             is_fresh = float(row["expires_at"]) > now
             if not is_fresh and (not allow_stale or float(row["expires_at"]) <= now - STALE_GRACE_SECONDS):
@@ -67,13 +77,60 @@ class WikiCacheStore(SQLiteStore):
                 payload = json.loads(str(row["payload_json"]))
             except json.JSONDecodeError:
                 return None, False
+            if owner and not owner.owns_legacy_payload(payload):
+                return None, False
             conn.execute("UPDATE wiki_cache SET hits = hits + 1 WHERE cache_key = ?", (cache_key,))
             conn.commit()
             return payload, is_fresh
 
+    def invalidate_source(self, keys: SourceKeys) -> None:
+        """Discard the removed endpoint without invalidating unrelated sources."""
+        with self.transaction() as conn:
+            conn.execute(
+                "DELETE FROM wiki_cache WHERE cache_key >= ? AND cache_key < ?",
+                (keys.scope + ":", keys.scope + ";"),
+            )
+            if keys.builtin:
+                conn.execute(
+                    "DELETE FROM wiki_cache WHERE game_id=? AND source_id=? AND cache_key NOT LIKE 'wiki3:%'",
+                    (keys.game_id, keys.source_id),
+                )
+
+    @staticmethod
+    def _replace_page(conn: sqlite3.Connection, key: CacheKey, payload: dict[str, Any]) -> bool:
+        """Keep a late response from rolling back the cached revision."""
+        # The revision belongs to the whole article, including its named and
+        # numeric sections. Scoped keys escape separators in titles and sections.
+        prefix = key.value.rpartition(":sec=")[0]
+        revision = str(payload.get("revid") or "")
+        if revision.isdecimal():
+            rows = conn.execute(
+                "SELECT cache_key, payload_json FROM wiki_cache WHERE cache_key >= ? AND cache_key < ? AND kind='page'",
+                (prefix + ":sec=", prefix + ":sec>"),
+            )
+            superseded = []
+            for row in rows:
+                previous = WikiCacheStore.loads_json(row["payload_json"], {})
+                old = str(previous.get("revid") or "") if isinstance(previous, dict) else ""
+                if old.isdecimal() and int(old) > int(revision):
+                    return False
+                if old != revision and row["cache_key"] != key.value:
+                    superseded.append((row["cache_key"],))
+            conn.executemany("DELETE FROM wiki_cache WHERE cache_key=?", superseded)
+        for page_key in (key.value, key.legacy):
+            if not page_key:
+                continue
+            prefix = page_key.rpartition(":max=")[0]
+            conn.execute(
+                "DELETE FROM wiki_cache WHERE cache_key >= ? AND cache_key < ? "
+                "AND game_id=? AND source_id=? AND kind='page' AND cache_key != ?",
+                (prefix + ":max=", prefix + ":max>", key.game_id, key.source_id, key.value),
+            )
+        return True
+
     def set_json(
         self,
-        cache_key: str,
+        cache_key: str | CacheKey,
         *,
         game_id: str,
         source_id: str,
@@ -84,24 +141,47 @@ class WikiCacheStore(SQLiteStore):
         now = time.time()
         expires_at = now + max(60.0, float(ttl_seconds))
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        self.execute(
-            "INSERT INTO wiki_cache(cache_key, game_id, source_id, kind, payload_json, fetched_at, expires_at, hits) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 0) "
-            "ON CONFLICT(cache_key) DO UPDATE SET "
-            "game_id=excluded.game_id, source_id=excluded.source_id, kind=excluded.kind, "
-            "payload_json=excluded.payload_json, fetched_at=excluded.fetched_at, expires_at=excluded.expires_at",
-            (cache_key, game_id, source_id, kind, encoded, now, expires_at),
-        )
+        with self.transaction() as conn:
+            if isinstance(cache_key, CacheKey):
+                if kind == "page" and isinstance(payload, dict) and payload.get("ok"):
+                    if not self._replace_page(conn, cache_key, payload):
+                        return
+                elif cache_key.legacy:
+                    conn.execute("DELETE FROM wiki_cache WHERE cache_key=? AND game_id=? AND source_id=?",
+                                 (cache_key.legacy, game_id, source_id))
+                cache_key = cache_key.value
+            conn.execute(
+                "INSERT INTO wiki_cache(cache_key, game_id, source_id, kind, payload_json, fetched_at, expires_at, hits) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0) "
+                "ON CONFLICT(cache_key) DO UPDATE SET "
+                "game_id=excluded.game_id, source_id=excluded.source_id, kind=excluded.kind, "
+                "payload_json=excluded.payload_json, fetched_at=excluded.fetched_at, expires_at=excluded.expires_at",
+                (cache_key, game_id, source_id, kind, encoded, now, expires_at),
+            )
 
-    def get_page(self, key: str, *, allow_stale: bool = False) -> tuple[dict[str, Any] | None, bool]:
+    def get_page(
+        self, key: str | CacheKey, *, allow_stale: bool = False, preview: bool = False,
+    ) -> tuple[dict[str, Any] | None, bool]:
         """Use an exact entry or a complete article indexed under another character budget."""
-        exact, fresh = self.get_json(key, allow_stale=allow_stale)
-        if not isinstance(exact, dict) or not exact.get("ok"):
-            exact = None
-        if exact and fresh:
-            return exact, True
+        if isinstance(key, CacheKey):
+            page, fresh = self._read_page(key.value, allow_stale, preview)
+            if page is not None or not key.legacy:
+                return page, fresh
+            return self._read_page(key.legacy, allow_stale, preview, key)
+        return self._read_page(key, allow_stale, preview)
+
+    def _read_page(
+        self, key: str, allow_stale: bool, preview: bool, owner: CacheKey | None = None,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        exact, fresh = self._read_json(key, allow_stale, owner)
         prefix, _, budget = key.rpartition(":max=")
         cap = int(budget)
+        if not isinstance(exact, dict) or not exact.get("ok"):
+            exact = None
+        elif isinstance(body := exact.get("content_markdown"), str) and len(body) > cap:
+            exact.update(content_markdown=body[:cap].rstrip(), truncated=True)
+        if exact and fresh:
+            return exact, True
         start = prefix + ":max="
         # Binary range on the primary key, with no LIKE wildcards from article titles.
         rows = self.fetchall(
@@ -113,8 +193,8 @@ class WikiCacheStore(SQLiteStore):
             other = row["cache_key"]
             if other == key or not other[len(start):].isdigit():
                 continue
-            page, valid = self.get_json(other, allow_stale=allow_stale)
-            if not isinstance(page, dict) or not page.get("ok") or page.get("truncated"):
+            page, valid = self._read_json(other, allow_stale, owner)
+            if not isinstance(page, dict) or not page.get("ok") or (page.get("truncated") and not preview):
                 continue
             body = page.get("content_markdown")
             if not isinstance(body, str) or not body:

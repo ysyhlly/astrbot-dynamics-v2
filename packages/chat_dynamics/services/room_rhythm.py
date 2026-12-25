@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..defaults import DEFAULT_AMBIENT_COOLDOWN_SECONDS
 from ..models import DebounceItem, DebounceResult
 from .graph_identity import match_bot_call, quote_author
+from .recipient_candidates import called_peer, is_text, recent
 
 __all__ = [
     "BatchPlan",
@@ -56,6 +57,12 @@ class BatchPlan:
     image_attachments: list[dict[str, Any]]
     split_multi_direct: bool = False
 
+    def routing_node(self, node):
+        """A direct name belongs to the original fragment. Keep merged text on the actual DAG node."""
+        if self.has_direct_anchor and not node.mentioned_users and not node.reply_to_id and len(self.target_items) > 1:
+            return replace(node, text=self.primary_item.text)
+        return node
+
 
 def _matches_bot_name(text: str, name: str) -> bool:
     return bool(match_bot_call(text, (name,)))
@@ -84,19 +91,34 @@ def _reply_sender_from_dag(item: DebounceItem, dag: Any) -> tuple[Any | None, st
 def _is_explicit_bot_item(item: DebounceItem, *, bot_id: str, dag: Any) -> bool:
     if item.mentioned_users:
         return bool(bot_id and bot_id in item.mentioned_users)
+    if _is_broadcast(item, dag):
+        return False
     quoted, reply_sender = _reply_sender_from_dag(item, dag)
     if quoted is not None and (getattr(quoted, "is_bot", False) or (bot_id and getattr(quoted, "user_id", "") == bot_id)):
         return True
     return bool(reply_sender and bot_id and reply_sender == bot_id)
 
 
-def _addresses_other_human(item: DebounceItem, *, bot_id: str, dag: Any) -> bool:
-    if item.mentioned_users and (not bot_id or bot_id not in item.mentioned_users):
+def _is_broadcast(item: DebounceItem, dag: Any) -> bool:
+    node = (getattr(dag, "nodes", None) or {}).get(item.msg_id)
+    return bool((getattr(node, "metadata", None) or {}).get("at_all"))
+
+
+def calls_peer(dag, node, bot_id: str, bot_names: tuple[str, ...]) -> bool:
+    """Share the recipient router's unique, recent display name check before a claim."""
+    return bool(node and is_text(node) and callable(getattr(dag, "get_recent_nodes", None))
+                and called_peer(node.text.strip(), [node, *recent(dag, node, set())], node.user_id, bot_id, bot_names))
+
+
+def _addresses_other_human(item: DebounceItem, *, bot_id: str, dag: Any, bot_names=(), own_ids=()) -> bool:
+    if (item.mentioned_users or _is_broadcast(item, dag)) and (not bot_id or bot_id not in item.mentioned_users):
         return True
     quoted, reply_sender = _reply_sender_from_dag(item, dag)
-    if quoted is not None and not getattr(quoted, "is_bot", False) and (not bot_id or getattr(quoted, "user_id", "") != bot_id):
+    author = reply_sender or getattr(quoted, "user_id", "")
+    if author and author != bot_id and (author != item.user_id or item.reply_to_id not in own_ids):
         return True
-    return bool(reply_sender and (not bot_id or reply_sender != bot_id))
+    node = getattr(dag, "nodes", {}).get(item.msg_id)
+    return calls_peer(dag, node, bot_id, bot_names)
 
 
 def _is_vocative_item(item: DebounceItem, *, bot_names: tuple[str, ...]) -> bool:
@@ -120,16 +142,19 @@ def _pick_primary_item(candidates: list[DebounceItem], *, fallback: list[Debounc
 
 
 def _partition_anchored(
-    items: list[DebounceItem], anchors: list[DebounceItem], *, bot_id: str, dag: Any
+    items: list[DebounceItem], anchors: list[DebounceItem], *, bot_id: str, dag: Any, bot_names: tuple[str, ...]
 ) -> tuple[list[DebounceItem], list[DebounceItem], DebounceItem]:
     anchor_ids = {id(it) for it in anchors}
     anchor_speakers = {it.user_id for it in anchors if it.user_id}
     if anchor_speakers:
+        own_ids = {it.msg_id for it in items if it.msg_id and it.user_id in anchor_speakers}
         target_items = [
             it
             for it in items
             if id(it) in anchor_ids
-            or (it.user_id in anchor_speakers and not _addresses_other_human(it, bot_id=bot_id, dag=dag))
+            or (it.user_id in anchor_speakers and not _addresses_other_human(
+                it, bot_id=bot_id, dag=dag, bot_names=bot_names, own_ids=own_ids,
+            ))
         ]
     else:
         target_items = list(items)
@@ -171,6 +196,35 @@ def _build_batch_plan(
     )
 
 
+_WEEKDAY = re.compile(r"(?:周|星期|礼拜)[一二三四五六日天]")
+_REPLACE = re.compile(r"不是([^，,。！？\n]{1,24})[，, ]+(?:而|应该)?是([^，,。！？\n]{1,24})[。！! ]*$")
+_WEEKDAY_FIX = re.compile(
+    r"(?:错了?|更正(?:一下)?|口误|不对|改成|改为|改到)[，,：:。！!\s]*(?:应该)?(?:是)?"
+    r"((?:周|星期|礼拜)[一二三四五六日天])(?:[，,。！？?!\s]*(?:不是(?:周|星期|礼拜)[一二三四五六日天])?[。！!\s]*)$"
+)
+
+
+def amend_plan(plan: BatchPlan, changes: list[DebounceItem]) -> BatchPlan:
+    """Keep the original recipient, evidence and quote. Retain ambiguous changes verbatim."""
+    amended = _build_batch_plan(
+        primary_item=plan.primary_item, target_items=[*plan.target_items, *changes],
+        background_items=plan.background_items, fallback_text=plan.consolidated_text,
+        multi_speaker_ambient=False, has_direct_anchor=plan.has_direct_anchor, split_multi_direct=plan.split_multi_direct,
+    )
+    text = plan.consolidated_text
+    for change in changes:
+        replacement = _REPLACE.search(change.text)
+        fix = _WEEKDAY_FIX.search(change.text)
+        if replacement and text.count(replacement[1]) == 1:
+            text = text.replace(replacement[1], replacement[2], 1)
+        elif fix and len(_WEEKDAY.findall(text)) == 1:
+            text = _WEEKDAY.sub(fix[1], text)
+        else:
+            text = f"{text}\n【更正，以此为准】{change.text}"
+    amended.consolidated_text = text
+    return amended
+
+
 def plan_batch_turns(
     turn: DebounceResult,
     *,
@@ -191,7 +245,8 @@ def plan_batch_turns(
         it
         for it in items
         if id(it) in explicit_ids
-        or (not it.reply_to_id and not _addresses_other_human(it, bot_id=bot_id, dag=dag) and _is_vocative_item(it, bot_names=bot_names))
+        or (not it.reply_to_id and not it.mentioned_users and not _is_broadcast(it, dag)
+            and _is_vocative_item(it, bot_names=bot_names))
     ]
 
     if anchors:
@@ -201,7 +256,7 @@ def plan_batch_turns(
             for speaker in ordered_speakers:
                 sp_anchors = [it for it in anchors if it.user_id == speaker]
                 target_items, background_items, primary_item = _partition_anchored(
-                    items, sp_anchors, bot_id=bot_id, dag=dag
+                    items, sp_anchors, bot_id=bot_id, dag=dag, bot_names=bot_names
                 )
                 plans.append(
                     _build_batch_plan(
@@ -215,7 +270,9 @@ def plan_batch_turns(
                     )
                 )
             return plans
-        target_items, background_items, primary_item = _partition_anchored(items, anchors, bot_id=bot_id, dag=dag)
+        target_items, background_items, primary_item = _partition_anchored(
+            items, anchors, bot_id=bot_id, dag=dag, bot_names=bot_names,
+        )
         return [
             _build_batch_plan(
                 primary_item=primary_item,

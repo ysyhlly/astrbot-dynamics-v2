@@ -313,26 +313,40 @@ class GoalBook:
 
     def response(self, pid: str, target: str, intent_id: str, outcome: str, ts: float, refs: list | None = None) -> bool:
         """Accept only attributed feedback on an actual sent work, once. Silence is not failure."""
-        if outcome not in {"negative", "replied", "ignored"}:
-            return False
+        return self.response_status(pid, target, intent_id, outcome, ts, refs) == "recorded"
+
+    def response_status(self, pid: str, target: str, intent_id: str, outcome: str, ts: float,
+                        refs: list | None = None, work_revision: int | None = None) -> str:
+        if not group_scope(target) or outcome not in {"negative", "replied", "ignored"}:
+            return "invalid"
         with self.store.transaction() as conn:
             conn.execute("UPDATE autonomy_goals SET revision=revision WHERE thread_id='__lock__'")
             item = self.ledger.get(intent_id)
-            if (not item or item["persona_id"] != pid or item["source"] != "goal" or item["status"] != "sent"
-                    or item["sent_umo"] != target or item["target_umo"] != target):
-                return False
+            if (not item or item["persona_id"] != pid or item["source"] != "goal"
+                    or item["target_umo"] != target or item["target_umos"] != [target]
+                    or item["audience_scope"] != f"umo:{target}"):
+                return "invalid"
+            rev = item["payload"].get("work_revision")
             scope = str(item["payload"].get("scope", ""))
             tid = item["source_ref"]
-            if scope and scope != target:
-                return False
-            goal = self.get(pid, scope, tid)
-            # A later explicit stop supersedes positive feedback without reviving a revoked work.
+            if ((scope and scope != target) or type(rev) is not int or rev <= 0
+                    or (work_revision is not None and (type(work_revision) is not int or work_revision != rev))):
+                return "invalid"
+            if item["status"] != "sent":
+                return "retry" if item["status"] in {"pending", "deferred", "claimed"} and self.check_offer(pid, item) else "invalid"
+            if item["sent_umo"] != target:
+                return "invalid"
             eid = ("stop_" if outcome == "negative" else "fb_") + intent_id
-            if outcome != "negative" and goal["share_blocked"]:
-                return False
-            if self.store.fetchone("SELECT 1 FROM autonomy_events WHERE event_id=?", (eid,)):
-                return False
-            rev = item["payload"]["work_revision"]
+            previous = self.store.fetchone("SELECT * FROM autonomy_events WHERE event_id=?", (eid,))
+            if previous:
+                identity = ("persona_id", "umo", "thread_id", "operation", "signature", "work_revision")
+                expected = (pid, scope, tid, "feedback", stamp(intent_id), rev)
+                return "duplicate" if tuple(previous[k] for k in identity) == expected else "invalid"
+            # A stop supersedes a positive event for this revision only. A late
+            # acknowledgement can never reopen a withdrawn or replaced manuscript.
+            goal = self.check_offer(pid, item)
+            if goal is None:
+                return "invalid"
             if outcome == "replied" and refs:
                 self.agency.record_feedback(pid, target, item, refs, ts)
             message = {"replied": "有人回应，不代表认可", "ignored": "未确认回应，不推测原因",
@@ -349,7 +363,7 @@ class GoalBook:
                 self._save(goal, ts)
             self.store.execute("INSERT INTO autonomy_events VALUES (?,?,?,?,?,?,?,?,?,?)",
                                (eid, tid, pid, scope, "feedback", message, stamp(intent_id), rev, "", ts))
-            return True
+            return "recorded"
 
     def check_offer(self, pid: str, item: dict) -> dict | None:
         payload = item.get("payload") or {}

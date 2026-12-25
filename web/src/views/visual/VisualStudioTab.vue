@@ -12,6 +12,7 @@ import {
 import AppIcon from "@/components/AppIcon.vue";
 import ImageLightbox from "@/components/ImageLightbox.vue";
 import SchemaConfigEditor from "@/components/SchemaConfigEditor.vue";
+import { checkLabel, type CharacterCheck, type CheckCapability } from "./characterCheck";
 
 interface CharacterProfile {
   key: string;
@@ -33,6 +34,9 @@ interface ImageJob {
   aspect_ratio?: string;
   resolution?: string;
   output_paths?: string[];
+  check_result?: CharacterCheck | null;
+  retryable?: boolean;
+  retry_reason?: string;
   error?: string;
 }
 
@@ -72,7 +76,9 @@ const charForm = reactive({
 });
 const attachForm = reactive({ key: "", sticker_id: "" });
 const checkForm = reactive({ key: "", job_id: "", sticker_id: "", prompt: "" });
-const checkResult = ref<Record<string, unknown> | null>(null);
+const checkResult = ref<CharacterCheck | null>(null);
+const checkCapability = ref<CheckCapability | null>(null);
+const checkUnsupported = computed(() => checkCapability.value?.state === "unsupported");
 
 // Generation form
 const genForm = reactive({
@@ -204,10 +210,11 @@ function onGenProviderChange() {
 }
 
 async function runConsistencyCheck() {
-  if (!checkForm.key || checkingConsistency.value) return;
+  if (!checkForm.key || checkingConsistency.value || checkUnsupported.value) return;
   checkingConsistency.value = true;
+  checkResult.value = null;
   try {
-    const res = await apiPost<{ check_result?: Record<string, unknown> }>(
+    const res = await apiPost<{ check_result?: CharacterCheck }>(
       `${props.apiPrefix}/characters/check`,
       {
         key: checkForm.key,
@@ -217,11 +224,23 @@ async function runConsistencyCheck() {
       },
     );
     checkResult.value = res?.check_result ?? null;
-    pushToast("角色一致性检测完成", "success");
+    const label = checkLabel(checkResult.value);
+    pushToast(label, label === "角色核对通过" ? "success" : "info");
   } catch (err) {
     pushToast(`检测失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
     checkingConsistency.value = false;
+  }
+}
+
+async function loadCheckCapability() {
+  try {
+    const res = await apiGet<{ character_check?: CheckCapability }>(`${props.apiPrefix}/config`);
+    checkCapability.value = res?.character_check ?? null;
+    if (checkUnsupported.value) genForm.run_character_check = false;
+  } catch {
+    checkCapability.value = null;
+    pushToast("无法读取角色核对配置，请刷新后再试。", "error");
   }
 }
 
@@ -238,6 +257,7 @@ async function loadStudioData() {
       safe("角色档案", apiGet<{ items?: CharacterProfile[] }>(`${props.apiPrefix}/characters`), { items: [] }),
       safe("生图任务", apiGet<{ items?: ImageJob[] }>(`${props.apiPrefix}/jobs`, { limit: 20 }), { items: [] }),
       safe("媒体偏好", apiGet<{ items?: MediaPref[] }>(`${props.apiPrefix}/preferences`), { items: [] }),
+      loadCheckCapability(),
     ]);
     characters.value = charRes?.items ?? [];
     jobs.value = jobRes?.items ?? [];
@@ -403,8 +423,10 @@ async function deletePreference(p: MediaPref) {
 }
 
 onMounted(() => {
-  if (props.mode === "characters") void loadCharacters();
-  else void loadStudioData();
+  if (props.mode === "characters") {
+    void loadCharacters();
+    void loadCheckCapability();
+  } else void loadStudioData();
 });
 </script>
 
@@ -490,6 +512,7 @@ onMounted(() => {
 
         <form class="stack" style="padding-top: 10px; border-top: 1px solid var(--ds-border)" @submit.prevent="runConsistencyCheck">
           <span class="field-label">角色外貌一致性测试</span>
+          <p v-if="checkUnsupported" role="status" class="card-desc">{{ checkCapability?.message }}</p>
           <div class="grid-2">
             <select v-model="checkForm.key" class="select">
               <option v-for="c in characters" :key="c.key" :value="c.key">{{ c.name }}</option>
@@ -497,10 +520,11 @@ onMounted(() => {
             <input v-model="checkForm.job_id" class="input" placeholder="待检测 job_id（或填下方 sticker_id）" />
           </div>
           <input v-model="checkForm.sticker_id" class="input" placeholder="或填写 sticker_id" />
-          <button type="submit" class="btn" :disabled="checkingConsistency || !checkForm.key">
+          <button type="submit" class="btn" :disabled="checkingConsistency || !checkForm.key || checkUnsupported">
             {{ checkingConsistency ? "VLM 检测中..." : "执行 VLM 一致性检测" }}
           </button>
         </form>
+        <p v-if="checkResult" role="status">{{ checkLabel(checkResult) }}</p>
         <pre v-if="checkResult" class="diff-pane is-after" style="margin: 0">{{ JSON.stringify(checkResult, null, 2) }}</pre>
       </section>
     </div>
@@ -591,10 +615,11 @@ onMounted(() => {
           <label class="switch-row">
             <span style="font-size: 13px">生成后自动执行角色一致性检测</span>
             <span class="switch-control">
-              <input v-model="genForm.run_character_check" type="checkbox" />
+              <input v-model="genForm.run_character_check" type="checkbox" :disabled="checkUnsupported" />
               <span class="switch-track"><span class="switch-thumb" /></span>
             </span>
           </label>
+          <p v-if="checkUnsupported" role="status" class="card-desc">角色未核对。{{ checkCapability?.message }}</p>
           <button type="submit" class="btn btn-primary" :disabled="generating">
             <AppIcon name="wand" :size="14" />
             <span>{{ generating ? "正在同步生成图片（请勿重复点击）..." : "提交生成任务" }}</span>
@@ -631,7 +656,8 @@ onMounted(() => {
                 </button>
                 <button
                   class="btn btn-sm"
-                  :disabled="Boolean(retryingJobId)"
+                  :disabled="Boolean(retryingJobId) || j.retryable === false"
+                  :title="j.retry_reason"
                   @click="retryJob(j.job_id)"
                 >
                   {{ retryingJobId === j.job_id ? "重试中..." : "重试" }}
@@ -651,6 +677,10 @@ onMounted(() => {
               "
             />
             <p style="margin: 0; font-size: 12.5px">{{ j.prompt }}</p>
+            <p v-if="j.status === 'completed' && (j.character_key || j.check_result)" class="card-desc">
+              {{ checkLabel(j.check_result) }}
+            </p>
+            <p v-if="j.retryable === false" class="card-desc">{{ j.retry_reason || "此任务无法重试，请重新提交。" }}</p>
             <div v-if="j.error" style="color: var(--ds-danger); font-size: 11.5px">{{ j.error }}</div>
           </article>
         </div>

@@ -69,6 +69,7 @@ export interface SnapshotHistoryItem {
 }
 
 export interface DecisionSnapshot {
+  content_hidden?: boolean;
   graph_review_revision?: number;
   graph_review?: {topic: string; recipient: string; expected_ref: string; revision: number} | null;
   decision_id: number;
@@ -206,9 +207,11 @@ export function buildSnapshotReplayPayload(params: {
     payload.draft_config = draftConfig;
   }
   if (counterfactual.enableReplyToSender) {
-    payload.override_reply_to_sender_id = counterfactual.replyToSenderId.trim();
-    if (counterfactual.replyToSenderName.trim()) {
-      payload.override_reply_to_sender_name = counterfactual.replyToSenderName.trim();
+    const id = counterfactual.replyToSenderId.trim();
+    const name = counterfactual.replyToSenderName.trim();
+    payload.override_reply_to_sender_id = id;
+    if (id && name && name !== snapshot.reply_to_sender_name?.trim()) {
+      payload.override_reply_to_sender_name = name;
     }
   }
   if (counterfactual.enableReplyToText) {

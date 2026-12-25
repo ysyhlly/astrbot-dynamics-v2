@@ -9,6 +9,7 @@ from typing import Any
 from .. import scope
 from ..store import TokenUsageStore
 from .admin_ops import build_health_snapshot, load_group_profiles, save_group_profile, toggle_group_scope
+from .debounce import ROOM_SLOT_KEY
 from .scheduler import CoreDialogueScheduler
 
 _PRESENCE_ALIASES = {"隐身": "ghost", "安静": "ghost", "懂事": "sensible", "自然": "sensible", "活跃": "lively"}
@@ -281,17 +282,68 @@ async def handle_qunjian_command(
     return "\n".join(lines)
 
 
+def _claim_stop(scheduler: CoreDialogueScheduler, event: Any, umo: str, user_id: str) -> bool:
+    """Reserve before any await. A reconnect or dialogue reset must not re-arm an old command."""
+    message = getattr(event, "message_obj", None)
+    mid = ""
+    for source in (message, event):
+        raw_id = getattr(source, "message_id", None)
+        if raw_id is not None and (mid := str(raw_id).strip()):
+            break
+    getter = getattr(event, "get_message_id", None)
+    if not mid and callable(getter):
+        try:
+            raw_id = getter()
+            mid = str(raw_id).strip() if raw_id is not None else ""
+        except Exception:
+            pass
+    # The operation has its own scope so an ordinary message ID cannot consume a command
+    # and clearing dialogue history cannot make the command affect the next generation.
+    if mid:
+        return scheduler.store.claim_inbound(f"dynamics_stop\0{umo}", mid)
+
+    when = getattr(message, "timestamp", None) or getattr(event, "timestamp", None)
+    try:
+        stamp = float(when)
+    except (ValueError, TypeError, OverflowError):
+        stamp = 0.0
+    if math.isfinite(stamp) and stamp > 0:
+        if stamp >= 1e12:
+            stamp /= 1000
+        if not scheduler.store.claim_inbound(f"dynamics_stop_time\0{umo}", f"{user_id}\0{stamp}"):
+            return False
+        sess = scheduler._sessions.get(umo)
+        # Adapters often supply only whole seconds. Ignore a stale, ID-less cancellation.
+        if sess and any(not n.is_bot and n.user_id == user_id and int(n.timestamp) > int(stamp)
+                        for n in sess.dag.nodes.values()):
+            return False
+        return True
+    # Without a transport identity only the same event is provably a replay.
+    for source in (message, event):
+        if source is None:
+            continue
+        if getattr(source, "_dynamics_stop_claim", None) == (umo, user_id):
+            return False
+        try:
+            source._dynamics_stop_claim = (umo, user_id)
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return True
+
+
 async def handle_dynamics_stop(scheduler: CoreDialogueScheduler, event: Any) -> str:
     group_id = _safe_group_id(event)
     is_private = not bool(group_id)
     umo = str(getattr(event, "unified_msg_origin", "") or (f"group:{group_id}" if group_id else f"private:{_safe_sender_id(event)}"))
+    user_id = _safe_sender_id(event)
+    if not user_id or user_id == ROOM_SLOT_KEY:
+        return "无法识别当前成员 ID。"
+    if not _claim_stop(scheduler, event, umo, user_id):
+        return ""
     if not scheduler.config.is_scope_enabled(group_id, is_private=is_private, umo=umo):
         return "当前会话尚未开启群间对话调度，没有需要停止的待发回复。"
-    user_id = _safe_sender_id(event)
-    if not user_id:
-        return "无法识别当前成员 ID。"
-    had_buf = await scheduler.debounce.discard_user(umo, user_id)
     had_live = scheduler.cancel_user_delivery(umo, user_id)
+    had_buf = await scheduler.debounce.discard_user(umo, user_id)
     if had_buf or had_live:
         return "已停止并清空你尚未发送的待发队列与进行中的分段回复。"
     return "已确认：当前没有待发给你的碎发或进行中的回复。"

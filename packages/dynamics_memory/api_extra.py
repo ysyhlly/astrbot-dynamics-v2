@@ -9,6 +9,7 @@ from typing import Any
 from chat_dynamics.sdk import ExtensionHandle
 
 from .api_chronicle import _as_float, register_chronicle_api
+from .api_write_guards import expectations, integer
 from .defaults import API_PREFIX
 from .services import (
     ChronicleService,
@@ -38,12 +39,6 @@ def register_learning_chronicle_api(
         store, learning, handle, chronicle.config
     )
 
-    def _req_id(q: dict[str, Any], key: str) -> int:
-        val = as_int(q.get(key), 0)
-        if val <= 0:
-            raise ValueError(f"{key} (>0) is required.")
-        return val
-
     # ---- Learning: Traits, Revisions, Members, Redlines -------------------
 
     async def list_traits(params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
@@ -63,6 +58,9 @@ def register_learning_chronicle_api(
 
     async def create_trait(body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = extract_args(body=body, **kwargs)
+        guard = expectations(q, minimum=0)
+        if guard.get("expected_revision", 0) != 0:
+            raise ValueError("新增特质的 expected_revision 必须为 0。")
         umo = str(q.get("umo", "")).strip()
         category = str(q.get("category", "")).strip()
         trait_key = str(q.get("trait_key", "")).strip()
@@ -83,35 +81,52 @@ def register_learning_chronicle_api(
                 evidence_ids=eids,
                 reason=str(q.get("reason", "admin_manual")).strip() or "admin_manual",
                 auto_approve=as_bool(q.get("auto_approve"), True),
+                insert_only="expected_revision" in guard,
                 actor=str(q.get("actor", "admin")).strip() or "admin",
             )
         )
 
     async def update_trait(body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = extract_args(body=body, **kwargs)
-        trait_id = _req_id(q, "trait_id")
+        guard = expectations(q)
+        trait_id = integer(q.get("trait_id"), "trait_id")
         raw_val = q.get("value")
         value = raw_val if isinstance(raw_val, dict) else ({"text": str(raw_val)} if raw_val is not None else None)
         status = str(q["status"]).strip() if q.get("status") is not None else None
         reason = str(q.get("reason", "manual_edit")).strip() or "manual_edit"
         actor = str(q.get("actor", "admin")).strip() or "admin"
-        return await store.arun(lambda: learning.update_trait(trait_id, value=value, status=status, reason=reason, actor=actor))
+        return await store.arun(lambda: learning.update_trait(
+            trait_id, value=value, status=status, reason=reason, actor=actor, **guard,
+        ))
 
     async def delete_trait(body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
-        trait_id = _req_id(extract_args(body=body, **kwargs), "trait_id")
-        return {"deleted": await store.arun(lambda: store.traits.delete_trait(trait_id)), "trait_id": trait_id}
+        q = extract_args(body=body, **kwargs)
+        guard = expectations(q)
+        trait_id = integer(q.get("trait_id"), "trait_id")
+        return {"deleted": await store.arun(lambda: store.traits.delete_trait(trait_id, **guard)), "trait_id": trait_id}
 
     async def list_trait_revisions(params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
-        trait_id = _req_id(extract_args(params, **kwargs), "trait_id")
-        trait = await store.arun(lambda: store.get_trait(trait_id))
-        return {"trait": trait.to_dict() if trait else None, "revisions": await store.arun(lambda: store.list_trait_revisions(trait_id))}
+        q = extract_args(params, **kwargs)
+        trait_id = integer(q.get("trait_id"), "trait_id")
+
+        def _history():
+            with store.transaction() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN")
+                trait = store.get_trait(trait_id)
+                if "umo" in q and (not trait or trait.umo != q["umo"]):
+                    raise ValueError("特质会话冲突，请刷新后重试。")
+                return {"trait": trait.to_dict() if trait else None, "revisions": store.list_trait_revisions(trait_id)}
+
+        return await store.arun(_history)
 
     async def rollback_trait(body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = extract_args(body=body, **kwargs)
-        trait_id = _req_id(q, "trait_id")
-        parsed_rev = as_int(q.get("target_revision"), 0) if q.get("target_revision") is not None else None
+        guard = expectations(q)
+        trait_id = integer(q.get("trait_id"), "trait_id")
+        parsed_rev = integer(q["target_revision"], "target_revision") if "target_revision" in q else None
         actor = str(q.get("actor", "admin")).strip() or "admin"
-        trait = await store.arun(lambda: learning.rollback_trait(trait_id, target_revision=parsed_rev, actor=actor))
+        trait = await store.arun(lambda: learning.rollback_trait(trait_id, target_revision=parsed_rev, actor=actor, **guard))
         return {"trait": trait, "revisions": await store.arun(lambda: store.list_trait_revisions(trait_id))}
 
     async def get_impressions(params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
@@ -199,15 +214,17 @@ def register_learning_chronicle_api(
 
     async def list_relations(params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = extract_args(params, **kwargs)
-        return await store.arun(
+        page = await store.arun(
             lambda: store.relations.paginate_relations(
                 umo=str(q.get("umo", "")).strip(),
                 member_id=str(q.get("member_id", "")).strip(),
+                member_a=str(q.get("member_a") or "").strip(), member_b=str(q.get("member_b") or "").strip(),
                 query=str(q.get("q", q.get("query", ""))).strip(),
                 limit=max(1, min(as_int(q.get("limit"), 50), 200)),
                 offset=max(0, as_int(q.get("offset"), 0)),
             )
         )
+        return {**page, "partial_update": True}
 
     async def get_relations_graph(params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = extract_args(params, **kwargs)
@@ -222,17 +239,18 @@ def register_learning_chronicle_api(
 
     async def upsert_relation(body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = extract_args(body=body, **kwargs)
-        umo, member_a, member_b = str(q.get("umo", "")).strip(), str(q.get("member_a", "")).strip(), str(q.get("member_b", "")).strip()
+        if as_bool(q.get("read_only"), False) or as_bool(q.get("aggregated"), False):
+            raise ValueError("全部会话的合计关系只读，请选择具体会话后重新加载。")
+        umo, member_a, member_b = (str(q.get(key) or "").strip() for key in ("umo", "member_a", "member_b"))
         if not umo or not member_a or not member_b:
             raise ValueError("'umo', 'member_a', and 'member_b' are required.")
+        changes = {k: _as_float(q[k]) for k in ("score", "friendly_score", "hostile_score") if q.get(k) is not None}
+        changes.update({k: as_int(q[k], 0) for k in ("hits", "directed_hits", "reply_hits", "at_hits", "active_days")
+                        if q.get(k) is not None})
         rel = await store.arun(
             lambda: store.relations.upsert_relation(
-                umo, member_a, member_b, score=_as_float(q.get("score"), 0.0), hits=as_int(q.get("hits"), 0),
-                friendly_score=_as_float(q.get("friendly_score"), 0.0), hostile_score=_as_float(q.get("hostile_score"), 0.0),
-                directed_hits=as_int(q["directed_hits"], 0) if q.get("directed_hits") is not None else None,
-                reply_hits=as_int(q["reply_hits"], 0) if q.get("reply_hits") is not None else None,
-                at_hits=as_int(q["at_hits"], 0) if q.get("at_hits") is not None else None,
-                active_days=as_int(q.get("active_days"), 0), reasons=str(q.get("reasons", "")),
+                umo, member_a, member_b, **changes, reasons=q.get("reasons"),
+                update_only=as_bool(q.get("update_only"), False),
             )
         )
         return {"relation": rel}

@@ -1,6 +1,8 @@
-import { computed, ref } from "vue";
-import { apiGet, apiPost, lastConnectionError, offlineMockMode } from "@/api/client";
+import { computed, nextTick, ref } from "vue";
+import { apiPost, authError, getPluginPageBridge, lastConnectionError, offlineMockMode, readPanelEndpoint, switchingMode } from "@/api/client";
 import { confirmDiscardDirty } from "@/composables/useSafety";
+import { resolveConfirm } from "@/composables/useConfirm";
+import { activeTabId } from "./consoleNavigation";
 import { isOfficialPluginTab } from "@/composables/tabClassify";
 import type {
   CapabilitiesPayload,
@@ -20,12 +22,51 @@ const capabilities = ref<CapabilitiesPayload | null>(null);
 const slots = ref<SlotSnapshot[]>([]);
 const loading = ref(false);
 const backendError = ref("");
-const activeTabId = ref<string>("core");
+
 const requestedCoreSubtab = ref<string>("");
 const requestedWorldSubtab = ref<string>("");
 const viewRefreshKey = ref(0);
 const toasts = ref<ToastItem[]>([]);
 let toastSeq = 1;
+let refreshVersion = 0;
+let slotVersion = 0;
+let togglePending = false;
+
+async function readSlots(mock: boolean) {
+  const data = await readPanelEndpoint<SlotsPayload>("/api/dynamics/slots", mock);
+  if (!Array.isArray(data?.slots) || data.slots.some(slot => !slot?.slot_id || !Array.isArray(slot.candidates))) {
+    throw Error("策略槽位列表格式异常");
+  }
+  return data.slots;
+}
+
+async function readSnapshot(mock: boolean) {
+  const cap = await readPanelEndpoint<CapabilitiesPayload>("/api/dynamics/capabilities", mock);
+  if (!Array.isArray(cap?.tabs) || !Array.isArray(cap.plugins) || cap.tabs.some(tab => !tab?.tab_id)) {
+    throw Error("能力列表格式异常");
+  }
+  return { cap, version: slotVersion, slots: await readSlots(mock), mock };
+}
+
+function applySnapshot(snapshot: Awaited<ReturnType<typeof readSnapshot>>, bumpView: boolean) {
+  const { cap, mock } = snapshot;
+  const changed = mock !== offlineMockMode.value;
+  if (changed) resolveConfirm(false);
+  capabilities.value = cap;
+  if (changed || snapshot.version === slotVersion) {
+    ++slotVersion;
+    slots.value = snapshot.slots;
+  }
+  const validIds = new Set([...cap.tabs.map(t => t.tab_id), "__extensions__", "__config_console__"]);
+  if (!validIds.has(activeTabId.value)) activeTabId.value = cap.tabs[0]?.tab_id ?? "__extensions__";
+  backendError.value = "";
+  if (!mock) {
+    lastConnectionError.value = "";
+    authError.value = "";
+  }
+  offlineMockMode.value = mock;
+  if (bumpView || changed) viewRefreshKey.value++;
+}
 
 export function pushToast(message: string, kind: ToastItem["kind"] = "info") {
   const id = toastSeq++;
@@ -54,44 +95,51 @@ export function useDynamics() {
   );
 
   async function refreshAll(allowFallback = true, bumpView = false) {
+    if (switchingMode.value) return false;
+    const version = ++refreshVersion;
+    const mock = offlineMockMode.value;
     loading.value = true;
-    backendError.value = "";
     try {
-      const cap = await apiGet<CapabilitiesPayload>(
-        "/api/dynamics/capabilities",
-        undefined,
-        allowFallback,
-      );
-      capabilities.value = cap;
-
-      const slotsRes = await apiGet<SlotsPayload>(
-        "/api/dynamics/slots",
-        undefined,
-        allowFallback,
-      );
-      slots.value = slotsRes.slots ?? [];
-
-      const validIds = new Set([...cap.tabs.map((t) => t.tab_id), "__extensions__", "__config_console__"]);
-      if (!validIds.has(activeTabId.value)) {
-        activeTabId.value = cap.tabs[0]?.tab_id ?? "__extensions__";
+      let snapshot;
+      try {
+        snapshot = await readSnapshot(mock);
+      } catch (err) {
+        // Standalone startup only. Never combine live capabilities with demo slots.
+        if (version !== refreshVersion || mock || !allowFallback || getPluginPageBridge() || !(err instanceof TypeError)) throw err;
+        snapshot = await readSnapshot(true);
+        if (version === refreshVersion) lastConnectionError.value = "无法连接到后端服务，已自动切换为离线模拟预览。";
       }
-      if (bumpView) {
-        viewRefreshKey.value += 1;
-      }
+      if (version !== refreshVersion) return false;
+      applySnapshot(snapshot, bumpView);
+      return true;
     } catch (err) {
+      if (version !== refreshVersion) return false;
       const msg = err instanceof Error ? err.message : String(err);
       backendError.value = msg;
       pushToast(`加载能力列表失败：${msg}`, "error");
+      return false;
     } finally {
-      loading.value = false;
+      if (version === refreshVersion) loading.value = false;
     }
   }
 
+  async function refreshSlots() {
+    const version = ++slotVersion;
+    const mock = offlineMockMode.value;
+    const result = await readSlots(mock);
+    if (version !== slotVersion || mock !== offlineMockMode.value) throw Error("策略槽位已刷新，请重新核对");
+    slots.value = result;
+    return result;
+  }
+
   async function updateSlot(slotId: string, active: string | string[]) {
+    const mock = offlineMockMode.value;
     const res = await apiPost<SlotUpdateResponse>("/api/dynamics/slots", {
       slot_id: slotId,
       active,
     });
+    if (mock !== offlineMockMode.value) throw Error("连接已切换，请重新核对策略槽位");
+    ++slotVersion;
     const idx = slots.value.findIndex((s) => s.slot_id === slotId);
     if (idx >= 0) {
       slots.value[idx] = res.slot;
@@ -103,13 +151,32 @@ export function useDynamics() {
   }
 
   async function toggleMockMode() {
-    const ok = await confirmDiscardDirty(offlineMockMode.value ? "切回线上核心" : "切换离线演示模式");
-    if (!ok) return;
-    offlineMockMode.value = !offlineMockMode.value;
-    if (!offlineMockMode.value) {
-      lastConnectionError.value = "";
+    if (togglePending || switchingMode.value) return;
+    togglePending = true;
+    const target = !offlineMockMode.value;
+    try {
+      const ok = await confirmDiscardDirty(target ? "切换离线演示模式" : "切回线上核心");
+      if (!ok || target === offlineMockMode.value) return;
+      ++refreshVersion;
+      switchingMode.value = true;
+      loading.value = true;
+      try {
+        const snapshot = await readSnapshot(target);
+        lastConnectionError.value = "";
+        applySnapshot(snapshot, true);
+        await nextTick(); // Keep writes blocked until the previous keyed view is gone.
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const detail = target ? `无法进入离线演示：${msg}` : `重连失败，仍在离线演示模式：${msg}`;
+        if (!target) lastConnectionError.value = detail;
+        pushToast(detail, "error");
+      } finally {
+        switchingMode.value = false;
+        loading.value = false;
+      }
+    } finally {
+      togglePending = false;
     }
-    await refreshAll(false, true);
   }
 
   return {
@@ -127,11 +194,13 @@ export function useDynamics() {
     viewRefreshKey,
     activeTab,
     trippedSlotsCount,
+    switchingMode,
     offlineMockMode,
     lastConnectionError,
     toasts,
     pushToast,
     refreshAll,
+    refreshSlots,
     updateSlot,
     toggleMockMode,
   };

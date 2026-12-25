@@ -16,7 +16,7 @@ async def _await_value(value):
 
 async def _load_host_history(context: Any, umo: str, limit: int = DEFAULT_HOST_HISTORY_MESSAGES) -> list[dict[str, Any]]:
     """Best-effort load recent AstrBot conversation history when in-memory DAG is cold (e.g. after restart)."""
-    if (conv_mgr := getattr(context, "conversation_manager", None)) is None or not umo:
+    if limit <= 0 or not umo or (conv_mgr := getattr(context, "conversation_manager", None)) is None:
         return []
     try:
         curr_fn, get_fn = getattr(conv_mgr, "get_curr_conversation_id", None), getattr(conv_mgr, "get_conversation", None)

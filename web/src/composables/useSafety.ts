@@ -25,6 +25,7 @@ export {
 };
 export type { ConfigDiffEntry, StrippedConfigResult };
 
+const dirtyLabels = new Map<string, () => string>();
 const dirtyGuards = new Map<string, () => boolean>();
 let beforeUnloadAttached = false;
 
@@ -45,13 +46,16 @@ function syncBeforeUnload() {
   }
 }
 
-export function registerDirtyGuard(id: string, isDirty: () => boolean): void {
+export function registerDirtyGuard(id: string, isDirty: () => boolean, describe?: () => string): void {
   dirtyGuards.set(id, isDirty);
+  if (describe) dirtyLabels.set(id, describe);
+  else dirtyLabels.delete(id);
   syncBeforeUnload();
 }
 
 export function unregisterDirtyGuard(id: string): void {
   dirtyGuards.delete(id);
+  dirtyLabels.delete(id);
   syncBeforeUnload();
 }
 
@@ -68,10 +72,14 @@ export function hasAnyDirtyEdits(): boolean {
 
 export async function confirmDiscardDirty(actionLabel = "切换页面"): Promise<boolean> {
   if (!hasAnyDirtyEdits()) return true;
+  const fields: string[] = [];
+  for (const [id, describe] of dirtyLabels) {
+    try { if (dirtyGuards.get(id)?.()) fields.push(describe()); } catch { /* still confirm */ }
+  }
   return confirmAction({
     title: "有未保存的配置修改",
     target: actionLabel,
-    message: "当前编辑区存在尚未保存的草稿变更，继续操作将会丢弃这些修改。",
+    message: "继续将丢弃当前未保存的草稿。" + fields.join("；"),
     confirmLabel: "丢弃草稿并继续",
     cancelLabel: "留在本页",
     danger: true,

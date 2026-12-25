@@ -9,6 +9,7 @@ from chat_dynamics.sdk.growth import group_id, group_scope, plain, stamp
 
 from ..models import ReviewItem
 from . import persona_growth as pg
+from .command_helpers import normalize_persona_id
 from .feedback_utils import find_redline_violation
 from .growth_sources import observations
 
@@ -34,7 +35,7 @@ def check_limit(store: Any, pid: str, now: float) -> None:
         raise ValueError("stance_rate_limit")
 
 
-def propose(store: Any, pid: str, umo: str, data: dict, *, allowed: Any = None) -> dict:
+def propose(store: Any, pid: str, umo: str, data: dict, *, allowed: Any = None, host_persona: str = "") -> dict:
     refs = data.get("refs", [])
     validate(store, pid, umo, refs, allowed)
     topic, position, reason = (plain(data.get(k), n) for k, n in (("topic", 60), ("position", 240), ("reason", 180)))
@@ -67,7 +68,8 @@ def propose(store: Any, pid: str, umo: str, data: dict, *, allowed: Any = None) 
             umo=umo or f"persona:{pid}", persona_id=pid, domain=pg.REVIEW_DOMAIN, kind=pg.REVIEW_KIND, target_id=target,
             title="个人观点：" + topic,
             payload={"action": "scoped_opinion", "scope_umo": umo, "topic": topic, "new_position": position,
-                     "evidence_refs": refs, "thread_id": data.get("thread_id", "")},
+                     "evidence_refs": refs, "thread_id": data.get("thread_id", ""),
+                     **({"host_persona_id": host_persona} if host_persona and host_persona != pid else {})},
             before=before, reason=reason, created_at=now,
         ))
         return {"ok": True, "review_id": review.id, "status": "pending"}
@@ -146,7 +148,7 @@ def record_reflection(store: Any, pid: str, umo: str, data: dict, allowed: Any) 
                       (umo, r["reflection_id"]))
     return {"ok": True, "reflection_id": r["reflection_id"]}
 
-async def check_sources_before_approval(handle: Any, store: Any, review_id: int, allowed: Any) -> None:
+async def check_sources_before_approval(handle: Any, store: Any, review_id: int, allowed: Any, *, config=None) -> None:
     """World notes can be revoked while a review waits, even after its original proposal."""
     item = await store.arun(lambda: store.get_review(review_id))
     if not item or item.kind != pg.REVIEW_KIND or item.payload.get("action") != "scoped_opinion":
@@ -155,7 +157,10 @@ async def check_sources_before_approval(handle: Any, store: Any, review_id: int,
     await store.arun(lambda: validate(store, item.persona_id, scope, refs, allowed))
     notes = [r for r in refs if r.startswith("note:")]
     if notes:
+        host = item.payload.get("host_persona_id") or item.persona_id
+        if normalize_persona_id(host, config) != item.persona_id:
+            raise ValueError("persona_mapping_changed")
         result = await handle.panel.dispatch("GET", "/api/dynamics/world/autonomy/goals",
-            params={"persona_id": item.persona_id, "umo": scope, "view": "validate", "refs": notes})
+            params={"persona_id": host, "umo": scope, "view": "validate", "refs": notes})
         if not result.get("ok") or set(result["valid"]) != set(notes):
             raise ValueError("note_unavailable")

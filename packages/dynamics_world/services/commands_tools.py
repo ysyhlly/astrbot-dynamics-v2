@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -20,6 +21,7 @@ from .event_helpers import (
 )
 from .geography_weather import GeographyWeatherService
 from .horizons import HorizonsService
+from .intent_reading import ReadingPermissions
 from .persona_clock import PersonaClockService
 from .scenes_stream import SceneService
 from .snapshot_service import SnapshotService, strip_inline_media
@@ -75,6 +77,7 @@ class WorldCommandService:
         self.subsystems = subsystems
         self.config_service = config_service
         self._snapshot_cooldowns: dict[str, float] = {}
+        self._snapshot_inflight: set[str] = set()
         self._mailbox_cooldowns: dict[str, float] = {}
         self._anli_daily: dict[tuple[str, str], int] = {}
         saved_opt = self.clock.store.get_internal_state("horizons_opt_outs", {})
@@ -86,7 +89,14 @@ class WorldCommandService:
 
     def _save_opt_outs(self) -> None:
         payload = {k: sorted(v) for k, v in self._opt_outs.items() if v}
-        self.clock.store.set_internal_state("horizons_opt_outs", payload)
+        with self.clock.store.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            self.clock.store.set_internal_state("horizons_opt_outs", payload)
+            self.cancel_disallowed_readings()
+
+    def cancel_disallowed_readings(self) -> None:
+        ReadingPermissions(self.clock.store, self.horizons).cancel_disallowed()
 
     def _check_write_permission(self, is_admin: bool) -> str | None:
         if bool(self._cfg().get("admin_only_writes", False)) and not is_admin:
@@ -210,11 +220,28 @@ class WorldCommandService:
         raw_cd = cfg.get("snapshot_cooldown_seconds")
         cd = max(0.0, 180.0 if raw_cd is None or raw_cd == "" else float(raw_cd))
         key = cooldown_key or umo or "global"
-        last = self._snapshot_cooldowns.get(key, 0.0)
-        if not bypass_cooldown and cd > 0 and (ts - last) < cd:
-            rem = int(cd - (ts - last)) + 1
-            return {"ok": False, "text": f"随手拍冷却中，请 {rem} 秒后再试。"}
+        guarded = not bypass_cooldown and cd > 0
+        if guarded:
+            if key in self._snapshot_inflight:
+                return {"ok": False, "text": "本会话的随手拍正在生成，请稍后再试。"}
+            last = self._snapshot_cooldowns.get(key)
+            if last is not None and ts - last < cd:
+                rem = math.ceil(cd - (ts - last))
+                return {"ok": False, "text": f"随手拍冷却中，请 {rem} 秒后再试。"}
+            # Commands and tools share this key. Reserve it before even awaiting weather.
+            self._snapshot_inflight.add(key)
+        try:
+            result = await self._capture_life_snapshot(persona_id, shot_hint, umo, sender_id, ts)
+            if guarded and result["ok"]:
+                self._snapshot_cooldowns[key] = time.time() if now is None else ts
+            return result
+        finally:
+            if guarded:
+                self._snapshot_inflight.discard(key)
 
+    async def _capture_life_snapshot(
+        self, persona_id: str, shot_hint: str, umo: str, sender_id: str, ts: float
+    ) -> dict[str, Any]:
         pid = self.resolve_persona_id(persona_id)
         clk = self.clock.get_state(pid)
         loc_disp, scene, geo = self._format_unified_location(pid)
@@ -235,6 +262,8 @@ class WorldCommandService:
             requester_user=sender_id,
             now=ts,
         )
+        if not rendered or rendered.get("ok") is False:
+            return {"ok": False, "text": "随手拍生成失败，请稍后再试。"}
         saved = {
             "postcard_id": new_uid("snap_"),
             "persona_id": pid,
@@ -242,8 +271,6 @@ class WorldCommandService:
             **rendered,
         }
         self.clock.store.save_postcard(strip_inline_media(saved))
-        if not bypass_cooldown:
-            self._snapshot_cooldowns[key] = ts
         renderer = str(rendered.get("renderer") or "text_only")
         caption = str(rendered.get("caption") or "").strip()
         text = f"【生活随手拍】{caption}\n位置：{loc_disp}｜状态：{clk.activity_label}"
@@ -436,6 +463,8 @@ class WorldCommandService:
             return err
         if err := self._check_write_permission(is_admin):
             return err
+        # A read started before opt-out can finish while the room is still muted.
+        self.cancel_disallowed_readings()
         topic = str(text or "").strip()[:60]
         bucket = self._opt_outs.setdefault(scope_key, set())
         if topic:

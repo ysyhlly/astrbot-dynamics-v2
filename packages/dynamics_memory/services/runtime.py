@@ -34,6 +34,7 @@ from ..defaults import (
 )
 from ..models import EvidenceTurn
 from ..store import ChronicleStore, UnifiedMemoryStore
+from .address_preferences import arm_fallback, bind_fallback, for_reply, restore_recent
 from .catchup_binding import CatchupBinding, addressed_request
 from .chronicle import ChronicleService
 from .command_helpers import normalize_persona_id
@@ -48,21 +49,22 @@ from .feedback_export import FeedbackExportService
 from .followup_queue import FollowupQueueService
 from .impression import ImpressionService
 from .learning import LearningService
+from .member_identity import PREVIEW_USER, preview_subject
 from .memory_correction import MemoryCorrectionService
 from .preference_access import bind_controls, get_preferences, learnable, prepare_context
 from .recall import HybridRecallService, grounded_hits, passes_group_threshold
 from .runtime_bg import (
     MAINTENANCE_INTERVAL_S,
     MAX_EXTRACT_PER_TICK,
-    cfg_float,
     find_ready_feedback_target,
     schedule_extractions,
     schedule_feedback_cycle,
     schedule_impression_refresh,
     schedule_memory_correction,
 )
-from .runtime_helpers import _clean_mentioned_ids, _parse_id_set
+from .runtime_helpers import _parse_id_set
 from .text_utils import index_text
+from .turn_ingest import ingest_turn
 
 logger = logging.getLogger("dynamics_memory.runtime")
 
@@ -102,8 +104,7 @@ class DynamicsMemoryRuntime:
         self.relation_store = self.store.relations
 
         self.handle: ExtensionHandle = self._hub.register_extension(
-            PLUGIN_ID,
-            PLUGIN_VERSION,
+            PLUGIN_ID, PLUGIN_VERSION,
             title="群间记忆",
             description="统一混合召回记忆、社交与表达学习及群史记。",
             official=True,
@@ -111,7 +112,7 @@ class DynamicsMemoryRuntime:
         )
 
         self.recall_service = HybridRecallService(self.store, self.handle, self.config)
-        self.learning_service = LearningService(self.store)
+        self.learning_service = LearningService(self.store, self.config)
         self.followup_queue = FollowupQueueService(self.store, self.config, allowed=self._is_umo_allowed)
         self.impression_service = ImpressionService(
             self.store, self.learning_service, self.handle, self.config, followup_queue=self.followup_queue
@@ -150,6 +151,8 @@ class DynamicsMemoryRuntime:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
 
         bind_controls(self)
+        bind_fallback(self)
+        restore_recent(self)
         self._register_slots_and_hooks()
         register_memory_api(
             self.handle, self.store, self.chronicle_store, self.recall_service, self.learning_service,
@@ -177,16 +180,12 @@ class DynamicsMemoryRuntime:
 
     def _register_slots_and_hooks(self) -> None:
         self.handle.register_slot(
-            "memory.retriever",
-            BUILTIN_PROVIDER_ID,
-            self.recall_service.builtin_retrieve,
+            "memory.retriever", BUILTIN_PROVIDER_ID, self.recall_service.builtin_retrieve,
             label="内置混合召回（BM25 + 向量）",
             description="基于 SQLite FTS5 BM25 与延迟加载向量余弦融合，支持原文证据溯源与冲突检测。",
         )
         self.handle.register_slot(
-            "memory.reranker",
-            BUILTIN_PROVIDER_ID,
-            self.recall_service.builtin_rerank,
+            "memory.reranker", BUILTIN_PROVIDER_ID, self.recall_service.builtin_rerank,
             label="内置语境重排器",
             description="通过 SDK 重排网关对保留限定词的摘录重排，未配置重排模型时自动降级本地重排。",
         )
@@ -204,60 +203,21 @@ class DynamicsMemoryRuntime:
         if not self._is_umo_allowed(event.umo, event.group_id, sender_id=event.sender_id):
             return
         meta = event.metadata or {}
+        if event.sender_id == PREVIEW_USER or meta.get("peek_mode"):
+            return
         if not learnable(self._hub, event.umo, event.sender_id, meta):
             return
-        hidden = await self.store.arun(lambda: self.chronicle_store.is_hidden(event.umo, "member", event.sender_id))
-        tokenizer = str(self.config.get("tokenizer", "builtin"))
-        turn = EvidenceTurn(
-            umo=event.umo,
-            group_id=event.group_id,
-            persona_id=normalize_persona_id(event.persona_id, self.config),
-            sender_id=event.sender_id,
-            sender_name=event.sender_name,
-            role="assistant" if event.is_bot else "user",
-            text=event.text[:4000],
-            message_id=event.message_id,
-            timestamp=event.timestamp,
-            hidden=hidden,
-            metadata=dict(event.metadata),
-        )
-        saved_turn = await self.store.arun(
-            lambda: self.store.add_evidence(turn, indexed_tokens=index_text(turn.text, tokenizer=tokenizer))
-            if learnable(self._hub, turn.umo, turn.sender_id, turn.metadata) else None
-        )
-        if saved_turn is None:
-            return
-        if not event.is_bot and not hidden and self.config.get("learning_group_relations_enabled", True):
-            meta = event.metadata if isinstance(event.metadata, dict) else {}
-            reply_target = str(meta.get("reply_to_sender_id") or meta.get("reply_sender_id") or "").strip()
-            mentioned_ids = _clean_mentioned_ids(meta.get("mentioned_ids"))
-            await self.store.arun(
-                lambda: self.relation_store.record_turn_interaction(
-                    event.umo,
-                    event.sender_id,
-                    event.sender_name,
-                    event.timestamp,
-                    text=event.text[:400],
-                    adjacency_window_s=max(0.0, cfg_float(self.config, "learning_relation_adjacency_window_seconds", 90.0)),
-                    adjacency_weight=max(0.0, cfg_float(self.config, "learning_relation_adjacency_weight", 1.5)),
-                    reply_to_id=reply_target,
-                    reply_weight=max(0.0, cfg_float(self.config, "learning_relation_reply_weight", 8.0)),
-                    mentioned_ids=mentioned_ids,
-                    at_weight=max(0.0, cfg_float(self.config, "learning_relation_at_weight", 5.0)),
-                )
-            )
-        if not event.is_bot and not hidden:
-            if self.config.get("feedback_learning_enabled", True) and turn.metadata.get("reply_to_id"):
-                from ..store.quote_links import record
-                wait = max(0, cfg_float(self.config, "feedback_window_min_seconds", 60),
-                           cfg_float(self.config, "feedback_window_max_seconds", 300))
-                await self.store.arun(lambda: record(self.store, saved_turn, wait))
+        saved_turn = await self.store.arun(lambda: ingest_turn(self, event))
+        if saved_turn is not None and not event.is_bot and not saved_turn.hidden:
             det = await self.store.arun(lambda: self.memory_correction.detect_quoted_correction(event))
             if det is not None:
                 schedule_memory_correction(self, event, evidence_id=int(saved_turn.id), detection=det)
 
     async def _on_reply_sent(self, event: ReplySentEvent) -> None:
         if not event.umo or not event.reply_text.strip() or not self._is_umo_allowed(event.umo, event.group_id):
+            return
+        meta = event.metadata or {}
+        if meta.get("peek_mode") or meta.get("trigger_sender_id") == PREVIEW_USER:
             return
         if not learnable(self._hub, event.umo, "", event.metadata or {}):
             return
@@ -391,6 +351,7 @@ class DynamicsMemoryRuntime:
         imp_key = (umo, sender_id)
         if (
             not sender_id
+            or sender_id == PREVIEW_USER
             or self.handle.disposed
             or self.config.get("impression_enabled", True) is False
             or self.config.get("learning_enabled", True) is False
@@ -439,7 +400,7 @@ class DynamicsMemoryRuntime:
 
     def _comfort_history(self, ctx, persona):
         # Return aggregate signals only. Never project another room, persona or speaker.
-        if not persona or self.chronicle_store.is_hidden(ctx.umo, "member", ctx.sender_id):
+        if not persona or self.config.get("learning_enabled") is False or self.chronicle_store.is_hidden(ctx.umo, "member", ctx.sender_id):
             return {"distant": True}
         rows = self.store.fetchall(
             """SELECT text, timestamp FROM evidence WHERE umo=? AND sender_id=? AND hidden=0
@@ -474,16 +435,48 @@ class DynamicsMemoryRuntime:
                     distant=bool(tone and float(tone["tone"] or 0) <= -0.15))
 
     async def _before_reply_context(self, ctx: ReplyContext) -> ReplyContext:
+        original = ctx
+        # A room-level ambient batch can contain lines from multiple senders. Speaker
+        # headings in that text are not mentions or reliable first-person queries.
+        # The core already delivers individual events to on_turn_ingested.
+        if ctx.group_id and ctx.extra.get("multi_speaker_ambient"):
+            ctx.extra.pop("_address_pending", None)
+            ctx.extra["memory_injected_ids"] = []
+            ctx.extra["memory_hits"] = []
+            return ctx
+        preview = bool(ctx.extra.get("peek_mode")) or ctx.sender_id == PREVIEW_USER
+        if preview:
+            # Only Memory sees the resolved identity. Other middleware receives the original
+            # preview context and must not receive a simulated delivery or a real sender ID.
+            if not self._is_umo_allowed(ctx.umo, ctx.group_id, sender_id=ctx.sender_id):
+                return original
+            ctx = ReplyContext(
+                umo=ctx.umo, group_id=ctx.group_id, persona_id=ctx.persona_id, sender_id=ctx.sender_id,
+                sender_name=ctx.sender_name, trigger_text=ctx.trigger_text, history=ctx.history,
+                extra=dict(ctx.extra), system_blocks=ctx.system_blocks,
+            )
+            if ctx.sender_id == PREVIEW_USER:
+                persona = normalize_persona_id(ctx.persona_id, self.config)
+                match = None
+                if (ctx.extra.get("peek_mode") and group_scope(ctx.umo)
+                        and ctx.group_id == actual_group_id(ctx.umo)):
+                    match = await self.store.arun(
+                        lambda: preview_subject(self.store, ctx.umo, persona, ctx.sender_name)
+                    )
+                if match:
+                    ctx.sender_id, ctx.sender_name = match["member_id"], match["member_name"]
+                else:
+                    # Preserve group-level context and explicit third-party queries, but
+                    # never load a personal profile, name or alias for the placeholder.
+                    ctx.sender_name = ""
         if not prepare_context(self._hub, ctx) or addressed_request(ctx):
-            return ctx
+            return original
         if not ctx.umo or not ctx.trigger_text.strip() or not self._is_umo_allowed(ctx.umo, ctx.group_id, sender_id=ctx.sender_id):
-            return ctx
-        eff_persona = (
-            normalize_persona_id(ctx.persona_id, self.config)
-            if self.config.get("filtering_settings_use_persona_filtering", True)
-            else ""
-        )
+            return original
+        persona = normalize_persona_id(ctx.persona_id, self.config)
+        eff_persona = persona if self.config.get("filtering_settings_use_persona_filtering", True) else ""
         tier = str(ctx.extra.get("context_tier") or "full").strip().lower()
+        arm_fallback(self, ctx, persona)
         if ctx.group_id and ctx.sender_id and not ctx.extra.get("multi_speaker_ambient") and tier != "full":
             if re.search("抱|摸|贴贴|伤心|难过|难受|累|心烦|崩溃|委屈|想哭|呜呜|心碎|不开心|输|掉段|没赢|没打过|挂科|考砸|丢了|没了|没考好|安慰|失落|白忙|连败|凉了|寄了|找不回", ctx.trigger_text):
                 try:
@@ -496,22 +489,23 @@ class DynamicsMemoryRuntime:
             imp_block, _ = await self.store.arun(
                 lambda: self.impression_service.build_reply_impression_block(
                     ctx.umo, persona_id=eff_persona, sender_id=ctx.sender_id, sender_name=ctx.sender_name,
-                    query=ctx.trigger_text, config=self.config, max_chars=300,
+                    query=ctx.trigger_text, config=self.config, max_chars=300, address=for_reply(self, ctx, persona),
                 )
             )
             if imp_block:
                 ctx.add_block("member_impression", imp_block)
             ctx.extra["memory_injected_ids"] = []
             ctx.extra["memory_hits"] = []
-            return ctx
+            return original
 
         is_group = bool(ctx.group_id)
         fup_enabled = bool(ctx.sender_id) and self.config.get("followup_queue_enabled", True) is not False
 
         def _load_local_blocks() -> tuple[str, list[str], str, str, list[int], list[int], str, int]:
+            address = for_reply(self, ctx, persona)
             imp_blk, f_terms = self.impression_service.build_reply_impression_block(
                 ctx.umo, persona_id=eff_persona, sender_id=ctx.sender_id, sender_name=ctx.sender_name,
-                query=ctx.trigger_text, config=self.config, max_chars=900 if is_group else 1600,
+                query=ctx.trigger_text, config=self.config, max_chars=900 if is_group else 1600, address=address,
             )
             learn_cfg = (
                 {**self.config, "learning_reply_projection_budget": min(int(self.config.get("learning_reply_projection_budget", 4000) or 4000), 700)}
@@ -519,11 +513,11 @@ class DynamicsMemoryRuntime:
             )
             learn_blk = self.learning_service.build_reply_context_block(
                 ctx.umo, persona_id=eff_persona, sender_id=ctx.sender_id, query=ctx.trigger_text,
-                config=learn_cfg, include_impression=not bool(imp_blk),
+                config=learn_cfg, include_impression=not bool(imp_blk), address=address,
             )
             fb_blk, fb_cids, fb_lids = self.feedback_eval.build_reply_feedback_block(
                 ctx.umo, persona_id=eff_persona, sender_id=ctx.sender_id, query=ctx.trigger_text,
-                config=self.config, consume=False,
+                config=self.config, consume=False, address=address,
             )
             if fup_enabled:
                 fup_blk, fup_cid = self.followup_queue.build_reactive_followup_block(
@@ -534,6 +528,9 @@ class DynamicsMemoryRuntime:
             return imp_blk, f_terms, learn_blk, fb_blk, fb_cids, fb_lids, fup_blk, fup_cid
 
         fast_skip_hint = is_group and tier != "full" and len(ctx.trigger_text.strip()) <= 24
+        from .source_verification import capture
+
+        guard = await self.store.arun(lambda: capture(self, ctx.umo, eff_persona))
         local_res, hits = await asyncio.gather(
             self.store.arun(_load_local_blocks),
             self.recall_service.recall(
@@ -543,6 +540,10 @@ class DynamicsMemoryRuntime:
         )
         imp_block, focus_terms, learning_block, fb_block, fb_case_ids, fb_lesson_ids, fup_block, fup_cue_id = local_res
 
+        if not guard():
+            return original
+        if ctx.extra.get("speculative_prefetch") and hasattr(ctx, "prefetch_valid"):
+            ctx.prefetch_valid = guard
         mem_hits = hits
         if is_group:
             eligible = [h for h in hits if passes_group_threshold(h, ctx.trigger_text, ctx.sender_id)]
@@ -570,12 +571,12 @@ class DynamicsMemoryRuntime:
             ctx.add_block("followup_cue", fup_block)
             ctx.extra["followup_cue_id"] = fup_cue_id
 
-        if not ctx.extra.get("speculative_prefetch"):
+        if not preview and not ctx.extra.get("speculative_prefetch"):
             self._schedule_interactive_backfill(
                 ctx.umo, ctx.sender_id, persona_id=eff_persona, member_name=ctx.sender_name
             )
         ctx.extra["memory_hits"] = [h.to_dict() for h in mem_hits if h.memory_id in injected_mem_ids]
-        return ctx
+        return original
 
     async def on_platform_notice(self, event: Any, context: Any = None) -> dict[str, Any] | None:
         return await self.feedback_emoji.handle_notice_event(event, context)

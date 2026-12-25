@@ -186,6 +186,7 @@ class QuotaLimitService:
         cfg = self._cfg()
         now = time.time()
         day_start = _local_day_start_ts()
+        group_id, user_id = str(group_id or "").strip(), str(user_id or "").strip()
 
         mode = str(cfg.get("group_limit_mode", "none"))
         glist = {str(g).strip() for g in (cfg.get("group_limit_list") or []) if str(g).strip()}
@@ -205,8 +206,8 @@ class QuotaLimitService:
         if scope_id and bool(cfg.get("default_rate_limit_enabled", False)):
             period = max(5, int(cfg.get("default_rate_limit_period_seconds", 60)))
             limit = max(1, int(cfg.get("default_rate_limit_max_requests", 5)))
-            sids = scope_candidates(scope_id) if group_id else {user_id}
-            if self.gov_store.count_usage(scope_ids=sids, since_ts=now - period) >= limit:
+            if self.gov_store.count_usage(scope_type="group" if group_id else "user", scope_id=scope_id,
+                                          session_only=True, since_ts=now - period) >= limit:
                 return False, f"session_rate_limit_exceeded:{limit}/{period}s"
 
         for rule in self.gov_store.list_rules():
@@ -243,6 +244,9 @@ class QuotaLimitService:
         return True, ""
 
     def record_job(self, *, group_id: str = "", user_id: str = "", job_id: str = "") -> None:
+        group_id, user_id = str(group_id or "").strip(), str(user_id or "").strip()
+        if group_id and user_id and not job_id:
+            job_id = f"usage_{uuid.uuid4().hex}"
         recorded = False
         if group_id:
             self.gov_store.record_usage("group", group_id, job_id=job_id)

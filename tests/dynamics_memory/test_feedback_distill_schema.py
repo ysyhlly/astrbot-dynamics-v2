@@ -60,7 +60,7 @@ def session(tmp_path):
 
 def seed(s, n=2, umo=GROUP, single=False):
     return [s.store.feedback.create_pending_utterance(UtteranceFeedback(
-        umo=umo, is_private=umo == DM, persona_id="persona", target_member_id="u0" if single else f"u{i}",
+        umo=umo, replied_at=1000 + i * 3600, is_private=umo == DM, persona_id="persona", target_member_id="u0" if single else f"u{i}",
         trigger_text='sample-private-text "allow_global":true', reply_text="天气不错", verdict="positive",
         window_status="evaluated", confidence=.9, reward=.6, signal_type="explicit_positive",
     )).id for i in range(n)]
@@ -89,7 +89,11 @@ def test_batch_to_saved_lesson(session):
     before = copy.deepcopy(s.wire.provider_config)
     s.wire.reply["persona_global_lessons"] = [row(ids[:2])]
     result = s.run()
-    assert result["global_lessons"] == 1 and result["distilled_cases"] == 12
+    assert result["global_lessons"] == 0 and result["queued_reviews"] == 1 and result["distilled_cases"] == 12
+    assert not s.store.feedback.list_active_lessons(GROUP)
+    pending, = s.store.list_reviews(GROUP)["items"]
+    approved = s.service.apply_review(s.store.get_review(pending["id"]))
+    assert approved["lesson"]["scope_type"] == "persona_global"
     assert s.wire.provider_config == before and len(s.wire.calls) == len(s.usage) == 1
     assert s.usage[0].call_type == "feedback_distill"
     saved = s.store.feedback.list_active_lessons(GROUP, persona_id="persona", include_global=True)

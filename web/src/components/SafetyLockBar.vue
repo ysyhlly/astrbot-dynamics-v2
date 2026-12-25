@@ -7,6 +7,7 @@ defineProps<{
   unlocked: boolean;
   diffs: ConfigDiffEntry[];
   saving?: boolean;
+  disabled?: boolean;
   title?: string;
   lockedHint?: string;
   hideSave?: boolean;
@@ -48,7 +49,7 @@ const showDiff = ref(true);
       </div>
 
       <div class="row" style="flex-shrink: 0">
-        <button v-if="!unlocked" type="button" class="btn btn-sm btn-primary" @click="emit('unlock')">
+        <button v-if="!unlocked" type="button" class="btn btn-sm btn-primary" :disabled="disabled" @click="emit('unlock')">
           <AppIcon name="unlock" :size="13" />
           <span>解锁编辑</span>
         </button>
@@ -61,7 +62,7 @@ const showDiff = ref(true);
           >
             {{ showDiff ? "收起对比" : `变更对比 (${diffs.length})` }}
           </button>
-          <button type="button" class="btn btn-sm" :disabled="saving" @click="emit('cancel')">
+          <button type="button" class="btn btn-sm" :disabled="disabled || saving" @click="emit('cancel')">
             <AppIcon name="undo" :size="13" />
             <span>{{ diffs.length > 0 ? "撤销并锁定" : "重新锁定" }}</span>
           </button>
@@ -69,7 +70,7 @@ const showDiff = ref(true);
             v-if="!hideSave"
             type="button"
             class="btn btn-sm btn-primary"
-            :disabled="saving || diffs.length === 0"
+            :disabled="disabled || saving || diffs.length === 0"
             @click="emit('save')"
           >
             <AppIcon name="lock" :size="13" />

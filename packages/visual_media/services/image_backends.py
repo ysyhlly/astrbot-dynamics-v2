@@ -12,12 +12,14 @@ from typing import Any
 
 from chat_dynamics.sdk import LLMGateway
 
+from ..character_check import unchecked, unsupported_reason
 from ..defaults import (
     BUILTIN_DEFAULT_MODELS,
     CHARACTER_CHECK_SYSTEM_PROMPT,
     DEFAULT_JOB_TIMEOUT,
     GOOGLE_API_BASE,
     OPENAI_API_BASE,
+    REFERENCE_LIMITS,
     SUPPORTED_ASPECT_RATIOS,
     default_model_for_provider,
     normalize_image_provider,
@@ -28,7 +30,7 @@ from .sticker_utils import sniff_image_mime
 
 # Minimal valid 1x1 PNG bytes for zero-dependency mock generation fallback
 _TINY_PNG = base64.b64decode(
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII="
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGP4/x8AAwAB//wl3FEAAAAASUVORK5CYII="
 )
 
 _RETRYABLE_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
@@ -94,11 +96,14 @@ def _ext_from_mime(mime: str) -> str:
 
 
 def _read_existing_files(paths: list[str], limit: int) -> list[tuple[Path, bytes]]:
+    if len(paths) > limit:
+        raise ValueError(f"参考图片超过后端上限（{limit} 张）。")
     items: list[tuple[Path, bytes]] = []
-    for raw_path in paths[:limit]:
+    for raw_path in paths:
         p = Path(raw_path)
-        if p.is_file():
-            items.append((p, p.read_bytes()))
+        if not p.is_file():
+            raise ValueError("参考图片已失效，请重新提供原图。")
+        items.append((p, p.read_bytes()))
     return items
 
 
@@ -214,7 +219,7 @@ class BuiltinImageBackend:
         url = f"{base}/models/{model}:generateContent"
 
         parts: list[dict[str, Any]] = [{"text": req.prompt}]
-        ref_files = await asyncio.to_thread(_read_existing_files, req.reference_paths, 8)
+        ref_files = await asyncio.to_thread(_read_existing_files, req.reference_paths, REFERENCE_LIMITS["google"])
         for path, raw in ref_files:
             parts.append(
                 {
@@ -308,7 +313,7 @@ class BuiltinImageBackend:
         headers = {"Authorization": f"Bearer {self.api_key}"}
         eff_model = model or "gpt-image-1"
         size = _resolve_openai_size(req.aspect_ratio, req.resolution, eff_model)
-        ref_files = await asyncio.to_thread(_read_existing_files, req.reference_paths, 4)
+        ref_files = await asyncio.to_thread(_read_existing_files, req.reference_paths, REFERENCE_LIMITS["openai"])
         is_edit = req.mode == "edit" or bool(ref_files)
         if is_edit and not ref_files:
             raise ValueError("OpenAI image edit requires at least one reference image.")
@@ -480,13 +485,18 @@ class CharacterChecker:
     ) -> dict[str, Any]:
         if not (self.enabled or force_enable):
             return {"status": "skipped", "issues": [], "reason": "check_disabled"}
+        provider = self.provider_id
+        if reason := unsupported_reason(provider):
+            return unchecked("unsupported_check_provider", reason)
         if self.llm is None:
-            return {"status": "unknown", "issues": [], "reason": "llm_unavailable"}
+            return unchecked("llm_unavailable", "核对服务不可用。")
 
         valid_outs = await asyncio.to_thread(_filter_existing_paths, output_paths, self.max_images)
         valid_refs = await asyncio.to_thread(_filter_existing_paths, reference_paths, 2)
         if not valid_outs or not valid_refs:
-            return {"status": "unknown", "issues": [], "reason": "missing_output_or_reference"}
+            return unchecked("missing_output_or_reference", "缺少可用的角色参考图或输出图。")
+        if provider != self.provider_id or unsupported_reason(provider):
+            return unchecked("check_provider_changed", "核对模型配置已变化。")
 
         user_prompt = (
             f"First {len(valid_refs)} image(s) are character references; "
@@ -505,7 +515,9 @@ class CharacterChecker:
             raw = await self.llm.chat(
                 user_prompt,
                 system=CHARACTER_CHECK_SYSTEM_PROMPT,
-                provider_id=self.provider_id,
+                provider_id=provider,
+                local_only=True,
+                require_vision=True,
                 timeout=self.timeout,
                 image_urls=valid_refs + valid_outs,
             )
@@ -513,4 +525,4 @@ class CharacterChecker:
                 raw, len(valid_outs), len(output_paths), len(valid_refs)
             )
         except Exception as exc:
-            return {"status": "unknown", "issues": [], "reason": f"check_failed:{type(exc).__name__}"}
+            return unchecked(f"check_failed:{type(exc).__name__}", "核对失败，请检查本地识图授权和模型配置。")

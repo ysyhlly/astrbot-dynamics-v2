@@ -13,6 +13,8 @@ from chat_dynamics.sdk import get_hub
 from ..defaults import PERSONA_STATE_LABELS
 from ..models import PlayerBinding
 from ..store import SteamStore
+from .member_lookup import SELF, member_binding
+from .owned_games import UNAVAILABLE, compare_libraries, read_library
 from .steam_client import SteamApiClient
 from .steam_parsers import (
     STEAM_STORE_COOKIES,
@@ -43,6 +45,11 @@ class SteamLibraryService:
         self.client = client
         self._config_getter = config_getter
         self._cache: dict[str, tuple[float, Any]] = {}
+        self._generation = 0
+
+    def clear_cache(self) -> None:
+        self._generation += 1
+        self._cache.clear()
 
     def _cfg(self) -> dict[str, Any]:
         try:
@@ -61,7 +68,9 @@ class SteamLibraryService:
             return item[1]
         return None
 
-    def _cache_set(self, key: str, value: Any) -> None:
+    def _cache_set(self, key: str, value: Any, generation: int) -> None:
+        if generation != self._generation:
+            return
         if len(self._cache) >= 256:
             oldest_key = min(self._cache, key=lambda k: self._cache[k][0])
             self._cache.pop(oldest_key, None)
@@ -77,6 +86,7 @@ class SteamLibraryService:
             return {"ok": False, "error": "搜索关键词不能为空。"}
         cc = self._default_cc(country_code)
         cap = max(1, min(int(limit or 8), 20))
+        generation = self._generation
         ckey = f"storesearch:{cc}:{term.lower()}"
         cached = self._cache_get(ckey, 600.0)
         if cached is not None:
@@ -124,7 +134,7 @@ class SteamLibraryService:
                 }
             )
         payload = {"ok": True, "query": term, "country_code": cc, "total": int(data.get("total") or len(items)), "items": items}
-        self._cache_set(ckey, payload)
+        self._cache_set(ckey, payload, generation)
         return {**payload, "items": items[:cap], "cached": False}
 
     async def resolve_appid(self, app_or_query: str, *, country_code: str = "") -> tuple[str | None, str]:
@@ -184,6 +194,7 @@ class SteamLibraryService:
         if not appid:
             return {"ok": False, "error": err}
 
+        generation = self._generation
         ckey = f"appdetails:{cc}:{appid}"
         cached = self._cache_get(ckey, 900.0)
         if cached is not None:
@@ -244,7 +255,7 @@ class SteamLibraryService:
             "short_description": _clean_text(str(d.get("short_description") or ""), max_len=450),
             "store_url": f"https://store.steampowered.com/app/{appid}/",
         }
-        self._cache_set(ckey, result)
+        self._cache_set(ckey, result, generation)
         return {**result, "cached": False}
 
     async def get_game_news(self, app_or_query: str, *, count: int = 5) -> dict[str, Any]:
@@ -252,34 +263,28 @@ class SteamLibraryService:
         if not appid:
             return {"ok": False, "error": err}
         cap = max(1, min(int(count or 5), 10))
+        generation = self._generation
         ckey = f"appnews:{appid}:{cap}"
         cached = self._cache_get(ckey, 600.0)
         if cached is not None:
             return {**cached, "cached": True}
 
         url = f"{self.client.steam_api_base}/ISteamNews/GetNewsForApp/v2/"
-        try:
-            st, data = await self.client._get_json(
-                url,
-                params={
-                    "appid": appid,
-                    "count": cap,
-                    "maxlength": 500,
-                    "feeds": "steam_community_announcements",
-                    "format": "json",
-                },
-                timeout=12.0,
-            )
-            items_raw = ((data.get("appnews") or {}).get("newsitems") or []) if st == 200 and isinstance(data, dict) else []
-            if not items_raw:
-                st, data = await self.client._get_json(
-                    url,
-                    params={"appid": appid, "count": cap, "maxlength": 500, "format": "json"},
-                    timeout=12.0,
-                )
-                items_raw = ((data.get("appnews") or {}).get("newsitems") or []) if st == 200 and isinstance(data, dict) else []
-        except Exception as exc:
-            return {"ok": False, "error": f"获取游戏更新公告失败：{exc}"}
+        params = {"appid": appid, "count": cap, "maxlength": 500, "format": "json"}
+        for feeds in ({"feeds": "steam_community_announcements"}, {}):
+            try:
+                st, data = await self.client._get_json(url, params={**params, **feeds}, timeout=12.0)
+            except Exception:
+                st, data = 0, None
+            news = data.get("appnews") if st == 200 and isinstance(data, dict) else None
+            items_raw = news.get("newsitems") if isinstance(news, dict) else None
+            if not isinstance(items_raw, list) or not all(isinstance(it, dict) for it in items_raw):
+                if feeds:
+                    continue
+                reason = f"HTTP {st}" if st and st != 200 else "接口响应异常"
+                return {"ok": False, "error": f"获取 Steam 游戏公告失败（{reason}），请稍后重试。"}
+            if items_raw or not feeds:
+                break
         news_items = [
             {
                 "title": str(it.get("title") or "").strip(),
@@ -293,7 +298,7 @@ class SteamLibraryService:
         ]
         game_name = await self.client.get_game_name(appid, fallback=str(app_or_query))
         payload = {"ok": True, "appid": appid, "game_name": game_name, "count": len(news_items), "items": news_items}
-        self._cache_set(ckey, payload)
+        self._cache_set(ckey, payload, generation)
         return {**payload, "cached": False}
 
     # ------------------------------------------------------------------
@@ -301,12 +306,7 @@ class SteamLibraryService:
     # ------------------------------------------------------------------
 
     def _list_candidate_bindings(self, scoped_gid: str) -> list[PlayerBinding]:
-        if scoped_gid:
-            sids = self.store.list_group_players(scoped_gid)
-            bindings = [b for sid in sids if (b := self.store.get_binding(sid)) is not None]
-            if bindings:
-                return bindings
-        return self.store.list_bindings()
+        return self.store.list_group_bindings(scoped_gid) if scoped_gid else []
 
     async def resolve_member(
         self,
@@ -320,40 +320,44 @@ class SteamLibraryService:
         scoped_gid = derive_scoped_group_id(umo, group_id)
         raw = str(target or "").strip()
 
-        if not raw or raw.lower() in {"me", "self", "我", "自己", "本人"}:
+        if not raw or raw.lower() in SELF:
             if not sender_id:
                 return None, "", "未识别到发送者 QQ，请指定群友昵称、QQ 号或 SteamID。"
-            b = await asyncio.to_thread(self.store.find_binding_by_qq, sender_id)
+            b, error = await member_binding(self.store, scoped_gid, sender_id, sender_id)
             if not b:
-                return None, "", "你还没有在本群绑定 Steam 账号，可先发送 `/steam 绑定 <好友码或主页链接>`。"
+                return None, "", error or "当前范围没有你的绑定，请先 /steam 绑定 或指定 SteamID64。"
             return b.steam_id, b.display_name, ""
-
-        qq_hint = _extract_qq_hint(raw)
-        if qq_hint:
-            b = await asyncio.to_thread(self.store.find_binding_by_qq, qq_hint)
-            if b:
-                return b.steam_id, b.display_name, ""
 
         candidates = await asyncio.to_thread(self._list_candidate_bindings, scoped_gid)
         low = raw.lower()
-        for b in candidates:
-            if low in {b.nickname.lower(), b.last_persona_name.lower(), b.display_name.lower(), b.steam_id}:
+        if (raw.isdigit() and len(raw) == 17) or "steamcommunity.com/" in low or "s.team/p/" in low:
+            sid = await self.client.resolve_steam_input(raw)
+            if sid:
+                label = next((b.display_name for b in candidates if b.steam_id == sid), sid)
+                return sid, label, ""
+            return None, "", "无法解析该 SteamID 或主页链接。"
+
+        qq_hint = _extract_qq_hint(raw)
+        if not qq_hint and raw.removeprefix("@").isdigit():
+            qq_hint = raw.removeprefix("@")
+        if qq_hint:
+            b, error = await member_binding(self.store, scoped_gid, sender_id, qq_hint)
+            if b:
                 return b.steam_id, b.display_name, ""
-        partial = [
-            b
-            for b in candidates
-            if low in b.nickname.lower() or low in b.last_persona_name.lower() or low in b.display_name.lower()
-        ]
-        if len(partial) == 1:
-            return partial[0].steam_id, partial[0].display_name, ""
-        if len(partial) > 1:
-            names = "、".join(b.display_name for b in partial[:5])
-            return None, "", f"「{raw}」匹配到多位群友（{names}），请提供更精确的昵称或 QQ 号。"
+            if error or not raw.isdigit():
+                return None, "", error or "当前范围内该群友尚未绑定 Steam 账号。"
+
+        exact = [b for b in candidates if low in {b.nickname.lower(), b.last_persona_name.lower(), b.display_name.lower(), b.steam_id}]
+        matches = exact or [b for b in candidates if low in b.nickname.lower() or low in b.last_persona_name.lower()]
+        if len(matches) == 1:
+            return matches[0].steam_id, matches[0].display_name, ""
+        if len(matches) > 1:
+            return None, "", f"「{raw}」匹配到多位群友，请提供更精确的昵称、QQ 号或 SteamID64。"
 
         resolved_sid = await self.client.resolve_steam_input(raw)
         if resolved_sid:
-            existing = await asyncio.to_thread(self.store.get_binding, resolved_sid)
-            return resolved_sid, (existing.display_name if existing else resolved_sid), ""
+            label = next((b.display_name for b in candidates if b.steam_id == resolved_sid), resolved_sid)
+            return resolved_sid, label, ""
 
         return None, "", f"未找到与「{raw}」对应的绑定群友或有效 SteamID。"
 
@@ -383,7 +387,7 @@ class SteamLibraryService:
         q = str(query or "").strip().lower()
         (statuses, _), (game_count, owned), recent = await asyncio.gather(
             self.client.get_player_summaries([sid]),
-            self.client.get_owned_games(sid),
+            read_library(self.client, sid),
             self.client.get_recently_played_games(sid, count=10),
         )
         ps = statuses.get(sid)
@@ -410,6 +414,11 @@ class SteamLibraryService:
             for g in recent
         ]
 
+        if game_count == UNAVAILABLE:
+            return {
+                "ok": False, "error": "Steam 游戏库查询失败，请稍后重试。", "player": display_name,
+                "library_private": None, "status": status_block, "recent_games": recent_items, "games": [],
+            }
         if game_count is None:
             return {
                 "ok": True,
@@ -425,9 +434,9 @@ class SteamLibraryService:
         total_hours = round(sum(float(g.get("playtime_forever") or 0) for g in owned) / 60.0, 1)
         filtered = [g for g in owned if not q or q in str(g.get("name") or "").lower()]
         if str(sort_by or "playtime").lower() == "recent":
-            filtered.sort(key=lambda g: (int(g.get("playtime_2weeks") or 0), int(g.get("playtime_forever") or 0)), reverse=True)
+            filtered.sort(key=lambda g: (float(g.get("playtime_2weeks") or 0), float(g.get("playtime_forever") or 0)), reverse=True)
         else:
-            filtered.sort(key=lambda g: int(g.get("playtime_forever") or 0), reverse=True)
+            filtered.sort(key=lambda g: float(g.get("playtime_forever") or 0), reverse=True)
 
         games_out = [
             {
@@ -473,11 +482,13 @@ class SteamLibraryService:
         resolved: list[tuple[str, str]] = []
         unresolved: list[str] = []
         if not raw_list or (len(raw_list) == 1 and raw_list[0].lower() in {"all", "全部", "本群", "群里"}):
+            if not scoped_gid:
+                return {"ok": False, "error": "请在群聊中查询本群，或指定至少 2 位玩家的 SteamID64 或主页链接。"}
             bindings = await asyncio.to_thread(self._list_candidate_bindings, scoped_gid)
-            resolved = [(b.steam_id, b.display_name) for b in bindings[:10]]
+            resolved = [(b.steam_id, b.display_name) for b in bindings]
         else:
             seen_sids: set[str] = set()
-            for item in raw_list[:10]:
+            for item in raw_list:
                 sid, label, err = await self.resolve_member(item, group_id=group_id, umo=umo, sender_id=sender_id)
                 if sid and sid not in seen_sids:
                     seen_sids.add(sid)
@@ -488,58 +499,9 @@ class SteamLibraryService:
         if len(resolved) < 2:
             return {
                 "ok": False,
-                "error": "至少需要 2 位有效 Steam 玩家才能计算共同游戏。",
+                "error": "至少需要 2 位有效 Steam 玩家。请先在本群使用 /steam 绑定，或明确指定多位玩家的 SteamID64。",
                 "resolved": [name for _, name in resolved],
                 "unresolved": unresolved,
             }
 
-        results = await asyncio.gather(*(self.client.get_owned_games(sid) for sid, _ in resolved))
-        public_players: list[tuple[str, str, dict[str, dict[str, Any]]]] = []
-        private_players: list[str] = []
-        for (sid, label), (cnt, games) in zip(resolved, results, strict=False):
-            if cnt is None:
-                private_players.append(label)
-                continue
-            by_app = {str(g.get("appid") or ""): g for g in games if g.get("appid")}
-            public_players.append((sid, label, by_app))
-
-        if len(public_players) < 2:
-            return {
-                "ok": False,
-                "error": "公开游戏库的玩家不足 2 位，无法计算共同游戏。",
-                "public_players": [p[1] for p in public_players],
-                "private_players": private_players,
-                "unresolved": unresolved,
-            }
-
-        common_appids = set.intersection(*(set(by_app.keys()) for _, _, by_app in public_players))
-        common_rows: list[dict[str, Any]] = []
-        for appid in common_appids:
-            per_player: dict[str, float] = {}
-            total_min = 0.0
-            game_name = ""
-            for _, label, by_app in public_players:
-                g = by_app[appid]
-                if not game_name:
-                    game_name = str(g.get("name") or f"App {appid}")
-                mins = float(g.get("playtime_forever") or 0)
-                total_min += mins
-                per_player[label] = round(mins / 60.0, 1)
-            common_rows.append(
-                {
-                    "appid": appid,
-                    "name": game_name,
-                    "combined_hours": round(total_min / 60.0, 1),
-                    "player_hours": per_player,
-                }
-            )
-        common_rows.sort(key=lambda r: (r["combined_hours"], r["name"]), reverse=True)
-        cap = max(1, min(int(limit or 20), 50))
-        return {
-            "ok": True,
-            "players": [p[1] for p in public_players],
-            "private_players_skipped": private_players,
-            "unresolved": unresolved,
-            "common_count": len(common_rows),
-            "common_games": common_rows[:cap],
-        }
+        return await compare_libraries(self.client, resolved, unresolved, limit)

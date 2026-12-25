@@ -22,6 +22,7 @@ from .services import (
 )
 from .services.html_render_cards import sanitize_http_url
 from .store import SteamStore
+from .store.subscriptions import group_limit
 
 
 def _merge(
@@ -220,6 +221,7 @@ def register_steam_api(
             last_avatar_url=avatar_url,
             group_id=str(p.get("group_id") or "").strip() or None,
             notify_session=str(p.get("notify_session") or "").strip() or None,
+            max_group_size=group_limit(get_config_dict()),
         )
         return {
             "status": "ok",
@@ -241,11 +243,9 @@ def register_steam_api(
 
         def _load() -> dict[str, Any]:
             bindings_map = {b["steam_id"]: b for b in store.list_bindings_with_groups()}
-            sids: list[str] | None = None
+            sids = store.list_group_players(group_id) if group_id else None
             if steam_id:
-                sids = [steam_id]
-            elif group_id:
-                sids = store.list_group_players(group_id)
+                sids = [steam_id] if sids is None or steam_id in sids else []
 
             if period_raw.lower() in ("all", "全部", "总榜", "历史", "累计", "alltime", "all_time"):
                 sessions, total = store.list_play_sessions(
@@ -314,6 +314,7 @@ def register_steam_api(
                         "duration_text": format_duration(row["total_seconds"]),
                     }
                 )
+            for row in ranked:
                 for g in row["games"]:
                     ent = game_totals.setdefault(
                         g["game_id"],
@@ -340,7 +341,11 @@ def register_steam_api(
                 "top_games": top_games,
             }
 
-        return await asyncio.to_thread(_load)
+        def _snapshot() -> dict[str, Any]:
+            with store.read_snapshot():
+                return _load()
+
+        return await asyncio.to_thread(_snapshot)
 
     async def get_achievements(
         query: dict[str, Any] | None = None,

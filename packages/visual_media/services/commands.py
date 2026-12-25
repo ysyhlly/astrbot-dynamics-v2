@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import re
 import uuid
 from pathlib import Path
@@ -11,14 +10,20 @@ from typing import Any
 
 from chat_dynamics.sdk.qq_sticker import sticker_receipt_ids
 
-from ..defaults import MAX_IMAGE_BYTES, scope_candidates
+from ..defaults import scope_candidates
+from . import command_images
+from .generation_inputs import recent_edit
 from .generation_service import GenerationService
 from .qq_sticker import try_send_qq_sticker_for_event
 from .sticker_library import StickerLibraryService
 from .sticker_splitter import StickerSplitter
 from .sticker_utils import sniff_image_mime
 from .templates_limits import format_deny_reason
-from .url_guard import UnsafeImageURLError, fetch_safe_image_bytes
+
+_file_uri_to_path_str = command_images._file_uri_to_path_str
+_iter_image_segments = command_images._iter_image_segments
+_read_local_image = command_images._read_local_image
+extract_first_image_bytes = command_images.extract_first_image_bytes
 
 _GRID_RE = re.compile(r"^(\d{1,2})\s*[xX×*]\s*(\d{1,2})$")
 
@@ -26,7 +31,7 @@ VISUAL_COMMANDS_MANIFEST: tuple[dict[str, str], ...] = (
     {"command": "/视觉帮助", "usage": "/视觉帮助", "description": "查看群间视觉指令与工具帮助"},
     {"command": "/找表情", "usage": "/找表情 <关键词>", "description": "混合检索表情包图库并返回最佳匹配"},
     {"command": "/生图", "usage": "/生图 [模板:id] <画面描述>", "description": "调用当前多模态生图后端生成图片"},
-    {"command": "/改图", "usage": "/改图 <修改指令>", "description": "基于本会话上一张生成图或参考图进行编辑"},
+    {"command": "/改图", "usage": "/改图 <修改指令>", "description": "附带或引用原图，未指定时使用本人在本会话的最近生成图"},
     {"command": "/角色生图", "usage": "/角色生图 <角色标识> <画面描述>", "description": "带角色参考形象生成一致性图片"},
     {"command": "/视觉角色", "usage": "/视觉角色", "description": "查看已保存的角色参考档案列表"},
     {"command": "/视觉模板", "usage": "/视觉模板", "description": "查看可用的提示词模板列表与模板 ID"},
@@ -57,79 +62,6 @@ def extract_after_cmd(event: Any, fallback: str = "") -> str:
     return str(fallback or "").strip()
 
 
-def _file_uri_to_path_str(raw_val: str) -> str:
-    """Convert a `file://` URI to a local filesystem path preserving POSIX leading `/`."""
-    val = str(raw_val or "").strip()
-    if not val.startswith("file://"):
-        return val
-    from urllib.parse import unquote, urlsplit
-
-    sp = urlsplit(val)
-    path = unquote(sp.path or "")
-    if sp.netloc and sp.netloc.lower() != "localhost":
-        path = f"//{sp.netloc}{path}"
-    # Strip leading `/` only for Windows drive letters like `/C:/foo`
-    if len(path) >= 3 and path[0] == "/" and path[1].isalpha() and path[2] == ":":
-        path = path[1:]
-    return path
-
-
-def _read_local_image(raw_val: str) -> bytes | None:
-    if raw_val.startswith("base64://"):
-        try:
-            raw = base64.b64decode(raw_val[9:], validate=False)
-            return raw if len(raw) <= MAX_IMAGE_BYTES else None
-        except Exception:
-            return None
-    p = Path(_file_uri_to_path_str(raw_val))
-    if not p.is_file():
-        return None
-    try:
-        if p.stat().st_size > MAX_IMAGE_BYTES:
-            return None
-        return p.read_bytes()
-    except OSError:
-        return None
-
-
-def _iter_image_segments(chain: Any, *, depth: int = 0) -> list[Any]:
-    if depth > 3 or not isinstance(chain, (list, tuple)):
-        return []
-    found: list[Any] = []
-    for seg in chain:
-        cname = type(seg).__name__.lower()
-        if cname == "image":
-            found.append(seg)
-        elif cname == "reply":
-            for nested_attr in ("chain", "message"):
-                nested = getattr(seg, nested_attr, None)
-                if isinstance(nested, (list, tuple)):
-                    found.extend(_iter_image_segments(nested, depth=depth + 1))
-    return found
-
-
-async def extract_first_image_bytes(event: Any) -> bytes | None:
-    msg_obj = getattr(event, "message_obj", None)
-    chain = getattr(msg_obj, "message", None) if msg_obj is not None else None
-    if not isinstance(chain, (list, tuple)):
-        return None
-    for seg in _iter_image_segments(chain):
-        for attr in ("file", "path", "url"):
-            val = str(getattr(seg, attr, "") or "").strip()
-            if not val:
-                continue
-            if local := await asyncio.to_thread(_read_local_image, val):
-                return local
-            if val.startswith(("http://", "https://")):
-                try:
-                    fetched = await fetch_safe_image_bytes(val, max_bytes=MAX_IMAGE_BYTES)
-                    if fetched:
-                        return fetched
-                except (UnsafeImageURLError, Exception):
-                    continue
-    return None
-
-
 def suppress_llm(event: Any) -> None:
     if callable(fn := getattr(event, "should_call_llm", None)):
         fn(True)
@@ -154,40 +86,29 @@ def _ext_from_mime(mime: str) -> str:
     return "png"
 
 
-def _try_stage_core_attachments(
-    handle: Any,
-    umo: str,
-    paths: list[str],
-    *,
-    as_sticker: bool = False,
-    sticker_id: str = "",
-    metadata: dict[str, Any] | None = None,
-) -> bool:
-    """Stage tool-produced stickers/images into Core's active reply turn when running inside `tool_loop_agent`."""
+def _active_stage(handle: Any, umo: str) -> Any:
+    """Only a confirmed non-Core turn may fall back to a direct send."""
     has_active = getattr(handle, "has_active_turn", None)
-    stage_fn = getattr(handle, "stage_turn_attachment", None)
-    if not callable(has_active) or not callable(stage_fn):
-        try:
-            from chat_dynamics.sdk import is_in_active_turn, stage_turn_attachment
+    stage = getattr(handle, "stage_turn_attachment", None)
+    status = getattr(handle, "turn_staging_status", None)
+    if getattr(handle, "disposed", False) is True:
+        return lambda *_: False
+    if not callable(has_active):
+        import chat_dynamics.sdk as sdk
 
-            has_active, stage_fn = is_in_active_turn, stage_turn_attachment
-        except ImportError:
-            return False
-    if not has_active(umo):
-        return False
-    staged_any = False
-    extra = dict(metadata or {})
-    for img_path in paths[:4]:
-        att: dict[str, Any] = {
-            "type": "sticker" if as_sticker else "image",
-            "file_path": img_path,
-            **extra,
-        }
-        if as_sticker and sticker_id:
-            att["sticker_id"] = sticker_id
-        if stage_fn(umo, att):
-            staged_any = True
-    return staged_any
+        has_active, stage = sdk.is_in_active_turn, sdk.stage_turn_attachment
+        status = getattr(sdk, "turn_staging_status", None)
+    if callable(status):
+        state = status(umo)
+        if state == "inactive":
+            return None
+        if state != "active":
+            # A delayed task can outlive its originating reply. Sending
+            # directly here would bypass an explicit stop or session reset.
+            return lambda *_: False
+    elif not has_active(umo):
+        return None
+    return stage if callable(stage) else lambda *_: False
 
 
 async def send_tool_images(
@@ -202,52 +123,79 @@ async def send_tool_images(
     sticker_id: str = "",
     metadata: dict[str, Any] | None = None,
     runtime: Any = None,
+    outcomes: list[str] | None = None,
 ) -> bool:
-    """Stage tool images into Core Pacer during an active turn, else fall back to direct chat delivery."""
-    valid = [p for p in paths if p and await asyncio.to_thread(Path(p).is_file)]
-    if not valid:
-        return False
+    """Report one status per input. A Core rejection never grants permission to send directly."""
     umo = scope_from_event(event)
-    if _try_stage_core_attachments(
-        handle, umo, valid, as_sticker=as_sticker, sticker_id=sticker_id, metadata=metadata,
-    ):
-        return True
-    sent = False
-    send_fn = getattr(event, "send", None)
-    ctx_send = getattr(context, "send_message", None)
-    for img_path in valid[:4]:
-        receipts = []
-        if as_sticker and await try_send_qq_sticker_for_event(event, img_path, context=context, receipts=receipts):
-            _confirm(runtime, event, sticker_id, receipts)
-            sent = True
+    stage = _active_stage(handle, umo)
+    results = ["missing_file"] * len(paths)
+    count = 0
+    for index, img_path in enumerate(paths):
+        if count >= 4:
+            results[index] = "tool_limit"
             continue
-        payload: Any = None
-        if chain_cls is not None and image_cls is not None:
-            payload = chain_cls([image_cls.fromFileSystem(img_path)])
-        elif callable(getattr(event, "image_result", None)):
-            payload = event.image_result(img_path)
-        elif callable(getattr(event, "chain_result", None)) and image_cls is not None:
-            payload = event.chain_result([image_cls.fromFileSystem(img_path)])
-        if payload is None:
+        if not img_path or not await asyncio.to_thread(Path(img_path).is_file):
             continue
+        count += 1
+        if stage is not None:
+            att = {**(metadata or {}), "type": "sticker" if as_sticker else "image", "file_path": img_path}
+            if as_sticker and sticker_id:
+                att["sticker_id"] = sticker_id
+            try:
+                results[index] = "staged" if stage(umo, att) else "stage_rejected"
+            except Exception:
+                results[index] = "stage_failed"
+            continue
+        results[index] = "send_failed"
         try:
-            if callable(send_fn):
-                res = send_fn(payload)
-                if asyncio.iscoroutine(res):
-                    res = await res
-                if as_sticker:
-                    _confirm(runtime, event, sticker_id, sticker_receipt_ids(res))
-                sent = True
-            elif callable(ctx_send) and umo:
-                res = ctx_send(umo, payload)
-                if asyncio.iscoroutine(res):
-                    res = await res
-                if as_sticker:
-                    _confirm(runtime, event, sticker_id, sticker_receipt_ids(res))
-                sent = True
+            receipts = []
+            if as_sticker and await try_send_qq_sticker_for_event(event, img_path, context=context, receipts=receipts):
+                _confirm(runtime, event, sticker_id, receipts)
+                results[index] = "sent"
+                continue
+            if chain_cls is not None and image_cls is not None:
+                payload = chain_cls([image_cls.fromFileSystem(img_path)])
+            elif callable(getattr(event, "image_result", None)):
+                payload = event.image_result(img_path)
+            elif callable(getattr(event, "chain_result", None)) and image_cls is not None:
+                payload = event.chain_result([image_cls.fromFileSystem(img_path)])
+            else:
+                continue
+            if payload is None:
+                continue
+            if callable(getattr(event, "send", None)):
+                res = event.send(payload)
+            elif umo and callable(getattr(context, "send_message", None)):
+                res = context.send_message(umo, payload)
+            else:
+                continue
+            if asyncio.iscoroutine(res):
+                res = await res
+            if res is False:
+                continue
+            if as_sticker:
+                _confirm(runtime, event, sticker_id, sticker_receipt_ids(res))
+            results[index] = "sent"
         except Exception:
             continue
-    return sent
+    if outcomes is not None:
+        outcomes.extend(results)
+    return bool(results) and all(item in {"sent", "staged"} for item in results)
+
+
+async def deliver_tool_result(event: Any, res: dict[str, Any], paths: list[str], **kwargs: Any) -> dict[str, Any]:
+    outcomes: list[str] = []
+    delivered = bool(paths) and await send_tool_images(event, paths, outcomes=outcomes, **kwargs)
+    staged_count = outcomes.count("staged")
+    out = sanitize_tool_result(res, delivered=delivered, staged=delivered and bool(staged_count))
+    if outcomes:
+        out["delivery_results"] = [{"index": i, "status": status} for i, status in enumerate(outcomes)]
+        out["staged_count"] = staged_count
+        if not delivered:
+            out["delivery_error"] = "partial_delivery" if staged_count or "sent" in outcomes else "delivery_failed"
+            if "stage_rejected" in outcomes:
+                out["message"] = f"本轮附件名额不足或暂存被拒，已暂存 {staged_count}/{len(paths)} 张，其余未发送。"
+    return out
 
 
 def sanitize_tool_result(res: dict[str, Any], *, delivered: bool, staged: bool = False) -> dict[str, Any]:
@@ -372,16 +320,8 @@ class VisualCommandService:
                 return "missing_api_key"
         return None
 
-    def _find_recent_editable_path(self, scope: str) -> str:
-        store = getattr(self.generation, "store", None)
-        if store is None:
-            return ""
-        recent = store.list_jobs(status="completed", requester_scope=scope, limit=10)
-        for item in recent.get("items") or []:
-            for raw_p in item.get("output_paths") or []:
-                if raw_p and Path(str(raw_p)).is_file():
-                    return str(raw_p)
-        return ""
+    def _find_recent_editable_path(self, scope: str, user: str) -> str:
+        return recent_edit(self.generation, scope, user)[0]
 
     def _check_generation_policy(self, scope: str) -> str | None:
         if scope:
@@ -431,7 +371,7 @@ class VisualCommandService:
         scope, user = _scope_and_user(event)
         if denied := (self._check_generation_policy(scope) or self._check_quota(scope, user) or self._check_backend_ready()):
             return denied
-        if not has_image and not self._find_recent_editable_path(scope):
+        if not has_image and (command_images.has_image_input(event) or not self._find_recent_editable_path(scope, user)):
             return "no_recent_image"
         return None
 
@@ -494,28 +434,51 @@ class VisualCommandService:
             "job_id": job.job_id,
         }
 
-    async def cmd_edit(self, event: Any, prompt: str, *, image_bytes: bytes | None = None) -> dict[str, Any]:
+    async def prepare_edit(self, event: Any, prompt: str) -> command_images.ImageInput:
+        if not prompt:
+            return command_images.ImageInput()
+        scope, user = _scope_and_user(event)
+        if denied := self._check_generation_policy(scope) or self._check_quota(scope, user):
+            return command_images.ImageInput(error=denied)
+        selected = await command_images.read_edit_input(event)
+        if selected.data is not None or selected.error:
+            return selected
+        _, label = await asyncio.to_thread(recent_edit, self.generation, scope, user)
+        if not label:
+            return command_images.ImageInput(error="当前会话暂无可用的本人生成图，请重新附带原图。")
+        return command_images.ImageInput(job_label=label)
+
+    async def cmd_edit(
+        self, event: Any, prompt: str, *, image_bytes: bytes | None = None,
+        image_input: command_images.ImageInput | None = None,
+    ) -> dict[str, Any]:
         desc = str(prompt or "").strip()
         if not desc:
-            return {"ok": False, "text": "用法：/改图 <修改指令>（支持附带/引用图片，或自动引用本会话最近一张生成图）"}
+            return {"ok": False, "text": "用法：/改图 <修改指令>（附带或引用原图，未指定时使用本人在本会话的最近生成图）"}
         scope, user = _scope_and_user(event)
         if denied := self._check_generation_policy(scope):
             return {"ok": False, "text": denied}
+        selected = image_input or await command_images.read_edit_input(event, image_bytes)
+        if selected.error:
+            return {"ok": False, "text": selected.error}
+        image_bytes = selected.data
         ref_paths: list[str] = []
         temp_ref = None
-        if image_bytes:
-            if len(image_bytes) > MAX_IMAGE_BYTES:
-                return {"ok": False, "text": f"附带图片体积超过上限（{MAX_IMAGE_BYTES // (1024 * 1024)} MB）。"}
+        if image_bytes is not None:
             ext = _ext_from_mime(sniff_image_mime(image_bytes))
             temp_ref = self.generation.output_dir / f".edit_in_{uuid.uuid4().hex[:10]}.{ext}"
-            await asyncio.to_thread(temp_ref.write_bytes, bytes(image_bytes))
             ref_paths = [str(temp_ref)]
         else:
-            if recent_path := await asyncio.to_thread(self._find_recent_editable_path, scope):
+            recent_path, label = await asyncio.to_thread(recent_edit, self.generation, scope, user)
+            if selected.job_label and selected.job_label != label:
+                return {"ok": False, "text": "最近生成图已变化，请重新附带原图。"}
+            if recent_path:
                 ref_paths = [recent_path]
         if not ref_paths:
-            return {"ok": False, "text": "当前会话暂无可修改的历史生成图，请在消息中附带图片或先使用 /生图。"}
+            return {"ok": False, "text": "你在当前会话暂无可修改的历史生成图，请附带原图或先使用 /生图。"}
         try:
+            if temp_ref is not None:
+                await asyncio.to_thread(temp_ref.write_bytes, image_bytes)
             job = await self.generation.submit_job(
                 prompt=desc,
                 mode="edit",
@@ -525,6 +488,8 @@ class VisualCommandService:
             )
         except (PermissionError, KeyError, ValueError) as exc:
             return {"ok": False, "text": f"改图未能执行：{format_deny_reason(str(exc))}"}
+        except OSError:
+            return {"ok": False, "text": "改图原图暂时无法保存，请稍后重新附带原图。"}
         finally:
             if temp_ref is not None:
                 await asyncio.to_thread(temp_ref.unlink, True)

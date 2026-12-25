@@ -16,7 +16,9 @@ if "chat_dynamics.sdk" not in sys.modules:
 
 from .defaults import PLUGIN_VERSION
 from .runtime import VisualMediaRuntime
+from .services import command_images
 from .services import commands as _cmd
+from .services.llm_tools import EDIT_GUIDANCE
 
 _extract_after_cmd, _extract_first_image_bytes = _cmd.extract_after_cmd, _cmd.extract_first_image_bytes
 _scope_from_event, _sender_from_event = _cmd.scope_from_event, _cmd.sender_from_event
@@ -109,10 +111,13 @@ class VisualMediaPlugin(Star):
         assert self.runtime.commands is not None
         _suppress_llm(event)
         try:
-            fp, img_bytes = _extract_after_cmd(event, prompt), await _extract_first_image_bytes(event)
-            if fp and self.runtime.commands.precheck_edit(event, fp, has_image=bool(img_bytes)) is None and callable(getattr(event, "plain_result", None)):
-                yield event.plain_result("🖌️ 正在修改图片，请稍候...")
-            yield _reply_result(event, await self.runtime.commands.cmd_edit(event, fp, image_bytes=img_bytes))
+            fp = _extract_after_cmd(event, prompt)
+            source = await self.runtime.commands.prepare_edit(event, fp)
+            if (fp and not source.error and callable(getattr(event, "plain_result", None))
+                    and self.runtime.commands.precheck_edit(event, fp, has_image=bool(source.data or source.job_label)) is None):
+                target = source.job_label or "附带或引用的原图"
+                yield event.plain_result(f"🖌️ 正在修改{target}，请稍候...")
+            yield _reply_result(event, await self.runtime.commands.cmd_edit(event, fp, image_input=source))
         finally:
             _stop_event(event)
 
@@ -150,19 +155,13 @@ class VisualMediaPlugin(Star):
         ):
             yield item
 
-    def _is_core_turn(self, event: Any) -> bool:
-        fn = getattr(self.runtime.handle, "has_active_turn", None)
-        return bool(callable(fn) and fn(_scope_from_event(event)))
-
     async def _deliver_tool_job(self, event: Any, res: dict[str, Any]) -> dict[str, Any]:
         job = res.get("job") or {}
         paths = list(job.get("output_paths") or []) if res.get("ok") else []
-        staged = bool(paths) and self._is_core_turn(event)
-        delivered = bool(paths) and await _cmd.send_tool_images(
-            event, paths, image_cls=Image, chain_cls=MessageChain, context=self.context,
+        return await _cmd.deliver_tool_result(
+            event, res, paths, image_cls=Image, chain_cls=MessageChain, context=self.context,
             handle=self.runtime.handle, metadata={"job_id": str(job.get("job_id") or "")},
         )
-        return _cmd.sanitize_tool_result(res, delivered=delivered, staged=staged and delivered)
 
     @filter.llm_tool(name="visual_search_stickers")
     async def visual_search_stickers(self, event: AstrMessageEvent, query: str, character: str = "", limit: int = 5) -> dict[str, Any]:
@@ -185,12 +184,10 @@ class VisualMediaPlugin(Star):
         """
         assert self.runtime.tools is not None
         res = await self.runtime.tools.tool_send_sticker(sticker_id, scope_key=_scope_from_event(event))
-        staged = bool(res.get("ok")) and self._is_core_turn(event)
-        delivered = bool(res.get("ok")) and await _cmd.send_tool_images(
-            event, [str(res.get("file_path") or "")], image_cls=Image, chain_cls=MessageChain,
+        return await _cmd.deliver_tool_result(
+            event, res, [str(res.get("file_path") or "")] if res.get("ok") else [], image_cls=Image, chain_cls=MessageChain,
             context=self.context, as_sticker=True, handle=self.runtime.handle, runtime=self.runtime, sticker_id=str(res.get("sticker_id") or ""),
         )
-        return _cmd.sanitize_tool_result(res, delivered=delivered, staged=staged and delivered)
 
     @filter.llm_tool(name="visual_generate_image")
     async def visual_generate_image(
@@ -214,14 +211,16 @@ class VisualMediaPlugin(Star):
 
     @filter.llm_tool(name="visual_edit_image")
     async def visual_edit_image(self, event: AstrMessageEvent, prompt: str, reference_ids: list[str] | None = None, character_key: str = "") -> dict[str, Any]:
-        """根据自然语言指令编辑图库参考图片并将结果发送到当前会话。
+        """仅编辑图库图片或角色参考。聊天图片请引导用户附带或引用原图并发送 /改图 <修改要求>。
 
         Args:
             prompt(string): 具体的图像修改指令。
-            reference_ids(array): 可选的参考表情包/图片 ID 列表。
+            reference_ids(array): 图库返回的参考图片 ID 列表，禁止使用聊天图片 ID 或路径。
             character_key(string): 可选的角色参考标识。
         """
         assert self.runtime.tools is not None
+        if command_images.has_image_input(event, unresolved_reply=False):
+            return {"ok": False, "delivered": False, "error": "chat_image_requires_command", "message": EDIT_GUIDANCE}
         res = await self.runtime.tools.tool_edit_image(
             prompt, reference_ids=reference_ids, character_key=character_key,
             scope_key=_scope_from_event(event), requester_user=_sender_from_event(event),

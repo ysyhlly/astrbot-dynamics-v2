@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field, replace
 
 from .graph_identity import quote_author
-from .recipient_candidates import EDGE, Plan, Result, answer_shape, directed, is_text
+from .recipient_candidates import CLOCK_HM, EDGE, Plan, Result, answer_shape, directed, is_text
 from .recipient_review import _PLURAL, _UNTRUSTED
 from .topic_state import ending, usable
 
@@ -42,12 +42,14 @@ _AMOUNT = re.compile(
 )
 _TIME = re.compile(
     r"^(?:(?:今天|明天|后天|明早|今晚|晚上|下午|中午|上午|早上|早晨|凌晨|大约|大概|差不多|约|就|得|是|要|定在)[，, ]*){0,3}"
-    r"(?:[0-9一二两三四五六七八九十]{1,3}点(?:半|一刻|三刻|[0-9一二三四五六七八九十]{1,3}分?)?|(?:[01]?\d|2[0-3])[:：][0-5]\d)"
+    r"(?:[0-9一二两三四五六七八九十]{1,3}点(?:半|一刻|三刻|[0-9一二三四五六七八九十]{1,3}分?)?|"
+    rf"{CLOCK_HM})"
     r"(?:左右|以后|之后|前后|之前|开始|上号|有空|可以|到|出发|集合|就行|都行|可以的|吧|啊|呀|呢|哦|了|[，,。！!~～ ])*$"
 )
 _PRICE_Q = re.compile(r"多少钱|多少[元块]|多贵|价[钱格位]|花了多少|买了多少|多少买|几块|多少米|什么价|预算多少")
 _CLOCK_Q = re.compile(r"几点|何时|什么时候|啥时候|晚上.*(?:来|上|约|开|玩|打).*吗")
 _EXCLUDE = (
+    "at_all",
     "is_private",
     "multi_speaker_ambient",
     "merged",

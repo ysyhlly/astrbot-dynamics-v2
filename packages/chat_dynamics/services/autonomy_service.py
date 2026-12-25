@@ -19,6 +19,7 @@ from . import (
     autonomy_feedback,
     autonomy_interest,
     autonomy_life,
+    autonomy_receipts,
     growth_context,
     growth_health,
 )
@@ -110,11 +111,7 @@ class AutonomyService:
         return None
 
     async def _list_intents(self, persona_id: str) -> list[dict[str, Any]]:
-        res = await self._call("GET", WORLD_INTENTS_PATH, params={"persona_id": persona_id, "status": "pending,deferred", "limit": 200, "for_autonomy": True})
-        if not isinstance(res, dict) or not res.get("ok"):
-            return []
-        items = (res.get("data") or {}).get("items") or []
-        return [it for it in items if isinstance(it, dict)]
+        return await autonomy_receipts.list_candidates(self, persona_id)
 
     async def _list_interests(self, persona_id: str) -> list[dict[str, Any]]:
         res = await self._call("GET", WORLD_INTERESTS_PATH, params={"persona_id": persona_id})
@@ -280,14 +277,16 @@ class AutonomyService:
                    only_persona: str = "") -> dict[str, Any]:
         """Run due persona-level autonomy cycles. Called from the existing 60s Core heartbeat."""
         ts = time.time() if now is None else float(now)
-        if self.mode() == "off":
-            self._postscripts.clear()
-            return {"ran": [], "mode": "off"}
         await self._resolve_due_outcomes(ts)
+        if self.mode() == "off":
+            if not only_persona:
+                self._postscripts.clear()
+            return {"ran": [], "mode": "off"}
         idle = getattr(getattr(self.scheduler, "budget", None), "foreground_idle_remaining", None)
         if not force and callable(idle) and idle() > 0:
             return {"ran": [], "mode": self.mode(), "deferred": "foreground_busy"}
-        await postscript.run_due(self, ts)
+        postscripts: list[dict] = []
+        await postscript.run_due(self, ts, only_persona=only_persona, results=postscripts)
         personas = self._collect_personas(default_persona_id, only_persona)
         ran: list[str] = []
         for pid in personas:
@@ -309,7 +308,7 @@ class AutonomyService:
                     self._schedule_next(pid, ts, ran=False)
                 ran.append(pid)
         self._maybe_prune(ts)
-        return {"ran": ran, "mode": self.mode()}
+        return {"ran": ran, "mode": self.mode(), "postscripts": postscripts}
 
     def _collect_personas(self, default_persona_id: str, only_persona: str = "") -> list[str]:
         if only_persona:
@@ -368,8 +367,7 @@ class AutonomyService:
         if groups:
             if mode == self.mode() == "live":
                 await autonomy_interest.migrate_group_interests(self, persona_id, groups, now=now)
-                await self._call("POST", WORLD_INTENTS_PATH, body={"persona_id": persona_id, "action": "expire_due"})
-                await self._call("POST", WORLD_INTENTS_PATH, body={"persona_id": persona_id, "action": "recover_stale"})
+                await autonomy_receipts.recover_due(self, persona_id)
             samples = await self._sync_memory_cues(persona_id, groups, now, mode=mode)
             intents = await self._list_intents(persona_id)
             refs = {it.get("source_ref") for it in intents}

@@ -12,7 +12,6 @@ from ..adapters import (
     ClippingsHorizonAdapter,
     create_builtin_adapters,
     mask_secrets_in_dict,
-    normalize_candidate_dict,
     parse_local_ebook,
     strip_raw_urls,
 )
@@ -29,7 +28,8 @@ from ..models import (
     StagedInterest,
     new_uid,
 )
-from ..store import WorldSQLiteStore
+from ..store import WorldSQLiteStore, reading_sources
+from .autonomy_reading import reading_block
 from .horizons_helpers import (
     build_horizons_context_block,
     run_deep_read,
@@ -44,6 +44,7 @@ from .horizons_helpers import (
 from .horizons_helpers import (
     invoke_adapter as _invoke_adapter,
 )
+from .horizons_poll import poll_sources
 from .persona_clock import PersonaClockService
 
 __all__ = ["HorizonsService", "_day_start_ts", "_decode_json_object", "_invoke_adapter"]
@@ -76,6 +77,7 @@ class HorizonsService:
         self.review_provider: str = ""
         self.model_timeout: float = 30.0
         self.bilibili_shared_cookie: str = ""
+        self.world_enabled = True
         self.idle_reading_enabled = True
         self.proactive_enabled: bool = True
         self.proactive_sessions: set[str] = set()
@@ -83,17 +85,8 @@ class HorizonsService:
         self.horizons_sessions: set[str] = set()
         self.active_candidate_limit: int = 500
         self._builtin_adapters: dict[str, Any] = {}
-        saved_pending = self.store.get_internal_state("pending_proposals", {})
-        self._pending_proposals: dict[str, dict[str, Any]] = (
-            dict(saved_pending) if isinstance(saved_pending, dict) else {}
-        )
         self._inflight: set[str] = set()
         self.register_builtin_adapters()
-
-    def _save_pending_proposals(self) -> None:
-        while len(self._pending_proposals) > 100:
-            self._pending_proposals.pop(next(iter(self._pending_proposals)), None)
-        self.store.set_internal_state("pending_proposals", self._pending_proposals)
 
     def apply_config(self, cfg: dict[str, Any]) -> None:
         self.daily_read_limit = max(1, int(cfg.get("horizons_daily_read_limit") or 4))
@@ -109,11 +102,16 @@ class HorizonsService:
         self.allow_same_provider_for_review = bool(cfg.get("allow_same_provider_for_review", False))
         self.model_timeout = max(5.0, min(120.0, float(cfg.get("horizons_model_timeout") or 30.0)))
         self.bilibili_shared_cookie = str(cfg.get("bilibili_shared_cookie") or "").strip()
+        self.world_enabled = bool(cfg.get("enabled", True))
         self.idle_reading_enabled = bool(cfg.get("enable_idle_reading", True))
         self.proactive_enabled = bool(cfg.get("proactive_enabled", True))
         self.proactive_sessions = {str(s).strip() for s in (cfg.get("proactive_sessions") or []) if str(s).strip()}
         self.horizons_sessions = {str(s).strip() for s in (cfg.get("horizons_sessions") or []) if str(s).strip()}
         self.active_candidate_limit = max(50, int(cfg.get("active_candidate_limit") or 500))
+
+    @property
+    def autonomous_reading_enabled(self) -> bool:
+        return self.world_enabled and self.idle_reading_enabled and not self.handle.disposed
 
     def is_session_allowed(self, umo: str) -> bool:
         clean = str(umo or "").strip()
@@ -182,23 +180,24 @@ class HorizonsService:
                     merged[k] = v
             adapter = self._builtin_adapters.get(src.provider_id) or self._adapter_for(src.provider_id)
             src.config = adapter.validate_config(merged) if (adapter and hasattr(adapter, "validate_config")) else merged
-        self.store.save_horizon_source(src)
-        return {**src.to_dict(), "config": mask_secrets_in_dict(src.config)}
+        updated = self.store.edit_horizon_source(src)
+        return {**updated.to_dict(), "config": mask_secrets_in_dict(updated.config)} if updated else None
 
     def edit_note(
         self, persona_id: str, note_id: str, *, title: str | None = None, digest: str | None = None, reflection: str | None = None
     ) -> dict[str, Any] | None:
-        note = self.store.get_note(persona_id, note_id)
-        if note is None:
-            return None
-        if title is not None and str(title).strip():
-            note.title = strip_raw_urls(str(title))[:140]
-        if digest is not None:
-            note.digest = strip_raw_urls(str(digest))[:220]
-        if reflection is not None:
-            note.reflection = strip_raw_urls(str(reflection))[:180]
-        self.store.save_note(note)
-        return note.to_dict()
+        with self.store.reading_transaction():
+            note = self.store.get_note(persona_id, note_id)
+            if note is None:
+                return None
+            if title is not None and str(title).strip():
+                note.title = strip_raw_urls(str(title))[:140]
+            if digest is not None:
+                note.digest = strip_raw_urls(str(digest))[:220]
+            if reflection is not None:
+                note.reflection = strip_raw_urls(str(reflection))[:180]
+            self.store.save_note(note)
+            return note.to_dict()
 
     def add_clipping(self, persona_id: str, *, title: str, text: str, creator: str = "剪报", url: str = "") -> dict[str, Any]:
         adapter = self._builtin_adapters.get("builtin:clippings") or ClippingsHorizonAdapter()
@@ -209,8 +208,7 @@ class HorizonsService:
             creator=item["creator"], summary=item["summary"], url=item["url"],
             full_text=item["full_text"], content_ready=True, published_at=item["published_at"], meta=item["meta"],
         )
-        self.store.upsert_candidate(cand)
-        return cand.to_dict()
+        return self.store.upsert_candidate(cand).to_dict()
 
     def upload_book(self, persona_id: str, *, filename: str, raw_bytes: bytes, author: str = "") -> dict[str, Any]:
         parsed = parse_local_ebook(filename, raw_bytes)
@@ -237,67 +235,7 @@ class HorizonsService:
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = time.time() if now is None else float(now)
-        active_map = {c.provider_id: c for c in self.handle.slots.get_active_candidates(HORIZON_SLOT_ID)}
-        sources = self.store.list_horizon_sources(persona_id)
-        ingested = polled = 0
-        errors: list[str] = []
-
-        for src in sources:
-            if not src.enabled or src.cooldown_until > ts:
-                continue
-            if not force and src.last_polled_at > 0 and (ts - src.last_polled_at) < self.min_poll_interval_seconds:
-                continue
-            cand_slot = active_map.get(src.provider_id)
-            if cand_slot is None:
-                continue
-            polled += 1
-            try:
-                src_dict = src.to_dict()
-                if src.source_kind == "bilibili" and self.bilibili_shared_cookie and not (src_dict.get("config") or {}).get("cookie"):
-                    src_dict["config"] = {**(src_dict.get("config") or {}), "cookie": self.bilibili_shared_cookie}
-                res = await _invoke_adapter(
-                    cand_slot.handler,
-                    "poll",
-                    (src_dict, src.cursor),
-                    {"action": "poll", "source": src_dict, "cursor": src.cursor},
-                    timeout=15.0,
-                )
-                self.handle.slots.record_success(HORIZON_SLOT_ID, src.provider_id)
-                res_map = res if isinstance(res, dict) else {}
-                src.cursor = dict(res_map.get("next_cursor") or src.cursor)
-                src.cooldown_until = float(res_map.get("cooldown_until") or 0.0)
-                src.last_polled_at = ts
-                status_str = str(res_map.get("status", "ok"))
-                src.last_error = "" if status_str.startswith(("ok", "not_modified")) else status_str
-                self.store.save_horizon_source(src)
-                for raw in res_map.get("items") or []:
-                    if not isinstance(raw, dict):
-                        continue
-                    norm = normalize_candidate_dict(
-                        external_id=str(raw.get("external_id") or new_uid("ext_")),
-                        source_kind=str(raw.get("source_kind") or src.source_kind),
-                        title=str(raw.get("title") or "未命名"),
-                        creator=str(raw.get("creator") or ""),
-                        summary=str(raw.get("summary") or ""),
-                        url=str(raw.get("url") or ""),
-                        published_at=float(raw.get("published_at") or ts),
-                        content_ready=bool(raw.get("content_ready")),
-                        full_text=str(raw.get("full_text") or ""),
-                        meta=dict(raw.get("meta") or {}),
-                    )
-                    cand = HorizonCandidate(
-                        persona_id=persona_id, source_id=src.source_id, provider_id=src.provider_id, **norm
-                    )
-                    self.store.upsert_candidate(cand)
-                    ingested += 1
-            except Exception as exc:
-                self.handle.slots.record_failure(HORIZON_SLOT_ID, src.provider_id, exc)
-                src.last_error = str(exc)[:180]
-                src.last_polled_at = ts
-                self.store.save_horizon_source(src)
-                errors.append(f"{src.provider_id}: {exc}")
-
-        return {"polled": polled, "ingested": ingested, "errors": errors}
+        return await poll_sources(self, persona_id, force=force, ts=ts)
 
     # ---- Autonomous Idle Deep Reading (Background-Safe, Per-Persona Guarded) ----
 
@@ -313,6 +251,9 @@ class HorizonsService:
         autonomous: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
+        force = force and not autonomous
+        if not force and (reason := reading_block(self, persona_id, now=now, idle_only=not autonomous)):
+            return {"status": "skipped", "reason": reason}
         if persona_id in self._inflight:
             return {"status": "skipped", "reason": "inflight"}
         self._inflight.add(persona_id)
@@ -323,7 +264,7 @@ class HorizonsService:
                 target_umo=target_umo,
                 candidate_id=candidate_id,
                 book_id=book_id,
-                force=force and not autonomous, autonomous=autonomous,
+                force=force, autonomous=autonomous,
                 now=now,
             )
         finally:
@@ -342,17 +283,11 @@ class HorizonsService:
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = time.time() if now is None else float(now)
-        clock = self.clock_service.get_state(persona_id)
-        if not force and clock.state != "idle" and not (autonomous and clock.state == "awake"):
-            return {"status": "skipped", "reason": f"clock_state={clock.state}"}
-        if not force and clock.last_idle_read_at > 0 and (ts - clock.last_idle_read_at) < self.min_read_interval_seconds:
-            return {"status": "skipped", "reason": "min_read_interval"}
-        if not force and self.store.count_notes_since(persona_id, _day_start_ts(ts, clock.timezone)) >= self.daily_read_limit:
-            return {"status": "skipped", "reason": "daily_limit_reached"}
-
         clean_book_id = str(book_id or "").strip()
         if not candidate_id and not clean_book_id:
             await self.poll_persona_sources(persona_id, force=force, now=ts)
+            if not force and not self.autonomous_reading_enabled:
+                return {"status": "skipped", "reason": "reading_disabled"}
         target_cand = (
             None
             if clean_book_id
@@ -362,10 +297,10 @@ class HorizonsService:
                 else next(iter(self.store.list_candidates(persona_id, status="new", limit=5)), None)
             )
         )
-        if autonomous and candidate_id and (target_cand is None or target_cand.status != "new"):
-            return {"status": "skipped", "reason": "candidate_unavailable"}
         if candidate_id and target_cand is not None and target_cand.persona_id != persona_id:
             return {"status": "skipped", "reason": "candidate_persona_mismatch"}
+        if candidate_id and (target_cand is None or target_cand.status != "new"):
+            return {"status": "skipped", "reason": "candidate_unavailable"}
         if clean_book_id:
             matched_book = next((b for b in self.store.list_books(persona_id) if b["book_id"] == clean_book_id), None)
             if matched_book is None:
@@ -384,35 +319,55 @@ class HorizonsService:
         prev_continuity: dict[str, Any] = {}
         if target_cand is not None:
             text, watch_mode = await self._load_candidate_text(target_cand)
+            if not reading_sources.current_candidate(self.store, target_cand):
+                return {"status": "skipped", "reason": "candidate_changed"}
             title, creator, src_kind, cand_id = target_cand.title, target_cand.creator, target_cand.source_kind, target_cand.candidate_id
         else:
             assert book_reading is not None
             ch = self.store.get_book_chapter(book_reading["book_id"], int(book_reading["chapter_index"]))
-            if not ch:
+            if not ch or not str(ch.get("text") or "").strip():
                 return {"status": "idle_empty", "reason": "chapter_missing"}
-            prev_continuity = dict(book_reading.get("continuity") or {})
-            text, watch_mode = ch["text"], "metadata_only"
-            title, creator, src_kind, cand_id = f"{book_reading['title']} · {ch['label']}", book_reading["author"], "ebook", book_reading["book_id"]
+            prev_continuity = self.store.verified_continuity(persona_id, book_reading["book_id"])
+            text = ch["text"]
+            watch_mode = "book_excerpt" if len(text) > 3000 or ch["label"].endswith("节") else "book_chapter"
+            title = f"{book_reading['title'][:70]} · {ch['label'][:65]}"
+            creator, src_kind, cand_id = book_reading["author"], "ebook", book_reading["book_id"]
 
+        if not force and not self.autonomous_reading_enabled:
+            return {"status": "skipped", "reason": "reading_disabled"}
+        analysis_trace: dict[str, Any] = {}
         proposal, used_llm = await self._deep_read(title=title, creator=creator, text=text, continuity=prev_continuity,
+                                                   analysis_trace=analysis_trace,
                                                    source_kind=src_kind, watch_mode=watch_mode)
+        if not force and not self.autonomous_reading_enabled:
+            return {"status": "skipped", "reason": "reading_disabled"}
+        if now is None:
+            ts = time.time()
+        if target_cand is not None and not reading_sources.current_candidate(self.store, target_cand):
+            with self.store.reading_transaction():
+                self.store.record_read(persona_id, new_uid("read_"), ts)
+                self._update_read_clock(persona_id, ts)
+            return {"status": "skipped", "reason": "candidate_changed"}
         if target_cand is None and book_reading is not None and not used_llm:
             fresh_clock = self.clock_service.get_state(persona_id)
             fresh_clock.last_idle_read_at = ts
             self.store.save_clock(fresh_clock)
             return {"status": "retry_later", "reason": "llm_unavailable"}
         if used_llm and proposal.get("worth_recording") is False:
-            if target_cand is not None:
-                self.store.set_candidate_status(target_cand.candidate_id, "skipped")
-            elif book_reading is not None:
-                next_idx = int(book_reading["chapter_index"]) + 1
-                next_status = "finished" if next_idx >= int(book_reading["total_chapters"]) else "reading"
-                self.store.update_book_progress(
-                    book_reading["book_id"], chapter_index=next_idx, status=next_status, continuity=prev_continuity
-                )
+            with self.store.reading_transaction():
+                self.store.record_read(persona_id, new_uid("read_"), ts)
+                self._update_read_clock(persona_id, ts)
+                if target_cand is not None:
+                    if not reading_sources.complete_candidate(self.store, target_cand, "skipped"):
+                        return {"status": "skipped", "reason": "candidate_changed"}
+                elif book_reading is not None and not self.store.advance_book(book_reading):
+                    return {"status": "skipped", "reason": "book_changed"}
             return {"status": "skipped", "reason": "not_worth_recording"}
         review_state, review_reason = await self._independent_review(title=title, proposal=proposal, used_llm=used_llm,
+                                                                     analysis_trace=analysis_trace,
                                                                      source_kind=src_kind, watch_mode=watch_mode)
+        if not force and not self.autonomous_reading_enabled:
+            return {"status": "skipped", "reason": "reading_disabled"}
 
         note = ReadingNote(
             persona_id=persona_id, candidate_id=cand_id, source_kind=src_kind,
@@ -422,39 +377,52 @@ class HorizonsService:
             watch_mode=watch_mode, review_state=review_state, review_reason=review_reason[:200],
             created_at=ts,
         )
-        self.store.save_note(note)
+        with self.store.reading_transaction():
+            self._update_read_clock(persona_id, ts)
+            if target_cand is not None:
+                note.candidate_revision = reading_sources.complete_candidate(self.store, target_cand, "read")
+                if not note.candidate_revision:
+                    self.store.record_read(persona_id, note.note_id, ts)
+                    return {"status": "skipped", "reason": "candidate_changed"}
+            elif book_reading is not None:
+                note.chapter_number = book_reading["chapter_index"] + 1
+                note.chapter_total = book_reading["total_chapters"]
+                raw = proposal.get("continuity") if isinstance(proposal.get("continuity"), dict) else {}
+                # Keep only this chapter's fields. Inherited values must remain
+                # tied to their own notes so that a later revocation removes them.
+                fields = {
+                    "summary": strip_raw_urls(str(raw.get("summary") or note.digest))[:300],
+                    "characters": strip_raw_urls(str(raw.get("characters") or ""))[:150],
+                    "open_questions": strip_raw_urls(str(raw.get("open_questions") or ""))[:150],
+                }
+                if not self.store.advance_book(
+                    book_reading, note_id=note.note_id, continuity=fields if review_state != "rejected" else None
+                ):
+                    self.store.record_read(persona_id, note.note_id, ts)
+                    return {"status": "skipped", "reason": "book_changed"}
+            self.store.save_note(note)
 
-        if target_cand is not None:
-            self.store.set_candidate_status(target_cand.candidate_id, "read")
-        elif book_reading is not None and used_llm:
-            next_idx = int(book_reading["chapter_index"]) + 1
-            next_status = "finished" if next_idx >= int(book_reading["total_chapters"]) else "reading"
-            raw_cont = proposal.get("continuity") if isinstance(proposal.get("continuity"), dict) else {}
-            merged_cont = {
-                "summary": strip_raw_urls(str(raw_cont.get("summary") or note.digest or prev_continuity.get("summary") or ""))[:300],
-                "characters": strip_raw_urls(str(raw_cont.get("characters") or prev_continuity.get("characters") or ""))[:150],
-                "open_questions": strip_raw_urls(str(raw_cont.get("open_questions") or prev_continuity.get("open_questions") or ""))[:150],
-            }
-            self.store.update_book_progress(book_reading["book_id"], chapter_index=next_idx, status=next_status, continuity=merged_cont)
+            if review_state == "approved":
+                self._materialize_approved_proposal(persona_id, note, proposal, group_id=group_id, target_umo=target_umo, ts=ts)
+            elif review_state in {"pending_review", "held"}:
+                self.store.update_reading_proposal(
+                    note.note_id, {"proposal": proposal, "group_id": group_id, "target_umo": target_umo}
+                )
+            self.clock_service.record_event(
+                persona_id, kind="horizons.read", cause_event_id=note.note_id,
+                title=f"空闲精读《{title[:40]}》" if review_state == "approved" else "空闲精读",
+                detail=note.reflection[:200] if review_state == "approved" else "", fact_kind="external_media", now=ts,
+            )
+        self.store.prune_old_records(persona_id, max_candidates=self.active_candidate_limit)
+        return {"status": "ok", "note": note.to_dict()}
 
-        if review_state == "approved":
-            self._materialize_approved_proposal(persona_id, note, proposal, group_id=group_id, target_umo=target_umo, ts=ts)
-        elif review_state in {"pending_review", "held"}:
-            self._pending_proposals[note.note_id] = {"proposal": proposal, "group_id": group_id, "target_umo": target_umo}
-            self._save_pending_proposals()
-
+    def _update_read_clock(self, persona_id: str, ts: float) -> None:
         fresh_clock = self.clock_service.get_state(persona_id)
-        fresh_clock.last_idle_read_at = ts
+        fresh_clock.last_idle_read_at = max(fresh_clock.last_idle_read_at, ts)
         if fresh_clock.state == "idle":
             fresh_clock.activity_code = "reading"
             fresh_clock.activity_label = "独自阅读"
         self.store.save_clock(fresh_clock)
-        self.clock_service.record_event(
-            persona_id, kind="horizons.read", title=f"空闲精读《{title[:40]}》",
-            detail=note.reflection[:200], fact_kind="external_media", now=ts,
-        )
-        self.store.prune_old_records(persona_id, max_candidates=self.active_candidate_limit)
-        return {"status": "ok", "note": note.to_dict()}
 
     def _materialize_approved_proposal(
         self, persona_id: str, note: ReadingNote, proposal: dict[str, Any], *, group_id: str = "", target_umo: str = "", ts: float | None = None
@@ -467,12 +435,13 @@ class HorizonsService:
                 persona_id=persona_id, topic=topic,
                 summary=strip_raw_urls(str(si.get("summary") or note.reflection or note.digest))[:140],
                 heat_score=1.2, last_reinforced_at=now_ts,
-            ))
-        for idx, q in enumerate((proposal.get("discussion_questions") or [])[:2]):
+            ), note_id=note.note_id)
+        questions = proposal.get("discussion_questions")
+        for idx, q in enumerate(questions[:2] if isinstance(questions, list) else []):
             if isinstance(q, dict) and str(q.get("question") or "").strip():
                 q_text = strip_raw_urls(str(q["question"]))[:120]
                 q_topic = str(q.get("topic") or note.title)[:40]
-                self.store.save_discussion(DiscussionTopic(
+                discussion = self.store.save_discussion(DiscussionTopic(
                     persona_id=persona_id, group_id=group_id, note_id=note.note_id,
                     topic=q_topic, question=q_text, created_at=now_ts,
                 ))
@@ -482,6 +451,8 @@ class HorizonsService:
                             persona_id, target_umo=target_umo or group_id,
                             topic=q_topic, draft_text=q_text, source_event_id=note.note_id,
                             kind="discussion", source="reading", source_ref=note.note_id,
+                            payload={"topic_id": discussion.topic_id, "topic_revision": discussion.revision,
+                                     "candidate_id": note.candidate_id, "candidate_revision": note.candidate_revision},
                             audience_scope=(f"group:{group_id}" if group_id else f"umo:{target_umo or group_id}"),
                             target_umos=[target_umo or group_id], heat=0.6,
                             dedupe_key=f"reading:{note.note_id}:{idx}",
@@ -510,12 +481,18 @@ class HorizonsService:
                 {"action": "fetch", "source": src_dict, "candidate": cand.to_dict()}, timeout=30.0,
             )
             fmap = fetched if isinstance(fetched, dict) else {}
-            return str(fmap.get("full_text") or cand.summary or cand.title), str(fmap.get("watch_mode") or "metadata_only")
+            body = str(fmap.get("full_text") or "").strip()
+            if not body:
+                return cand.summary or cand.title, "metadata_only"
+            if cand.source_kind == "ebook" and fmap.get("content_origin") in {"ebook_remote", "ebook_chapter", "ebook_remote_html"}:
+                return body, "book_excerpt"
+            return body, str(fmap.get("watch_mode") or "metadata_only")
         except Exception:
             return cand.summary or cand.title, "metadata_only"
 
     async def _deep_read(
         self, *, title: str, creator: str, text: str, continuity: dict[str, Any] | None = None,
+        analysis_trace: dict[str, Any] | None = None,
         source_kind: str = "", watch_mode: str = "",
     ) -> tuple[dict[str, Any], bool]:
         return await run_deep_read(
@@ -524,17 +501,20 @@ class HorizonsService:
             creator=creator,
             text=text,
             continuity=continuity,
+            analysis_trace=analysis_trace,
             source_kind=source_kind, watch_mode=watch_mode,
             analysis_provider=self.analysis_provider,
             model_timeout=self.model_timeout,
         )
 
     async def _independent_review(self, *, title: str, proposal: dict[str, Any], used_llm: bool,
+                                  analysis_trace: dict[str, Any] | None = None,
                                   source_kind: str = "", watch_mode: str = "") -> tuple[str, str]:
         return await run_independent_review(
             self.handle,
             title=title,
             proposal=proposal,
+            analysis_trace=analysis_trace,
             used_llm=used_llm,
             source_kind=source_kind, watch_mode=watch_mode,
             review_mode=self.review_mode,
@@ -547,24 +527,26 @@ class HorizonsService:
     def review_note(self, persona_id: str, note_id: str, *, state: str, reason: str = "") -> dict[str, Any] | None:
         if state not in PROPOSAL_STATES:
             raise ValueError(f"Unsupported review state: {state}")
-        note = self.store.get_note(persona_id, note_id)
-        if note is None:
-            return None
-        prev_state = note.review_state
-        note.review_state = state
-        note.review_reason = reason[:200]
-        self.store.save_note(note)
-        if state == "approved" and prev_state != "approved":
-            pending = self._pending_proposals.pop(note.note_id, None)
-            if pending is not None:
-                self._save_pending_proposals()
-            else:
-                pending = {}
-            self._materialize_approved_proposal(
-                persona_id, note, pending.get("proposal") or {},
-                group_id=str(pending.get("group_id") or ""), target_umo=str(pending.get("target_umo") or ""),
-            )
-        return note.to_dict()
+        with self.store.reading_transaction():
+            note = self.store.get_note(persona_id, note_id)
+            if note is None:
+                return None
+            prev_state = note.review_state
+            if state == "approved" and not reading_sources.source_available(self.store, note):
+                self.store.update_reading_proposal(note_id)
+                return {**note.to_dict(), "reason": "source_unavailable"}
+            note.review_state = state
+            note.review_reason = reason[:200]
+            self.store.save_note(note)
+            if state == "approved" and prev_state != "approved":
+                pending = self.store.update_reading_proposal(note.note_id)
+                if not pending:
+                    return note.to_dict()
+                self._materialize_approved_proposal(
+                    persona_id, note, pending.get("proposal") or {},
+                    group_id=str(pending.get("group_id") or ""), target_umo=str(pending.get("target_umo") or ""),
+                )
+            return note.to_dict()
 
     def list_interests(self, persona_id: str, *, now: float | None = None) -> list[dict[str, Any]]:
         ts = time.time() if now is None else float(now)

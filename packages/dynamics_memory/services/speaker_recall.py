@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Sequence
 from typing import Any
@@ -10,7 +9,7 @@ from typing import Any
 from ..defaults import DEFAULT_STOPWORDS
 from ..models import RecallHit
 from ..store import UnifiedMemoryStore
-from .text_utils import jargon_matches
+from .member_identity import PREVIEW_USER, directory, matched_members, usable_name
 
 _PRIVATE_UMO_TYPES = frozenset(
     {
@@ -178,10 +177,13 @@ def resolve_speaker_identities(
     sender_name: str = "",
     config: dict[str, Any] | None = None,
     max_identities: int = 5,
+    persona_id: str = "",
 ) -> list[str]:
     """Collect deduplicated names/aliases/IDs for a speaker from config, social_members, evidence, and chronicle_culture."""
     sid = str(sender_id or "").strip()
     sname = str(sender_name or "").strip()
+    if sid == PREVIEW_USER:
+        return []
     clean_umos = [str(u).strip() for u in dict.fromkeys(umos) if str(u).strip()]
     identities: list[str] = []
     seen_cf: set[str] = set()
@@ -204,65 +206,30 @@ def resolve_speaker_identities(
 
     _add(sname)
 
-    # 2. Known names from social_members, chronicle_biographies, and recent evidence
-    if sid and clean_umos:
-        umo_sql, umo_params = store._umo_clause(clean_umos)
-        if umo_params:
-            for row in store.fetchall(
-                f"SELECT member_name FROM social_members WHERE {umo_sql} AND member_id = ? ORDER BY last_seen DESC LIMIT 3",
-                (*umo_params, sid),
-            ):
-                _add(str(row.get("member_name") or ""))
-            for row in store.fetchall(
-                f"SELECT member_name FROM chronicle_biographies WHERE {umo_sql} AND member_id = ? ORDER BY updated_at DESC LIMIT 2",
-                (*umo_params, sid),
-            ):
-                _add(str(row.get("member_name") or ""))
-            for row in store.fetchall(
-                f"SELECT DISTINCT sender_name FROM evidence WHERE {umo_sql} AND sender_id = ? AND hidden = 0 ORDER BY timestamp DESC LIMIT 3",
-                (*umo_params, sid),
-            ):
-                _add(str(row.get("sender_name") or ""))
-
-    # 3. Learned nickname entries from chronicle_culture matching any known name or sender_id
-    if clean_umos and (identities or sid):
-        umo_sql, umo_params = store._umo_clause(clean_umos)
-        if umo_params:
-            known_cf = set(seen_cf)
-            if sid:
-                known_cf.add(sid.casefold())
-            rows = store.fetchall(
-                f"SELECT name, aliases_json, subjects_json, meaning FROM chronicle_culture "
-                f"WHERE {umo_sql} AND kind = 'nickname' AND status NOT IN ('hidden', 'rejected') "
-                f"ORDER BY updated_at DESC LIMIT 100",
-                umo_params,
-            )
-            for row in rows:
-                cname = str(row.get("name") or "").strip()
-                try:
-                    subjects = [str(x).strip() for x in json.loads(row.get("subjects_json") or "[]") if str(x).strip()]
-                except Exception:
-                    subjects = []
-                try:
-                    aliases = [str(x).strip() for x in json.loads(row.get("aliases_json") or "[]") if str(x).strip()]
-                except Exception:
-                    aliases = []
-                meaning = str(row.get("meaning") or "")
-                subj_cf = {s.casefold() for s in subjects}
-                alias_cf = {a.casefold() for a in aliases}
-                if (known_cf & subj_cf) or (known_cf & alias_cf) or (sid and sid in meaning):
-                    _add(cname)
-                    for al in aliases:
-                        _add(al)
-                elif cname and cname.casefold() in known_cf:
-                    for al in aliases:
-                        _add(al)
-                    for sb in subjects:
-                        _add(sb)
-
-    # 4. Finally include sender_id itself so legacy ID-keyed memories also match
+    # Keep the account ID in the bounded search even after multiple name changes.
     if sid:
         _add(sid)
+    if sid and clean_umos and (config or {}).get("learning_enabled", True):
+        member = directory(store, clean_umos, persona_id, include_evidence=True).get(sid)
+        if member:
+            for alias in member["aliases"]:
+                _add(alias)
+        sql, params = store._umo_clause(clean_umos)
+        scope = " AND persona_id IN ('',?)" if persona_id else ""
+        if params and len(identities) < max_identities:
+            for row in store.fetchall(
+                f"SELECT sender_name FROM evidence WHERE {sql} AND sender_id=? AND role='user' AND hidden=0 "
+                f"AND sender_name!=''{scope} GROUP BY sender_name ORDER BY MAX(timestamp) DESC LIMIT 3",
+                (*params, sid, *([persona_id] if persona_id else [])),
+            ):
+                if usable_name(row["sender_name"]):
+                    _add(row["sender_name"])
+        if params and len(identities) < max_identities:
+            for row in store.fetchall(
+                f"SELECT member_name FROM chronicle_biographies WHERE {sql} AND member_id=? ORDER BY updated_at DESC LIMIT 2",
+                (*params, sid),
+            ):
+                _add(row["member_name"])
 
     return identities[: max(1, int(max_identities))]
 
@@ -372,106 +339,18 @@ def resolve_mentioned_members(
     *,
     exclude_member_ids: Sequence[str] = (),
     max_members: int = 2,
+    persona_id: str = "",
 ) -> list[dict[str, Any]]:
     """Resolve group members mentioned in `query` via social_members and nickname culture entries."""
     clean_q = str(query or "").strip()
     clean_umos = [str(u).strip() for u in dict.fromkeys(umos) if str(u).strip()]
     if not clean_q or not clean_umos:
         return []
-    umo_sql, umo_params = store._umo_clause(clean_umos)
-    if not umo_params:
-        return []
-
-    excluded = {str(x).strip() for x in exclude_member_ids if str(x).strip()}
-    for row in store.fetchall(
-        f"SELECT target_id FROM privacy_hides WHERE {umo_sql} AND target_type = 'member'",
-        umo_params,
-    ):
-        tid = str(row.get("target_id") or "").strip()
-        if tid:
-            excluded.add(tid)
-
-    members: dict[str, dict[str, Any]] = {}
-    name_to_mid: dict[str, str] = {}
-    for row in store.fetchall(
-        f"SELECT member_id, member_name, message_count FROM social_members "
-        f"WHERE {umo_sql} ORDER BY message_count DESC, last_seen DESC LIMIT 250",
-        umo_params,
-    ):
-        mid = str(row.get("member_id") or "").strip()
-        mname = str(row.get("member_name") or "").strip()
-        if not mid or mid in excluded:
-            continue
-        entry = members.setdefault(
-            mid,
-            {"member_id": mid, "member_name": mname, "aliases": [], "msg_count": int(row.get("message_count") or 0)},
-        )
-        if mname and not entry["member_name"]:
-            entry["member_name"] = mname
-        if mname and _is_valid_identity(mname) and len(mname) >= 2:
-            if mname not in entry["aliases"]:
-                entry["aliases"].append(mname)
-            name_to_mid.setdefault(mname.casefold(), mid)
-
-    # Link nickname culture entries to members
-    nick_rows = store.fetchall(
-        f"SELECT name, aliases_json, subjects_json, meaning FROM chronicle_culture "
-        f"WHERE {umo_sql} AND kind = 'nickname' AND status NOT IN ('hidden', 'rejected') "
-        f"ORDER BY updated_at DESC LIMIT 150",
-        umo_params,
+    rows = matched_members(
+        directory(store, clean_umos, persona_id), clean_q, {str(x).strip() for x in exclude_member_ids},
+        lambda a: _is_valid_identity(a) and a.casefold() not in _FOCUS_STOP_TERMS, max_members,
     )
-    for row in nick_rows:
-        cname = str(row.get("name") or "").strip()
-        try:
-            subjects = [str(x).strip() for x in json.loads(row.get("subjects_json") or "[]") if str(x).strip()]
-        except Exception:
-            subjects = []
-        try:
-            aliases = [str(x).strip() for x in json.loads(row.get("aliases_json") or "[]") if str(x).strip()]
-        except Exception:
-            aliases = []
-        meaning = str(row.get("meaning") or "")
-        target_mid = ""
-        for cand in (*subjects, *aliases, cname):
-            if cand in members:
-                target_mid = cand
-                break
-            mapped = name_to_mid.get(cand.casefold())
-            if mapped:
-                target_mid = mapped
-                break
-        if not target_mid:
-            for mid in members:
-                if mid and len(mid) >= 4 and mid in meaning:
-                    target_mid = mid
-                    break
-        if target_mid and target_mid in members:
-            for term in (cname, *aliases, *subjects):
-                if _is_valid_identity(term) and len(term) >= 2 and term not in members[target_mid]["aliases"]:
-                    members[target_mid]["aliases"].append(term)
-
-    matched: list[tuple[int, int, dict[str, Any]]] = []
-    for mid, entry in members.items():
-        best_len = 0
-        for term in entry["aliases"]:
-            if len(term) < 2 or term.casefold() in _FOCUS_STOP_TERMS:
-                continue
-            if jargon_matches(term, clean_q):
-                best_len = max(best_len, len(term))
-        if best_len > 0:
-            matched.append(
-                (
-                    best_len,
-                    int(entry["msg_count"]),
-                    {
-                        "member_id": mid,
-                        "member_name": entry["member_name"],
-                        "aliases": list(entry["aliases"][:6]),
-                    },
-                )
-            )
-    matched.sort(key=lambda item: (-item[0], -item[1], item[2]["member_id"]))
-    return [item[2] for item in matched[: max(1, int(max_members))]]
+    return [{k: row[k] for k in ("member_id", "member_name", "aliases")} for row in rows]
 
 
 def merge_speaker_hits(

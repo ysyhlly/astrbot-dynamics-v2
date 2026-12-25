@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -9,6 +10,25 @@ from ..models import LearningTrait
 
 if TYPE_CHECKING:
     from .memory_store import UnifiedMemoryStore
+
+
+def _write_row(
+    conn: sqlite3.Connection, trait_id: int, expected_umo: str | None,
+    expected_revision: int | None, expected_status: str | None,
+) -> sqlite3.Row | None:
+    # The SDK defers BEGIN until the first DML. Lock before reading the version,
+    # including when another SQLite connection is writing to the same file.
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+    row = conn.execute("SELECT * FROM learning_traits WHERE id = ?", (int(trait_id),)).fetchone()
+    if expected_umo is None and expected_revision is None and expected_status is None:
+        return row
+    if (row is None or (expected_umo is not None and row["umo"] != expected_umo)
+            or (expected_revision is not None and (type(expected_revision) is not int
+                                                   or row["revision"] != expected_revision))
+            or (expected_status is not None and row["status"] != expected_status)):
+        raise ValueError("学习特质冲突：会话、版本或状态已变化，或特质已删除，请刷新后重试。")
+    return row
 
 
 class TraitStore:
@@ -23,9 +43,12 @@ class TraitStore:
         *,
         reason: str = "",
         actor: str = "system",
+        insert_only: bool = False,
     ) -> tuple[LearningTrait, dict[str, Any]]:
         now = time.time()
         with self.store.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 """
                 SELECT * FROM learning_traits
@@ -35,7 +58,9 @@ class TraitStore:
             ).fetchone()
             before: dict[str, Any] = {}
             if existing is not None:
-                prev = self._row_to_trait(dict(existing))
+                if insert_only:
+                    raise ValueError("学习特质冲突：同一会话已有该特质，请刷新后编辑。")
+                prev = self._row_to_trait(dict(existing), raw=True)
                 before = prev.to_dict()
                 new_rev = prev.revision + 1
                 conn.execute(
@@ -123,18 +148,22 @@ class TraitStore:
             params.append(str(status).strip())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         rows = self.store.fetchall(f"SELECT * FROM learning_traits {where} ORDER BY updated_at DESC, id DESC", params)
-        return [self._row_to_trait(r) for r in rows]
+        cache = {}
+        return [self._row_to_trait(r, cache=cache) for r in rows]
 
     def rollback_trait(
-        self, trait_id: int, *, target_revision: int | None = None, actor: str = "admin"
+        self, trait_id: int, *, target_revision: int | None = None, actor: str = "admin",
+        expected_umo: str | None = None, expected_revision: int | None = None, expected_status: str | None = None,
     ) -> LearningTrait | None:
         now = time.time()
         with self.store.transaction() as conn:
-            cur_row = conn.execute("SELECT * FROM learning_traits WHERE id = ?", (int(trait_id),)).fetchone()
+            cur_row = _write_row(conn, trait_id, expected_umo, expected_revision, expected_status)
             if cur_row is None:
                 return None
             current = self._row_to_trait(dict(cur_row))
             if target_revision is not None:
+                if type(target_revision) is not int or not 0 < target_revision < 2**63:
+                    raise ValueError("目标版本必须为正整数。")
                 rev_row = conn.execute(
                     "SELECT * FROM learning_trait_revisions WHERE trait_id = ? AND revision = ?",
                     (current.id, int(target_revision)),
@@ -144,6 +173,13 @@ class TraitStore:
                     "SELECT * FROM learning_trait_revisions WHERE trait_id = ? AND revision < ? ORDER BY revision DESC LIMIT 1",
                     (current.id, current.revision),
                 ).fetchone()
+            if rev_row is None and target_revision is not None:
+                rows = conn.execute(
+                    "SELECT revision FROM learning_trait_revisions WHERE trait_id=? ORDER BY revision DESC LIMIT 20",
+                    (current.id,),
+                )
+                available = "、".join(str(row[0]) for row in rows) or "无"
+                raise ValueError(f"该条目没有第 {target_revision} 版，最近可用版本为 {available}。")
             if rev_row is None:
                 conn.execute(
                     "UPDATE learning_traits SET status = 'rolled_back', updated_at = ? WHERE id = ?",
@@ -188,13 +224,16 @@ class TraitStore:
         status: str | None = None,
         reason: str = "manual_edit",
         actor: str = "admin",
+        expected_umo: str | None = None,
+        expected_revision: int | None = None,
+        expected_status: str | None = None,
     ) -> LearningTrait | None:
         now = time.time()
         with self.store.transaction() as conn:
-            row = conn.execute("SELECT * FROM learning_traits WHERE id = ?", (int(trait_id),)).fetchone()
+            row = _write_row(conn, trait_id, expected_umo, expected_revision, expected_status)
             if row is None:
                 return None
-            cur = self._row_to_trait(dict(row))
+            cur = self._row_to_trait(dict(row), raw=True)
             new_val = cur.value if value is None else value
             new_status = cur.status if status is None else status
             new_rev = cur.revision + 1 if value is not None else cur.revision
@@ -222,9 +261,15 @@ class TraitStore:
             updated = conn.execute("SELECT * FROM learning_traits WHERE id = ?", (cur.id,)).fetchone()
             return self._row_to_trait(dict(updated)) if updated else None
 
-    def delete_trait(self, trait_id: int) -> bool:
-        cur = self.store.execute("DELETE FROM learning_traits WHERE id = ?", (int(trait_id),))
-        return bool(cur.rowcount)
+    def delete_trait(
+        self, trait_id: int, *, expected_umo: str | None = None, expected_revision: int | None = None,
+        expected_status: str | None = None,
+    ) -> bool:
+        with self.store.transaction() as conn:
+            row = _write_row(conn, trait_id, expected_umo, expected_revision, expected_status)
+            if row is None:
+                return False
+            return bool(conn.execute("DELETE FROM learning_traits WHERE id = ?", (row["id"],)).rowcount)
 
     def list_trait_revisions(self, trait_id: int) -> list[dict[str, Any]]:
         rows = self.store.fetchall(
@@ -300,7 +345,8 @@ class TraitStore:
             limit=lim,
             offset=off,
         )
-        page["items"] = [self._row_to_trait(r).to_dict() for r in page["items"]]
+        cache = {}
+        page["items"] = [self._row_to_trait(r, cache=cache).to_dict() for r in page["items"]]
         return page
 
     def list_member_profiles(
@@ -356,7 +402,8 @@ class TraitStore:
             + (" AND umo = ?" if umo else "")
             + " ORDER BY updated_at DESC, id DESC"
         )
-        tr_rows = [self._row_to_trait(r) for r in self.store.fetchall(tr_sql, hide_params)]
+        cache = {}
+        tr_rows = [self._row_to_trait(r, cache=cache) for r in self.store.fetchall(tr_sql, hide_params)]
 
         profiles: dict[tuple[str, str], dict[str, Any]] = {}
         ordered_keys: list[tuple[str, str]] = []
@@ -407,8 +454,8 @@ class TraitStore:
 
         return {"items": [profiles[k] for k in ordered_keys], "total": total, "limit": lim, "offset": off}
 
-    def _row_to_trait(self, row: dict[str, Any]) -> LearningTrait:
-        return LearningTrait(
+    def _row_to_trait(self, row: dict[str, Any], *, raw=False, cache=None) -> LearningTrait:
+        trait = LearningTrait(
             id=int(row["id"]),
             umo=str(row["umo"]),
             persona_id=str(row["persona_id"]),
@@ -421,3 +468,8 @@ class TraitStore:
             status=str(row["status"]),
             updated_at=float(row["updated_at"]),
         )
+        if not raw and trait.category == "impression" and isinstance(trait.value, dict):
+            from ..services.member_identity import project_nicknames
+
+            project_nicknames(self.store, trait, cache if cache is not None else {})
+        return trait

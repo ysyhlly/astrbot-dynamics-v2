@@ -10,7 +10,7 @@ TZ = timezone(timedelta(hours=8))
 KINDS = "报名|活动|投票|接龙|待办|值日"
 HELP = """用 /群事务 加以下指令
 创建 报名 开黑 限5人 周五晚上八点
-创建 投票 聚餐 | 火锅 | 烧烤
+创建 投票 聚餐 [截止 明天 18:00] | 火锅 | 烧烤
 创建 活动/接龙/待办/值日 标题 [日期 时间]
 列表 [页码]、查看 编号 [页码]
 报名/退出/认领/完成/轮换 编号、投票 编号 选项序号、接龙 编号 内容
@@ -19,9 +19,10 @@ HELP = """用 /群事务 加以下指令
 NUMBER = r"(?:[0-9]{1,2}|[一二两三四五六七八九十零]{1,3})"
 DATE = r"(?:今天|今晚|明天|明晚|后天|(?:下|本)?(?:周|星期)[一二三四五六日天]|\d{4}-\d{1,2}-\d{1,2})"
 WHEN = re.compile(
-    rf"(?P<day>{DATE})\s*(?P<period>上午|早上|中午|下午|晚上|晚|凌晨)?\s*"
-    rf"(?P<h>{NUMBER})(?:[:：](?P<m>[0-9]{{2}})|[点时](?P<minute>半|{NUMBER}分?)?)(?![\d分秒])"
+    rf"(?P<day>{DATE})\s*(?P<period>上午|早上|中午|下午|晚上|晚|凌晨|午夜|半夜)?\s*"
+    rf"(?P<h>{NUMBER})(?:[:：](?P<m>[0-9]{{2}})|[点时](?P<minute>半|{NUMBER}分?)?)(?![\d分秒:：半点时零一二两三四五六七八九十])"
 )
+DEADLINE = re.compile(r"截止(?:时间|到|至)?(?:\s*[:：=]\s*|\s+|(?=" + DATE + r"))")
 
 
 class Invalid(ValueError):
@@ -43,18 +44,41 @@ def number(s):
     return digits.index(s)
 
 
+def _clock(period, h, base, m):
+    if not period:
+        return h, 0
+    if period in ("晚", "晚上", "午夜", "半夜") and h in (0, 12):
+        return 0, 1
+    if period == "凌晨" and h in (0, 12):
+        return 0, 0
+    if period == "中午" and h in (11, 12):
+        return h, 0
+    if period == "中午" and h in (1, 2):
+        return h + 12, 0
+    if period == "下午" and 1 <= h <= 12:
+        return h + 12 if h < 12 else h, 0
+    if period in ("晚上", "晚") and 6 <= h <= 11:
+        return h + 12, 0
+    if (period in ("上午", "早上") and 1 <= h <= 11) or (period == "凌晨" and 1 <= h <= 6):
+        return h, 0
+    if 1 <= h < 12:
+        raise Invalid(
+            f"时段不明确，请确认 {base:%Y-%m-%d} 周{'一二三四五六日'[base.weekday()]} "
+            f"北京时间 {h:02d}:{m:02d} 或 {h+12:02d}:{m:02d}，用 24 小时制重新填写。"
+        )
+    raise Invalid("时段与时间不符，请用 24 小时制填写日期和时间。")
+
+
 def timestamp(match, now):
     day, period, hour, mins, minute = match.groups()
     h = number(hour)
     m = 30 if minute == "半" else number((mins or minute or "0").rstrip("分"))
-    if not period and day.endswith("晚"):
-        period = "晚上"
-    if period and h > 12:
-        raise Invalid("请用 24 小时制或上午/下午十二小时制。")
-    if period in ("晚", "晚上", "下午", "中午") and h < 12:
-        h += 12
-    if period == "凌晨" and h == 12:
-        h = 0
+    if h > 23 or m > 59:
+        raise Invalid("日期或时间无效。")
+    if day.endswith("晚"):
+        if period and period not in ("午夜", "半夜"):
+            raise Invalid("请核对时段并用 24 小时制填写日期和时间。")
+        period = period or ("晚上" if h < 18 else "")
     base = datetime.fromtimestamp(now, TZ)
     weekly = "周" in day or "星期" in day
     try:
@@ -67,7 +91,10 @@ def timestamp(match, now):
             base = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=TZ)
         else:
             base += timedelta(days={"明天": 1, "明晚": 1, "后天": 2}.get(day, 0))
-        due = base.replace(hour=h, minute=m, second=0, microsecond=0).timestamp()
+        h, rollover = _clock(period, h, base, m)
+        due = (base.replace(hour=h, minute=m, second=0, microsecond=0) + timedelta(days=rollover)).timestamp()
+    except Invalid:
+        raise
     except (ValueError, OSError, OverflowError) as exc:
         raise Invalid("日期或时间无效。") from exc
     if weekly and day[0] not in "下本" and due <= now:
@@ -108,23 +135,45 @@ def normalize(text, command):
     return f"创建 {kind.rstrip('表')} {title}"
 
 
+def _poll(body, now):
+    title, *options = [part.strip() for part in re.split("[|｜]", body)]
+    # A time or capacity in the title or an option is ordinary poll content.
+    # Only a labelled deadline in the heading or its own final field is parsed.
+    field = None
+    if marker := DEADLINE.search(title):
+        title, field = title[:marker.start()].strip(), title[marker.end():].strip()
+    if len(options) >= 3 and (marker := DEADLINE.match(options[-1])):
+        if field is not None:
+            raise Invalid("投票只能设置一个截止时间。")
+        field = options.pop()[marker.end():].strip()
+    if field is None:
+        return title, options, 0
+    when = WHEN.fullmatch(field)
+    if not when:
+        raise Invalid("请明确投票截止时间，如 聚餐 截止 明天 18:00 | 火锅 | 烧烤。")
+    return title, options, timestamp(when, now)
+
+
 def create(args, user, now):
     match = re.fullmatch(rf"({KINDS})表?\s+(.+)", args)
     if not match:
         raise Invalid(HELP)
     kind, body = match.groups()
     due, cap = 0, 0
-    if when := WHEN.search(body):
-        due = timestamp(when, now)
-        body = body[: when.start()] + body[when.end() :]
-    if re.search(DATE + r"|(?:下|本)?(?:周末|星期末)(?=.{0,10}(?:[晚早午]\S*|[0-9一二三四五六七八九十]点))|\d+[:：]\d+|(?:早上|晚上|下午)?" + NUMBER + r"点", body):
-        raise Invalid("请写一个明确时间，如 明天 20:00 或 2027-01-01 09:00。")
-    if limit := re.search(r"(?:限额?|上限)\s*(\d+)\s*人?", body):
-        cap = int(limit[1])
-        if kind not in ("报名", "活动") or not 1 <= cap <= 500:
-            raise Invalid("报名或活动可限 1 到 500 人。")
-        body = body[: limit.start()] + body[limit.end() :]
-    title, *options = [x.strip() for x in re.split("[|｜]", body)]
+    if kind == "投票":
+        title, options, due = _poll(body, now)
+    else:
+        if when := WHEN.search(body):
+            due = timestamp(when, now)
+            body = body[: when.start()] + body[when.end() :]
+        if re.search(DATE + r"|(?:下|本)?(?:周末|星期末)(?=.{0,10}(?:[晚早午]\S*|[0-9一二三四五六七八九十]点))|\d+[:：]\d+|(?:早上|晚上|下午)?" + NUMBER + r"点", body):
+            raise Invalid("请写一个明确时间，如 明天 20:00 或 2027-01-01 09:00。")
+        if limit := re.search(r"(?:限额?|上限)\s*(\d+)\s*人?", body):
+            cap = int(limit[1])
+            if kind not in ("报名", "活动") or not 1 <= cap <= 500:
+                raise Invalid("报名或活动可限 1 到 500 人。")
+            body = body[: limit.start()] + body[limit.end() :]
+        title, *options = [x.strip() for x in re.split("[|｜]", body)]
     if not 1 <= len(title) <= 60:
         raise Invalid("标题需 1 到 60 字。")
     if kind == "投票":
@@ -170,7 +219,10 @@ def summary(a, now):
 
 
 def line(key, s):
-    when = datetime.fromtimestamp(s["due"], TZ).strftime(" %Y-%m-%d %H:%M") if s["due"] else ""
+    when = ""
+    if s["due"]:
+        due = datetime.fromtimestamp(s["due"], TZ)
+        when = f" {due:%Y-%m-%d %H:%M}（周{'一二三四五六日'[due.weekday()]}，北京时间）"
     cap = f"/{s['capacity']} 候补{s['waiting']}" if s["capacity"] else ""
     return f"#{key} {s['kind']} {s['title']}{when} · {s['status']} · {s['count']}{cap}"
 
@@ -219,6 +271,7 @@ def mutate(a, user, admin, action, arg, now, claimed):
                 raise Invalid("改期 编号 明天 20:00")
             a["due"] = timestamp(match, now)
             a["version"] += 1
+            a.pop("retry_at", None)
             a["reminders"].clear()
             return "已改期，提醒需重新同意。"
         a["status"] = "已取消" if action == "取消" else "已结束"

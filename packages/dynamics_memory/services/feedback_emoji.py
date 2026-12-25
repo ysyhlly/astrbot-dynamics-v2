@@ -6,11 +6,15 @@ import logging
 import math
 import time
 from collections import defaultdict
+from dataclasses import replace
 from typing import Any
 
 from ..defaults import DEFAULT_CONFIG
 from ..models import UtteranceFeedback
 from ..store import UnifiedMemoryStore
+from .feedback_lineage import FeedbackLineage
+from .feedback_scoring import reconcile, score_reactions
+from .feedback_verdict import needs_review
 
 logger = logging.getLogger("dynamics_memory.feedback_emoji")
 
@@ -384,64 +388,63 @@ class FeedbackEmojiService:
         trusted_mult = _cfg_float(self.config, "feedback_trusted_reactor_multiplier", 1.8)
         reactor_name = await self.store.arun(lambda: self._lookup_reactor_name(umo, reactor_id, event))
 
-        updated = [dict(r) for r in (fb.emoji_reactions or []) if isinstance(r, dict)]
-        for like in likes:
-            if not isinstance(like, dict):
-                continue
-            eid = str(like.get("emoji_id") or "").strip()
-            if not eid:
-                continue
-            updated = [r for r in updated if not (str(r.get("reactor_id") or "") == reactor_id and str(r.get("emoji_id") or "") == eid)]
-            if is_add:
-                ename, pol, _ = resolve_emoji_meta(eid, custom_w)
-                updated.append({
-                    "emoji_id": eid, "emoji_name": ename, "polarity": pol,
-                    "reactor_id": reactor_id, "reactor_name": reactor_name,
-                    "is_trusted": reactor_id in trusted_ids, "timestamp": now,
-                })
+        def commit() -> dict[str, Any] | None:
+            with self.store.transaction() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                current = self.store.feedback.get_feedback(fb.id)
+                lineage = FeedbackLineage(self.store)
+                if (not current or current.umo != umo or now - current.replied_at > window_s
+                        or reactor_id in lineage.visibility.hidden(umo) or not lineage.case(current, allow_conflict=True)):
+                    return None
 
-        score_info = compute_emoji_score(updated, custom_weights=custom_w, trusted_ids=trusted_ids, trusted_mult=trusted_mult)
-        if fb.window_status != "evaluated":
-            await self.store.arun(
-                lambda: self.store.feedback.update_emoji_reactions(fb.id, emoji_reactions=updated, emoji_reaction_bonus=score_info["bonus"])
-            )
-            return {"feedback_id": fb.id, "umo": umo, "is_add": is_add, "bonus": score_info["bonus"], "reaction_count": len(updated), "verdict_changed": False}
+                updated = list(current.emoji_reactions)
+                for like in likes:
+                    if not isinstance(like, dict) or not (eid := str(like.get("emoji_id") or "").strip()):
+                        continue
+                    updated = [r for r in updated if not (
+                        str(r.get("reactor_id") or "") == reactor_id and str(r.get("emoji_id") or "") == eid
+                    )]
+                    if is_add:
+                        name, polarity, _ = resolve_emoji_meta(eid, custom_w)
+                        updated.append({
+                            "emoji_id": eid, "emoji_name": name, "polarity": polarity,
+                            "reactor_id": reactor_id, "reactor_name": reactor_name,
+                            "is_trusted": reactor_id in trusted_ids, "timestamp": now,
+                        })
 
-        bd = dict(fb.reward_breakdown or {})
-        if bd.get("soft_boundary") and not fb.human_verified:
-            score_info = dict(score_info, bonus=0.0)
-        base_without_emoji = float(bd.get("base_reward_before_emoji", fb.reward - fb.emoji_reaction_bonus))
-        new_verdict, new_signal, new_cold, verdict_changed = fb.verdict, fb.signal_type, fb.is_cold_room, False
-        if not fb.human_verified:
-            if fb.is_cold_room and score_info["has_clear_positive"] and score_info["bonus"] >= 0.15:
-                new_verdict, new_signal, new_cold, base_without_emoji, verdict_changed = "positive", "explicit_positive", False, 0.55, True
-            elif fb.verdict == "neutral" and score_info["has_clear_negative"] and score_info["bonus"] <= -0.18:
-                new_verdict, new_signal, new_cold, base_without_emoji, verdict_changed = "negative", "explicit_negative", False, -0.35, True
+                emoji = compute_emoji_score(updated, custom_weights=custom_w, trusted_ids=trusted_ids,
+                                            trusted_mult=trusted_mult)
+                result = {"feedback_id": current.id, "umo": umo, "is_add": is_add, "bonus": emoji["bonus"],
+                          "reaction_count": len(updated), "verdict_changed": False}
+                if current.window_status != "evaluated":
+                    self.store.feedback.update_emoji_reactions(
+                        current.id, emoji_reactions=updated, emoji_reaction_bonus=emoji["bonus"],
+                    )
+                    return result
 
-        bd["base_reward_before_emoji"] = round(base_without_emoji, 4)
-        bd["emoji_reaction_bonus"] = score_info["bonus"]
-        bd["emoji_summary"] = score_info["summary"]
-        new_reward = round(max(-1.0, min(1.0, base_without_emoji + score_info["bonus"])), 4)
-        if fb.human_verified:
-            new_reward = fb.reward
-        bd["final"] = new_reward
+                if needs_review(current):
+                    self.store.feedback.update_emoji_reactions(
+                        current.id, emoji_reactions=updated, emoji_reaction_bonus=current.emoji_reaction_bonus,
+                    )
+                    return {**result, "reward": current.reward, "rating_conflict": True}
+                if current.human_verdict or (current.human_verified and not current.human_rewrite):
+                    # Reactions can change during review. Only an operator may change a manual rating.
+                    bd = dict(current.reward_breakdown, reactions_during_review=True, emoji_reaction_bonus=emoji["bonus"],
+                              emoji_summary=emoji["summary"], final=current.reward)
+                    self.store.feedback.update_emoji_reactions(
+                        current.id, emoji_reactions=updated, emoji_reaction_bonus=emoji["bonus"], reward_breakdown=bd,
+                    )
+                    return {**result, "reward": current.reward}
 
-        def _commit_evaluated() -> None:
-            self.store.feedback.update_emoji_reactions(
-                fb.id, emoji_reactions=updated, emoji_reaction_bonus=score_info["bonus"],
-                reward=new_reward, reward_breakdown=bd,
-                verdict=new_verdict if verdict_changed else None,
-                signal_type=new_signal if verdict_changed else None,
-                is_cold_room=new_cold if verdict_changed else None,
-            )
-            if (new_verdict != fb.verdict or new_cold != fb.is_cold_room) and (fb.injected_case_ids or fb.injected_lesson_ids):
-                self.store.feedback.apply_closed_loop_delta(
-                    fb.injected_case_ids, fb.injected_lesson_ids,
-                    old_verdict=fb.verdict, old_cold=fb.is_cold_room, new_verdict=new_verdict, new_cold=new_cold,
+                scored = score_reactions(replace(current, emoji_reactions=updated), emoji)
+                self.store.feedback.update_emoji_reactions(
+                    current.id, emoji_reactions=updated, emoji_reaction_bonus=scored.emoji_reaction_bonus,
+                    reward=scored.reward, reward_breakdown=scored.reward_breakdown, verdict=scored.verdict,
+                    signal_type=scored.signal_type, is_cold_room=scored.is_cold_room, confidence=scored.confidence,
                 )
+                reconcile(self.store.feedback, current, scored)
+                return {**result, "reward": scored.reward, "bonus": scored.emoji_reaction_bonus,
+                        "verdict_changed": current.verdict != scored.verdict}
 
-        await self.store.arun(_commit_evaluated)
-        return {
-            "feedback_id": fb.id, "umo": umo, "is_add": is_add, "bonus": score_info["bonus"],
-            "reward": new_reward, "reaction_count": len(updated), "verdict_changed": verdict_changed,
-        }
+        return await self.store.arun(commit)

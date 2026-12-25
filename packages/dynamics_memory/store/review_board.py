@@ -22,6 +22,8 @@ VALUE = KEY.replace("$.trait_key", "$.value")
 
 
 def install(conn):
+    from . import learning_signals
+    learning_signals.install(conn)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_review_board ON review_queue(umo,status,domain,id)")
     conn.execute(f"""CREATE INDEX IF NOT EXISTS idx_review_trait_key
         ON review_queue(umo,persona_id,{KEY},{CATEGORY},{VALUE}) WHERE kind='learning_trait' AND status='pending'""")
@@ -29,7 +31,7 @@ def install(conn):
 
 def _scope(q):
     umo = str(q.get("umo") or "").strip()
-    if not is_group_umo(umo) or not all(umo.split(":", 2)):
+    if not is_group_umo(umo) or not all(part.strip() for part in umo.split(":", 2)):
         raise ValueError("请先选择一个群")
     return umo
 
@@ -43,7 +45,7 @@ def _key(item):
     return str(p.get("trait_key") or p.get("lesson_key") or "")
 
 
-def _manual(store, item, visibility):
+def _manual(store, item, visibility, *, structural_only=False):
     p = item.payload
     if (item.domain != "learning" or item.kind != "learning_trait" or not is_group_umo(item.umo)
             or not isinstance(p, dict) or item.before or item.target_id or p.get("member_id")
@@ -57,6 +59,10 @@ def _manual(store, item, visibility):
             or set(p) - {"category", "member_id", "value", "trait_key", "evidence_ids", "persona_id", "umo"}):
         return True
     if not visibility.evidence(item.umo, item.persona_id, set(item.evidence_ids)):
+        return True
+    if structural_only:
+        return False
+    if _normalized_conflict(store, item, visibility):
         return True
     if store.fetchone("""SELECT 1 FROM learning_traits WHERE umo=? AND persona_id=? AND member_id=''
                          AND category=? AND trait_key=?""", (item.umo, item.persona_id, p["category"], _key(item))):
@@ -72,10 +78,30 @@ def _manual(store, item, visibility):
     return False
 
 
-def manual_only(store, item):
+def _normalized_conflict(store, item, visibility):
+    """Use the same normalized boundary for individual actions as for daily ranking."""
+    cache = getattr(visibility, "review_conflicts", None)
+    if cache is None:
+        cache = visibility.review_conflicts = {}
+    room = item.umo
+    if room not in cache:
+        conflicts = {(r["persona_id"], r["category"], _normalized(r["trait_key"])) for r in store.fetchall(
+            "SELECT persona_id,category,trait_key FROM learning_traits WHERE umo=? AND member_id=''", (room,)
+        )}
+        values = {}
+        for row in store.fetchall(f"""SELECT persona_id,{CATEGORY} AS category,{KEY} AS key,{VALUE} AS value
+            FROM review_queue WHERE umo=? AND status='pending' AND kind='learning_trait'""", (room,)):
+            scope = row["persona_id"], row["category"], _normalized(str(row["key"] or ""))
+            if values.setdefault(scope, row["value"]) != row["value"]:
+                conflicts.add(scope)
+        cache[room] = conflicts
+    return (item.persona_id, item.payload["category"], _normalized(_key(item))) in cache[room]
+
+
+def manual_only(store, item, visibility=None):
     if not item or not is_group_umo(item.umo):
         return True
-    visibility = FeedbackVisibility(store)
+    visibility = visibility or FeedbackVisibility(store)
     if item.domain != "learning":
         return (item.domain != "chronicle" or item.kind not in ("chronicle_event", "chronicle_culture")
                 or bool(RISK.search(item.title + item.reason + json.dumps(item.payload, ensure_ascii=False)))
@@ -89,7 +115,8 @@ def inspect(store, scope, rid):
             or item.status != "pending"):
         return {"items": [], "total": 0}
     visibility = FeedbackVisibility(store)
-    if (not isinstance(item.payload, dict) or not _visible(item, visibility)
+    if (not isinstance(item.payload, dict) or ((item.evidence_ids or item.kind != "expression_lesson")
+            and not _visible(item, visibility))
             or item.payload.get("umo") not in (None, "", scope)
             or item.payload.get("persona_id", item.persona_id) != item.persona_id
             or item.payload.get("member_id") in visibility.hidden(scope)):
@@ -110,8 +137,8 @@ def inspect(store, scope, rid):
     return {"items": [dict(item.to_dict(), manual_only=True)], "total": 1}
 
 
-def require_batch(store, rid):
-    if manual_only(store, store.get_review(rid)):
+def require_batch(store, rid, visibility=None):
+    if manual_only(store, store.get_review(rid), visibility):
         raise ValueError("请单条人工审核")
 
 
@@ -139,11 +166,35 @@ def board(store, q):
     status = "archived" if mode == "archived" else "pending"
     now = time.time()
     day = int((now + 28800) // 86400)
-    cursor = int(q.get("cursor") or (2**63 - 1))
-    condition = "AND created_at<=?" if mode == "expired" else ""
-    args = (umo, status, cursor) + ((now - AGE,) if condition else ())
-    rows = store.fetchall(f"""SELECT * FROM review_queue WHERE umo=? AND status=? AND domain='learning'
-        AND id<? {condition} ORDER BY id DESC LIMIT ?""", (*args, WINDOW + 1))
+    cursor = int(q.get("cursor") or 0)
+    if not 0 <= cursor < 2**63:
+        raise ValueError("无效的工作台游标")
+    persona = str(q["persona_id"]) if "persona_id" in q else None
+    summary = {"daily": []}
+    singles = set()
+    ranked = mode == "pending" and q.get("order", "priority") == "priority"
+    if mode == "pending":
+        from .review_priority import rank
+
+        ordered, singles, summary = rank(store, umo, persona, now, day)
+    if ranked:
+        if cursor and cursor not in ordered:
+            raise ValueError("审核队列已变化，请刷新首页")
+        start = ordered.index(cursor) + 1 if cursor else 0
+        ids = ordered[start:start + WINDOW + 1]
+        ph = ",".join("?" for _ in ids)
+        lookup = {r["id"]: r for r in store.fetchall(
+            f"SELECT * FROM review_queue WHERE umo=? AND status='pending' AND id IN ({ph})", (umo, *ids)
+        )} if ids else {}
+        rows = [lookup[i] for i in ids if i in lookup]
+    else:
+        condition = "AND created_at<=?" if mode == "expired" else ""
+        args = (umo, status, cursor or (2**63 - 1)) + ((now - AGE,) if condition else ())
+        if persona is not None:
+            condition += " AND persona_id=?"
+            args += (persona,)
+        rows = store.fetchall(f"""SELECT * FROM review_queue WHERE umo=? AND status=? AND domain='learning'
+            AND id<? {condition} ORDER BY id DESC LIMIT ?""", (*args, WINDOW + 1))
     visibility = FeedbackVisibility(store)
     groups = []
     for row in rows[:WINDOW]:
@@ -153,9 +204,10 @@ def board(store, q):
         category = p.get("category")
         label = category if category in ("slang", "expression_style", "preference", "typing_habit",
                                           "relationship", "impression") else "other"
-        manual = _manual(store, item, visibility)
-        scope = (item.persona_id, item.kind, category, p.get("member_id"), p.get("scope_type"), manual)
-        group = next((g for g in groups if key and g["scope"] == scope and _similar(key, g["key"])), None)
+        manual = item.id in singles or _manual(store, item, visibility, structural_only=mode == "pending")
+        scope = (item.persona_id, item.kind, category, p.get("member_id"), p.get("scope_type"), p.get("value"))
+        group = next((g for g in groups if not manual and not g["manual"] and key
+                      and g["scope"] == scope and _similar(key, g["key"])), None)
         if group is None:
             group = dict(scope=scope, key=key, category=label, manual=manual, ids=[], eligible=[],
                          sources=set(), ranked=[])
@@ -170,11 +222,9 @@ def board(store, q):
         g["ids"] = [rid for _, rid in sorted(g.pop("ranked"), reverse=True)]
         g["evidence"] = len(g.pop("sources"))
         del g["scope"], g["key"]
-    groups.sort(key=lambda g: (-g["evidence"], -len(g["ids"]), -g["ids"][0]))
-    picks = sorted((g for g in groups if not g["manual"] and g["evidence"]),
-                   key=lambda g: (-g["evidence"], hashlib.sha256(f'{day}/{g["ids"][0]}'.encode()).digest()))
-    return dict(groups=groups, daily=[g["ids"][0] for g in picks[:5]] if mode == "pending" else [],
-                cursor=rows[WINDOW - 1]["id"] if len(rows) > WINDOW else 0)
+    if not ranked:
+        groups.sort(key=lambda g: (-g["evidence"], -len(g["ids"]), -g["ids"][0]))
+    return dict(groups=groups, **summary, cursor=rows[WINDOW - 1]["id"] if len(rows) > WINDOW else 0)
 
 
 class ReviewOperations:

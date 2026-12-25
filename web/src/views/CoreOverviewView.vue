@@ -2,7 +2,9 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { apiGet } from "@/api/client";
 import { pushToast, useDynamics } from "@/composables/useDynamics";
+import { navigate } from "@/composables/consoleNavigation";
 import { confirmDiscardDirty } from "@/composables/useSafety";
+import { useLatestRequest } from "@/composables/useLatestRequest";
 import AppIcon from "@/components/AppIcon.vue";
 import CoreSessionsTab, { type HealthSnapshot, type SessionItem } from "@/views/core/CoreSessionsTab.vue";
 import CoreDecisionsGraphTab from "@/views/core/CoreDecisionsGraphTab.vue";
@@ -52,9 +54,7 @@ const loadError = ref("");
 
 async function selectSubtab(next: CoreSubtab) {
   if (next === subtab.value) return;
-  const ok = await confirmDiscardDirty("切换子标签页");
-  if (!ok) return;
-  subtab.value = next;
+  if (typeof navigate === "function" ? await navigate({tab:"core", sub:next}) : await confirmDiscardDirty("切换子标签页")) subtab.value = next;
 }
 const loading = ref(false);
 const overview = ref<CoreOverview>({});
@@ -89,7 +89,9 @@ function formatUptime(sec?: number): string {
   return h > 0 ? h + "小时" + m + "分" : m + "分";
 }
 
+const beginOverview = useLatestRequest();
 async function load() {
+  const latest = beginOverview();
   loading.value = true;
   loadError.value = "";
   try {
@@ -98,14 +100,16 @@ async function load() {
       apiGet<{ items?: SessionItem[] }>(`${props.apiPrefix}/sessions`).catch(() => ({ items: [] })),
       apiGet<HealthSnapshot>(`${props.apiPrefix}/health`).catch(() => null),
     ]);
+    if (!latest()) return;
     overview.value = ov ?? {};
     sessions.value = sessRes?.items ?? [];
     health.value = healthRes;
   } catch (err) {
+    if (!latest()) return;
     loadError.value = "未能更新核心状态，请刷新重试。";
     pushToast(`加载核心总览失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    loading.value = false;
+    if (latest()) loading.value = false;
   }
 }
 
@@ -118,7 +122,7 @@ function fmtCompact(n?: number): string {
 }
 
 async function handleInspectGraph(umo: string) {
-  if (!(await confirmDiscardDirty("查看对话图谱"))) return;
+  if (!await navigate({tab:"core", sub:"decisions", room:umo})) return;
   inspectUmo.value = umo;
   subtab.value = "decisions";
 }
@@ -126,7 +130,7 @@ async function handleInspectGraph(umo: string) {
 function consumeRequestedSubtab() {
   const req = requestedCoreSubtab.value;
   if (req && coreTabs.some(t => t.id === req)) {
-    subtab.value = req as typeof subtab.value;
+    void selectSubtab(req as CoreSubtab);
     requestedCoreSubtab.value = "";
   }
 }
@@ -181,7 +185,7 @@ onMounted(() => {
       <button type="button" class="btn btn-sm" @click="selectSubtab('launch')">检查接入</button>
     </div>
     <QualitySample v-if="subtab === 'decisions'" :api-prefix="apiPrefix" />
-    <DeliveryHealth v-if="subtab === 'sessions' && overview.qq_receipts" :metrics="overview" />
+    <DeliveryHealth v-if="subtab === 'sessions' && (overview.build || overview.qq_receipts)" :metrics="overview" />
     <CoreSessionsTab
       v-if="subtab === 'sessions'"
       :api-prefix="apiPrefix"
@@ -214,3 +218,7 @@ onMounted(() => {
     <CoreConfigTab v-else :api-prefix="apiPrefix" :tracked-groups="trackedGroups" @saved="load" />
   </div>
 </template>
+
+
+
+

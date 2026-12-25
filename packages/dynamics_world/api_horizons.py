@@ -170,8 +170,12 @@ class HorizonsAPIHandlers:
             if status not in BOOK_STATUSES:
                 raise ValueError(f"不支持的书籍状态：{status}")
             ch_idx = max(0, min(_as_int(b.get("chapter_index"), int(meta["chapter_index"])), int(meta["total_chapters"])))
+            if "chapter_index" in b and not b.get("status"):
+                status = "finished" if meta["total_chapters"] and ch_idx == meta["total_chapters"] else "reading"
             cont = b.get("continuity") if isinstance(b.get("continuity"), dict) else meta["continuity"]
             self.horizons.store.update_book_progress(book_id, chapter_index=ch_idx, status=status, continuity=cont)
+            if ch_idx < meta["chapter_index"] and cont == meta["continuity"]:
+                cont = self.horizons.store.verified_continuity(pid, book_id)
             return {"ok": True, "data": {"book_id": book_id, "chapter_index": ch_idx, "status": status, "continuity": cont}}
         if action == "read_next":
             res = await self.horizons.run_idle_reading_cycle(
@@ -179,6 +183,7 @@ class HorizonsAPIHandlers:
                 group_id=str(b.get("group_id") or ""),
                 book_id=str(b.get("book_id") or "").strip(),
                 force=True,
+                autonomous=bool(b.get("autonomous")),
             )
             return {"ok": True, "data": res}
 
@@ -218,19 +223,23 @@ class HorizonsAPIHandlers:
         cid = str(b.get("candidate_id") or "").strip()
         action = str(b.get("action") or "dismiss")
         if action in {"delete", "dismiss", "restore"}:
-            existing_c = self.horizons.store.get_candidate(cid)
-            if existing_c is not None and existing_c.persona_id != pid:
-                raise KeyError(f"Candidate not found: {cid}")
-        if action == "delete":
-            return {"ok": True, "data": {"deleted": self.horizons.store.delete_candidate(cid)}}
-        if action == "dismiss":
-            self.horizons.store.set_candidate_status(cid, "skipped")
-            return {"ok": True, "data": {"candidate_id": cid, "status": "skipped"}}
-        if action == "restore":
-            self.horizons.store.set_candidate_status(cid, "new")
-            return {"ok": True, "data": {"candidate_id": cid, "status": "new"}}
+            with self.horizons.store.reading_transaction():
+                existing_c = self.horizons.store.get_candidate(cid)
+                if existing_c is not None and existing_c.persona_id != pid:
+                    raise KeyError(f"Candidate not found: {cid}")
+                if action == "delete":
+                    return {"ok": True, "data": {"deleted": self.horizons.store.delete_candidate(cid)}}
+                if not existing_c or (action == "restore" and existing_c.status != "skipped"):
+                    raise ValueError("候选已变更，请刷新列表")
+                status = "skipped" if action == "dismiss" else "new"
+                self.horizons.store.set_candidate_status(cid, status)
+                return {"ok": True, "data": {"candidate_id": cid, "status": status}}
         if action == "read_now":
-            res = await self.horizons.run_idle_reading_cycle(pid, group_id=str(b.get("group_id") or ""), candidate_id=cid, force=True)
+            if not cid:
+                raise ValueError("请选择待读候选")
+            res = await self.horizons.run_idle_reading_cycle(
+                pid, group_id=str(b.get("group_id") or ""), candidate_id=cid, force=True, autonomous=bool(b.get("autonomous"))
+            )
             return {"ok": True, "data": res}
         raise ValueError(f"Unsupported candidate action: {action}")
 
@@ -258,6 +267,8 @@ class HorizonsAPIHandlers:
             )
             if updated is None:
                 raise KeyError("Reading note not found")
+            if updated.get("reason") == "source_unavailable":
+                raise ValueError("阅读来源已变更，不能重新发布这条笔记")
             return {"ok": True, "data": updated}
         if action == "edit":
             updated = self.horizons.edit_note(
@@ -286,15 +297,16 @@ class HorizonsAPIHandlers:
         q, b = _merge(params, body, kwargs)
         pid = self._resolve_pid(q, b)
         action = str(b.get("action") or "create")
-        if action == "delete":
-            return {"ok": True, "data": {"deleted": self.horizons.store.delete_discussion(str(b.get("topic_id") or ""))}}
-        if action == "update":
-            updated = self.horizons.store.update_discussion(
-                str(b.get("topic_id") or ""), topic=b.get("topic"), question=b.get("question"), status=b.get("status")
-            )
-            if updated is None:
-                raise KeyError("Discussion topic not found")
-            return {"ok": True, "data": updated}
+        if action in {"delete", "update"}:
+            store = self.horizons.store
+            tid = str(b.get("topic_id") or "")
+            with store.reading_transaction():
+                if not store.fetchone("SELECT 1 FROM discussion_topics WHERE persona_id=? AND topic_id=?", (pid, tid)):
+                    raise KeyError("Discussion topic not found")
+                if action == "delete":
+                    return {"ok": True, "data": {"deleted": store.delete_discussion(tid)}}
+                updated = store.update_discussion(tid, topic=b.get("topic"), question=b.get("question"), status=b.get("status"))
+                return {"ok": True, "data": updated}
         question = str(b.get("question") or "").strip()[:120]
         if not question:
             raise ValueError("待讨论问题不能为空")

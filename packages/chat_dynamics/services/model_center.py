@@ -7,6 +7,7 @@ import logging
 import re
 
 from ..models import CoreConfig
+from . import astra_vision, group_video, service_identity
 from . import model_plan as plan
 from .console_ops import load_full_core_config
 from .model_catalog import by_id, discover, public_id
@@ -119,6 +120,8 @@ class ModelCenter:
     def _snapshot(self):
         pools = discover(self.host.context)
         native, current, options, lock = self._read()
+        if plan.WORLD in options:
+            options[plan.WORLD].update(service_identity.review_paths(self.host.context, pools))
         revision = _digest([self.state, pools, native, current, options, lock,
                             self.routes.generation, self.sc.config.participation_backend, self.sc.config.routing_backend])
         return pools, _safe_models(native), _safe_models(current), options, lock, revision
@@ -144,6 +147,7 @@ class ModelCenter:
             sc.apply_config(CoreConfig.from_mapping(new_cfg), persist=False)
             sync_runtime_tuning(sc, new_cfg)
             sc.runtime_tuning["_models_local_text"] = bool(entry and entry["form"]["local_text"])
+            self.host.hub.llm.chat_generation += 1
             if any(k.endswith("embedding_provider_id") for k in _managed(entry) | _managed(self.state["active"])):
                 self.host.hub.llm.clear_embed_cache()
         except Exception:
@@ -166,6 +170,7 @@ class ModelCenter:
         suggestions = plan.suggest(native, pools, options)
         previous = self.state["previous"]
         messages = []
+        plan.check_review(current, pools, options, messages, messages, local=self.local_text)
         inactive = set(_group(_managed(active))) - {plan.CORE, *options}
         if inactive:
             messages.append("部分方案任务的插件未加载。可恢复原配置，或加载对应插件再切换。")
@@ -179,6 +184,20 @@ class ModelCenter:
             label = task["group"] + " · " + task["label"]
             if not item:
                 messages.append(label + "的服务不可用。")
+            elif key == plan.CORE + ".vision_provider" and current[key] == astra_vision.PROVIDER:
+                cfg = self.sc.runtime_tuning
+                scope = cfg.get("astra_vision_scope")
+                if (scope not in ("groups", "groups_private") or not cfg.get("media_understand_reply_enabled")
+                        or cfg.get("media_privacy_strict", True) or lock or self.local_text):
+                    messages.append("安安的 Astra 识图尚未开启或受隐私设置限制。可在配置中心调整。")
+                elif item["images"] is not True:
+                    messages.append("Astra 当前未声明图片能力，无法识图。")
+                else:
+                    where = "群聊和私聊" if scope == "groups_private" else "群聊"
+                    video = ""
+                    if group_video.enabled(cfg):
+                        video = "，群视频会发送采样画面" + ("和音轨" if cfg["astra_group_video"] == "av" else "")
+                    messages.append(f"安安已允许 Astra 处理{where}中选中的图片{video}。内容通过网关发送到上游。")
             elif role == "vision" and not item["vision"]:
                 messages.append(label + "未通过本地识图检查。")
         return dict(revision=revision, pools=pools, form=form, suggested=suggestions,
@@ -205,7 +224,14 @@ class ModelCenter:
             title = "自定义"
             active = self.state["active"]
             seed = active["form"] if active else plan.suggest(native, pools, options)
-            template = next((t for t in self._templates(seed, pools, native) if payload.get("template") == t["id"]), None)
+            if "template_base" in payload:
+                base = plan.validate_form(payload["template_base"])
+                templates = plan.templates(base, pools, native, draft=True)
+            else:
+                templates = self._templates(seed, pools, native)
+            template = next((t for t in templates if payload.get("template") == t["id"]), None)
+            if payload.get("template") and not template:
+                raise ValueError("未知的模型预设，请重新选择。")
             if template:
                 if template["missing"] or template["form"] != form:
                     raise ValueError("预设条件未满足或已修改，请按自定义选择重新预览。")
@@ -225,6 +251,7 @@ class ModelCenter:
             form = {**dict.fromkeys(plan.ROLES, ""), "links": {}, "local_text": False}
             checks = {"notes": ["恢复各插件自己的模型设置，原有独立配置仍会生效。"],
                       "blocked": [], "embedding_change": False}
+            plan.check_review(native, pools, options, checks["notes"], checks["notes"])
         items = plan.tasks(native, current, form)
         old = _managed(self.state["active"])
         changes = []

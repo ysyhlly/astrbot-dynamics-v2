@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter
 
 from ..sdk.model_routes import MODEL_FIELDS
+from . import astra_vision
 from .model_catalog import by_id, preferred, public_id
 
 CORE = "chat_dynamics"
@@ -114,24 +115,29 @@ def suggest(native, pools, options):
     return {**form, "links": links}
 
 
-def templates(form, pools, native, preferred_main=""):
+def templates(form, pools, native, preferred_main="", *, draft=False):
+    """A draft owns its routes and non-text roles. Legacy snapshots still suggest defaults."""
     result = []
     local, vision = preferred(pools), preferred(pools, vision=True)
+    def local_choice(pid):
+        item = by_id(pools, pid) if draft and pid else None
+        return pid if item and item["registered"] and item.get("text", True) and item["structured"] else local
+
     for key, label in TEMPLATES.items():
         preset = {**form, "links": dict(form["links"])}
         missing = []
         if key == "local":
-            preset.update(main=local, local_text=True)
+            preset.update(main=local_choice(form["main"]), local_text=True)
         else:
-            if form["local_text"]:
+            if form["local_text"] and not draft:
                 preset["main"] = preferred_main or native.get(PRIMARY) or form["main"]
             preset["local_text"] = False
-        preset["background"] = local if key == "economy" else ""
-        if key != "quality" and not local:
+        preset["background"] = local_choice(form["background"] or form["main"]) if key == "economy" else ""
+        if key != "quality" and not (preset["background"] if key == "economy" else preset["main"]):
             missing.append("请选择已登记的本机结构化模型")
         if not preset["main"]:
             missing.append("请选择主聊天模型")
-        if not preset["vision"] and vision:
+        if not draft and not preset["vision"] and vision:
             preset["vision"] = vision
         result.append({"id": key, "title": label, "form": preset, "missing": missing})
     return result
@@ -191,6 +197,8 @@ def inspect_plan(form, native, current, pools, options, *, core_local=False):
         if role == "vision" and pid and not (by_id(pools, pid) or {}).get("vision"):
             if key in selected:
                 blocked.append(f"{name}没有通过本地视觉能力检查。")
+            elif key == CORE + ".vision_provider" and pid == astra_vision.PROVIDER:
+                notes.append("安安的 Astra 识图按配置中心的单独授权生效。切换至本地识图后不再向 Astra 发送画面或音轨。")
             else:
                 notes.append(f"{name}的原配置未通过本地识图检查，相关任务可能跳过。")
         if role not in TEXT:
@@ -219,11 +227,7 @@ def inspect_plan(form, native, current, pools, options, *, core_local=False):
         if form[role] and not any(t["role"] == role and t["key"] in selected and selected[t["key"]] == form[role]
                                   for t in metadata()):
             notes.append(f"没有{ROLES[role]}任务使用该选择，保留了独立设置。")
-    analysis, review = WORLD + ".analysis_provider", WORLD + ".review_provider"
-    if (analysis in native and proposed.get(analysis) and proposed[analysis] == proposed.get(review)
-            and not options[WORLD].get("allow_same_provider_for_review")
-            and (analysis in selected or review in selected)):
-        blocked.append("世界要求独立审查，请给见闻审查指定不同模型。")
+    check_review(proposed, pools, options, blocked, notes, local=form["local_text"])
     if (CORE + ".vision_provider" in proposed and VISUAL + ".vision_provider_id" in proposed
             and proposed[CORE + ".vision_provider"] and proposed[VISUAL + ".vision_provider_id"]
             and proposed[CORE + ".vision_provider"] != proposed[VISUAL + ".vision_provider_id"]):
@@ -234,6 +238,28 @@ def inspect_plan(form, native, current, pools, options, *, core_local=False):
         notes.append("仅限制已接管的文本生成。向量、重排、语音、生图、联网工具与其他插件不在此限制内。")
     return {"notes": list(dict.fromkeys(notes)), "blocked": list(dict.fromkeys(blocked)),
             "embedding_change": touched_embeddings}
+
+
+def check_review(proposed, pools, options, blocked, notes, *, local=False):
+    if WORLD not in options:
+        return
+    cfg = options[WORLD]
+    analysis = proposed.get(WORLD + ".analysis_provider") or proposed.get(PRIMARY)
+    review = proposed.get(WORLD + ".review_provider") or proposed.get(PRIMARY)
+    aliases = cfg.get("review_aliases", {row["id"]: [row["id"]] for row in pools["chat"]})
+    allowed = cfg.get("allow_same_provider_for_review")
+    if allowed:
+        notes.append("世界已允许精读和审查使用同一服务，含继承与后备路径。")
+    if not allowed and analysis and (analysis == review or review in aliases.get(analysis, ())):
+        blocked.append("世界要求独立审查，精读与审查解析到同一服务，请指定独立服务。")
+    elif analysis not in aliases or review not in aliases:
+        notes.append("无法确认精读或审查服务，不能验证独立性时将保留待审。")
+    elif not local and not allowed and (fallbacks := cfg.get("review_fallbacks")):
+        overlap = set(fallbacks) & (set(aliases[analysis]) | set(aliases[review]))
+        if overlap:
+            notes.append("后备路径包含精读或审查的同源服务。实际同源时将转人工审核。")
+        else:
+            notes.append("精读或审查可能使用共同的后备服务。实际同源或无法确认独立性时将转人工审核。")
 
 
 def tasks(native, current, form):

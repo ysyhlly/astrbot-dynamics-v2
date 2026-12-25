@@ -8,12 +8,15 @@ import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
-from contextvars import ContextVar
-from dataclasses import dataclass, field
+from contextlib import nullcontext
+from contextvars import Context, ContextVar
 from typing import Any
 
+from . import embedding
 from .embed_cache import EmbedCache
-from .usage import TokenUsageRecord, _as_nonneg_int, usage_details
+from .gateway_scope import _CALLER, _BgJob
+from .gateway_scope import _ScopedLLMGateway as _ScopedLLMGateway
+from .usage import TokenUsageRecord, _as_nonneg_int, parse_usage, token_total
 from .usage import estimate_tokens as estimate_tokens
 from .usage import extract_or_estimate_usage as extract_or_estimate_usage
 
@@ -22,6 +25,7 @@ logger = logging.getLogger("chat_dynamics.sdk.gateway")
 # wait_for runs the backend in a child task. Share one capture per call.
 _CAPTURE: ContextVar[dict[str, Any] | None] = ContextVar("_dynamics_capture", default=None)
 _IN_BG_JOB: ContextVar[str | None] = ContextVar("_dynamics_sdk_in_bg", default=None)
+_PUBLIC_JOB = ContextVar("_dynamics_public_job", default=False)
 _BG_MAX_DEFER_SECONDS = 45.0
 _BG_MIN_ACQUIRE_SECONDS = 60.0
 _SECRET_PATTERNS = (
@@ -53,30 +57,6 @@ def _format_exc(exc: BaseException, *, timeout: float | None = None) -> str:
     return f"{name}: {detail}" if detail else name
 
 
-@dataclass(slots=True)
-class _BgJob:
-    """Queued background job entry with idempotent fail-open ``on_drop`` callback."""
-
-    owner: str
-    name: str
-    factory: Callable[[], Awaitable[Any]]
-    timeout: float | None
-    on_drop: Callable[[], None] | None = None
-    deferrable_umo: str | None = None
-    dropped: bool = False
-    submitted_at: float = field(default_factory=lambda: time.monotonic())
-
-    def fire_drop(self) -> None:
-        if self.dropped:
-            return
-        self.dropped = True
-        if callable(self.on_drop):
-            try:
-                self.on_drop()
-            except Exception as exc:
-                logger.warning("Background task '%s' on_drop callback failed: %s", self.name, exc)
-
-
 class LLMGateway:
     """Resource-bounded gateway keeping concurrency, queues, and token telemetry safe on 2G RAM hosts."""
 
@@ -106,18 +86,31 @@ class LLMGateway:
         self._budget: Any = None
         self._usage_listener: Callable[[TokenUsageRecord], Any] | None = None
         self._embed_cache = EmbedCache()
+        self._embedding_route = None
+        self.chat_generation = 0
+        self._chat_service = None
         self._stats = {
             "inflight": 0, "completed": 0, "errors": 0, "bg_queued": 0, "bg_dropped": 0, "tokens_total": 0,
             "bg_deferred": 0, "bg_requeued": 0, "bg_expired": 0, "bg_max_wait_ms": 0,
         }
 
-    def bind_chat(self, fn: Callable[..., Awaitable[str]] | None) -> None:
+    def bind_chat(self, fn: Callable[..., Awaitable[str]] | None, *, resolve_service=None) -> None:
+        self.chat_generation += 1
+        self._chat_service = resolve_service
         self._backends["chat"] = fn
+
+    def resolve_chat_service(self, provider_id: str):
+        if self._chat_service:
+            return self._chat_service(provider_id)
+        return frozenset({"id:" + provider_id}) if provider_id and self._backends["chat"] else frozenset()
 
     def bind_rerank(self, fn: Callable[..., Awaitable[list[dict[str, Any]]]] | None) -> None:
         self._backends["rerank"] = fn
 
-    def bind_embed(self, fn: Callable[..., Awaitable[list[list[float]]]] | None) -> None:
+    def bind_embed(self, fn: Callable[..., Awaitable[list[list[float]]]] | None, *, resolve_route=None) -> None:
+        if self._backends["embed"] is not fn or self._embedding_route is not resolve_route:
+            self.clear_embed_cache()
+        self._embedding_route = resolve_route
         self._backends["embed"] = fn
 
     def bind_budget(self, budget: Any) -> None:
@@ -126,6 +119,8 @@ class LLMGateway:
 
     def unbind_all(self) -> None:
         """Clear bound host backends, budget scheduler, and embed cache (safe on Core unload/hot-reload)."""
+        self.bind_chat(None)
+        self._embedding_route = None
         self._backends = {"chat": None, "rerank": None, "embed": None}
         self._budget = None
         self._embed_cache.clear()
@@ -187,13 +182,13 @@ class LLMGateway:
     ) -> TokenUsageRecord:
         """Normalize and emit a ``TokenUsageRecord`` to the registered listener (fail-open)."""
         if prompt_tokens is None and completion_tokens is None and total_tokens is None:
-            p, c, t, est, detected_model, cache = usage_details(raw_resp, prompt_text, output_text)
+            p, c, t, est, detected_model, cache, reported, source = parse_usage(raw_resp, prompt_text, output_text)
             if cached_tokens is None:
                 cached_tokens = cache
         else:
             p = _as_nonneg_int(prompt_tokens)
             c = _as_nonneg_int(completion_tokens)
-            t = _as_nonneg_int(total_tokens) if total_tokens is not None else (p + c)
+            t, reported, source = token_total(p, c, total_tokens, bool(estimated))
             est = False if estimated is None else bool(estimated)
             detected_model = ""
         scope = _IN_BG_JOB.get()
@@ -202,15 +197,19 @@ class LLMGateway:
         if call_type in {"decision", "recipient"}:
             background = False
         estimated_flag = est if estimated is None else bool(estimated)
+        session = str(umo or "").strip() or scope or ""
         rec = TokenUsageRecord(
             plugin_id=plugin_id or "chat_dynamics",
             call_type=call_type or "chat",
             provider_id=str(provider_id or ""),
             model=str(detected_model or model or ""),
-            umo=str(umo or scope or ""),
+            umo=session,
+            usage_scope="session" if session else ("public" if _PUBLIC_JOB.get() else "unknown"),
             prompt_tokens=p,
             completion_tokens=c,
-            total_tokens=max(t, p + c),
+            total_tokens=t,
+            reported_total_tokens=reported,
+            total_source=source,
             cached_tokens=cached_tokens if type(cached_tokens) is int and 0 <= cached_tokens <= p else None,
             background=background,
             usage_source=("estimated" if estimated_flag else "reported") if t or p or c else "unknown",
@@ -243,33 +242,43 @@ class LLMGateway:
         if fn is None:
             raise RuntimeError(f"LLMGateway '{kind}' backend is not bound.")
         eff_timeout = self._timeout if timeout is None else timeout
+        pid = str(kwargs.get("provider_id") or "").strip()
+        circuit = getattr(self._budget, "provider_circuit", None)
 
         async def _exec_sem() -> Any:
             loop = asyncio.get_running_loop()
             if self._sem is None or self._sem_loop is not loop:
                 self._sem, self._sem_loop = asyncio.Semaphore(self._limit), loop
             async with self._sem:
-                self._stats["inflight"] += 1
-                try:
-                    res = await asyncio.wait_for(fn(*args, **kwargs), timeout=eff_timeout)
-                    self._stats["completed"] += 1
-                    return res
-                except Exception:
-                    self._stats["errors"] += 1
-                    raise
-                finally:
-                    self._stats["inflight"] -= 1
+                caller = _CALLER.get()
+                if caller is not None and caller._gw is self:
+                    caller.require_active()
+                # SDK jobs and nested replies already hold admission. All paths
+                # must still check the model after waiting for this semaphore.
+                with circuit(pid, nested=True) if callable(circuit) else nullcontext():
+                    self._stats["inflight"] += 1
+                    try:
+                        res = await asyncio.wait_for(fn(*args, **kwargs), timeout=eff_timeout)
+                        self._stats["completed"] += 1
+                        return res
+                    except Exception:
+                        self._stats["errors"] += 1
+                        raise
+                    finally:
+                        self._stats["inflight"] -= 1
 
-        pid = str(kwargs.get("provider_id") or "")
-        if _IN_BG_JOB.get() is not None and self._budget is not None and callable(reg_bg := getattr(self._budget, "register_bg_provider", None)):
-            reg_bg(pid)
+        background = _IN_BG_JOB.get() is not None
         in_fg = bool(getattr(self._budget, "is_in_foreground", lambda: False)())
-        if self._budget is not None and callable(getattr(self._budget, "run", None)) and _IN_BG_JOB.get() is None and not in_fg:
-            purpose = "background" if _autonomy_bg else "routing"
-            wait = 110.0 if _autonomy_bg else max(float(eff_timeout), 15.0)
+        holds = getattr(self._budget, "holds_admission", None)
+        admitted = holds() if callable(holds) else background or in_fg
+        if admitted and not in_fg and callable(reg_bg := getattr(self._budget, "register_bg_provider", None)):
+            reg_bg(pid)
+        if not admitted and callable(getattr(self._budget, "run", None)):
+            purpose = "background" if background or _autonomy_bg else "routing"
+            wait = 110.0 if purpose == "background" else max(float(eff_timeout), 15.0)
             capture = _CAPTURE.get()
             topic_rank = getattr(self._budget, "run_topic_rerank", None)
-            if kind == "rerank" and capture and capture.get("topic") and callable(topic_rank):
+            if purpose == "routing" and kind == "rerank" and capture and capture.get("topic") and callable(topic_rank):
                 return await topic_rank(_exec_sem, provider_id=pid, acquire_timeout=wait,
                                         confirmed=lambda: capture.get("sidecar") is True)
             return await self._budget.run(purpose, _exec_sem, provider_id=pid, acquire_timeout=wait)
@@ -281,13 +290,17 @@ class LLMGateway:
         output_from_res: bool = False, usage_type: str = "", topic_text: str = "",
     ) -> Any:
         t0 = time.perf_counter()
-        capture = {"owner": plugin_id or "chat_dynamics",
+        capture = {"owner": plugin_id or "chat_dynamics", "chat_generation": self.chat_generation,
                    "core_text": plugin_id in ("chat_dynamics", "") and call_type == "chat" and usage_type != "autonomy"}
+        if call_type == "chat" and (trace := kwargs.pop("_service_trace", None)) is not None:
+            capture["service_trace"] = trace
         if call_type == "rerank" and umo and plugin_id == "chat_dynamics" and provider_id and topic_text.strip():
             capture["topic"] = topic_text
         tok = _CAPTURE.set(capture)
         try:
             res = await self._run(call_type, timeout, *args, _autonomy_bg=usage_type == "autonomy", **kwargs)
+            if (trace := capture.get("service_trace")) is not None and "actual" not in trace:
+                trace["actual"] = self.resolve_chat_service(capture.get("provider") or provider_id)
             if capture.get("sidecar") and topic_text:
                 prompt_text = topic_text + "\n" + "\n".join(capture["documents"])
             raw_resp = capture.get("raw")
@@ -356,22 +369,14 @@ class LLMGateway:
         self, texts: list[str], *, provider_id: str = "", timeout: float | None = None,
         plugin_id: str = "", umo: str = "", model: str = "",
     ) -> list[list[float]]:
-        if self._backends.get("embed") is None:
-            raise RuntimeError("LLMGateway 'embed' backend is not bound.")
-        if not texts:
-            return []
+        return await embedding.embed(self, texts, provider_id=provider_id, timeout=timeout,
+                                     plugin_id=plugin_id, umo=umo, model=model)
 
-        async def _fetch(missing: list[str]) -> list[list[float]]:
-            return await self._call_tracked(
-                "embed", prompt_text="\n".join(missing), provider_id=provider_id, timeout=timeout,
-                plugin_id=plugin_id, umo=umo, model=model, args=(missing,), kwargs={"provider_id": provider_id},
-            )
-
-        return await self._embed_cache.get_or_fetch(texts, provider_id=provider_id, fetch=_fetch)
-
-    def _dec_owner(self, owner: str) -> None:
-        if not owner:
+    def _release_owner(self, job: _BgJob) -> None:
+        owner = job.owner
+        if not owner or job.released:
             return
+        job.released = True
         remaining = self._bg_owner_counts.get(owner, 0) - 1
         if remaining <= 0:
             self._bg_owner_counts.pop(owner, None)
@@ -383,18 +388,24 @@ class LLMGateway:
         timeout: float | None = None, plugin_id: str = "", on_drop: Callable[[], None] | None = None,
         deferrable_umo: str | None = None,
     ) -> bool:
+        scope = _CALLER.get()
+        if scope is not None and scope._gw is not self:
+            scope = None
+        if scope is not None and not scope.active():
+            return False
         loop = asyncio.get_running_loop()
         if self._bg_q is None or self._bg_loop is not loop or not any(not t.done() for t in self._bg_tasks):
             self._bg_q = asyncio.Queue(maxsize=self._bg_max)
             self._bg_owner_counts.clear()
             self._bg_inflight.clear()
             self._bg_tasks = [
-                loop.create_task(self._drain(), name=f"dynamics-sdk-bg-{i}")
+                Context().run(loop.create_task, self._drain(), name=f"dynamics-sdk-bg-{i}")
                 for i in range(self._bg_workers)
             ]
             self._bg_loop = loop
-        owner = plugin_id or (name.split(":", 1)[0] if ":" in name else "")
-        job = _BgJob(owner=owner, name=name, factory=coro_factory, timeout=timeout, on_drop=on_drop, deferrable_umo=deferrable_umo)
+        owner = scope._plugin_id if scope is not None else plugin_id or (name.split(":", 1)[0] if ":" in name else "")
+        job = _BgJob(owner=owner, name=name, factory=coro_factory, timeout=timeout, on_drop=on_drop,
+                     deferrable_umo=deferrable_umo, scope=scope, submitted_at=time.monotonic())
         if owner and self._bg_owner_counts.get(owner, 0) >= self._bg_per_plugin_limit:
             self._stats["bg_dropped"] += 1
             logger.warning("LLMGateway per-plugin limit reached for '%s'; dropped '%s'.", owner, name)
@@ -416,6 +427,7 @@ class LLMGateway:
         policy = self._usage_policy
         scope = policy.job_scope(job.owner, job.name, job.deferrable_umo) if policy is not None else None
         bg_tok = _IN_BG_JOB.set(scope or "")
+        public_token = _PUBLIC_JOB.set(scope == "")
         try:
             budget = self._budget
             aged_at = job.submitted_at + _BG_MAX_DEFER_SECONDS
@@ -435,7 +447,8 @@ class LLMGateway:
                         break
                     await asyncio.sleep(delay)
                 admitted = budget is None or time.monotonic() < deadline
-            if job.dropped:
+            if not job.active():
+                job.fire_drop()
                 return None
             age_ms = int((time.monotonic() - job.submitted_at) * 1000)
             self._stats["bg_max_wait_ms"] = max(self._stats["bg_max_wait_ms"], age_ms)
@@ -455,7 +468,7 @@ class LLMGateway:
                             return None
                     except Exception as exc:
                         logger.warning("Usage admission unavailable: %s", type(exc).__name__)
-                return await asyncio.wait_for(job.factory(), timeout=limit)
+                return await asyncio.wait_for(job.invoke(), timeout=limit)
 
             if callable(getattr(budget, "run", None)):
                 return await budget.run(
@@ -465,25 +478,27 @@ class LLMGateway:
             return await execute()
         finally:
             _IN_BG_JOB.reset(bg_tok)
+            _PUBLIC_JOB.reset(public_token)
 
     def _drop_queued(self, owner_filter: str | None = None) -> int:
         if self._bg_q is None:
             return 0
         kept: list[_BgJob] = []
-        dropped = 0
+        dropped: list[_BgJob] = []
         while not self._bg_q.empty():
             job = self._bg_q.get_nowait()
             if owner_filter is None or job.owner == owner_filter:
-                dropped += 1
-                self._dec_owner(job.owner)
+                dropped.append(job)
+                self._release_owner(job)
                 self._bg_q.task_done()
-                job.fire_drop()
             else:
                 kept.append(job)
         for job in kept:
             self._bg_q.put_nowait(job)
             self._bg_q.task_done()  # Balance the original get for the retained job.
-        return dropped
+        for job in dropped:
+            job.fire_drop()
+        return len(dropped)
 
     def cancel_plugin(self, plugin_id: str) -> int:
         """Cancel queued and in-flight background jobs owned by ``plugin_id`` and invoke ``on_drop``."""
@@ -493,6 +508,7 @@ class LLMGateway:
         for task, job in list(self._bg_inflight.items()):
             if job.owner != pid or job.dropped:
                 continue
+            self._release_owner(job)
             # A preemption may already be complete but not yet handled by _drain.
             if task.done() and not task.cancelled() and task.exception() is None:
                 continue
@@ -508,9 +524,12 @@ class LLMGateway:
             requeued, limit = False, (self._timeout if job.timeout is None else job.timeout)
             run_task: asyncio.Task[Any] | None = None
             try:
-                if job.dropped:
+                if not job.active():
+                    job.fire_drop()
                     continue
-                run_task = asyncio.create_task(self._run_bg_job(job, limit), name=f"dynamics-bg-run:{job.name}")
+                run_task = job.context.run(
+                    asyncio.create_task, self._run_bg_job(job, limit), name=f"dynamics-bg-run:{job.name}",
+                )
                 self._bg_inflight[run_task] = job
                 await run_task
             except asyncio.CancelledError:
@@ -524,7 +543,8 @@ class LLMGateway:
                 if (cur := asyncio.current_task()) is not None and cur.cancelling() > 0:
                     raise
             except Exception as exc:
-                if job.dropped:
+                if not job.active():
+                    job.fire_drop()
                     continue
                 if type(exc).__name__ == "BackgroundPreemptedError":
                     try:
@@ -545,7 +565,7 @@ class LLMGateway:
                 if run_task is not None:
                     self._bg_inflight.pop(run_task, None)
                 if not requeued:
-                    self._dec_owner(job.owner)
+                    self._release_owner(job)
                 self._bg_q.task_done()
 
     def stats(self) -> dict[str, int]:
@@ -568,32 +588,3 @@ class LLMGateway:
         self._bg_tasks, self._bg_q, self._bg_loop = [], None, None
         self._bg_owner_counts.clear()
         self._bg_inflight.clear()
-
-
-class _ScopedLLMGateway:
-    """Thin per-extension proxy automatically tagging ``plugin_id`` on all gateway calls."""
-
-    def __init__(self, gateway: LLMGateway, plugin_id: str) -> None:
-        self._gw, self._plugin_id = gateway, plugin_id
-
-    async def chat(self, prompt: str, *, system: str = "", provider_id: str = "", timeout: float | None = None, plugin_id: str = "", umo: str = "", model: str = "", call_type: str = "chat", **kwargs: Any) -> str:
-        return await self._gw.chat(prompt, system=system, provider_id=provider_id, timeout=timeout, plugin_id=plugin_id or self._plugin_id, umo=umo, model=model, call_type=call_type, **kwargs)
-
-    async def rerank(self, query: str, documents: list[str], *, top_n: int | None = None, provider_id: str = "", timeout: float | None = None, plugin_id: str = "", umo: str = "", model: str = "") -> list[dict[str, Any]]:
-        return await self._gw.rerank(query, documents, top_n=top_n, provider_id=provider_id, timeout=timeout, plugin_id=plugin_id or self._plugin_id, umo=umo, model=model)
-
-    async def embed(self, texts: list[str], *, provider_id: str = "", timeout: float | None = None, plugin_id: str = "", umo: str = "", model: str = "") -> list[list[float]]:
-        return await self._gw.embed(texts, provider_id=provider_id, timeout=timeout, plugin_id=plugin_id or self._plugin_id, umo=umo, model=model)
-
-    def submit_background(self, coro_factory: Callable[[], Awaitable[Any]], *, name: str = "bg", timeout: float | None = None, plugin_id: str = "", on_drop: Callable[[], None] | None = None, deferrable_umo: str | None = None) -> bool:
-        return self._gw.submit_background(coro_factory, name=name, timeout=timeout, plugin_id=plugin_id or self._plugin_id, on_drop=on_drop, deferrable_umo=deferrable_umo)
-
-    def cancel_plugin(self, plugin_id: str = "") -> int:
-        return self._gw.cancel_plugin(plugin_id or self._plugin_id)
-
-    def record_usage(self, **kwargs: Any) -> TokenUsageRecord:
-        kwargs.setdefault("plugin_id", self._plugin_id)
-        return self._gw.record_usage(**kwargs)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._gw, name)

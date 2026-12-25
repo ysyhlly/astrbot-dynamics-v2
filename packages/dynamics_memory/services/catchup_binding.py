@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from dataclasses import replace
 
 from chat_dynamics.sdk.growth import group_scope
 
@@ -46,7 +47,7 @@ async def query(runtime, request, *, umo, gid, pid, sender, session=None):
             recent = graph.get("nodes") or recent
     except KeyError:
         pass
-    nodes = {n["msg_id"]: {k: n.get(k) for k in ("user_id", "timestamp", "topic_id")}
+    nodes = {n["msg_id"]: {k: n.get(k) for k in ("user_id", "timestamp", "topic_id", "reply_to_id")}
              for n in recent if n.get("msg_id") and not n.get("is_bot") and n.get("timestamp")}
     return await runtime.store.arun(lambda: summarize(
         runtime, request, umo=umo, gid=gid, pid=pid, sender=sender, nodes=nodes,
@@ -117,6 +118,19 @@ class CatchupBinding:
         if not mid:
             ctx.add_block("catchup", "缺少消息编号，无法核对。仅提示群友用 /补课，不要推测结果。")
             return ctx
+        request = replace(request, trigger_id=mid)
+        if request.mode == "决定":
+            route = ctx.extra["routing"]
+            anchor = str(ctx.extra.get("reply_to_id") or "")
+            if anchor or route.get("explicit_reply_to_bot"):
+                topic = str(route.get("topic_id") or "")
+                if topic == mid:
+                    topic = ""
+                request = replace(request, anchor_id=anchor, topic=topic or ("" if anchor else mid))
+            elif request.topic == mid or (not request.topic and request.seconds == 3600):
+                # The rules router assigns a fresh discussion the trigger's
+                # own id. A missing old topic must never broaden the search.
+                request = replace(request, seconds=3600, recent_choices=True)
         ctx.extra["suppress_optional_media"] = True
         ctx.extra["_local_catchup"] = True
         ctx.extra["no_learning"] = True

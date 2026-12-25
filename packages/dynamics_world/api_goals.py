@@ -64,8 +64,15 @@ def register_goals(handle: Any, book: GoalBook, clock: Any) -> None:
             except (KeyError, TypeError, ValueError) as exc:
                 return {"ok": False, "reason": str(exc)[:80]}
         if action == "outcome":
-            return {"ok": book.response(pid, umo, str(data.get("intent_id") or ""),
-                                        str(data.get("outcome") or ""), time.time(), data.get("refs"))}
+            try:
+                status = book.response_status(pid, umo, str(data.get("intent_id") or ""),
+                                              str(data.get("outcome") or ""), time.time(), data.get("refs"),
+                                              data.get("work_revision"))
+            except ValueError as exc:
+                if str(exc) != "invalid_response":
+                    raise
+                status = "invalid"
+            return {"ok": status in {"recorded", "duplicate"}, "status": status}
         if action == "forget_facet":
             return {"ok": book.agency.remove(pid, umo, str(data.get("facet_id") or ""), int(data.get("revision", 0)), time.time())}
         if action in {"enable", "disable", "setback"}:

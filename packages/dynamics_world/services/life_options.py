@@ -150,7 +150,8 @@ def inspect_world(clock: Any, sub: Any, pid: str, now: float) -> tuple[dict, dic
     """Build a small public frame. Private object identities never enter a multi-group chooser."""
     st = clock.get_state(pid)
     body = st.body or {}
-    energy, hunger, thirst = [int(_normalize_meter(body.get(k), 70)) for k in ("energy", "satiety", "hydration")]
+    # Ignore floating-point noise near whole-number thresholds without quantizing the next tick.
+    energy, hunger, thirst = (round(_normalize_meter(body.get(k), 70), 9) for k in ("energy", "satiety", "hydration"))
     quiet = in_quiet_hours(st.quiet_hours, st.timezone, now)
     blocked = "sleep" if quiet or st.state == "sleep" else "busy" if st.state == "busy" or st.busy_until > now else ""
     slots = [s for s in st.daily_plan if isinstance(s, dict)]
@@ -166,9 +167,9 @@ def inspect_world(clock: Any, sub: Any, pid: str, now: float) -> tuple[dict, dic
     eco = sub.get_ecology(pid, initialize=False)
     frame = {
         "weather": label,
-        "energy": energy,
-        "satiety": hunger,
-        "hydration": thirst,
+        "energy": int(energy),
+        "satiety": int(hunger),
+        "hydration": int(thirst),
         "home": home,
         "ecology": eco["enabled"],
         "blocked": blocked,
@@ -189,6 +190,7 @@ def inspect_world(clock: Any, sub: Any, pid: str, now: float) -> tuple[dict, dic
                 future.get("is_outing")
                 and str(future.get("id", "")).startswith("plan_")
                 and future.get("fact_kind") == "plan"
+                and future.get("plan_source") != "appointment"
                 and not future.get("invitation_id")
                 and not future.get("locked")
                 and 0 < float(future.get("start", 0)) - now <= 2 * HOUR
@@ -213,6 +215,7 @@ def inspect_world(clock: Any, sub: Any, pid: str, now: float) -> tuple[dict, dic
         if (
             str(slot.get("id", "")).startswith("plan_")
             and slot.get("fact_kind") == "plan"
+            and slot.get("plan_source") != "appointment"
             and not slot.get("invitation_id")
         ):
             add("pause", "精力不济，把当前自由时段余下的时间留给休息", {"slot_id": slot["id"]}, urgent=True)

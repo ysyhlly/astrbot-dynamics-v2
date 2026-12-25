@@ -20,6 +20,8 @@ from ..defaults import (
     DEFAULT_DECISION_PROMPT,
     DEFAULT_JOIN_FLOOR,
     DEFAULT_MIN_CONFIDENCE,
+    DEFAULT_NAME_REPLY_THRESHOLD,
+    DEFAULT_QUOTE_REPLY_THRESHOLD,
     PRESENCE_THRESHOLDS,
 )
 from ..models import DecisionInput, ParticipationDecision
@@ -33,7 +35,7 @@ from .decision_codec import (
     parse_decision_answers,
     sanitize_error_detail,
 )
-from .jev_adapter import CURRENT_DECISION_UMO
+from .jev_adapter import CURRENT_DECISION_UMO, HostJevEvaluator
 from .topic_state import stop_reply
 
 logger = logging.getLogger("chat_dynamics.decider")
@@ -214,6 +216,39 @@ class BuiltinParticipationDecider:
             self.calibrated_ambient_sensible_floor = max(0.05, min(0.95, float(calibrated_ambient_sensible_floor)))
         if calibrated_ambient_quote_penalty is not None:
             self.calibrated_ambient_quote_penalty = max(0.0, min(0.30, float(calibrated_ambient_quote_penalty)))
+
+    def configure_from_mapping(self, cfg: dict[str, Any], default_backend: str) -> None:
+        """Resolve the same participation settings for a live scheduler or a replay side."""
+        backend = str(cfg.get("participation_backend") or default_backend)
+        timeout = float(cfg.get("jev_timeout" if backend == "jev" else "decision_llm_timeout", 6.0))
+        self.configure(
+            backend=backend,
+            decision_provider=str(cfg.get("decision_provider") or ""),
+            decision_llm_provider=str(cfg.get("decision_llm_provider") or ""),
+            timeout=min(timeout, float(cfg.get("decision_timeout", 8.0))),
+            reply_probability_threshold=float(cfg.get("reply_probability_threshold", 70.0)),
+            min_confidence=float(cfg.get("jev_min_confidence", DEFAULT_MIN_CONFIDENCE)),
+            quote_reply_threshold=float(cfg.get("quote_reply_threshold", DEFAULT_QUOTE_REPLY_THRESHOLD)),
+            name_reply_threshold=float(cfg.get("name_reply_threshold", DEFAULT_NAME_REPLY_THRESHOLD)),
+            semantic_completion_enabled=bool(cfg.get("semantic_completion_enabled", True)),
+            decision_prompt=str(cfg.get("decision_prompt") or ""),
+            calibrated_ambient_enabled=bool(cfg.get("calibrated_ambient_enabled", DEFAULT_CALIBRATED_AMBIENT_ENABLED)),
+            calibrated_ambient_lively_floor=float(cfg.get("calibrated_ambient_lively_floor", DEFAULT_CALIBRATED_AMBIENT_LIVELY_FLOOR)),
+            calibrated_ambient_sensible_floor=float(cfg.get("calibrated_ambient_sensible_floor", DEFAULT_CALIBRATED_AMBIENT_SENSIBLE_FLOOR)),
+            calibrated_ambient_quote_penalty=float(cfg.get("calibrated_ambient_quote_penalty", DEFAULT_CALIBRATED_AMBIENT_QUOTE_PENALTY)),
+        )
+
+    def for_replay(self, cfg: dict[str, Any]) -> BuiltinParticipationDecider:
+        judge = BuiltinParticipationDecider(self.llm)
+        judge.configure_from_mapping(cfg, self.backend)
+        changed = judge.decision_provider != self.decision_provider
+        evaluator = self._jev_evaluator
+        if isinstance(evaluator, HostJevEvaluator):
+            judge.bind_jev_evaluator(evaluator.for_provider(judge.decision_provider, strict=changed))
+        elif not changed:
+            # A custom evaluator has no contract for selecting another host provider.
+            judge.bind_jev_evaluator(evaluator)
+        return judge
 
     def bind_jev_evaluator(self, fn: JevEvaluator | None) -> None:
         self._jev_evaluator = fn

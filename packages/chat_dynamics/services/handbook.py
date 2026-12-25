@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hmac
 import inspect
 import json
 import re
+import secrets
 from datetime import datetime, timedelta, timezone
 from time import time
 from unicodedata import category, normalize
@@ -34,6 +36,8 @@ LATEST = """SELECT h.* FROM group_handbook h WHERE h.scope=?
                     WHERE v.scope=h.scope AND v.id=h.id)"""
 NUMBER = r"#?([1-9][0-9]{0,9})"
 ARTICLE = r"第([零〇一二三四五六七八九十两0-9]{1,5})条"
+_REVIEW_KEY = secrets.token_bytes(32)
+_REVIEW_TTL = 600
 
 
 def _allowed(scheduler, gid, umo):
@@ -54,6 +58,29 @@ async def _persona(scheduler, umo):
 
 def _scope(umo, gid, persona):
     return json.dumps([umo, gid, persona], ensure_ascii=False)
+
+
+def _review_code(store, scope, row, choice, issued):
+    # A copied command is only valid in the issuing process and store. Neither
+    # the partition key nor the draft needs to appear in a public message.
+    snapshot = [row[k] for k in ("id", "version", "stamp", "kind", "title", "body", "source", "expires")]
+    target = [id(store), scope, snapshot, choice, issued]
+    tag = hmac.digest(_REVIEW_KEY, json.dumps(target).encode(), "sha256").hex()[:32]
+    return f"{issued}.{tag}"
+
+
+def _review_choice(store, scope, row, detail, now):
+    if detail in ("通过", "驳回"):  # Legacy commands typed directly in the room.
+        return detail
+    match = re.fullmatch(r"(通过|驳回) 范围([0-9]{1,12}\.[a-f0-9]{32})", detail or "")
+    if match:
+        choice, code = match.groups()
+        issued = int(code.partition(".")[0])
+        if 0 <= now - issued < _REVIEW_TTL and hmac.compare_digest(
+            code, _review_code(store, scope, row, choice, issued)
+        ):
+            return choice
+    raise ValueError("请指定通过或驳回。若审核范围不符或已过期，请在后台重新审阅。")
 
 
 def _natural(text):
@@ -242,7 +269,8 @@ def _write(store, scope, actor, mid, action, arg, now):
             version += 1
             fields = tuple(row[k] for k in ("kind", "title", "body", "source", "expires"))
             if action == "审核":
-                if row["state"] != "待审核" or detail not in ("通过", "驳回"):
+                detail = _review_choice(store, scope, row, detail, now)
+                if row["state"] != "待审核":
                     return "仅可审核待审核投稿，请指定通过或驳回。"
                 if detail == "通过" and row["expires"] and row["expires"] <= now:
                     return "投稿已过期，无法通过。"
@@ -397,6 +425,10 @@ def _review_page(store, scope, mode, page, key, version):
         item.update(status=_state(row, now), expires_on=_date(row["expires"]), stamp=_stamp(row))
         if version:
             item.update(body=row["body"], source=row["source"])
+            if mode == "pending":
+                item["review_codes"] = {
+                    choice: _review_code(store, scope, row, choice, int(now)) for choice in ("通过", "驳回")
+                }
         items.append(item)
     return {"items": items, "more": len(rows) > 10}
 

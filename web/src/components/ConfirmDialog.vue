@@ -3,6 +3,7 @@ import { computed, nextTick, onUnmounted, ref, watch } from "vue";
 import { confirmState, resolveConfirm } from "@/composables/useConfirm";
 import { createOverlayId, popOverlay, pushOverlay } from "@/composables/useOverlay";
 import AppIcon from "@/components/AppIcon.vue";
+import { switchingMode } from "@/api/client";
 
 const overlayId = createOverlayId("confirm");
 const titleId = `${overlayId}-title`;
@@ -62,6 +63,7 @@ onUnmounted(() => {
     <div
       v-if="confirmState.open"
       class="overlay-backdrop confirm-backdrop"
+      :inert="switchingMode || undefined"
       role="alertdialog"
       aria-modal="true"
       :aria-labelledby="titleId"
@@ -86,7 +88,7 @@ onUnmounted(() => {
         </header>
 
         <div class="modal-body" style="gap: 12px">
-          <p style="margin: 0; line-height: 1.65; font-size: 13.5px">{{ confirmState.message }}</p>
+          <p style="margin: 0; line-height: 1.65; font-size: 13.5px; white-space: pre-line; overflow-wrap: anywhere">{{ confirmState.message }}</p>
 
           <div v-if="confirmState.warning" class="alert" :class="confirmState.danger ? 'alert-danger' : 'alert-warn'">
             <AppIcon name="alert" :size="16" style="flex: none; margin-top: 2px" />

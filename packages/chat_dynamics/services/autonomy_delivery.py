@@ -10,10 +10,10 @@ from typing import Any
 from .. import defaults as d
 from ..sdk import estimate_tokens
 from ..sdk.expression import wrong_voice
-from . import autonomy_life
-from .autonomy_decision import build_speak_prompt, clean_draft
+from . import autonomy_life, autonomy_receipts
+from .autonomy_decision import build_speak_prompt, clean_draft, opening_terms
 from .autonomy_gate import candidate_groups, intent_allows_group, local_day
-from .autonomy_opening import REWRITABLE
+from .autonomy_opening import REWRITABLE, SINGLE_MESSAGE, limited
 from .budget import BackgroundPreemptedError, BudgetBusyError
 from .growth_context import valid_offer
 
@@ -56,13 +56,26 @@ async def check_cue(service: Any, pid: str, umo: str, intent: dict[str, Any]) ->
     return 0
 
 
-def recent_texts(service: Any, pid: str, umo: str, now: float) -> tuple[list[str], list[str]]:
+def recent_texts(service: Any, pid: str, umo: str, now: float) -> tuple[list[str], list[str], list[str]]:
     rows = service.store.fetchall(
-        "SELECT umo,draft_text FROM autonomy_cycles WHERE persona_id=? AND mode='live' AND action='speak' "
-        "AND created_at>=? ORDER BY created_at DESC LIMIT 48", (pid, now - 86400),
+        "SELECT c.umo,c.draft_text,o.outcome FROM autonomy_cycles c LEFT JOIN autonomy_outcomes o "
+        "ON c.cycle_id=o.cycle_id AND c.umo=o.umo WHERE c.persona_id=? AND c.mode='live' AND c.action='speak' "
+        "AND c.created_at>=? ORDER BY c.created_at DESC LIMIT 48", (pid, now - 86400),
     )
     # Only this room's messages go to the drafting model. The rest stay local for deduplication.
-    return [r["draft_text"] for r in rows if r["umo"] == umo], [r["draft_text"] for r in rows]
+    own = [r for r in rows if r["umo"] == umo]
+    unanswered = [r["draft_text"] for r in own if r["outcome"] in {"pending", "ignored", "negative"}]
+    return [r["draft_text"] for r in own], [r["draft_text"] for r in rows], unanswered
+
+
+def repeated_topic(text: str, unanswered: list[str]) -> bool:
+    terms = opening_terms(text)
+    for old in unanswered:
+        other = opening_terms(old)
+        common = terms & other
+        if common and (len(common) >= 2 or common == terms or common == other):
+            return True
+    return False
 
 
 async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, Any], ws: dict[str, Any],
@@ -112,6 +125,8 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
 
     if not current() or not intent_allows_group(intent, umo=umo, group_id=gid):
         return finish("context_changed")
+    if iid and service.repo.delivered_intents([iid]):
+        return finish("already_sent")
     if not await valid_offer(service, pid, umo, intent):
         return finish("source_unavailable")
     cue = 0
@@ -122,7 +137,11 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
     if mode == "shadow" and not service.tuning.get("autonomy_shadow_generate_text", True):
         return finish(prefix + "shadow_candidate", action="speak",
                       decision_json={**decision, "shadow": True, "text_skipped": True})
-    own, previous = recent_texts(service, pid, umo, now)
+    own, previous, unanswered = recent_texts(service, pid, umo, now)
+    single = intent.get("source") in SINGLE_MESSAGE and not post
+    seed = str(intent.get("draft_text") or intent.get("topic") or "")
+    if single and repeated_topic(seed, unanswered):
+        return finish("unanswered_topic")
     lines = service._recent_lines(umo)
     if post:
         previous.append(thought)
@@ -171,6 +190,15 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
         report["decision_json"] = decision
     if error:
         return finish(prefix + error)
+    if single and repeated_topic(text, unanswered):
+        return finish("unanswered_topic")
+    if reading:
+        info = intent.get("reading") or {}
+        basis = seed + " " + str(intent.get("topic") or "")
+        if not limited(info) or (info.get("source_kind") == "ebook" and info.get("watch_mode") in {"book_chapter", "book_excerpt", "full_text"}):
+            basis += " " + str(info.get("digest") or "")[:180]
+        if not opening_terms(basis).intersection(opening_terms(text)):
+            return finish("off_topic")
     if not current():
         return finish("context_changed")
     if mode == "shadow":
@@ -196,7 +224,10 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
         if target is None and intent.get("status") == "pending":
             await mutate("drop", reason="context_changed")
         return finish("context_changed")
-    claim = await mutate("claim")
+    # Create may return a previous intent via its dedupe key, including a postscript.
+    if service.repo.delivered_intents([iid]):
+        return finish("already_sent")
+    claim = await mutate("claim", umo=umo, group_id=gid)
     if not claim.get("ok"):
         return finish(prefix + "claim_failed")
     claimed = ((claim.get("data") or {}).get("intent") or {})
@@ -206,7 +237,7 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
         return finish("source_changed")
 
     def can_send() -> bool:
-        if not current() or service.mode() != "live":
+        if not current() or service.mode() != "live" or service.repo.delivered_intents([iid]):
             return False
         rows = candidate_groups(service.scheduler, service.repo, pid, tuning=service.tuning,
                                 now=elapsed_time(), clock=clock, allow_active=bool(post))
@@ -219,21 +250,28 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
             await mutate("release")
         return finish("context_changed")
 
-    async def before_segment() -> bool:
-        # Budget waits, pacing, moderation and new messages can all invalidate a draft.
-        if not current() or elapsed_time() - now > d.DEFAULT_AUTONOMY_POSTSCRIPT_TTL_SECONDS:
-            return False
-        checked = await mutate("check")
+    async def valid_source() -> bool:
+        checked = await mutate("check", umo=umo, group_id=gid)
         if not checked.get("ok"):
             return False
         row = ((checked.get("data") or {}).get("intent") or {})
+        if reading and (not row.get("reading") or row.get("source") != "reading" or row.get("persona_id") != pid
+                        or row.get("intent_id") != iid or row.get("claimed_by") != cycle_id
+                        or row.get("status") != "claimed" or row.get("payload") != intent.get("payload")):
+            return False
         if not intent_allows_group(row, umo=umo, group_id=gid):
             return False
         if any(row.get(key) != intent.get(key) for key in ("draft_text", "source_ref", "reading") if key in intent):
             return False
         if not await valid_offer(service, pid, umo, row):
             return False
-        if cue and not await check_cue(service, pid, umo, intent):
+        return not cue or bool(await check_cue(service, pid, umo, intent))
+
+    async def before_segment() -> bool:
+        # Budget waits, pacing, moderation and new messages can all invalidate a draft.
+        if not current() or elapsed_time() - now > d.DEFAULT_AUTONOMY_POSTSCRIPT_TTL_SECONDS:
+            return False
+        if not reading and not await valid_source():
             return False
         current_ws = await service._get_world_state(pid)
         if not current_ws or str(current_ws.get("persona_id") or pid) != pid:
@@ -241,10 +279,14 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
         if wrong_voice(text, current_ws.get("character")):
             return False
         clock.update(current_ws.get("clock") or {})
+        # The local World subscription check is last, after the asynchronous state refresh.
+        if reading and not await valid_source():
+            return False
         return can_send()
 
     metadata = {"autonomy_intent_id": iid, "cycle_id": cycle_id, "autonomy": True}
-    if reading:
+    if single:
+        # Core uses this existing flag to cap pacing and merge custom fragments.
         metadata["reading_opener"] = True
     if post:
         metadata["postscript"] = True
@@ -275,20 +317,27 @@ async def draft_and_send(service: Any, *, pid: str, mode: str, group: dict[str, 
         return finish(prefix + "send_blocked:" + why, draft_text=text)
 
     sent_at = float(result.get("sent_at") or now)
-    day = local_day(str(clock.get("timezone") or "Asia/Shanghai"), sent_at)
-    service.repo.bump_quota(umo, day, sent=1, attempts=1, now=sent_at, last_attempt_at=sent_at)
+    timezone = str(clock.get("timezone") or "Asia/Shanghai")
+    day = local_day(timezone, sent_at)
     ids = list(result.get("platform_msg_ids") or [])[:12]
     if intent.get("source") == "goal":
         decision = {**decision, "work_sent": True}
     if intent.get("source") == "life_action":
         decision = {**decision, "life_event": intent.get("source_ref"),
                     "life_operation": (intent.get("payload") or {}).get("operation")}
-    service.repo.add_outcome(cycle_id, umo, iid, sent_at, sent_at + d.DEFAULT_AUTONOMY_OUTCOME_WINDOW_SECONDS,
-                             detail={"platform_msg_ids": ids, "day": day, "bot_id": str(result.get("bot_id") or "")})
-    marked = await mutate("mark_sent", umo=umo)
-    if not marked.get("ok"):
+    actual = "\n".join(seg for seg in result.get("segments") or [] if seg) or text
+    decision = {**decision, "receipt_count": len(ids)}
+    detail = {"platform_msg_ids": ids, "day": day, "timezone": timezone, "persona_id": pid,
+              "bot_id": str(result.get("bot_id") or "")}
+    if decision.get("work_sent"):
+        detail["work_revision"] = (intent.get("payload") or {}).get("work_revision")
+    autonomy_receipts.record_delivery(
+        service, cycle_id, umo, iid, sent_at,
+        detail=detail, decision=decision, draft_text=actual,
+    )
+    marked = await autonomy_receipts.mark_sent(service, pid, cycle_id, iid, umo, sent_at)
+    if not marked:
         logger.warning("Autonomy sent but intent not settled: %s", cycle_id)
     await service._adjust_state(pid, {"social_drive": -6.0 if post else -10.0, "boredom": -3.0 if post else -6.0}, sent_at)
-    actual = "\n".join(seg for seg in result.get("segments") or [] if seg) or text
     return finish("postscript" if post else decision.get("reason") or "sent", action="speak", draft_text=actual,
-                  decision_json={**decision, "receipt_count": len(ids), "intent_settled": bool(marked.get("ok"))})
+                  decision_json={**decision, "intent_settled": marked})

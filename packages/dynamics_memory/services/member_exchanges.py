@@ -28,7 +28,8 @@ def member_turns(store: Any, umo: str, uid: str, persona: str, names: set[str]) 
     result = []
     for row in turns:
         meta = store.loads_json(row.pop("metadata_json"), {})
-        if not isinstance(meta, dict) or (gid and (meta.get("is_private") or meta.get("scope_kind") == "private")):
+        if (not isinstance(meta, dict) or meta.get("social_learning_disabled")
+                or (gid and (meta.get("is_private") or meta.get("scope_kind") == "private"))):
             continue
         answer = by_ref.get((row["persona_id"], row["message_id"]))
         row["answer"] = (answer["text"] if answer and 0 <= answer["timestamp"] - row["timestamp"] <= 180 else "")
@@ -38,7 +39,19 @@ def member_turns(store: Any, umo: str, uid: str, persona: str, names: set[str]) 
         else:
             addressed = bool(meta.get("mentions_bot") or meta.get("reply_to_bot")
                              or any(len(n) >= 2 and n in row["text"].casefold() for n in names))
-        row["interaction"] = bool(row["answer"] or addressed)
+        # A bot can interject after the speaker addressed another human. Even a
+        # correctly linked bot reply does not change whom that sentence addressed.
+        dest = str(meta.get("reply_to_sender_id") or meta.get("reply_sender_id") or meta.get("quoted_author_id") or "")
+        bot = str(meta.get("bot_id") or meta.get("self_id") or "")
+        peers = {str(v) for v in meta.get("mentioned_ids", [])} if isinstance(meta.get("mentioned_ids"), list) else set()
+        if dest and not (meta.get("reply_to_bot") and not bot):
+            peers.add(dest)
+        peers.difference_update({"", "bot", "self", bot, uid})
+        peer_directed = bool(peers or (isinstance(target, dict) and target.get("kind") == "other"))
+        if peer_directed:
+            row["answer"] = ""
+        row["to_peer"] = peer_directed
+        row["interaction"] = not peer_directed and bool(row["answer"] or addressed)
         result.append(row)
     return result
 
@@ -54,7 +67,8 @@ def filter_memories(store: Any, umo: str, persona: str, rows: list[dict]) -> lis
     for start in range(0, len(ids), 400):
         part = ids[start:start + 400]
         valid.update(row["id"] for row in store.fetchall(
-            "SELECT id FROM evidence WHERE umo=? AND hidden=0 AND "
+            "SELECT id FROM evidence WHERE umo=? AND hidden=0 AND json_valid(metadata_json) "
+            "AND coalesce(json_extract(metadata_json,'$.social_learning_disabled'),0)=0 AND "
             "((persona_id=? AND group_id=?) OR (persona_id='' AND group_id='')) "
             f"AND id IN ({','.join('?' for _ in part)})", (umo, persona, gid, *part)))
     return [r for r, linked in zip(rows, refs, strict=True) if linked <= valid]

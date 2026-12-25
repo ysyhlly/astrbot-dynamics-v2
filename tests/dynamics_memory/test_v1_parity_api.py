@@ -429,11 +429,12 @@ def test_config_persistence_batch_reviews_stats_breakdown_and_export(tmp_path: P
 
         # 3. Batch review approve/reject
         ev = plugin.store.add_evidence(EvidenceTurn(umo=umo, sender_id="u1", sender_name="Kai", text="群黑话示例"))
+        ev2 = plugin.store.add_evidence(EvidenceTurn(umo=umo, sender_id="u2", text="另一个群黑话示例"))
         r1 = plugin.learning_service.propose_trait(
-            umo=umo, persona_id="", category="slang", trait_key="词A", value={"text": "意思A"}, evidence_ids=[ev.id]
+            umo=umo, persona_id="", category="slang", trait_key="词A", value={"text": "意思A"}, evidence_ids=[ev.id, ev2.id]
         )["review"]["id"]
         r2 = plugin.learning_service.propose_trait(
-            umo=umo, persona_id="", category="slang", trait_key="词B", value={"text": "意思B"}, evidence_ids=[ev.id]
+            umo=umo, persona_id="", category="slang", trait_key="词B", value={"text": "意思B"}, evidence_ids=[ev.id, ev2.id]
         )["review"]["id"]
         st, batch = asyncio.run(
             core.web_host.dispatch_http(

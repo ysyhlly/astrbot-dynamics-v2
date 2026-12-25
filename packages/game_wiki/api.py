@@ -200,11 +200,17 @@ def register_wiki_api(
 
     async def _page(query: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
         params = {**(query or {}), **(body or {})}
+        try:
+            budget = int(params.get("max_chars") or 0)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "max_chars 应为整数。"}
         return await service.get_page(
             str(params.get("game") or ""),
             str(params.get("title") or ""),
             source_id=str(params.get("source_id") or ""),
             section=str(params.get("section") or ""),
+            max_chars=budget,
+            include_esports=str(params.get("esports") or "").lower() in {"1", "true", "yes"},
             force_refresh=str(params.get("force_refresh") or "").lower() in {"1", "true", "yes"},
         )
 

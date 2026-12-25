@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, ref } from "vue";
 import { apiGet } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmDiscardDirty } from "@/composables/useSafety";
+import { useLatestRequest } from "@/composables/useLatestRequest";
 import AppIcon from "@/components/AppIcon.vue";
 import SchemaConfigEditor from "@/components/SchemaConfigEditor.vue";
 import MemoryRecordsTab from "@/views/memory/MemoryRecordsTab.vue";
@@ -82,18 +83,24 @@ const chronicleRef = ref<InstanceType<typeof MemoryChronicleTab> | null>(null);
 const availableUmos = computed(() => stats.value.umos ?? []);
 const quickUmos = computed(() => availableUmos.value.slice(0, 5));
 
+const beginStats = useLatestRequest();
 async function loadStats() {
+  const latest = beginStats();
+  const room = umoFilter.value;
   try {
     const res = await apiGet<MemoryStats>(`${props.apiPrefix}/stats`, {
-      umo: umoFilter.value || undefined,
+      umo: room || undefined,
     });
+    if (!latest() || room !== umoFilter.value) return;
     stats.value = res ?? {};
   } catch (err) {
+    if (!latest() || room !== umoFilter.value) return;
     pushToast(`加载记忆总览失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 async function selectUmo(next: string) {
+  if (next !== umoFilter.value) stats.value = { umos: availableUmos.value };
   umoFilter.value = next;
   await loadStats();
 }
@@ -241,10 +248,10 @@ onMounted(() => {
         </div>
         <select
           v-if="availableUmos.length > 5"
-          v-model="umoFilter"
+          :value="umoFilter"
           class="select"
           style="width: 220px"
-          @change="selectUmo(umoFilter)"
+          @change="selectUmo(($event.target as HTMLSelectElement).value)"
         >
           <option value="">切换其他会话...</option>
           <option v-for="u in availableUmos" :key="u" :value="u">{{ u }}</option>
@@ -311,3 +318,5 @@ onMounted(() => {
     />
   </div>
 </template>
+
+

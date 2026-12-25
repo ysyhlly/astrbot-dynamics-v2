@@ -49,6 +49,26 @@ def _sanitize_rollout_history(raw_history: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _batch_receipt(sess: UMOSession, msg_id: str, ctx: Any) -> dict[str, list[str]]:
+    """Only the DAG records actual merge membership. Never infer it from nearby text."""
+    dag = getattr(sess, "dag", None)
+    if (sess.is_private or not msg_id or not getattr(ctx, "group_id", "")
+            or getattr(dag, "umo", None) != ctx.umo or "\n" not in ctx.trigger_text):
+        return {}
+    nodes = getattr(dag, "nodes", {})
+    primary = nodes.get(msg_id)
+    if not primary or primary.metadata.get("multi_speaker_ambient") or primary.text != ctx.trigger_text:
+        return {}
+    parts = [n for n in nodes.values() if n is primary or n.metadata.get("merged_into") == msg_id]
+    if len(parts) < 2:
+        return {}
+    if len(parts) > 16 or any(n.is_bot or n.user_id != ctx.sender_id or not n.msg_id or any(
+        n.metadata.get(k) for k in ("deleted", "recalled", "hidden", "image_blocked", "no_learning")
+    ) for n in parts):
+        return {}
+    return {"trigger_msg_ids": [n.msg_id for n in sorted(parts, key=lambda n: n.timestamp)]}
+
+
 def _build_reply_sent_metadata(
     *, sess: UMOSession, bot_msg_id: str, msg_id: str, vibe_mode: GroupChatMode, is_direct: bool, is_ongoing: bool,
     draft_text: str, sent_att_records: list[dict[str, Any]], reply_ctx: Any = None, platform_msg_ids: list[str] | None = None,
@@ -63,6 +83,7 @@ def _build_reply_sent_metadata(
     injected_memory_ids = _coerce_unique_ints(extra_map.get("injected_memory_ids"), extra_map.get("memory_injected_ids"))
     return {
         "bot_msg_id": bot_msg_id, "trigger_msg_id": msg_id, "platform_msg_ids": list(platform_msg_ids or ()),
+        **_batch_receipt(sess, msg_id, reply_ctx),
         "attachments": sent_att_records, "staged_sticker_ids": staged_sticker_ids, "injected_memory_ids": injected_memory_ids,
         "trigger_sender_id": str(getattr(reply_ctx, "sender_id", "") or ""),
         **({"no_learning": True} if extra_map.get("no_learning") else {}),

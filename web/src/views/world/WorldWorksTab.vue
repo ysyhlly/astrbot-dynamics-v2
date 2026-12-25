@@ -22,6 +22,7 @@ interface WorkChapter {
 
 interface CreativeWork {
   project_id: string;
+  revision?: number;
   title: string;
   outline?: string;
   concept?: string;
@@ -69,6 +70,11 @@ const activeWork = ref<CreativeWork | null>(null);
 const chapterEditorOpen = ref(false);
 const chapterBusy = ref(false);
 const chapterDraft = reactive({ title: "", text: "", section: 1 });
+const chapterChars = computed(() => Array.from(chapterDraft.text).length);
+const chapterError = computed(() => {
+  if (!chapterDraft.text.trim()) return "章节正文不能为空";
+  return chapterChars.value > 1000 ? "每节正文最多 1000 字，请分节保存" : "";
+});
 
 // Note Reader Modal
 const noteModalOpen = ref(false);
@@ -105,7 +111,7 @@ function workChapters(w: CreativeWork): WorkChapter[] {
 
 function workCharCount(w: CreativeWork): number {
   if (w.total_chars != null) return w.total_chars;
-  return workChapters(w).reduce((sum, c) => sum + (c.text?.length ?? 0), 0);
+  return workChapters(w).reduce((sum, c) => sum + Array.from(c.text || "").length, 0);
 }
 
 function workExcerpt(w: CreativeWork): string {
@@ -184,12 +190,23 @@ function exportNoteMarkdown(n: CarrierNote) {
 }
 
 async function submitChapter(action: "write" | "revise" | "finish" | "delete") {
-  if (!activeWork.value) return;
+  const project = activeWork.value;
+  if (!project || chapterBusy.value) return;
+  const editing = action === "write" || action === "revise";
+  if (editing && chapterError.value) {
+    pushToast(chapterError.value, "error");
+    return;
+  }
+  const { title, text, section } = chapterDraft;
+  if (action === "revise" && (!Number.isInteger(section) || section < 1)) {
+    pushToast("请选择要修订的节号", "error");
+    return;
+  }
   if (action === "delete") {
     const ok = await confirmAction({
       title: "删除创作作品",
-      target: `《${activeWork.value.title}》`,
-      message: `确定永久删除作品《${activeWork.value.title}》及其全部手稿章节吗？建议先导出 .md 备份。`,
+      target: `《${project.title}》`,
+      message: `确定永久删除作品《${project.title}》及其全部手稿章节吗？建议先导出 .md 备份。`,
       confirmLabel: "确认删除作品",
       danger: true,
       highDanger: true,
@@ -198,29 +215,37 @@ async function submitChapter(action: "write" | "revise" | "finish" | "delete") {
   }
   chapterBusy.value = true;
   try {
-    await apiPost(`${props.apiPrefix}/projects`, {
+    const raw = await apiPost(`${props.apiPrefix}/projects`, {
       persona_id: props.personaId,
-      project_id: activeWork.value.project_id,
+      project_id: project.project_id,
       action,
-      title: chapterDraft.title.trim(),
-      text: chapterDraft.text,
-      section: chapterDraft.section,
+      ...(editing ? { expected_revision: project.revision, title: title.trim(), text, section } : {}),
     });
-    void logAudit("world", `work_${action}`, { project_id: activeWork.value.project_id, title: activeWork.value.title });
+    const updated = unwrapWorld<CreativeWork>(raw);
+    if (editing) {
+      const parts = updated?.parts ?? [];
+      const saved = parts[action === "write" ? parts.length - 1 : section - 1];
+      if (updated?.project_id !== project.project_id || saved?.text !== text) {
+        throw new Error("保存结果与提交的正文不一致，已保留输入，请刷新核对");
+      }
+    }
+    void logAudit("world", `work_${action}`, { project_id: project.project_id, title: project.title });
     pushToast(action === "delete" ? "已删除作品" : "作品已更新", "success");
-    if (action === "delete") {
+    if (action === "delete" && activeWork.value === project) {
       readerOpen.value = false;
       activeWork.value = null;
     }
     await loadWorks();
-    if (activeWork.value) {
+    if (activeWork.value === project) {
       const refreshed = [...works.value, ...commitments.value].find(
-        (x) => x.project_id === activeWork.value?.project_id,
+        (x) => x.project_id === project.project_id,
       );
       if (refreshed) activeWork.value = refreshed;
+      if (editing && chapterDraft.text === text && chapterDraft.section === section && chapterDraft.title === title) {
+        chapterDraft.text = "";
+        chapterEditorOpen.value = false;
+      }
     }
-    chapterDraft.text = "";
-    chapterEditorOpen.value = false;
     emit("changed");
   } catch (err) {
     pushToast(`更新作品失败：${err instanceof Error ? err.message : String(err)}`, "error");
@@ -454,7 +479,7 @@ onMounted(loadWorks);
                 <span v-if="ch.revised" class="badge badge-info">已润色</span>
               </div>
               <span class="muted mono" style="font-size: 11px">
-                {{ (ch.text || "").length }} 字
+                {{ Array.from(ch.text || "").length }} 字
                 <template v-if="ch.created_at"> · {{ formatDate(ch.created_at) }}</template>
               </span>
             </div>
@@ -472,7 +497,11 @@ onMounted(loadWorks);
             <input v-model="chapterDraft.title" class="input" placeholder="章节标题" />
             <input v-model.number="chapterDraft.section" type="number" step="1" min="1" class="input" placeholder="节号" />
           </div>
-          <textarea v-model="chapterDraft.text" class="textarea" rows="6" placeholder="输入章节正文..." />
+          <textarea v-model="chapterDraft.text" class="textarea" rows="6" placeholder="输入章节正文..." :aria-invalid="!!chapterError" />
+          <span class="muted" aria-live="polite">
+            {{ chapterChars }} / 1000 字
+            <strong v-if="chapterDraft.text && chapterError" style="color: var(--ds-danger)">{{ chapterError }}</strong>
+          </span>
           <div class="row">
             <button type="button" class="btn btn-sm btn-primary" :disabled="chapterBusy" @click="submitChapter('write')">
               写入新章节

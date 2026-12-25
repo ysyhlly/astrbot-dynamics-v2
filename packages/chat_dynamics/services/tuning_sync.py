@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import inspect
 import re
-import uuid
 from typing import TYPE_CHECKING, Any
 
-from .. import defaults as d
 from ..defaults import (
     AMBIENT_BUDGET_PER_MINUTE,
     DEFAULT_AMBIENT_COOLDOWN_SECONDS,
@@ -24,13 +22,11 @@ from ..defaults import (
     DEFAULT_MAX_FRAGMENT_CHARS,
     DEFAULT_MAX_FRAGMENTS,
     DEFAULT_MAX_REPLY_FRAGMENTS,
-    DEFAULT_NAME_REPLY_THRESHOLD,
     DEFAULT_ONGOING_THREAD_WINDOW_SECONDS,
     DEFAULT_OPENING_FLOOR_WAIVE_ON_SLOW_GEN,
     DEFAULT_PENDING_INPUT_SOFT_TIMEOUT,
     DEFAULT_PENDING_INPUT_TIMEOUT,
     DEFAULT_PRIVATE_DELAY_SCALE,
-    DEFAULT_QUOTE_REPLY_THRESHOLD,
     DEFAULT_REPLY_CONTEXT_TIMEOUT_SECONDS,
     DEFAULT_REPLY_HISTORY_MESSAGES,
     DEFAULT_SPECULATIVE_PREFETCH_ENABLED,
@@ -50,13 +46,15 @@ from .delivery_control import (
     trigger_user_barge_in,
     unregister_active_delivery,
 )
+from .graph_identity import ALL
 from .room_rhythm import SINGLE_POINT_BATCH_PROMPT_ZH
+from .turn_lifecycle import current_turn
+from .turn_resolution import resolve_batch_dag_node
 
 __all__ = ["ActiveDelivery", "apply_homeostatic_context", "apply_post_decision_gates", "await_cancellable", "build_reply_goal_block", "cancel_active_delivery", "canonicalize_turn_metadata", "collect_staged_attachments", "configure_budget_safe", "default_runtime_tuning", "deliver_paced_segments", "emit_idle_ticks", "evict_session_runtime", "handle_post_decision_wait", "is_ambient_skip_reply", "register_active_delivery", "resolve_auto_quote_msg_id", "resolve_batch_dag_node", "restore_persisted_state", "sync_runtime_tuning", "trigger_user_barge_in", "unregister_active_delivery"]
 
 if TYPE_CHECKING:
     from ..models import DebounceResult, ParticipationDecision
-    from .graph import ConversationDAG, ConversationNode
     from .room_rhythm import BatchPlan
     from .scheduler import CoreDialogueScheduler
 
@@ -175,27 +173,7 @@ def sync_runtime_tuning(scheduler: CoreDialogueScheduler, cfg: dict[str, Any]) -
         ongoing_thread_window=float(cfg.get("ongoing_thread_window_seconds", DEFAULT_ONGOING_THREAD_WINDOW_SECONDS)),
         history_messages=int(cfg.get("reply_history_messages", DEFAULT_REPLY_HISTORY_MESSAGES)),
     )
-    dec_timeout = float(
-        cfg.get("jev_timeout", 6.0)
-        if cfg.get("participation_backend") == "jev"
-        else cfg.get("decision_llm_timeout", 6.0)
-    )
-    scheduler.decider.configure(
-        backend=str(cfg.get("participation_backend") or scheduler.config.participation_backend),
-        decision_provider=str(cfg.get("decision_provider") or ""),
-        decision_llm_provider=str(cfg.get("decision_llm_provider") or ""),
-        timeout=min(dec_timeout, float(cfg.get("decision_timeout", 8.0))),
-        reply_probability_threshold=float(cfg.get("reply_probability_threshold", 70.0)),
-        min_confidence=float(cfg.get("jev_min_confidence", 0.60)),
-        quote_reply_threshold=float(cfg.get("quote_reply_threshold", DEFAULT_QUOTE_REPLY_THRESHOLD)),
-        name_reply_threshold=float(cfg.get("name_reply_threshold", DEFAULT_NAME_REPLY_THRESHOLD)),
-        semantic_completion_enabled=bool(cfg.get("semantic_completion_enabled", True)),
-        decision_prompt=str(cfg.get("decision_prompt") or ""),
-        calibrated_ambient_enabled=bool(cfg.get("calibrated_ambient_enabled", d.DEFAULT_CALIBRATED_AMBIENT_ENABLED)),
-        calibrated_ambient_lively_floor=float(cfg.get("calibrated_ambient_lively_floor", d.DEFAULT_CALIBRATED_AMBIENT_LIVELY_FLOOR)),
-        calibrated_ambient_sensible_floor=float(cfg.get("calibrated_ambient_sensible_floor", d.DEFAULT_CALIBRATED_AMBIENT_SENSIBLE_FLOOR)),
-        calibrated_ambient_quote_penalty=float(cfg.get("calibrated_ambient_quote_penalty", d.DEFAULT_CALIBRATED_AMBIENT_QUOTE_PENALTY)),
-    )
+    scheduler.decider.configure_from_mapping(cfg, scheduler.config.participation_backend)
     waive_floor = bool(cfg.get("opening_floor_waive_on_slow_gen", DEFAULT_OPENING_FLOOR_WAIVE_ON_SLOW_GEN))
     scheduler.pacer.configure(
         chars_per_second=float(cfg.get("chars_per_second", DEFAULT_CHARS_PER_SECOND)),
@@ -226,6 +204,8 @@ def sync_runtime_tuning(scheduler: CoreDialogueScheduler, cfg: dict[str, Any]) -
         {
             "reply_prompt": str(cfg.get("reply_prompt") or "").strip(),
             "vision_provider": str(cfg.get("vision_provider") or "").strip(),
+            "astra_vision_scope": cfg.get("astra_vision_scope", "off"),
+            "astra_group_video": cfg.get("astra_group_video", "off"),
             "media_understand_reply_enabled": bool(cfg.get("media_understand_reply_enabled", False)),
             "media_privacy_strict": bool(cfg.get("media_privacy_strict", True)),
             "media_input_mode": str(cfg.get("media_input_mode") or "off"),
@@ -321,6 +301,7 @@ def apply_post_decision_gates(
         used, last_ts = scheduler._peer_bot_rounds.get(pkey, (0, 0.0))
         reset_sec = max(60.0, float(scheduler.runtime_tuning.get("peer_bot_reset_seconds", 1800.0)))
         if last_ts and (now - last_ts) >= reset_sec:
+            scheduler._peer_bot_rounds.pop(pkey, None)
             used = 0
         if used >= int(scheduler.runtime_tuning.get("peer_bot_max_rounds", 3)):
             scheduler._peer_bot_rounds[pkey] = (used, now)
@@ -421,6 +402,9 @@ def canonicalize_turn_metadata(
             if (s := str(m or "").strip()) and s not in raw_mentions:
                 raw_mentions.append(s)
     clean_mentions = list(dict.fromkeys(str(m).strip() for m in raw_mentions if str(m).strip()))
+    if any(uid.casefold() in ALL for uid in clean_mentions):
+        meta["at_all"] = True
+        clean_mentions = [uid for uid in clean_mentions if uid.casefold() not in ALL]
     clean_bot_id = str(bot_id or "").strip()
     meta["mentioned_ids"] = clean_mentions
     meta["reply_to_id"] = str(reply_to_id or "").strip()
@@ -439,16 +423,20 @@ def collect_staged_attachments(staged_turn: Any, ctx_extra: dict[str, Any]) -> l
     for key in ("staged_attachments", "_staged_attachments"):
         if isinstance(vals := ctx_extra.get(key), list):
             raw.extend(a for a in vals if isinstance(a, dict))
+    return unique_attachments(raw)
+
+
+def unique_attachments(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep first metadata and order, including distinct inline images."""
     out: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str, str]] = set()
+    seen: set[tuple[str, ...]] = set()
     for att in raw:
-        sig = (
-            str(att.get("type") or ""),
-            str(att.get("sticker_id") or ""),
-            str(att.get("file_path") or ""),
-            str(att.get("url") or ""),
-        )
-        if sig not in seen:
+        if not isinstance(att, dict):
+            continue
+        sig = tuple(str(att.get(key) or "").strip() for key in ("type", "sticker_id", "file_path"))
+        if not sig[-1]:
+            sig += (str(att.get("url") or ""), str(att.get("base64") or ""))
+        if not any(sig[1:]) or sig not in seen:
             seen.add(sig)
             out.append(dict(att))
     return out
@@ -464,78 +452,6 @@ def evict_session_runtime(scheduler: CoreDialogueScheduler, umo: str) -> None:
             scheduler._speaker_activity.pop(scope, None)
     for pkey in [k for k in scheduler._peer_bot_rounds if k[0] == umo]:
         scheduler._peer_bot_rounds.pop(pkey, None)
-
-
-def resolve_batch_dag_node(
-    dag: ConversationDAG,
-    plan: BatchPlan,
-    turn: DebounceResult,
-    *,
-    bot_id: str,
-    now: float,
-) -> tuple[ConversationNode, str, str, dict[str, Any]]:
-    """Resolve/update the primary DAG node for a planned batch without polluting multi-speaker nodes."""
-    primary = plan.primary_item
-    target_uid = primary.user_id or turn.user_id
-    primary_mid = primary.msg_id or turn.last_msg_id
-    target_text = plan.consolidated_text or turn.consolidated_text
-    same_items = [it for it in plan.target_items if not it.user_id or it.user_id == target_uid]
-    first_reply_id = next((it.reply_to_id for it in same_items if it.reply_to_id), "")
-    if not first_reply_id:
-        first_reply_id = primary.reply_to_id or ("" if plan.multi_speaker_ambient else turn.first_reply_to_id)
-    merged_mentions = list(dict.fromkeys(u for it in same_items for u in it.mentioned_users))
-    if plan.has_direct_anchor and bot_id and bot_id not in merged_mentions:
-        if any(bot_id in it.mentioned_users for it in plan.target_items):
-            merged_mentions.append(bot_id)
-
-    node = dag.nodes.get(primary_mid)
-    if node is None:
-        node = dag.add_message(
-            msg_id=primary_mid or f"t_{uuid.uuid4().hex[:10]}",
-            user_id=target_uid,
-            sender_name=primary.sender_name or target_uid,
-            text=target_text,
-            timestamp=now,
-            reply_to_id=first_reply_id,
-            mentioned_users=merged_mentions,
-        )
-    else:
-        target_speakers = {it.user_id for it in plan.target_items if it.user_id}
-        if not plan.multi_speaker_ambient and len(target_speakers) <= 1:
-            # Exclude items kept as standalone nodes in DAG (e.g. unmerged `[图片]` nodes) so
-            # `[Recent Conversation]` does not duplicate `[图片]` or inject synthetic `[图片]\n<text>`.
-            dag_items = [
-                it
-                for it in plan.target_items
-                if it.msg_id == primary_mid
-                or it.msg_id in plan.merged_msg_ids
-                or not (it.msg_id and it.msg_id in dag.nodes)
-            ]
-            dag_text = "\n".join(it.text.strip() for it in dag_items if it.text and it.text.strip())
-            node.text = dag_text or target_text
-        node.mentioned_users = list(dict.fromkeys([*node.mentioned_users, *merged_mentions]))
-        if not node.reply_to_id and first_reply_id:
-            node.reply_to_id = first_reply_id
-        if not (node.metadata.get("reply_to_sender_id") or node.metadata.get("reply_sender_id")):
-            for it in same_items:
-                if it.msg_id and (prev_n := dag.nodes.get(it.msg_id)) is not None and (prev_n.metadata.get("reply_to_sender_id") or prev_n.metadata.get("reply_sender_id") or prev_n.metadata.get("reply_image_attachments")):
-                    for rk in ("reply_to_sender_id", "reply_to_sender_name", "reply_to_text", "reply_sender_id", "reply_sender_name", "reply_text", "reply_image_attachments"):
-                        if prev_n.metadata.get(rk):
-                            node.metadata.setdefault(rk, prev_n.metadata[rk])
-                    break
-
-    reply_meta = {
-        k: node.metadata[k]
-        for k in ("reply_to_sender_id", "reply_to_sender_name", "reply_to_text", "reply_sender_id", "reply_sender_name", "reply_text", "reply_image_attachments")
-        if node.metadata.get(k)
-    }
-    if node.reply_to_id:
-        if not node.parent_ids:
-            dag.connect_quote(node)
-        reply_meta["reply_to_id"] = node.reply_to_id
-    if node.mentioned_users:
-        reply_meta["mentioned_ids"] = list(node.mentioned_users)
-    return node, target_uid, target_text, reply_meta
 
 
 async def handle_post_decision_wait(
@@ -555,7 +471,7 @@ async def handle_post_decision_wait(
     dec_input: Any = None,
 ) -> bool:
     """Handle superseding or semantic `wait_for_completion` deferral; returns True if turn stops here."""
-    if not scheduler.debounce.is_turn_current(turn):
+    if not current_turn(scheduler, sess, turn):
         return True
     if not decision.wait_for_completion:
         if not (keep_judging_on_reply and decision.should_reply and not eff_shadow):
@@ -563,7 +479,7 @@ async def handle_post_decision_wait(
         return False
 
     coalesce_n = int(turn.metadata.get("coalesce_count") or 0)
-    if plan.multi_speaker_ambient or coalesce_n >= DEFAULT_MAX_BARGE_IN_COALESCES:
+    if eff_shadow or plan.multi_speaker_ambient or coalesce_n >= DEFAULT_MAX_BARGE_IN_COALESCES:
         scheduler.debounce.finish_judging(turn)
         return False
     own_items = [it for it in plan.target_items if not it.user_id or it.user_id == target_uid] or [plan.primary_item]
@@ -588,6 +504,8 @@ async def handle_post_decision_wait(
 
         capture_decision_snapshot(scheduler, dec_input, decision, action_override=action)
     async with sess.lock:
+        if not current_turn(scheduler, sess, turn):
+            return True
         sess.last_decision = decision
         scheduler._persist_session_locked(sess, vibe_mode)
     return True

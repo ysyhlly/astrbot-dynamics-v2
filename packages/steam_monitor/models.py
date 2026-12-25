@@ -18,6 +18,7 @@ class PlayerBinding:
     last_persona_name: str = ""
     last_avatar_url: str = ""
     updated_at: float = 0.0
+    profile_synced_at: float = 0.0
 
     @property
     def display_name(self) -> str:
@@ -32,6 +33,7 @@ class PlayerBinding:
             "last_avatar_url": self.last_avatar_url,
             "display_name": self.display_name,
             "updated_at": float(self.updated_at),
+            "profile_synced_at": float(self.profile_synced_at),
         }
 
 
@@ -44,6 +46,7 @@ class GroupSettings:
     rank_push_enabled: bool = False
     rank_push_global: bool = False
     updated_at: float = 0.0
+    monitor_epoch: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +166,7 @@ class AchievementEvent:
     icon_url: str
     global_percent: float | None
     unlocked_at: float
+    time_source: str = "legacy"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -177,6 +181,7 @@ class AchievementEvent:
             "icon_url": self.icon_url,
             "global_percent": self.global_percent,
             "unlocked_at": float(self.unlocked_at),
+            "time_source": self.time_source,
         }
 
 

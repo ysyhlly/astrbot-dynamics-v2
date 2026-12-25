@@ -175,6 +175,8 @@ def build_decision_state(inp: DecisionInput, *, decision_prompt: str = DEFAULT_D
         conv["quote"] = {k: v for k, v in (("to_id", q_sid), ("to_name", q_sname), ("text", q_text)) if v}
     if mentions := [str(m).strip() for m in (meta.get("mentioned_ids") or ()) if str(m).strip()]:
         conv["mentions"] = mentions[:8]
+    if meta.get("at_all"):
+        conv["at_all"] = True
     # Keep conversation & routing first so short-window (512-token) classifiers never truncate recipient/text cues.
     conv["history"] = _compact_history(inp.recent_history, limit=8)
     state: dict[str, Any] = {
@@ -378,7 +380,7 @@ def map_answers_to_decision(
 
 def _eligible_for_calibrated_ambient(inp: DecisionInput, *, raw_reason: str) -> bool:
     """Check strict safety guards before promoting an ambient turn via calibrated `join_prob`."""
-    if inp.is_private or inp.explicit_mention or inp.explicit_reply_to_bot:
+    if inp.is_private or inp.explicit_mention or inp.explicit_reply_to_bot or inp.vocative_mention:
         return False
     if inp.presence_knob not in {"lively", "sensible"}:
         return False

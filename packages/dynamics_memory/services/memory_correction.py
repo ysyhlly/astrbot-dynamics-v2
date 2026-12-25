@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Sequence
 from typing import Any
@@ -13,6 +14,7 @@ from chat_dynamics.sdk import ExtensionHandle, ReplySentEvent, TurnEvent
 from ..defaults import DEFAULT_CONFIG
 from ..models import MemoryRecord, ReviewItem, compute_ttl
 from ..store import UnifiedMemoryStore
+from ..store.chronicle_sources import revoked
 from ..store.memory_conflicts import expired_plan, memory_revision, source_digest
 from .command_helpers import normalize_persona_id
 from .impression import ImpressionService
@@ -29,6 +31,7 @@ from .memory_correction_links import (
     record_reply_memory_link,
     safe_int,
 )
+from .preference_access import contributors
 from .speaker_recall import resolve_speaker_identities
 from .text_utils import build_fts_query, index_text, parse_json_object, tokenize
 
@@ -138,7 +141,7 @@ class MemoryCorrectionService:
     ) -> dict[str, Any]:
         tok = str(self.config.get("tokenizer", "builtin"))
         speaker_idents = resolve_speaker_identities(
-            self.store, [umo], sender_id=sender_id, sender_name=sender_name, config=self.config, max_identities=8
+            self.store, [umo], sender_id=sender_id, sender_name=sender_name, config=self.config, max_identities=8, persona_id=persona_id
         )
         by_id: dict[int, MemoryRecord] = {}
         for mid in linked_memory_ids:
@@ -181,20 +184,42 @@ class MemoryCorrectionService:
     def _is_memory_owned_by_speaker(
         self, mem: MemoryRecord, *, sender_id: str, speaker_idents: Sequence[str], third_party_terms: Sequence[str]
     ) -> bool:
-        sp_terms = [x for x in speaker_idents if len(str(x).strip()) >= 2]
-        mem_text = f"{mem.content} {' '.join(mem.entities)}"
-        mentions_speaker = mentions_any(mem_text, sp_terms) or (
-            bool(sender_id) and str(mem.metadata.get("corrected_by") or "") == sender_id
-        )
-        if not mentions_speaker and mem.evidence_ids:
-            evs = self.store.get_evidence_by_ids(mem.umo, mem.evidence_ids[:5])
-            if any(ev.sender_id == sender_id for ev in evs) and not mentions_any(mem_text, third_party_terms):
-                mentions_speaker = True
-        if mentions_speaker:
-            return True
-        if third_party_terms and mentions_any(mem_text, third_party_terms):
+        # Names (including an alias collision) and model-selected IDs cannot establish ownership.
+        if not sender_id.strip() or sender_id in {"bot", "self", "system"} or not mem.evidence_ids or not isinstance(mem.metadata, dict):
             return False
-        return not third_party_terms
+        if mem.metadata.get("hearsay") or any(
+            str(mem.metadata[key]) != sender_id
+            for key in ("corrected_by", "subject_member_id", "owner_id", "reported_by") if mem.metadata.get(key)
+        ):
+            return False
+        original = f"{mem.content} {' '.join(mem.entities)}"
+        if mentions_any(original, third_party_terms):
+            return False
+        if self.impression is not None and self.impression.resolve_mentioned_members(
+            mem.umo, original, exclude_member_ids=(sender_id,), persona_id=mem.persona_id, max_members=1,
+        ):
+            return False
+        sources = self.store.get_evidence_by_ids(mem.umo, mem.evidence_ids)
+        if {t.id for t in sources} != set(mem.evidence_ids):
+            return False
+        for turn in sources:
+            meta = turn.metadata
+            if (turn.role != "user" or turn.sender_id != sender_id or turn.persona_id not in ("", mem.persona_id)
+                    or revoked(meta)):
+                return False
+            # A prior correction can itself quote the bot, but not another member.
+            bot_ids = {"bot", "self", str(meta.get("bot_id") or meta.get("self_id") or "")}
+            if contributors(turn.sender_id, meta) - bot_ids - {sender_id}:
+                return False
+        # A sole reporter can still be talking about somebody else. Look for a
+        # corresponding self-statement or an explicit attribution in the record.
+        return bool(
+            mem.metadata.get("corrected_by") == sender_id
+            or mem.metadata.get("subject_member_id") == sender_id
+            or mentions_any(mem.content, [*speaker_idents, *(t.sender_name for t in sources)])
+            or any(re.search(r"(?:^|[\s，,。！!？?])(?:其实|以前|现在|之前)?我(?!们)|\b(?:I|my)\b", t.text, re.I)
+                   for t in sources)
+        )
 
     def _find_third_party_conflict(
         self, umo: str, *, persona_id: str, subject_name: str, subject_member_id: str,
@@ -270,7 +295,8 @@ class MemoryCorrectionService:
                         return None
                 if evidence_id:
                     source = self.store.get_evidence(evidence_id)
-                    if (not source or source.hidden or source.umo != event.umo or source.persona_id != eff_persona
+                    if (not source or source.hidden or source.role != "user" or revoked(source.metadata)
+                            or source.umo != event.umo or source.persona_id != eff_persona
                             or source.sender_id != event.sender_id or source.text != event.text[:4000]):
                         return None
                 if old:
@@ -324,7 +350,9 @@ class MemoryCorrectionService:
         tok = str(self.config.get("tokenizer", "builtin"))
         ev_ids = [int(evidence_id)] if int(evidence_id or 0) > 0 else []
         self_results: list[dict[str, Any]] = []
-        hearsay_queue: list[dict[str, Any]] = [h for h in raw_hearsay if isinstance(h, dict)]
+        hearsay_queue: list[tuple[dict[str, Any], MemoryRecord | None]] = [
+            (h, None) for h in raw_hearsay if isinstance(h, dict)
+        ]
 
         for item in raw_self:
             if not isinstance(item, dict) or not (corrected := str(item.get("corrected_content") or "").strip()[:1000]):
@@ -342,12 +370,12 @@ class MemoryCorrectionService:
             )
             about_other = third_terms and mentions_any(corrected, third_terms) and not mentions_any(corrected, ctx_data["speaker_identities"])
             if not_owned or about_other:
-                hearsay_queue.append({
+                hearsay_queue.append(({
                     "subject_name": next((t for t in third_terms if t.casefold() in corrected.casefold()), ""),
                     "claim_content": corrected, "atom_type": item.get("atom_type") or "factual",
                     "entities": item.get("entities") or [], "importance": item.get("importance", 0.6),
                     "conflicting_memory_id": old_mem.id if old_mem else 0,
-                })
+                }, old_mem))
                 continue
 
             if not evidence_id or (not old_mem and det.get('linked_memory_ids')):
@@ -374,7 +402,14 @@ class MemoryCorrectionService:
                 },
             )
 
-            def _commit_self(rec: MemoryRecord = new_rec, om: MemoryRecord | None = old_mem, vec: list[float] | None = emb, rsn: str = str(item.get("reason") or "")) -> dict[str, Any]:
+            def _commit_self(
+                rec: MemoryRecord = new_rec, om: MemoryRecord | None = old_mem, vec: list[float] | None = emb,
+                rsn: str = str(item.get("reason") or ""),
+            ) -> dict[str, Any] | None:
+                if om and not self._is_memory_owned_by_speaker(
+                    om, sender_id=event.sender_id, speaker_idents=ctx_data["speaker_identities"], third_party_terms=third_terms,
+                ):
+                    return None
                 saved = self.store.add_memory(rec, indexed_tokens=index_text(rec.content, tokenizer=tok), embedding=vec)
                 audit_id = 0
                 if om is not None:
@@ -401,7 +436,7 @@ class MemoryCorrectionService:
 
         hearsay_results: list[dict[str, Any]] = []
         conflicts_queued = 0
-        for item in hearsay_queue:
+        for item, disputed in hearsay_queue:
             claim = str(item.get("claim_content") or "").strip()
             if not claim:
                 continue
@@ -423,7 +458,7 @@ class MemoryCorrectionService:
             h_rec = MemoryRecord(
                 umo=event.umo, persona_id=eff_persona, atom_type=atom_type, content=framed,
                 entities=entities, evidence_ids=ev_ids, importance=imp, confidence=HEARSAY_CONFIDENCE,
-                decay_type=decay.value, ttl_days=ttl_days,
+                decay_type=decay.value, ttl_days=ttl_days, status="pending" if disputed else "active",
                 metadata={
                     "source": "quoted_hearsay", "hearsay": True, "tags": ["hearsay", "third_party"],
                     "reported_by": event.sender_id, "reported_by_name": speaker_label,
@@ -432,9 +467,12 @@ class MemoryCorrectionService:
             )
             hint_cid = safe_int(item.get("conflicting_memory_id"))
 
-            def _commit_hearsay(rec: MemoryRecord = h_rec, vec: list[float] | None = emb, sn: str = subj_name, smid: str = subj_mid, cl: str = claim, hc: int = hint_cid) -> dict[str, Any]:
+            def _commit_hearsay(
+                rec: MemoryRecord = h_rec, vec: list[float] | None = emb, sn: str = subj_name,
+                smid: str = subj_mid, cl: str = claim, hc: int = hint_cid, target: MemoryRecord | None = disputed,
+            ) -> dict[str, Any]:
                 saved = self.store.add_memory(rec, indexed_tokens=index_text(rec.content, tokenizer=tok), embedding=vec)
-                conflict = self._find_third_party_conflict(
+                conflict = target or self._find_third_party_conflict(
                     event.umo, persona_id=eff_persona, subject_name=sn, subject_member_id=smid,
                     claim_text=cl, hint_memory_id=hc, exclude_memory_id=saved.id,
                 )
@@ -442,20 +480,23 @@ class MemoryCorrectionService:
                 if conflict is not None:
                     rev = self.store.enqueue_review(ReviewItem(
                         umo=event.umo, persona_id=eff_persona, domain="memory", kind="memory_conflict",
-                        target_id=str(conflict.id), title=f"第三方转述冲突 #{conflict.id} <-> #{saved.id}",
+                        target_id=str(conflict.id),
+                        title=f"{'纠错归属待核实' if target else '第三方转述冲突'} #{conflict.id} <-> #{saved.id}",
                         payload={
                             "old_memory_id": conflict.id, "new_memory_id": saved.id, "new_content": saved.content,
                             "hearsay": True, "reported_by": event.sender_id, "reported_by_name": speaker_label,
                             "subject_name": sn, "subject_member_id": smid,
+                            "ownership_unverified": target is not None,
                         },
                         before={"status": conflict.status, "superseded_by": conflict.superseded_by},
                         evidence_ids=ev_ids,
-                        reason=f"第三方转述记忆冲突（由 {speaker_label} 转述，不直接覆盖原记忆，待审阅确认）",
+                        reason=("原记忆归属无法核实，请核对双方来源后再决定是否替换。" if target else
+                                f"第三方转述记忆冲突（由 {speaker_label} 转述，不直接覆盖原记忆，待审阅确认）"),
                     ))
                     review_id = rev.id
                 return {"hearsay_memory_id": saved.id, "conflict_memory_id": conflict.id if conflict else None, "review_id": review_id}
 
-            h_res = await self.store.arun(lambda fn=_commit_hearsay: commit_if_current(fn))
+            h_res = await self.store.arun(lambda fn=_commit_hearsay, om=disputed: commit_if_current(fn, om))
             if not h_res:
                 continue
             hearsay_results.append(h_res)

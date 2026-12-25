@@ -9,12 +9,14 @@ from typing import Any
 
 from ..defaults import PERSONA_STATE_LABELS
 from ..store import SteamStore
+from ..store.subscriptions import GroupFullError, group_limit
 from .html_renderer import SteamCardRenderer, enrich_rank_entries
+from .member_lookup import SELF, member_binding, visible_binding
 from .poller import SteamPollerService, derive_scoped_group_id
 from .state_machine import aggregate_playtime_window, format_duration, natural_day_bounds, parse_rank_period
 from .steam_client import SteamApiClient
 
-_AT_RE = re.compile(r"\[CQ:at,qq=(\d+)\]|\[At:(\d+)\]|@[^\s()]*\((\d+)\)|@(\d{5,15})")
+_AT_RE = re.compile(r"\[CQ:at,qq=(\d+)\]|\[At:(\d+)\]|@[^\s()]*\((\d+)\)|@(\d{1,15})(?!\d)")
 
 STEAM_COMMANDS_MANIFEST: tuple[dict[str, str], ...] = (
     {"command": "/steam 绑定", "permission": "member", "usage": "/steam 绑定 <SteamID|自定义链接|好友码> [昵称]", "description": "绑定自己的 Steam 账号并加入本群监控（别名：/steam bind）"},
@@ -197,19 +199,6 @@ class SteamCommandService:
                 }
             return {"ok": False, "text": f"无法解析 Steam 标识「{raw_id}」，请提供 17 位 SteamID64、社区主页链接、好友邀请短链（s.team/p/...）、自定义 ID 或好友码。"}
 
-        max_size = max(1, int((self._config_getter() or {}).get("max_group_size", 30) or 30))
-        if gid:
-            cur_players = await asyncio.to_thread(self.store.list_group_players, gid)
-            if sid not in cur_players and len(cur_players) >= max_size:
-                return {"ok": False, "text": f"本群绑定人数已达上限（{max_size} 人），无法继续新增。"}
-
-        existing = await asyncio.to_thread(self.store.get_binding, sid)
-        is_foreign_owner = bool(
-            existing is not None
-            and not is_admin
-            and (not existing.qq_id or not sender_id or existing.qq_id != sender_id)
-        )
-
         persona_name, avatar_url = "", ""
         visibility: int | None = None
         if self.client.api_key:
@@ -219,19 +208,24 @@ class SteamCommandService:
                 avatar_url = statuses[sid].avatar_url
                 visibility = statuses[sid].visibility
 
-        binding = await asyncio.to_thread(
-            self.store.upsert_binding,
-            sid,
-            qq_id=None if is_foreign_owner else (sender_id or None),
-            nickname=None if is_foreign_owner else (nickname or (sender_name if not persona_name else None)),
-            last_persona_name=persona_name or None,
-            last_avatar_url=avatar_url or None,
-            group_id=gid or None,
-            notify_session=umo or None,
-        )
+        try:
+            binding = await asyncio.to_thread(
+                self.store.upsert_binding,
+                sid,
+                qq_id=sender_id or None,
+                nickname=nickname or (sender_name if not persona_name else None),
+                last_persona_name=persona_name or None,
+                last_avatar_url=avatar_url or None,
+                group_id=gid or None,
+                notify_session=umo or None,
+                max_group_size=group_limit(self._config_getter() or {}),
+                preserve_other_owners=not is_admin,
+            )
+        except GroupFullError as exc:
+            return {"ok": False, "text": str(exc)}
         notes = ""
-        if is_foreign_owner:
-            if existing is not None and not existing.qq_id:
+        if not is_admin and (not sender_id or binding.qq_id != sender_id):
+            if not binding.qq_id:
                 notes += "\nℹ️ 该 Steam 账号为管理员/面板托管的无归属账号，已保留原绑定信息（如需认领请联系管理员）。"
             else:
                 notes += "\nℹ️ 该 Steam 账号已关联其他群友，已加入本群监控但保留原绑定人信息。"
@@ -249,26 +243,21 @@ class SteamCommandService:
         _, gid, sender_id, _ = _event_context(event)
         target_sid = ""
         at_qq = _extract_at_from_event(event, " ".join(args))
-        if at_qq:
-            found = await asyncio.to_thread(self.store.find_binding_by_qq, at_qq)
-            if not found:
-                return {"ok": False, "text": "该群友尚未绑定 Steam 账号。"}
-            target_sid = found.steam_id
-        elif args:
+        if at_qq or not args:
+            found, error = await member_binding(self.store, gid, sender_id, at_qq or sender_id)
+            if error or (at_qq and not found):
+                return {"ok": False, "text": error or "该群友尚未绑定 Steam 账号。"}
+            target_sid = found.steam_id if found else ""
+        else:
             target_sid = (await self.client.resolve_steam_input(args[0])) or args[0].strip()
-        elif sender_id:
-            found = await asyncio.to_thread(self.store.find_binding_by_qq, sender_id)
-            if found:
-                target_sid = found.steam_id
         if not target_sid:
             return {"ok": False, "text": "未找到你绑定的 Steam 账号，可使用 /steam 解绑 <SteamID> 指定解绑。"}
-        existing = await asyncio.to_thread(self.store.get_binding, target_sid)
-        if existing is not None and not is_admin:
-            if not existing.qq_id:
-                return {"ok": False, "text": "该 Steam 账号为无归属托管账号，仅限管理员执行解绑。"}
-            if not sender_id or existing.qq_id != sender_id:
-                return {"ok": False, "text": "仅允许解绑自己绑定的 Steam 账号，或由管理员执行解绑。"}
-        deleted = await asyncio.to_thread(self.store.delete_binding, target_sid, group_id=gid)
+        try:
+            deleted = await asyncio.to_thread(
+                self.store.delete_binding, target_sid, group_id=gid, owner_id=None if is_admin else sender_id
+            )
+        except PermissionError as exc:
+            return {"ok": False, "text": str(exc)}
         if not deleted:
             return {"ok": False, "text": f"未在当前范围找到 SteamID {target_sid} 的绑定记录。"}
         return {"ok": True, "text": f"✅ 已解除 SteamID {target_sid} 的监控绑定。"}
@@ -327,26 +316,22 @@ class SteamCommandService:
         return _attach_image({"ok": True, "text": "\n".join(lines), "count": total_count, "truncated": truncated}, img_ref)
 
     async def cmd_status(self, event: Any, target_raw: str) -> dict[str, Any]:
-        _, _, sender_id, _ = _event_context(event)
+        _, gid, sender_id, _ = _event_context(event)
         raw = str(target_raw or "").strip()
-        target_sid = ""
-        if at_qq := _extract_at_from_event(event, raw):
-            b = await asyncio.to_thread(self.store.find_binding_by_qq, at_qq)
-            if not b:
-                return {"ok": False, "text": "该群友尚未绑定 Steam 账号。"}
-            target_sid = b.steam_id
-        elif raw:
+        at_qq = _extract_at_from_event(event, raw)
+        if at_qq or not raw or raw.lower() in SELF:
+            b, error = await member_binding(self.store, gid, sender_id, at_qq or sender_id)
+            if error or (at_qq and not b):
+                return {"ok": False, "text": error or "该群友尚未绑定 Steam 账号。"}
+            target_sid = b.steam_id if b else ""
+        else:
             target_sid = (await self.client.resolve_steam_input(raw)) or ""
-        elif sender_id:
-            b = await asyncio.to_thread(self.store.find_binding_by_qq, sender_id)
-            if b:
-                target_sid = b.steam_id
         if not target_sid:
             return {"ok": False, "text": "未找到目标玩家的 Steam 绑定，请先 /steam 绑定 <SteamID> 或指定 @群友/SteamID。"}
 
         statuses, _ = await self.client.get_player_summaries([target_sid])
         ps = statuses.get(target_sid)
-        binding = await asyncio.to_thread(self.store.get_binding, target_sid)
+        binding = await asyncio.to_thread(visible_binding, self.store, gid, sender_id, target_sid)
         name = (binding.display_name if binding else "") or (ps.persona_name if ps else target_sid)
         if ps is None:
             hint = "请检查 Steam Web API Key 或网络连接"
@@ -357,7 +342,7 @@ class SteamCommandService:
         subtitle = ""
         if ps.game_id:
             gname = await self.client.get_game_name(ps.game_id, fallback=ps.game_name or ps.game_id)
-            sess = (await asyncio.to_thread(self.poller.current_sessions, now_ts)).get(target_sid)
+            sess = (await asyncio.to_thread(self.poller.current_sessions, now_ts)).get(target_sid) if binding else None
             dur_sec = max(0.0, now_ts - sess.started_at) if sess and sess.game_id == ps.game_id else None
             dur = f"（已玩 {format_duration(dur_sec)}）" if dur_sec is not None else ""
             text = f"🎮 {name} 正在游玩《{gname}》{dur}。"
@@ -453,25 +438,23 @@ class SteamCommandService:
     async def cmd_achievements(self, event: Any, target_raw: str) -> dict[str, Any]:
         _, gid, sender_id, _ = _event_context(event)
         target_sid = ""
-        if at_qq := _extract_at_from_event(event, target_raw):
-            b = await asyncio.to_thread(self.store.find_binding_by_qq, at_qq)
-            if not b:
-                return {"ok": False, "text": "该群友尚未绑定 Steam 账号。"}
-            target_sid = b.steam_id
-        elif target_raw.strip():
-            target_sid = (await self.client.resolve_steam_input(target_raw.strip())) or ""
+        at_qq = _extract_at_from_event(event, target_raw)
+        raw = target_raw.strip()
+        if at_qq or not raw or raw.lower() in SELF:
+            b, error = await member_binding(self.store, gid, sender_id, at_qq or sender_id)
+            if error or ((at_qq or raw) and not b):
+                return {"ok": False, "text": error or "该群友尚未绑定 Steam 账号。"}
+            target_sid = b.steam_id if b else ""
+        else:
+            target_sid = (await self.client.resolve_steam_input(raw)) or ""
             if not target_sid:
-                return {"ok": False, "text": f"无法解析目标玩家「{target_raw.strip()}」，请指定 @群友 或有效 SteamID。"}
-        elif sender_id:
-            b = await asyncio.to_thread(self.store.find_binding_by_qq, sender_id)
-            if b:
-                target_sid = b.steam_id
+                return {"ok": False, "text": f"无法解析目标玩家「{raw}」，请指定 @群友 或有效 SteamID。"}
         if not target_sid and not gid:
             return {"ok": False, "text": "私聊查询成就请先绑定 Steam 账号，或使用 /steam 成就 <SteamID> 指定玩家。"}
         events = await asyncio.to_thread(
             self.store.list_achievement_events,
             steam_id=target_sid,
-            group_id="" if target_sid else gid,
+            group_id=gid,
             limit=10,
         )
         if not events:
@@ -545,14 +528,19 @@ class SteamCommandService:
                 "ok": True,
                 "scope_group": "private",
                 "playing_count": 0,
+                "unknown_count": 0,
                 "playing": [],
                 "recent_sessions": [],
                 "last_poll_at": self.poller.last_poll_at,
             }
-        players = await asyncio.to_thread(self.poller.get_active_players_view, group_id=scoped)
-        if not players and group_id and group_id != scoped and not effective_all:
-            players = await asyncio.to_thread(self.poller.get_active_players_view, group_id=group_id)
-        recent_sessions, _ = await asyncio.to_thread(self.store.list_play_sessions, group_id=scoped, limit=5)
+        return await asyncio.to_thread(self._playing_snapshot, scoped, effective_all)
+
+    def _playing_snapshot(self, scoped: str, effective_all: bool) -> dict[str, Any]:
+        with self.store.read_snapshot():
+            players = self.poller.get_active_players_view(group_id=scoped)
+            recent_sessions, _ = self.store.list_play_sessions(group_id=scoped, limit=5)
+            recent_bindings = {s.steam_id: self.store.get_binding(s.steam_id) for s in recent_sessions}
+            unknown_count = self.poller.unknown_count(scoped)
 
         safe_playing = [
             {
@@ -567,7 +555,7 @@ class SteamCommandService:
         ]
         safe_recent: list[dict[str, Any]] = []
         for s in recent_sessions:
-            binding = await asyncio.to_thread(self.store.get_binding, s.steam_id)
+            binding = recent_bindings[s.steam_id]
             safe_recent.append(
                 {
                     "player_name": binding.display_name if binding else "未知玩家",
@@ -583,7 +571,7 @@ class SteamCommandService:
             "ok": True,
             "scope_group": "global" if effective_all else scoped,
             "playing_count": len(safe_playing),
-            "unknown_count": await asyncio.to_thread(self.poller.unknown_count, scoped),
+            "unknown_count": unknown_count,
             "status_note": "只列已确认的玩家，未知不代表离线。",
             "playing": safe_playing,
             "recent_sessions": safe_recent,

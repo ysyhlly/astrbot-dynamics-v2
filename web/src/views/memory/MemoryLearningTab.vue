@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, onMounted, onScopeDispose, reactive, ref, watch } from "vue";
 import { apiGet, apiPost, resolveClampedPageOffset } from "@/api/client";
+import { batchSummary, useReviewBatch } from "./useReviewBatch";
+import { useLatestRequest } from "@/composables/useLatestRequest";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
 import { logAudit } from "@/composables/useSafety";
@@ -24,6 +26,7 @@ export interface ReviewItem {
   payload?: Record<string, unknown>;
   old_memory_content?: string;
   review_state?: "current" | "recheck" | "unavailable";
+  risk?: boolean;
   manual_only?: boolean;
   review_quarantined?: boolean;
   current_meaning?: string;
@@ -150,16 +153,31 @@ const innerSection = ref<"reviews" | "traits" | "members" | "relations" | "feedb
 const relationsRef = ref<InstanceType<typeof MemoryRelationsPanel> | null>(null);
 const feedbackRef = ref<InstanceType<typeof MemoryFeedbackPanel> | null>(null);
 const loading = ref(false);
+let scopeController = new AbortController();
+onScopeDispose(() => scopeController.abort());
 
 // Reviews
 const boardVersion = ref(0);
+const batch = useReviewBatch(props);
+const { failures: batchFailures, resultText: batchResult, auditWarning } = batch;
+const retryIds = ref<number[]>([]);
+const reviewsLoading = ref(false);
+function recheckFailures() {
+  if (batchReviewBusy.value || !batchFailures.value.length) return;
+  retryIds.value = batchFailures.value.slice(0, 100).map(row => row.review_id);
+  focusReview.value = 0;
+  Object.assign(reviewFilters, { quarantined: false, status: "pending", domain: "" });
+  void loadReviews(true);
+}
 const focusReview = ref(0);
 function inspectReview(id: number) {
+  retryIds.value = [];
   focusReview.value = id;
   Object.assign(reviewFilters, { quarantined: false, status: "pending", domain: "learning" });
   void loadReviews(true);
 }
 function resetFocus() {
+  retryIds.value = [];
   focusReview.value = 0;
   void loadReviews(true);
 }
@@ -170,7 +188,8 @@ const reviewsTotal = ref(0);
 const reviewsOffset = ref(0);
 const selectedReviewIds = ref<number[]>([]);
 const batchReviewBusy = ref(false);
-const canBatch = (r: ReviewItem) => r.status === "pending" && !r.manual_only && !r.review_quarantined &&
+const canBatch = (r: ReviewItem) => !!r.umo && (!props.umo || props.umo === r.umo) &&
+  r.status === "pending" && !r.manual_only && !r.review_quarantined &&
   r.review_state !== "recheck" && r.review_state !== "unavailable";
 const pendingReviews = computed(() => reviews.value.filter(canBatch));
 
@@ -179,6 +198,15 @@ const PAGE_SIZE = 50;
 const traitFilters = reactive({ category: "", status: "active", member_id: "" });
 const traitMemberLabel = ref("");
 const traits = ref<LearningTrait[]>([]);
+const traitsLoading = ref(false);
+const traitsReady = ref(false);
+const beginTraits = useLatestRequest();
+const beginHistory = useLatestRequest();
+const beginMembers = useLatestRequest();
+const editingTrait = ref<LearningTrait | null>(null);
+const deletingTrait = ref(false);
+const rollingBackKey = ref("");
+const traitBusy = computed(() => traitSaving.value || deletingTrait.value || !!rollingBackKey.value);
 const traitsTotal = ref(0);
 const traitsOffset = ref(0);
 const traitModalOpen = ref(false);
@@ -217,8 +245,32 @@ const redlines = reactive<RedlinesState>({
 const newRedlinePhrase = ref("");
 const redlinesSaving = ref(false);
 
-function defaultUmo(): string {
-  return props.umo.trim() || props.availableUmos[0] || "";
+function currentTrait(t: LearningTrait) {
+  return traitsReady.value && !traitsLoading.value && !!t.umo && (!props.umo || t.umo === props.umo)
+    && Number.isSafeInteger(t.revision) && t.revision > 0 && !!t.status
+    && traits.value.some(row => row.id === t.id && row.umo === t.umo && row.revision === t.revision && row.status === t.status);
+}
+
+function traitGuard(t: LearningTrait) {
+  return {
+    trait_id: t.id, umo: props.umo || t.umo,
+    expected_umo: t.umo, expected_revision: t.revision, expected_status: t.status,
+  };
+}
+
+function closeTraitEditor() {
+  traitModalOpen.value = false;
+  editingTrait.value = null;
+  editingTraitId.value = null;
+  Object.assign(traitForm, { umo: "", trait_key: "", member_id: "", valueText: "", reason: "" });
+}
+
+function closeHistory() {
+  beginHistory();
+  revDrawerOpen.value = false;
+  revDrawerLoading.value = false;
+  revDrawerTrait.value = null;
+  revDrawerList.value = [];
 }
 
 function monogram(name?: string): string {
@@ -255,26 +307,32 @@ function summarizeJson(obj: unknown): string {
 async function loadReviews(resetOffset = false, allowClampRetry = true) {
   if (resetOffset) reviewsOffset.value = 0;
   const request = ++reviewRequest;
+  const signal = scopeController.signal;
   const scope = props.umo;
+  const current = () => !signal.aborted && request === reviewRequest && scope === props.umo;
   selectedReviewIds.value = [];
   reviews.value = [];
-  loading.value = true;
+  reviewsTotal.value = 0;
+  reviewsLoading.value = true;
   try {
     const res = await apiGet<{ items?: ReviewItem[]; total?: number }>(`${props.apiPrefix}/reviews`, {
       umo: props.umo || undefined,
       review_id: focusReview.value || undefined,
+      review_ids: retryIds.value.join(",") || undefined,
       quarantined: reviewFilters.quarantined || undefined,
       status: reviewFilters.status || "all",
       domain: reviewFilters.domain || undefined,
       limit: PAGE_SIZE,
       offset: reviewsOffset.value,
     });
-    const items = res?.items ?? [];
-    if (request !== reviewRequest || scope !== props.umo) return;
-    const total = res?.total ?? items.length;
+    if (!current()) return;
+    const items = (res?.items ?? []).filter(row => (!scope || row.umo === scope) &&
+      (!retryIds.value.length || (retryIds.value.includes(row.id) && row.status === "pending" &&
+        batchFailures.value.some(f => f.review_id === row.id && f.umo === row.umo))));
+    const total = items.length === res?.items?.length ? res.total ?? items.length : items.length;
     reviews.value = items;
     reviewsTotal.value = total;
-    selectedReviewIds.value = [];
+    if (retryIds.value.length) selectedReviewIds.value = pendingReviews.value.map(r => r.id);
     const clamped = resolveClampedPageOffset(reviewsOffset.value, items.length, total, PAGE_SIZE);
     if (clamped.nextOffset !== reviewsOffset.value) {
       reviewsOffset.value = clamped.nextOffset;
@@ -283,9 +341,9 @@ async function loadReviews(resetOffset = false, allowClampRetry = true) {
       }
     }
   } catch (err) {
-    pushToast(`加载审核队列失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (current()) pushToast(`加载审核队列失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    if (request === reviewRequest) loading.value = false;
+    if (current()) reviewsLoading.value = false;
   }
 }
 
@@ -299,18 +357,20 @@ function pageReviews(delta: number) {
 async function actOnReview(item: ReviewItem, action: "approve" | "reject" | "rollback" | "repropose") {
   const labels = { approve: "通过", reject: "驳回", rollback: "回滚", repropose: "重新提审" };
   const scope = props.umo;
+  const signal = scopeController.signal;
+  if (batchReviewBusy.value) return;
   if (action !== "approve" || item.review_quarantined) {
     const ok = await confirmAction({
       title: `确认${labels[action]}审核条目`,
-      target: `#${item.id} · ${item.title}`,
+      target: `${item.umo} · #${item.id} · ${item.title}`,
       message: action === "repropose" ? "将按当前版本复核证据并生成新提案，仍需单独通过才能公开。" :
         action === "approve" ? "通过后，仅此版本的释义会在原群公开。" : "确定执行该操作吗？",
       confirmLabel: `确认${labels[action]}`,
       danger: true,
-    });
+    }, signal);
     if (!ok) return;
   }
-  if (scope !== props.umo || (scope && item.umo !== scope)) return;
+  if (signal.aborted || batchReviewBusy.value || scope !== props.umo || (scope && item.umo !== scope)) return;
   try {
     await apiPost(`${props.apiPrefix}/reviews/action`, {
       review_id: item.id,
@@ -319,17 +379,20 @@ async function actOnReview(item: ReviewItem, action: "approve" | "reject" | "rol
       actor: "admin",
     });
     void logAudit("memory", `review_${action}`, { review_id: item.id });
+    if (signal.aborted) return;
+    batch.resolved([item.id]);
     pushToast(`审核条目 #${item.id} 已${labels[action]}`, "success");
     boardVersion.value++;
     focusReview.value = 0;
     await Promise.all([loadReviews(), loadTraits()]);
-    emit("changed");
+    if (!signal.aborted) emit("changed");
   } catch (err) {
-    pushToast(`审核操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) pushToast(`审核操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 function toggleReviewSelect(id: number) {
+  if (batchReviewBusy.value || !pendingReviews.value.some(r => r.id === id)) return;
   if (selectedReviewIds.value.includes(id)) {
     selectedReviewIds.value = selectedReviewIds.value.filter((x) => x !== id);
   } else {
@@ -338,6 +401,7 @@ function toggleReviewSelect(id: number) {
 }
 
 function toggleSelectAllPending() {
+  if (batchReviewBusy.value) return;
   const ids = pendingReviews.value.map((r) => r.id);
   if (ids.length && ids.every((id) => selectedReviewIds.value.includes(id))) {
     selectedReviewIds.value = [];
@@ -347,71 +411,82 @@ function toggleSelectAllPending() {
 }
 
 async function batchActReviews(action: "approve" | "reject") {
-  if (!selectedReviewIds.value.length) return;
+  if (batchReviewBusy.value || !selectedReviewIds.value.length) return;
+  const signal = scopeController.signal;
+  const page = reviewRequest;
+  const selected = pendingReviews.value.filter(item => selectedReviewIds.value.includes(item.id));
+  if (selected.length !== selectedReviewIds.value.length) {
+    pushToast("所选记录已失效，请重新勾选", "error");
+    return;
+  }
   const label = action === "approve" ? "批量通过" : "批量驳回";
-  const ok = await confirmAction({
-    title: `${label}待审核条目`,
-    target: `已选 ${selectedReviewIds.value.length} 条审核记录`,
-    message: `确定一次性${label}选中的 ${selectedReviewIds.value.length} 条记录吗？`,
-    warning: action === "reject" ? "驳回后对应提案将不会生效。" : "通过后将立即写入记忆、特质或群史库。",
-    confirmLabel: `确认${label}`,
-    danger: action === "reject",
-    highDanger: selectedReviewIds.value.length >= 2 && action === "reject",
-  });
-  if (!ok) return;
   batchReviewBusy.value = true;
   try {
-    const res = await apiPost<{ succeeded_count?: number; failed_count?: number }>(
-      `${props.apiPrefix}/reviews/batch`,
-      {
-        review_ids: selectedReviewIds.value,
-        action,
-        actor: "admin",
-      },
-    );
-    void logAudit("memory", `review_batch_${action}`, { count: selectedReviewIds.value.length });
-    pushToast(
-      `${label}完成：成功 ${res?.succeeded_count ?? selectedReviewIds.value.length} 条` +
-        (res?.failed_count ? `，失败 ${res.failed_count} 条` : ""),
-      "success",
-    );
-    boardVersion.value++;
-    await Promise.all([loadReviews(), loadTraits()]);
-    emit("changed");
+    const ok = await confirmAction({
+      title: `${label}待审核条目`,
+      target: `已选 ${selected.length} 条审核记录`,
+      message: batchSummary(selected),
+      warning: action === "reject" ? "驳回后对应提案将不会生效。" : "通过后将立即写入记忆、特质或群史库。",
+      confirmLabel: `确认${label}`,
+      danger: action === "reject",
+      highDanger: selected.length >= 2 && action === "reject",
+    }, signal);
+    if (!ok || signal.aborted || page !== reviewRequest || selected.length !== selectedReviewIds.value.length ||
+        selected.some(item => !canBatch(item) || !selectedReviewIds.value.includes(item.id))) return;
+    const { failedIds, succeeded } = await batch.submit(action, selected, signal);
+    if (signal.aborted) return;
+    if (page === reviewRequest) {
+      selectedReviewIds.value = failedIds;
+      reviews.value = reviews.value.filter(item => !succeeded.includes(item.id));
+      reviewsTotal.value = Math.max(0, reviewsTotal.value - succeeded.length);
+      if (retryIds.value.length) retryIds.value = retryIds.value.filter(id => !succeeded.includes(id));
+    }
+    if (succeeded.length) {
+      boardVersion.value++;
+      if (!failedIds.length && page === reviewRequest) void loadReviews();
+      await loadTraits();
+      if (!signal.aborted) emit("changed");
+    }
   } catch (err) {
-    pushToast(`${label}失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) pushToast(`${label}失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    batchReviewBusy.value = false;
+    if (!signal.aborted) batchReviewBusy.value = false;
   }
 }
 
 async function loadTraits(resetOffset = false, allowClampRetry = true) {
   if (resetOffset) traitsOffset.value = 0;
-  loading.value = true;
+  const latest = beginTraits();
+  const signal = scopeController.signal;
+  const room = props.umo;
+  const offset = traitsOffset.value;
+  const current = () => !signal.aborted && latest() && room === props.umo && traitsOffset.value === offset;
+  traits.value = [];
+  traitsTotal.value = 0;
+  traitsReady.value = false;
+  traitsLoading.value = true;
   try {
     const res = await apiGet<{ items?: LearningTrait[]; total?: number }>(`${props.apiPrefix}/traits`, {
-      umo: props.umo || undefined,
+      umo: room || undefined,
       category: traitFilters.category || undefined,
       status: traitFilters.status || "all",
       member_id: traitFilters.member_id || undefined,
-      limit: PAGE_SIZE,
-      offset: traitsOffset.value,
+      limit: PAGE_SIZE, offset,
     });
-    const items = res?.items ?? [];
-    const total = res?.total ?? items.length;
+    if (!current()) return;
+    if (!Array.isArray(res?.items)) throw Error("特质列表无效，请刷新");
+    const items = res.items.filter(item => item.umo && (!room || item.umo === room));
+    const total = items.length === res.items.length ? res.total ?? items.length : items.length;
+    const clamped = resolveClampedPageOffset(offset, items.length, total, PAGE_SIZE);
+    traitsOffset.value = clamped.nextOffset;
+    if (clamped.shouldReload && allowClampRetry) return await loadTraits(false, false);
     traits.value = items;
     traitsTotal.value = total;
-    const clamped = resolveClampedPageOffset(traitsOffset.value, items.length, total, PAGE_SIZE);
-    if (clamped.nextOffset !== traitsOffset.value) {
-      traitsOffset.value = clamped.nextOffset;
-      if (clamped.shouldReload && allowClampRetry) {
-        await loadTraits(false, false);
-      }
-    }
+    traitsReady.value = true;
   } catch (err) {
-    pushToast(`加载学习特质失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (current()) pushToast(`加载学习特质失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    loading.value = false;
+    if (latest()) traitsLoading.value = false;
   }
 }
 
@@ -423,8 +498,10 @@ function pageTraits(delta: number) {
 }
 
 function openCreateTrait() {
+  if (!traitsReady.value || traitBusy.value) return;
+  editingTrait.value = null;
   editingTraitId.value = null;
-  traitForm.umo = defaultUmo();
+  traitForm.umo = props.umo;
   traitForm.category = "expression_style";
   traitForm.trait_key = "";
   traitForm.member_id = "";
@@ -445,6 +522,8 @@ watch(
 );
 
 function openEditTrait(t: LearningTrait) {
+  if (traitBusy.value || !currentTrait(t)) return;
+  editingTrait.value = { ...t };
   editingTraitId.value = t.id;
   traitForm.umo = t.umo;
   traitForm.category = t.category;
@@ -471,16 +550,25 @@ function parseTraitValue(raw: string): Record<string, unknown> {
 }
 
 async function saveTrait() {
+  if (!traitModalOpen.value || traitBusy.value || !traitsReady.value) return;
+  const signal = scopeController.signal;
+  const original = editingTrait.value;
+  const room = traitForm.umo.trim();
+  if ((props.umo && room !== props.umo) || (original?.id ?? null) !== editingTraitId.value ||
+      (original && (room !== original.umo || !currentTrait(original)))) {
+    pushToast("会话或特质已变化，请刷新并重新编辑", "error");
+    return;
+  }
   traitSaving.value = true;
   try {
     const parsedValue = parseTraitValue(traitForm.valueText);
-    if (editingTraitId.value == null) {
-      if (!traitForm.umo.trim() || !traitForm.trait_key.trim()) {
+    if (!original) {
+      if (!room || !traitForm.trait_key.trim()) {
         pushToast("请填写会话 UMO 和特质键名 (trait_key)", "error");
         return;
       }
       const res = await apiPost<{ status?: string }>(`${props.apiPrefix}/traits/create`, {
-        umo: traitForm.umo.trim(),
+        umo: room, expected_umo: props.umo || room, expected_revision: 0,
         category: traitForm.category,
         trait_key: traitForm.trait_key.trim(),
         member_id: traitForm.member_id.trim() || undefined,
@@ -489,6 +577,7 @@ async function saveTrait() {
         auto_approve: traitForm.auto_approve,
         actor: "admin",
       });
+      if (signal.aborted) return;
       pushToast(
         res?.status === "pending_review"
           ? "已提交特质变更至待审核队列"
@@ -497,107 +586,124 @@ async function saveTrait() {
       );
     } else {
       await apiPost(`${props.apiPrefix}/traits/update`, {
-        trait_id: editingTraitId.value,
+        ...traitGuard(original),
         value: parsedValue,
         status: traitForm.status,
         reason: traitForm.reason.trim() || "manual_edit",
         actor: "admin",
       });
-      pushToast(`已更新特质 #${editingTraitId.value} 并记录新版本`, "success");
+      if (signal.aborted) return;
+      pushToast(`已更新特质 #${original.id} 并记录新版本`, "success");
     }
-    traitModalOpen.value = false;
+    closeTraitEditor();
     await Promise.all([loadTraits(), loadReviews()]);
-    emit("changed");
+    if (!signal.aborted) emit("changed");
   } catch (err) {
-    pushToast(`保存特质失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) pushToast(`保存特质失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    traitSaving.value = false;
+    if (!signal.aborted) traitSaving.value = false;
   }
 }
 
 async function deleteTrait(t: LearningTrait) {
-  const ok = await confirmAction({
-    title: "删除学习特质",
-    target: `${t.trait_key} (#${t.id})`,
-    message: `确定删除学习特质「${t.trait_key}」及其版本记录吗？`,
-    confirmLabel: "确认删除",
-    danger: true,
-  });
-  if (!ok) return;
+  if (traitBusy.value || !currentTrait(t)) return;
+  const signal = scopeController.signal;
+  const original = { ...t };
+  deletingTrait.value = true;
   try {
-    await apiPost(`${props.apiPrefix}/traits/delete`, { trait_id: t.id });
-    void logAudit("memory", "delete_trait", { trait_id: t.id, trait_key: t.trait_key });
-    pushToast(`已删除学习特质 ${t.trait_key}`, "success");
+    const ok = await confirmAction({
+      title: "删除学习特质",
+      target: `${t.umo} · ${t.trait_key} (#${t.id} · v${t.revision})`,
+      message: "确认删除此特质及其全部版本记录吗？",
+      confirmLabel: "确认删除",
+      danger: true,
+    }, signal);
+    if (!ok || signal.aborted || !currentTrait(original)) return;
+    const res = await apiPost<{ deleted?: boolean }>(`${props.apiPrefix}/traits/delete`, traitGuard(original));
+    if (res?.deleted === false) throw Error("特质已不存在，请刷新后核对");
+    void logAudit("memory", "delete_trait", { ...traitGuard(original), trait_key: original.trait_key });
+    if (signal.aborted) return;
+    pushToast(`已删除学习特质 ${original.trait_key}`, "success");
     await loadTraits();
-    emit("changed");
+    if (!signal.aborted) emit("changed");
   } catch (err) {
-    pushToast(`删除特质失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) pushToast(`删除特质失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    if (!signal.aborted) deletingTrait.value = false;
   }
 }
 
 async function openTraitRevisions(t: LearningTrait) {
-  revDrawerTrait.value = t;
+  if (traitBusy.value || !currentTrait(t)) return;
+  const latest = beginHistory();
+  const signal = scopeController.signal;
+  revDrawerTrait.value = { ...t };
   revDrawerList.value = [];
   revDrawerOpen.value = true;
   revDrawerLoading.value = true;
   try {
     const res = await apiGet<{ trait?: LearningTrait; revisions?: TraitRevision[] }>(
-      `${props.apiPrefix}/traits/revisions`,
-      { trait_id: t.id }
+      `${props.apiPrefix}/traits/revisions`, { trait_id: t.id, umo: t.umo }
     );
-    if (res?.trait) revDrawerTrait.value = res.trait;
-    revDrawerList.value = res?.revisions ?? [];
+    if (!latest() || signal.aborted || !revDrawerOpen.value) return;
+    const head = res?.trait;
+    if (!head || head.id !== t.id || head.umo !== t.umo || head.revision !== t.revision ||
+        !currentTrait(head) || res.revisions?.some(row => row.trait_id !== t.id)) {
+      throw Error("特质或版本已变化，请刷新后重试");
+    }
+    revDrawerList.value = res.revisions ?? [];
   } catch (err) {
+    if (!latest() || signal.aborted) return;
+    closeHistory();
     pushToast(`加载版本历史失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    revDrawerLoading.value = false;
+    if (latest()) revDrawerLoading.value = false;
   }
 }
 
-const rollingBackKey = ref("");
-
 async function rollbackTraitTo(traitId: number, targetRevision?: number) {
-  const targetText = targetRevision != null ? `特征 #${traitId} → v${targetRevision}` : `特征 #${traitId} → 上一版本`;
-  const ok = await confirmAction({
-    title: "确认回滚已发布特征",
-    target: targetText,
-    message: "回滚会立即覆写当前生效的特征内容并生成新修订记录，是否继续？",
-    confirmLabel: "确认回滚",
-    danger: true,
-  });
-  if (!ok) return;
-  const key = `${traitId}:${targetRevision ?? "prev"}`;
-  if (rollingBackKey.value) return;
-  rollingBackKey.value = key;
+  const t = revDrawerTrait.value;
+  if (traitBusy.value || !revDrawerOpen.value || revDrawerLoading.value || !t ||
+      t.id !== traitId || !currentTrait(t) || (targetRevision != null &&
+      !revDrawerList.value.some(r => r.trait_id === traitId && r.revision === targetRevision && r.revision !== t.revision))) return;
+  const signal = scopeController.signal;
+  const target = targetRevision != null ? `v${targetRevision}` : "上一版本";
+  rollingBackKey.value = `${traitId}:${targetRevision ?? "prev"}`;
   try {
+    const ok = await confirmAction({
+      title: "确认回滚已发布特质",
+      target: `${t.umo} · ${t.trait_key} (#${traitId} · v${t.revision}) → ${target}`,
+      message: "回滚会立即覆盖当前生效的特质内容并生成新修订记录，是否继续？",
+      confirmLabel: "确认回滚",
+      danger: true,
+    }, signal);
+    if (!ok || signal.aborted || !revDrawerOpen.value || revDrawerTrait.value !== t || !currentTrait(t)) return;
+    const guard = traitGuard(t);
     const res = await apiPost<{ trait?: LearningTrait; revisions?: TraitRevision[] }>(
-      `${props.apiPrefix}/traits/rollback`,
-      {
-        trait_id: traitId,
-        target_revision: targetRevision,
-        actor: "admin",
-      }
+      `${props.apiPrefix}/traits/rollback`, { ...guard, target_revision: targetRevision, actor: "admin" }
     );
-    void logAudit("memory", "rollback_trait", { trait_id: traitId, target_revision: targetRevision ?? "prev" });
-    pushToast(
-      targetRevision != null ? `已回滚到版本 v${targetRevision}` : "已回滚到上一版本",
-      "success"
-    );
-    if (res?.trait && revDrawerTrait.value?.id === traitId) {
-      revDrawerTrait.value = res.trait;
+    void logAudit("memory", "rollback_trait", { ...guard, target_revision: targetRevision ?? "prev" });
+    if (signal.aborted) return;
+    pushToast(`已回滚到${target}`, "success");
+    if (revDrawerOpen.value && revDrawerTrait.value === t) {
+      if (res?.trait?.id === traitId && res.trait.umo === t.umo && res.revisions?.every(r => r.trait_id === traitId)) {
+        revDrawerTrait.value = res.trait;
+        revDrawerList.value = res.revisions;
+      } else closeHistory();
     }
-    if (res?.revisions) revDrawerList.value = res.revisions;
     await loadTraits();
-    emit("changed");
+    if (!signal.aborted) emit("changed");
   } catch (err) {
-    pushToast(`回滚失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) pushToast(`回滚失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    rollingBackKey.value = "";
+    if (!signal.aborted) rollingBackKey.value = "";
   }
 }
 
 async function loadMembers(resetOffset = false, allowClampRetry = true) {
   if (resetOffset) membersOffset.value = 0;
+  const latest = beginMembers();
+  const signal = scopeController.signal;
   loading.value = true;
   try {
     const res = await apiGet<{ items?: MemberProfile[]; total?: number }>(`${props.apiPrefix}/members`, {
@@ -605,7 +711,8 @@ async function loadMembers(resetOffset = false, allowClampRetry = true) {
       limit: PAGE_SIZE,
       offset: membersOffset.value,
     });
-    const items = res?.items ?? [];
+    if (!latest() || signal.aborted) return;
+    const items = (res?.items ?? []).filter(row => !props.umo || row.umo === props.umo);
     const total = res?.total ?? items.length;
     members.value = items;
     membersTotal.value = total;
@@ -618,9 +725,9 @@ async function loadMembers(resetOffset = false, allowClampRetry = true) {
       }
     }
   } catch (err) {
-    pushToast(`加载成员画像失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (latest() && !signal.aborted) pushToast(`加载成员画像失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    loading.value = false;
+    if (latest() && !signal.aborted) loading.value = false;
   }
 }
 
@@ -691,6 +798,7 @@ function clearTraitMemberFilter() {
 async function refreshAll() {
   const tasks: Array<Promise<unknown>> = [
     loadReviews(false),
+    batch.restore(),
     loadTraits(false),
     loadRedlines(),
   ];
@@ -707,16 +815,30 @@ async function refreshAll() {
 }
 
 watch(
-  () => props.umo,
+  [() => props.umo, () => props.apiPrefix],
   () => {
+    scopeController.abort();
+    scopeController = new AbortController();
+    closeTraitEditor();
+    closeHistory();
+    deletingTrait.value = false;
+    rollingBackKey.value = "";
+    traitSaving.value = false;
+    traitFilters.member_id = "";
+    traitMemberLabel.value = "";
     focusReview.value = 0;
+    retryIds.value = [];
+    batchReviewBusy.value = false;
+    batch.reset();
+    void batch.restore();
     membersLoaded.value = false;
+    members.value = [];
+    membersTotal.value = 0;
     void loadReviews(true);
     void loadTraits(true);
-    if (innerSection.value === "members") {
-      void loadMembers(true);
-    }
-  }
+    if (innerSection.value === "members") void loadMembers(true);
+  },
+  { flush: "sync" }
 );
 
 watch(innerSection, (next) => {
@@ -761,7 +883,7 @@ defineExpose({ refresh: refreshAll });
           <span>人格红线守护</span>
         </button>
       </div>
-      <button v-if="innerSection === 'traits'" class="btn btn-sm btn-primary" @click="openCreateTrait">
+      <button v-if="innerSection === 'traits'" class="btn btn-sm btn-primary" :disabled="!traitsReady || traitBusy" @click="openCreateTrait">
         <AppIcon name="sparkles" :size="13" />
         <span>新增特质</span>
       </button>
@@ -798,6 +920,25 @@ defineExpose({ refresh: refreshAll });
 
       <ReviewWorkbench v-if="umo" :key="boardVersion" :umo="umo" :api-prefix="apiPrefix" @inspect="inspectReview" @changed="inspectReview(0)" />
       <p v-else class="muted">选择群后可查看每日精选、相似候选和过期归档。</p>
+      <div v-if="batchResult || batchFailures.length || auditWarning" class="card-subtle stack"
+           :role="batchFailures.length || auditWarning ? 'alert' : 'status'" style="gap: 8px">
+        <strong v-if="batchResult" style="overflow-wrap: anywhere">{{ batchResult }}</strong>
+        <span v-if="auditWarning" class="muted">{{ auditWarning }}</span>
+        <div v-if="batchFailures.length" class="row-between">
+          <span class="badge badge-danger">失败记录 {{ batchFailures.length }} 条</span>
+          <button class="btn btn-sm" :disabled="batchReviewBusy" @click="recheckFailures">
+            仅复核失败项{{ batchFailures.length > 100 ? '（最近 100 条）' : '' }}
+          </button>
+        </div>
+        <ul v-if="batchFailures.length" style="margin: 0; padding-left: 20px; max-height: 220px; overflow: auto">
+          <li v-for="f in batchFailures" :key="f.review_id" style="overflow-wrap: anywhere">
+            <strong>#{{ f.review_id }}</strong> · <span class="mono">{{ f.umo }}</span> · {{ f.error }}
+          </li>
+        </ul>
+      </div>
+      <button v-if="retryIds.length" class="btn btn-sm" @click="resetFocus">
+        仅显示失败记录中仍待审核的条目 · 返回队列
+      </button>
       <button v-if="focusReview" class="btn btn-sm" @click="inspectReview(0)">正在单独查看 #{{ focusReview }} · 返回队列</button>
       <div v-if="pendingReviews.length" class="row-between card-subtle" style="padding: 8px 12px">
         <label class="row" style="font-size: 12.5px; cursor: pointer">
@@ -805,6 +946,7 @@ defineExpose({ refresh: refreshAll });
             type="checkbox"
             :checked="pendingReviews.length > 0 && pendingReviews.every((r) => selectedReviewIds.includes(r.id))"
             style="width: 15px; height: 15px; accent-color: var(--ds-accent)"
+            :disabled="batchReviewBusy"
             @change="toggleSelectAllPending"
           />
           <span>全选待审核（已选 {{ selectedReviewIds.length }} / {{ pendingReviews.length }}）</span>
@@ -836,6 +978,7 @@ defineExpose({ refresh: refreshAll });
                 type="checkbox"
                 :checked="selectedReviewIds.includes(r.id)"
                 style="width: 15px; height: 15px; accent-color: var(--ds-accent); cursor: pointer"
+                :disabled="batchReviewBusy"
                 @change="toggleReviewSelect(r.id)"
               />
               <span class="badge mono">#{{ r.id }}</span>
@@ -906,8 +1049,8 @@ defineExpose({ refresh: refreshAll });
           第 {{ Math.floor(reviewsOffset / PAGE_SIZE) + 1 }} / {{ Math.max(1, Math.ceil(reviewsTotal / PAGE_SIZE)) }} 页 · 共 {{ reviewsTotal }} 条审核
         </span>
         <div class="row">
-          <button class="btn btn-sm" :disabled="reviewsOffset <= 0 || loading" @click="pageReviews(-1)">上一页</button>
-          <button class="btn btn-sm" :disabled="reviewsOffset + PAGE_SIZE >= reviewsTotal || loading" @click="pageReviews(1)">下一页</button>
+          <button class="btn btn-sm" :disabled="reviewsOffset <= 0 || reviewsLoading || batchReviewBusy" @click="pageReviews(-1)">上一页</button>
+          <button class="btn btn-sm" :disabled="reviewsOffset + PAGE_SIZE >= reviewsTotal || reviewsLoading || batchReviewBusy" @click="pageReviews(1)">下一页</button>
         </div>
       </div>
     </section>
@@ -943,7 +1086,12 @@ defineExpose({ refresh: refreshAll });
         </div>
       </div>
 
-      <div v-if="traits.length" class="grid-2">
+      <div v-if="traitsLoading" class="empty-state" role="status">正在加载学习特质…</div>
+      <div v-else-if="!traitsReady" class="empty-state" role="alert">
+        加载学习特质失败
+        <button class="btn btn-sm" @click="loadTraits()">重试</button>
+      </div>
+      <div v-else-if="traits.length" class="grid-2">
         <article v-for="t in traits" :key="t.id" class="card-subtle stack" style="gap: 8px">
           <div class="row-between">
             <div class="row" style="flex-wrap: wrap">
@@ -965,11 +1113,11 @@ defineExpose({ refresh: refreshAll });
           <div class="row-between">
             <span class="muted mono" style="font-size: 11px">{{ t.umo }} · {{ formatTs(t.updated_at) }}</span>
             <div class="row">
-              <button class="btn btn-sm" @click="openTraitRevisions(t)">
+              <button class="btn btn-sm" :disabled="traitBusy || !currentTrait(t)" @click="openTraitRevisions(t)">
                 <AppIcon name="clock" :size="12" /> 版本历史
               </button>
-              <button class="btn btn-sm" @click="openEditTrait(t)">编辑</button>
-              <button class="btn btn-sm btn-danger" title="删除特质" @click="deleteTrait(t)">
+              <button class="btn btn-sm" :disabled="traitBusy || !currentTrait(t)" @click="openEditTrait(t)">编辑</button>
+              <button class="btn btn-sm btn-danger" title="删除特质" :disabled="traitBusy || !currentTrait(t)" @click="deleteTrait(t)">
                 <AppIcon name="trash" :size="12" />
               </button>
             </div>
@@ -985,8 +1133,8 @@ defineExpose({ refresh: refreshAll });
           第 {{ Math.floor(traitsOffset / PAGE_SIZE) + 1 }} / {{ Math.max(1, Math.ceil(traitsTotal / PAGE_SIZE)) }} 页 · 共 {{ traitsTotal }} 项
         </span>
         <div class="row">
-          <button class="btn btn-sm" :disabled="traitsOffset <= 0 || loading" @click="pageTraits(-1)">上一页</button>
-          <button class="btn btn-sm" :disabled="traitsOffset + PAGE_SIZE >= traitsTotal || loading" @click="pageTraits(1)">下一页</button>
+          <button class="btn btn-sm" :disabled="traitsOffset <= 0 || traitsLoading" @click="pageTraits(-1)">上一页</button>
+          <button class="btn btn-sm" :disabled="traitsOffset + PAGE_SIZE >= traitsTotal || traitsLoading" @click="pageTraits(1)">下一页</button>
         </div>
       </div>
     </section>
@@ -1166,13 +1314,14 @@ defineExpose({ refresh: refreshAll });
       :open="traitModalOpen"
       :title="editingTraitId == null ? '新增学习特质' : `编辑学习特质 #${editingTraitId}`"
       subtitle="支持 JSON 对象或纯文本；写入时将自动通过人格红线校验。"
-      @close="traitModalOpen = false"
+      @close="closeTraitEditor"
     >
       <div class="stack" style="gap: 12px">
+        <p v-if="editingTrait" class="mono">{{ editingTrait.umo }} · {{ editingTrait.trait_key }} · v{{ editingTrait.revision }}</p>
         <div v-if="editingTraitId == null" class="grid-2">
           <div class="field">
             <label class="field-label">所属会话 (UMO)</label>
-            <input v-model="traitForm.umo" list="trait-umo-list" type="text" class="input mono" />
+            <input v-model="traitForm.umo" :readonly="!!umo" list="trait-umo-list" type="text" class="input mono" />
             <datalist id="trait-umo-list">
               <option v-for="u in availableUmos" :key="u" :value="u" />
             </datalist>
@@ -1219,8 +1368,8 @@ defineExpose({ refresh: refreshAll });
         </div>
       </div>
       <template #footer>
-        <button class="btn" @click="traitModalOpen = false">取消</button>
-        <button class="btn btn-primary" :disabled="traitSaving" @click="saveTrait">
+        <button class="btn" @click="closeTraitEditor">取消</button>
+        <button class="btn btn-primary" :disabled="!traitsReady || traitBusy || !!(editingTrait && !currentTrait(editingTrait))" @click="saveTrait">
           {{ traitSaving ? "保存中..." : "保存特质" }}
         </button>
       </template>
@@ -1230,9 +1379,9 @@ defineExpose({ refresh: refreshAll });
     <BaseDrawer
       :open="revDrawerOpen"
       :title="`特质版本历史：${revDrawerTrait?.trait_key || ''}`"
-      :subtitle="revDrawerTrait ? `当前版本 v${revDrawerTrait.revision} · 分类 ${CATEGORY_LABELS[revDrawerTrait.category] || revDrawerTrait.category}` : ''"
+      :subtitle="revDrawerTrait ? `${revDrawerTrait.umo} · 当前版本 v${revDrawerTrait.revision} · 分类 ${CATEGORY_LABELS[revDrawerTrait.category] || revDrawerTrait.category}` : ''"
       width="580px"
-      @close="revDrawerOpen = false"
+      @close="closeHistory"
     >
       <div v-if="revDrawerLoading" class="stack">
         <div v-for="n in 3" :key="n" class="skeleton" style="height: 90px" />
@@ -1248,7 +1397,7 @@ defineExpose({ refresh: refreshAll });
             <button
               v-if="revDrawerTrait && rev.revision !== revDrawerTrait.revision"
               class="btn btn-sm"
-              :disabled="Boolean(rollingBackKey)"
+              :disabled="traitBusy || !currentTrait(revDrawerTrait)"
               @click="rollbackTraitTo(rev.trait_id, rev.revision)"
             >
               <AppIcon name="undo" :size="12" />

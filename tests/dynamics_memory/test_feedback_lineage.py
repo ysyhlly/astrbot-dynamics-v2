@@ -45,7 +45,8 @@ def active(rt, umo=B):
 
 def test_filter_before_projection_and_keep_records(rt):
     fb = rt.store.feedback
-    public = case(rt)
+    public = case(rt, target_member_id="a", replied_at=1000)
+    second = case(rt, target_member_id="b", replied_at=5000)
     private = case(rt, DM, is_private=False)
     flagged = case(rt, A, is_private=True)
     hidden = case(rt, target_member_id="h")
@@ -56,7 +57,7 @@ def test_filter_before_projection_and_keep_records(rt):
         "private": [private.id], "flag": [flagged.id], "mixed": [public.id, private.id],
         "missing": [public.id, gone.id], "hidden": [hidden.id], "evidence": [linked.id],
         "missing_evidence": [case(rt, evidence_ids=[789]).id],
-        "unknown": [case(rt, "unclassified").id], "empty": [], "public": [public.id],
+        "unknown": [case(rt, "unclassified").id], "empty": [], "public": [public.id, second.id],
     }.items():
         lesson(rt, key, refs)
     fb.delete_case(gone.id)
@@ -171,8 +172,9 @@ def test_private_distill_stays_local_even_when_metadata_is_missing(rt, umo):
 
 def test_cancel_after_local_projection_and_retry(rt, monkeypatch):
     fb = rt.store.feedback
-    source = case(rt)
-    policy = lesson(rt, "策略", [source.id])
+    source = case(rt, target_member_id="u", replied_at=1000)
+    second = case(rt, target_member_id="b", replied_at=5000)
+    policy = lesson(rt, "策略", [source.id, second.id])
     projected = asyncio.Event()
     original = rt.feedback_eval.build_reply_feedback_block
 
@@ -198,12 +200,12 @@ def test_cancel_after_local_projection_and_retry(rt, monkeypatch):
 
     asyncio.run(run())
     assert fb.get_feedback(source.id).last_injected_at == fb.get_lesson(policy.id).last_injected_at == 0
-    _, cases, lessons = original(A, persona_id="p", consume=False)
+    _, cases, lessons = original(A, persona_id="p", sender_id="u", consume=False)
     assert cases == [source.id] and lessons == [policy.id]
     now = time.time()
     for bot_id in ("x", "y"):
         event = ReplySentEvent(A, "1", "收到", persona_id="p", timestamp=now, metadata={
-            "bot_msg_id": bot_id, "platform_msg_ids": ["receipt"],
+            "bot_msg_id": bot_id, "platform_msg_ids": ["receipt"], "trigger_sender_id": "u",
             "feedback_injected_case_ids": cases * 2, "feedback_injected_lesson_ids": lessons * 2,
         })
         asyncio.run(rt._on_reply_sent(event))
@@ -261,11 +263,11 @@ def test_loss_propagates_through_shared_and_cyclic_sources(rt, source_kind):
         "history": {"history_messages": [{"evidence_id": ev.id, "role": "user", "user_id": "author"}]},
         "mixed": {"evidence_ids": [ev.id, other.id]},
     }
-    root = case(rt, **refs[source_kind])
+    root = case(rt, target_member_id="a", replied_at=1000, **refs[source_kind])
     local = lesson(rt, "本地", [root.id], umo=A)
-    child = case(rt, text="二次", injected_lesson_ids=[local.id])
+    child = case(rt, text="二次", target_member_id="b", replied_at=5000, injected_lesson_ids=[local.id])
     lesson(rt, "本地", [child.id], umo=A)
-    lesson(rt, "通用", [child.id])
+    lesson(rt, "通用", [root.id, child.id])
     case(rt, B, "三次", injected_lesson_ids=[rt.store.feedback.list_active_lessons(B)[0].id])
     lesson(rt, "人工", [], actor="admin", reason="manual_create")
 
@@ -309,9 +311,9 @@ def test_single_projection_shares_reads_and_next_projection_rechecks(rt, monkeyp
     from dynamics_memory.services.feedback_lineage import FeedbackLineage
 
     turn = rt.store.add_evidence(EvidenceTurn(umo=A, sender_id="u", text="消息"))
-    source = case(rt, evidence_ids=[turn.id])
+    source = case(rt, target_member_id="u", evidence_ids=[turn.id])
     lesson(rt, "群内", [source.id], umo=A)
-    lesson(rt, "通用", [source.id])
+    lesson(rt, "同成员第二条", [source.id], umo=A)
     loads = []
     original = FeedbackLineage._case
 
@@ -321,11 +323,11 @@ def test_single_projection_shares_reads_and_next_projection_rechecks(rt, monkeyp
 
     monkeypatch.setattr(FeedbackLineage, "_case", counted)
     build = rt.feedback_eval.build_reply_feedback_block
-    _, cases, lessons = build(A, persona_id="p", consume=False)
+    _, cases, lessons = build(A, persona_id="p", sender_id="u", consume=False)
     assert cases == [source.id] and len(lessons) == 2
     assert loads == [source.id]
     rt.store.execute("UPDATE evidence SET hidden=1 WHERE id=?", (turn.id,))
-    assert build(A, persona_id="p", consume=False) == ("", [], [])
+    assert build(A, persona_id="p", sender_id="u", consume=False) == ("", [], [])
     assert loads == [source.id, source.id]
 
 

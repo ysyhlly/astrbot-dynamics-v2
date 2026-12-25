@@ -48,7 +48,7 @@ class ExtensionHandle:
 
     @property
     def llm(self) -> Any:
-        return _ScopedLLMGateway(self._hub.llm, self.plugin_id)
+        return _ScopedLLMGateway(self._hub.llm, self.plugin_id, self)
 
     @property
     def io(self) -> IORunner:
@@ -67,6 +67,10 @@ class ExtensionHandle:
 
     def has_active_turn(self, umo: str = "") -> bool:
         return self._hub.has_active_turn(umo)
+
+    def turn_staging_status(self, umo: str = "") -> str:
+        """An expired tool must discard its output, including direct delivery."""
+        return self._hub.turn_staging_status(umo)
 
     def stage_turn_attachment(self, umo: str, attachment: dict[str, Any]) -> bool:
         self._alive()
@@ -145,7 +149,7 @@ class ExtensionHandle:
         self._hub.model_routes.remove(self)
         # Bindings retain stores and callbacks. Only the current owner may
         # release them, since a replacement can bind before the old unload.
-        for name in ("_member_controls", "_chronicle_controls", "_model_profiles"):
+        for name in ("_member_controls", "_member_summary", "_chronicle_controls", "_model_profiles"):
             binding = getattr(self._hub, name, None)
             if binding is not None and binding[0] is self:
                 delattr(self._hub, name)
@@ -190,6 +194,9 @@ class DynamicsHub:
     def has_active_turn(self, umo: str = "") -> bool:
         return self._turn_staging.has_active_turn(umo)
 
+    def turn_staging_status(self, umo: str = "") -> str:
+        return self._turn_staging.status(umo)
+
     def stage_turn_attachment(self, umo: str, attachment: dict[str, Any]) -> bool:
         return self._turn_staging.stage_attachment(umo, attachment)
 
@@ -223,6 +230,7 @@ class DynamicsHub:
         return {"sdk_version": SDK_API_VERSION, "slot": self.slots.set_active(slot_id, active)}
 
     def reset(self) -> None:
+        self._turn_staging.clear()
         for h in list(self._extensions.values()):
             h.dispose()
         self.bus, self.slots, self.panel, self.llm = EventBus(), SlotRegistry(), PanelRouter(), LLMGateway()

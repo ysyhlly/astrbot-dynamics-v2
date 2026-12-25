@@ -133,6 +133,12 @@ def compute_reward(
     except (TypeError, ValueError):
         conf = 0.7
     conf = max(0.0, min(1.0, conf))
+    if sig in SIGNAL_TO_VERDICT and SIGNAL_TO_VERDICT[sig] != v:
+        if not human_override:
+            return 0.0, dict(verdict=v, signal_type=sig, rating_conflict=True, insufficient=True,
+                             confidence=conf, base=0.0, final=0.0)
+        sig = {"positive": "explicit_positive", "negative": "explicit_negative",
+               "neutral": "natural_closure"}.get(v, "")
     if sig in SIGNAL_BASE_REWARD:
         base = SIGNAL_BASE_REWARD[sig]
     else:
@@ -331,9 +337,13 @@ def is_timing_miss_values(
 
 def is_timing_miss(fb: UtteranceFeedback) -> bool:
     """Classify whether an UtteranceFeedback record is a decision-layer timing miss."""
-    if fb.reward_breakdown.get("manual_layer") == "timing":
+    if fb.effective_verdict.strip().lower() != "negative":
+        return False
+    # Older ordinary edits could leave the previous layer after undoing a rating.
+    layer = fb.reward_breakdown.get("manual_layer") if fb.human_verdict else None
+    if layer == "timing":
         return True
-    if fb.human_rewrite.strip() or fb.reward_breakdown.get("manual_layer") == "content":
+    if fb.human_rewrite.strip() or layer in ("content", "discard"):
         return False
     return is_timing_miss_values(
         verdict=fb.effective_verdict,

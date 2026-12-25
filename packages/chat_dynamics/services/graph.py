@@ -23,8 +23,9 @@ from ..models import ConversationNode, RoutingResult
 from ..sdk import LLMGateway
 from . import recipient_route
 from .conversation_dag import ConversationDAG as ConversationDAG
-from .graph_identity import match_bot_call, quote_author, switched
+from .graph_identity import explicit_direction, match_bot_call, quote_author, switched
 from .graph_support import unwrap_fenced_json
+from .recipient_candidates import is_text, recent, speech_direction
 from .topic_history import history_row
 from .topic_state import ending, text_keys, usable
 
@@ -104,14 +105,14 @@ class ConversationRouter:
             self.history_messages = max(16, int(history_messages))
 
     def feedback_target(
-        self, dag: ConversationDAG, node: ConversationNode, *, bot_id: str, direct: bool,
+        self, dag: ConversationDAG, node: ConversationNode, *, bot_id: str, direct: bool, bot_names: tuple[str, ...] = (),
     ) -> dict[str, str]:
         """One feedback anchor per message, before batching. Do not infer a receipt from proximity."""
         other = {"kind": "other"}
         background = {"kind": "background"}
         author = quote_author(node.metadata)
         if (not bot_id or node.user_id == bot_id or not usable(node) or (author and author != bot_id)
-                or any(uid != bot_id for uid in node.mentioned_users)):
+                or any(uid != bot_id for uid in node.mentioned_users) or node.metadata.get("at_all")):
             return other
         if ref := node.reply_to_id:
             parent = dag.quoted(node)
@@ -130,6 +131,12 @@ class ConversationRouter:
             return background
         if direct:
             return {"kind": "direct", "message_id": last.msg_id}
+        if (not author and not node.mentioned_users and is_text(node)
+                and speech_direction(node, recent(dag, node, set()), bot_id, bot_names)):
+            # A second fragment may arrive before the first one has a committed recipient edge.
+            # Retain the boundary only, never a guessed user ID or a delivery receipt.
+            node.metadata["_audience_switch"] = True
+            return other
         # The original speaker must still be in the exchange. Never infer feedback from adjacency.
         source = dag.quoted(last)
         if (source and usable(source) and source.user_id == node.user_id and not source.metadata.get("multi_speaker_ambient")
@@ -148,41 +155,15 @@ class ConversationRouter:
     ) -> tuple[RoutingResult, list[dict[str, Any]], list[dict[str, Any]]]:
         """Fast deterministic pass (in-lock safe). Returns (result, topic_candidates, history)."""
         dag.threads.lifetime = min(self.topic_window_seconds, dag.ttl_seconds)
-        explicit_mention = bool(bot_id and bot_id in node.mentioned_users)
         quoted = dag.quoted(node)
-        reply_sender_id = quote_author(node.metadata)
-        vocative_mention = bool(
-            not node.mentioned_users
-            and not (quoted or reply_sender_id or node.reply_to_id)
-            and match_bot_call(node.text, bot_names)
+        result = explicit_direction(
+            mentions=node.mentioned_users, at_all=bool(node.metadata.get("at_all")),
+            author=quoted.user_id if quoted else quote_author(node.metadata),
+            has_ref=bool(node.reply_to_id), quoted_bot=bool(quoted and quoted.is_bot),
+            bot=bot_id, text=node.text, names=bot_names,
         )
-        explicit_reply_to_bot = (not node.mentioned_users or explicit_mention) and bool(
-            (quoted is not None and (quoted.is_bot or quoted.user_id == bot_id))
-            or (reply_sender_id and bot_id and reply_sender_id == bot_id)
-        )
-
-        addressees: list[str] = []
-        addr_conf = 0.0
-        reason = "rule_ambient"
-        ongoing_bot_thread = False
-
-        if node.mentioned_users:
-            addressees = list(dict.fromkeys(node.mentioned_users))
-            addr_conf = 1.0
-            reason = "rule_explicit_mention"
-        elif quoted is not None:
-            addressees = [quoted.user_id]
-            addr_conf = 0.95
-            reason = "rule_explicit_quote"
-        elif reply_sender_id:
-            addressees = [reply_sender_id]
-            addr_conf = 0.95
-            reason = "rule_explicit_quote"
-        elif vocative_mention and bot_id:
-            addressees = [bot_id]
-            addr_conf = 0.72
-            reason = "rule_bot_vocative"
-        else:
+        if result is None:
+            result = RoutingResult(reason="rule_ambient")
             # Recent active dyad continuation check + cross-interruption bot-thread tracking
             past = [n for n in dag.get_recent_nodes(21) if n.msg_id != node.msg_id and n.timestamp <= node.timestamp][
                 -20:
@@ -197,17 +178,23 @@ class ConversationRouter:
                     continue
                 if gap <= self.recipient_gap:
                     if not (prev.is_bot or (bool(bot_id) and prev.user_id == bot_id)):
-                        addressees, addr_conf, reason = [prev.user_id], 0.55, "rule_recent_peer_exchange"
+                        result = RoutingResult(
+                            addressee_ids=(prev.user_id,), addressee_confidence=0.55, reason="rule_recent_peer_exchange",
+                        )
                     break
             if (
                 not node.reply_to_id
                 and (bot_node := self._find_ongoing_bot_thread(dag, node, past, bot_id)) is not None
             ):
-                ongoing_bot_thread = True
-                addressees, addr_conf, reason = [bot_id or bot_node.user_id], 0.68, "rule_recent_bot_exchange"
+                result = RoutingResult(
+                    addressee_ids=(bot_id or bot_node.user_id,), addressee_confidence=0.68,
+                    bot_is_addressee=True, ongoing_bot_thread=True, reason="rule_recent_bot_exchange",
+                )
 
         topic_id, topic_conf = "", 0.0
-        trace = {"source": "none", "candidates": [], "hint": "", "stage": "rules"}
+        trace = {"source": "none", "candidates": [], "hint": "", "stage": "rules", **result.trace}
+        if node.metadata.get("at_all"):
+            trace["at_all"] = True
         if node.reply_to_id:
             trace["quote"] = (
                 "missing" if quoted is None else "platform" if quoted.msg_id != node.reply_to_id else "node"
@@ -274,7 +261,9 @@ class ConversationRouter:
                     p in line.casefold() for p in phrases for line in [target["summary"], *target["recent_messages"]]
                 ):
                     best_score = 0.65
-            continuation, ref, score = dag.threads.continuity(node, bot_id) if self.enabled else ("", "", 0.0)
+            continuation, ref, score = (
+                dag.threads.continuity(node, bot_id) if self.enabled and not trace.get("at_all") else ("", "", 0.0)
+            )
             if continuation and (not best_tid or best_tid == continuation or best_score < 0.45):
                 topic_id, topic_conf = continuation, score
                 trace.update(source="continuation", parent=ref)
@@ -289,27 +278,7 @@ class ConversationRouter:
                     trace.update(hint=best_tid, hint_score=round(best_score, 4), stage="lexical_hint")
         trace["candidates"] = [str(c["id"]) for c in candidates]
 
-        bot_targeted = (
-            explicit_mention
-            or vocative_mention
-            or explicit_reply_to_bot
-            or ongoing_bot_thread
-            or (bool(bot_id) and bot_id in addressees)
-        )
-        result = RoutingResult(
-            topic_id=topic_id,
-            topic_confidence=topic_conf,
-            addressee_ids=tuple(addressees),
-            addressee_confidence=addr_conf,
-            bot_is_addressee=bot_targeted,
-            explicit_mention=explicit_mention,
-            vocative_mention=vocative_mention,
-            explicit_reply_to_bot=explicit_reply_to_bot,
-            ongoing_bot_thread=ongoing_bot_thread,
-            backend_used="rules",
-            reason=reason,
-            trace=trace,
-        )
+        result.topic_id, result.topic_confidence, result.trace = topic_id, topic_conf, trace
         skip_ids = {node.msg_id, *(exclude_msg_ids or ())}
         # Limit allocations in a busy room. Keep the segment actually quoted, not its siblings.
         history = []
@@ -403,6 +372,7 @@ class ConversationRouter:
             or not text.strip()
             or base.topic_confidence >= RERANK_HIGH_RULE_CONFIDENCE
             or base.trace.get("quote")
+            or base.trace.get("at_all")
             or ending(text)
         ):
             return base
@@ -584,7 +554,7 @@ class ConversationRouter:
                 explicit_mention=base.explicit_mention,
                 vocative_mention=base.vocative_mention,
                 explicit_reply_to_bot=base.explicit_reply_to_bot,
-                ongoing_bot_thread=base.ongoing_bot_thread,
+                ongoing_bot_thread=base.ongoing_bot_thread and new_addrs == (bot_id,),
                 backend_used="llm",
                 reason="llm_attributed",
                 trace={

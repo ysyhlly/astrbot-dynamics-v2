@@ -17,15 +17,17 @@ from ..defaults import (
     DEFAULT_IMAGE_TOOL_MAX_RETURN,
     DEFAULT_MAX_CONTEXT_IMAGES,
 )
+from . import astra_vision
 from .image_intent import (
     attached_reference,
     history_image_limit,
     own_history_only,
     private_lookback_boundary,
+    requested_count,
     sensitive_image,
 )
 from .image_loader import _load_image_base64
-from .vision_focus import latest_image_batches, quote_sources
+from .vision_focus import latest_image_batches, quote_sources, quote_target, select_attached
 
 if TYPE_CHECKING:
     from ..models import ConversationNode, RoutingResult
@@ -202,9 +204,11 @@ def prepare_reply_image_context(
     """Attach topic-scoped images to `ctx.extra['image_attachments']` and record anchor/handle maps."""
     tuning = runtime_tuning or {}
     quote_node = dag.nodes.get(node.reply_to_id) if node.reply_to_id else None
+    remote = tuning.get("vision_provider") == astra_vision.PROVIDER
+    deny = astra_vision.keep_local if remote else sensitive_image
     if tuning.get("vision_provider") and (node.metadata.get("image_blocked") or (
             quote_node and (quote_node.metadata.get("image_blocked") or (
-                quote_node.metadata.get("image_attachments") and sensitive_image(quote_node.text))))):
+                quote_node.metadata.get("image_attachments") and deny(quote_node.text))))):
         ctx.extra.update(image_attachments=[], reply_image_attachments=[], _image_context={"blocked": True})
         return
     max_images = max(1, min(8, int(tuning.get("max_context_images", DEFAULT_MAX_CONTEXT_IMAGES))))
@@ -220,35 +224,23 @@ def prepare_reply_image_context(
     store_by_id = {str(r["image_id"]): r for r in store_recent}
     store_recent = latest_image_batches(store_recent)
 
-    # Priority 1: current turn attachments
-    seen_ids: set[str] = set()
-    seen_refs: set[str] = set()
-    cur_selected: list[dict[str, Any]] = []
-    for raw in ctx.extra.get("image_attachments") or ():
-        if not isinstance(raw, dict):
-            continue
-        item = _refresh_from_store(raw, store_by_id)
-        if not resolve_attachment_ref(item):
-            continue
-        if len(cur_selected) < max_images and not _mark_seen(item, seen_ids, seen_refs):
-            cur_selected.append({**item, "_origin": "current", "_raw": dict(raw)})
-
-    # Priority 2: quoted message images (Reply.chain + DAG quoted node + persisted store)
     quoted_candidates = quote_sources(ctx, node, quote_node, image_store, store_by_id)
-    quoted_selected: list[dict[str, Any]] = []
-    for raw in quoted_candidates:
-        item = _refresh_from_store(raw, store_by_id)
-        if not resolve_attachment_ref(item):
-            continue
-        if (len(cur_selected) + len(quoted_selected)) < max_images and not _mark_seen(item, seen_ids, seen_refs):
-            quoted_selected.append({**item, "_origin": "quoted"})
+    quote_required, quote_only = quote_target(ctx, node, quote_node)
+    cur_selected, quoted_selected, seen_ids, seen_refs = select_attached(
+        ctx, quote_node, quoted_candidates, max_images, store_by_id, quote_only=quote_only, reply_id=node.reply_to_id,
+    )
+    if quote_required and not quoted_selected:
+        ctx.extra.update(image_attachments=[], reply_image_attachments=[], _image_context={
+            "missing_quote": True, "attached_count": 0, "history_requested": False, "has_inspectable": False,
+        })
+        return
 
     # One speaker's words can take priority over an incidental image in the same turn.
     is_private = bool(ctx.extra.get("is_private"))
     spoken_text = ctx.trigger_text.replace("[图片]", "").strip()
     local_vision = bool(tuning.get("vision_provider"))
     attached = bool(cur_selected or quoted_selected)
-    refers_to_image = attached_reference(spoken_text, local=local_vision, attached=attached)
+    refers_to_image = quote_required or attached_reference(spoken_text, local=local_vision, attached=attached)
     text_takes_priority = bool(
         (cur_selected or (local_vision and quoted_selected)) and (local_vision or not quoted_selected)
         and any(char.isalnum() for char in spoken_text)
@@ -261,10 +253,13 @@ def prepare_reply_image_context(
     history_limit = None
     if local_vision:
         history_limit = history_image_limit(spoken_text, len(cur_selected) + len(quoted_selected))
-        if quoted_selected and cur_selected and history_limit == 1:
+        if quoted_selected and cur_selected and history_limit == 1 and requested_count(spoken_text) is None:
             history_limit = 0
         use_history_images = bool(
             not text_takes_priority and not ctx.extra.get("multi_speaker_ambient") and history_limit != 0)
+
+    if quote_only:
+        use_history_images = False
 
     # Priority 3: topic-scoped history images (same topic/thread + orphan lead-in images before topic start)
     active_tid = routing.topic_id or node.topic_id
@@ -287,7 +282,8 @@ def prepare_reply_image_context(
     hist_rows = ctx.history[-lookback_msgs:] if use_history_images else []
     hist_candidates: list[tuple[str, dict[str, Any], bool]] = []  # (msg_id, item, in_topic)
     boundary = private_lookback_boundary(dag, node, lookback_sec) if local_vision and use_history_images else None
-    only_mine = local_vision and own_history_only(spoken_text)
+    # Outside explicit quotes, a remote lookback may only use the sender's own pictures.
+    only_mine = remote or (local_vision and own_history_only(spoken_text))
     for row in hist_rows:
         mid = str(row.get("id") or "").strip()
         if quoted_selected and mid and mid == node.reply_to_id:
@@ -295,7 +291,7 @@ def prepare_reply_image_context(
         hnode = dag.nodes.get(mid) if mid else None
         if hnode is None or (only_mine and hnode.user_id != node.user_id):
             continue
-        if local_vision and ((boundary is not None and hnode.timestamp <= boundary) or sensitive_image(hnode.text)):
+        if local_vision and ((boundary is not None and hnode.timestamp <= boundary) or deny(hnode.text) or hnode.metadata.get("image_blocked")):
             continue
         raw_atts = hnode.metadata.get("image_attachments")
         if not isinstance(raw_atts, list) or not raw_atts:

@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
 from typing import Any
 
 from ..defaults import (
@@ -22,12 +20,17 @@ from ..defaults import (
     DEFAULT_PENDING_INPUT_TIMEOUT,
 )
 from ..models import DebounceItem, DebounceResult
+from .debounce_queue import ReadyBatches
+from .debounce_state import SpeakerWindow, _DebounceSlot
 from .graph_identity import match_bot_call as match_bot_call
 from .pending_input import IncompletenessDetector, PendingInputManager, SoftTimeoutCallback
+from .turn_lifecycle import SessionStamp, TurnQueue
 
-logger = logging.getLogger("chat_dynamics.debounce")
-
-_TOPIC_SHIFT_RE = re.compile(r"^(?:换个话题|另一个问题|另外问(?:个|一下)|说个别的|与此无关)")
+_TOPIC_SHIFT_RE = re.compile(r"^(?:换(?:一?个|下)?话题|另一个问题|另外问(?:个|一下)|说个别的|与此无关)")
+_CORRECTION_RE = re.compile(
+    r"^(?:(?:我|刚才|刚刚|刚|上(?:一)?条|前面){0,3}(?:说错|写错|打错|记错|弄错|搞错|口误|更正|纠正|改成|改为|改到)"
+    r"|不对[，,。！! ]*(?:应该)?是|不是[^，,。！？\n]{1,24}[，, ]+(?:而|应该)?是)"
+)
 ROOM_SLOT_KEY = "__room__"
 _BUSY_RESUME_SHORT_DELAY = 0.05
 _SHORT_QUESTION_SECONDS = 0.60
@@ -37,28 +40,6 @@ _SHORT_QUESTION_RE = re.compile(
     r"几(?:点|岁)(?:了)?|多少(?:钱)?|是(?:谁|什么|啥)|在不在|行不行|好不好|可不可以|有没有|了没)[呀啊哦~～]*$"
 )
 _NAME_SEPARATOR = " ，,：:、\t\n"
-
-
-@dataclass(slots=True)
-class _DebounceSlot:
-    umo: str
-    user_id: str
-    items: list[DebounceItem] = field(default_factory=list)
-    start_time: float = 0.0
-    cap_started_at: float = 0.0
-    last_touch_time: float = 0.0
-    due_at: float = 0.0
-    eff_cap: float = DEFAULT_DEBOUNCE_MAX_CAP
-    was_extended: bool = False
-    direct_speakers: set[str] = field(default_factory=set)
-    deferred_while_busy: bool = False
-    dropped_fragments: int = 0
-    coalesce_count: int = 0
-    input_deadline: float | None = None
-    epoch: int = 0
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    timer_task: asyncio.Task[None] | None = None
-    on_flush: Callable[[DebounceResult], Awaitable[None]] | None = None
 
 
 class DebounceBuffer:
@@ -82,8 +63,8 @@ class DebounceBuffer:
     ) -> None:
         self.base_cooldown = max(0.05, float(base_cooldown))
         self.extended_cooldown = max(self.base_cooldown, float(extended_cooldown))
-        self.max_cap = max(self.base_cooldown, float(max_cap))
-        self.max_fragments, self.max_turn_chars = max(1, int(max_fragments)), max(256, int(max_turn_chars))
+        self.max_cap = max(0.05, float(max_cap))
+        self.max_fragments, self.max_turn_chars = max(1, min(64, int(max_fragments))), max(256, int(max_turn_chars))
         self.room_batch_enabled = bool(room_batch_enabled)
         self.direct_tail_seconds = max(0.0, min(10.0, float(direct_tail_seconds)))
         self.direct_complete_tail_seconds = max(0.0, min(10.0, float(direct_complete_tail_seconds)))
@@ -92,6 +73,8 @@ class DebounceBuffer:
         self.pending = PendingInputManager(
             pending_input_timeout=pending_input_timeout, pending_input_soft_timeout=pending_input_soft_timeout, clock=clock
         )
+        self.queue = TurnQueue()
+        self.ready = ReadyBatches(self)
         self._slots: dict[tuple[str, str], _DebounceSlot] = {}
         self._busy_umos: set[str] = set()
         self._master_lock = asyncio.Lock()
@@ -119,7 +102,7 @@ class DebounceBuffer:
         elif base_cooldown is not None:
             self.extended_cooldown = max(self.base_cooldown, self.base_cooldown + 2.0)
         if max_cap is not None:
-            self.max_cap = max(self.extended_cooldown, float(max_cap))
+            self.max_cap = max(0.05, float(max_cap))
         if max_fragments is not None:
             self.max_fragments = max(1, min(64, int(max_fragments)))
         if room_batch_enabled is not None:
@@ -176,45 +159,48 @@ class DebounceBuffer:
             return self._merge_texts(lines, max_chars=self.max_turn_chars)
         return self._merge_texts([it.text for it in items], max_chars=self.max_turn_chars)
 
-    def _reset_slot_state_locked(self, slot: _DebounceSlot) -> None:
-        slot.items.clear()
-        slot.was_extended = False
-        slot.direct_speakers.clear()
-        slot.deferred_while_busy = False
-        slot.dropped_fragments = 0
-        slot.coalesce_count = 0
-        slot.input_deadline = None
-        slot.start_time = 0.0
-        slot.cap_started_at = 0.0
-        slot.due_at = 0.0
-        slot.eff_cap = self.max_cap
-
-    def _extract_locked(self, slot: _DebounceSlot, now: float) -> DebounceResult | None:
-        if not slot.items:
-            return None
+    def _seal_locked(self, slot: _DebounceSlot, now: float) -> None:
+        """Detach an immutable window before admitting the next fragment, including while busy."""
+        if not slot.items or slot.on_flush is None:
+            return
+        slot.epoch += 1
+        if slot.timer_task and slot.timer_task is not asyncio.current_task():
+            slot.timer_task.cancel()
+        slot.timer_task = None
         items = list(slot.items)
-        consolidated = self._consolidate_items(items)
         is_room = slot.user_id == ROOM_SLOT_KEY
-        res_user_id = (items[-1].user_id or slot.user_id) if is_room else slot.user_id
+        uid = (items[-1].user_id or slot.user_id) if is_room else slot.user_id
         if is_room and slot.direct_speakers:
-            res_user_id = next((it.user_id for it in reversed(items) if it.user_id in slot.direct_speakers), res_user_id)
-        meta = {
-            "start_time": slot.start_time,
-            "end_time": now,
-            "duration": max(0.0, round(now - slot.start_time, 3)),
-            "was_extended": slot.was_extended,
-            "has_direct_tail": bool(slot.direct_speakers),
-            "room_batch": is_room,
-            "dropped_fragments": slot.dropped_fragments,
-            "coalesce_count": slot.coalesce_count,
-            "input_deadline": slot.input_deadline,
-            "pending_started_at": slot.start_time,
-            "session_generation": self._session_generations.get(slot.umo, 0),
-        }
-        self._reset_slot_state_locked(slot)
-        return DebounceResult(
-            umo=slot.umo, user_id=res_user_id, consolidated_text=consolidated, items=items, metadata=meta
-        )
+            uid = next(it.user_id for it in reversed(items) if it.user_id in slot.direct_speakers)
+        result = DebounceResult(slot.umo, uid, self._consolidate_items(items), items,
+                                slot.metadata(now, uid, is_room, self.queue))
+        self.ready.enqueue(result, slot.on_flush)
+        slot.reset(self.max_cap)
+
+    def _arm_cap(self, slot: _DebounceSlot, remaining: float) -> None:
+        # Busy rooms only need the fixed cap. Do not create a sleeping task per incoming message.
+        if slot.cap_timer is not None:
+            return
+        slot.epoch += 1
+        epoch = slot.epoch
+        if slot.timer_task and slot.timer_task is not asyncio.current_task():
+            slot.timer_task.cancel()
+        slot.timer_task = None
+        slot.deferred_while_busy = True
+
+        def expire() -> None:
+            if not self._closed and slot.epoch == epoch:
+                slot.cap_timer = None
+                slot.timer_task = self._spawn(self._timer_worker(slot, epoch, 0))
+
+        slot.cap_timer = asyncio.get_running_loop().call_later(remaining, expire)
+
+    def _arm(self, slot: _DebounceSlot, delay: float) -> None:
+        slot.cancel_cap()
+        slot.epoch += 1
+        if slot.timer_task and slot.timer_task is not asyncio.current_task():
+            slot.timer_task.cancel()
+        slot.timer_task = self._spawn(self._timer_worker(slot, slot.epoch, delay))
 
     async def set_umo_busy(self, umo: str, busy: bool) -> None:
         """Pause flushes while a UMO is generating/sending, then dispatch accumulated items on idle."""
@@ -227,28 +213,23 @@ class DebounceBuffer:
                 return
             self._busy_umos.discard(umo)
             slots = [slot for (s_umo, _), slot in self._slots.items() if s_umo == umo]
+            self.ready.start(umo)
 
         now = float(self._clock())
         for slot in slots:
             async with slot.lock:
                 if self._closed or not slot.items or umo in self._busy_umos:
                     continue
-                was_deferred = slot.deferred_while_busy
-                cap_expired = slot.cap_started_at > 0.0 and (now - slot.cap_started_at) >= slot.eff_cap
-                remaining = max(0.0, slot.due_at - now) if slot.due_at > 0.0 else 0.0
-                timer_alive = slot.timer_task is not None and not slot.timer_task.done()
-
-                if was_deferred or cap_expired or not timer_alive or remaining <= _BUSY_RESUME_SHORT_DELAY:
+                if now - slot.cap_started_at >= slot.eff_cap:
+                    self._seal_locked(slot, now)
+                    self.ready.start(umo)
+                    continue
+                remaining = slot.due_at - now
+                if slot.deferred_while_busy or not slot.timer_task or slot.timer_task.done() or remaining <= _BUSY_RESUME_SHORT_DELAY:
                     slot.deferred_while_busy = False
-                    # The computed deadline already includes the owner's tail, group override and cap.
-                    # A bystander may be the last item in the room without owning that deadline.
-                    delay = _BUSY_RESUME_SHORT_DELAY if cap_expired else max(_BUSY_RESUME_SHORT_DELAY, remaining)
-                    slot.epoch += 1
-                    epoch = slot.epoch
-                    if slot.timer_task and not slot.timer_task.done():
-                        slot.timer_task.cancel()
+                    delay = min(max(_BUSY_RESUME_SHORT_DELAY, remaining), slot.cap_started_at + slot.eff_cap - now)
                     slot.due_at = now + delay
-                    slot.timer_task = self._spawn(self._timer_worker(slot, epoch, delay))
+                    self._arm(slot, delay)
 
     async def ingest(
         self,
@@ -270,6 +251,9 @@ class DebounceBuffer:
         addressed_elsewhere: bool = False,
         base_cooldown: float | None = None,
         dispatch_async: bool = False,
+        stamp: SessionStamp | None = None,
+        observe_only: bool = False,
+        on_claim: Callable[[DebounceResult], None] | None = None,
     ) -> None:
         clean = (text or "").strip()
         if not clean:
@@ -278,12 +262,14 @@ class DebounceBuffer:
         use_room_slot = bool(room_batch and self.room_batch_enabled)
         slot_user_id = ROOM_SLOT_KEY if use_room_slot else user_id
         key = (umo, slot_user_id)
-        flushed: DebounceResult | None = None
-        separated: DebounceResult | None = None
+        generation = stamp.generation if stamp is not None else self.generation(umo)
+        sync_flush = False
 
         async with self._master_lock:
             if self._closed:
                 raise RuntimeError("DebounceBuffer is closed.")
+            if generation != self.generation(umo):
+                return
             slot = self._slots.get(key)
             if slot is None:
                 if len(self._slots) >= 512:
@@ -296,6 +282,8 @@ class DebounceBuffer:
         async with slot.lock:
             if self._closed:
                 raise RuntimeError("DebounceBuffer is closed.")
+            if generation != self.generation(umo) or self._slots.get(key) is not slot:
+                return
             is_busy = umo in self._busy_umos
             bounded_text = self._merge_texts([clean], max_chars=self.max_turn_chars)
             item = DebounceItem(
@@ -303,31 +291,61 @@ class DebounceBuffer:
                 mentioned_users=list(mentioned_users or ()), image_attachments=list(image_attachments or ()),
                 user_id=user_id, sender_name=sender_name or user_id,
             )
-            topic_shift = bool(_TOPIC_SHIFT_RE.match(clean))
-            # Check ownership before claiming. A claim cancels the pending semantic wait, even for a quoted aside.
-            if pending := self.pending.pending_for(umo, user_id, now=now):
-                if addressed_elsewhere:
+            leading = bool(bot_call and bounded_text.casefold().startswith(bot_call.casefold()))
+            clause = bounded_text[len(bot_call):].lstrip(_NAME_SEPARATOR) if leading else bounded_text
+            if direct_tail and mentioned_users:
+                clause = re.sub(r"^@[^，,：:\s]+[，,：:\s]+", "", clause, count=1)
+            topic_shift = bool(_TOPIC_SHIFT_RE.match(clause))
+            # Shadow turns never claim a live request. An expired batch is closed before insertion.
+            if slot.items and (slot.observe_only != observe_only or now - slot.cap_started_at >= slot.eff_cap):
+                slot.observe_only |= observe_only
+                self._seal_locked(slot, now)
+                self.ready.start(umo)
+            pending = None if observe_only else self.pending.pending_for(umo, user_id, now=now)
+            if pending and addressed_elsewhere:
+                return
+            if not observe_only and not addressed_elsewhere and not topic_shift and _CORRECTION_RE.match(clause):
+                # A full question and its correction need not occupy separate queue entries.
+                if (stamp and user_id in slot.direct_speakers and len(slot.items) >= self.max_fragments
+                        and self.ready.has_capacity(umo)):
+                    self._seal_locked(slot, now)
+                    self.ready.start(umo)
+                if user_id not in slot.windows and self.ready.correct(umo, item):
                     return
-                if not topic_shift and pending.result.metadata.get("has_direct_tail"):
-                    direct_tail = True
+            # A newer question is a barrier to pulling an older generation into this window.
+            can_claim = bool(pending and not topic_shift and user_id not in slot.windows
+                             and self.ready.has_capacity(umo) and not self.ready.has_waiting(umo, user_id)
+                             and len(slot.items) + len(pending.items) < self.max_fragments)
+            if can_claim and pending.result.metadata.get("has_direct_tail"):
+                direct_tail = True
             if slot.direct_speakers and not direct_tail and (addressed_elsewhere or user_id not in slot.direct_speakers):
-                # Keep interjections as room context only. They cannot split, evict or retime an active request.
-                # A speaker explicitly turning elsewhere is already recorded separately in the DAG.
+                # A bystander cannot split, evict or retime a direct request.
                 if user_id not in slot.direct_speakers:
                     if len(slot.items) < self.max_fragments:
                         slot.items.append(item)
+                        slot.windows.setdefault(user_id, SpeakerWindow(now))
                     else:
                         slot.dropped_fragments += 1
                 return
+            if slot.items and topic_shift:
+                self._seal_locked(slot, now)
+            while len(slot.items) >= self.max_fragments:
+                victim = next((i for i, it in enumerate(slot.items) if it.user_id not in slot.direct_speakers), None)
+                if victim is None or not (direct_tail or slot.direct_speakers):
+                    self._seal_locked(slot, now)
+                    break
+                dropped = slot.items.pop(victim)
+                slot.dropped_fragments += 1
+                if not any(it.user_id == dropped.user_id for it in slot.items):
+                    slot.windows.pop(dropped.user_id, None)
             slot.on_flush = on_flush
             slot.last_touch_time = now
 
-            if not is_busy and slot.items and topic_shift:
-                separated = self._extract_locked(slot, now)
-
-            if topic_shift and not addressed_elsewhere:
+            if not slot.items:
+                slot.generation, slot.stamp, slot.observe_only = generation, stamp, observe_only
+            if topic_shift and not addressed_elsewhere and pending and pending.awaiting_input:
                 self.pending.clear_user(umo, user_id)
-            if topic_shift or addressed_elsewhere:
+            if not can_claim:
                 prior_items, prior_start, prior_deadline, prior_coalesces = [], 0.0, None, 0
             else:
                 prior_items, prior_start, prior_deadline, prior_coalesces = self.pending.claim_for_user(umo, user_id, now=now)
@@ -336,38 +354,24 @@ class DebounceBuffer:
                     slot.items[:] = sorted([*prior_items, *slot.items], key=lambda it: it.timestamp)
                 else:
                     slot.items[:] = prior_items
-                    slot.cap_started_at = now
-                if not slot.start_time or (prior_start > 0.0 and prior_start < slot.start_time):
-                    slot.start_time = prior_start or now
-                slot.input_deadline = prior_deadline
-                slot.coalesce_count = max(slot.coalesce_count, prior_coalesces + 1)
+                    slot.cap_started_at = slot.start_time = now
+                slot.start_time = min(slot.start_time, prior_start)
+                slot.windows[user_id] = SpeakerWindow(prior_start, prior_deadline, prior_coalesces + 1)
 
             if not slot.items:
-                slot.start_time = now
-                slot.cap_started_at = now
-                slot.was_extended = False
-                slot.direct_speakers.clear()
-                slot.deferred_while_busy = False
-                slot.dropped_fragments = 0
-                slot.coalesce_count = 0
-                slot.input_deadline = None
-
+                slot.start_time = slot.cap_started_at = now
+            slot.windows.setdefault(user_id, SpeakerWindow(now))
             if direct_tail:
+                slot.first_direct = slot.first_direct or user_id
                 slot.direct_speakers.add(user_id)
 
             slot.items.append(item)
-            if len(slot.items) > self.max_fragments:
-                slot.dropped_fragments += len(slot.items) - self.max_fragments
-                while len(slot.items) > self.max_fragments:
-                    victim = next((i for i, it in enumerate(slot.items) if it.user_id not in slot.direct_speakers), 0)
-                    del slot.items[victim]
-                slot.direct_speakers.intersection_update(it.user_id for it in slot.items)
+            if prior_items and on_claim is not None:
+                on_claim(pending.result)
 
             same_speaker_texts = [it.text for it in slot.items if not it.user_id or it.user_id == user_id]
             candidate = self._merge_texts(same_speaker_texts or [bounded_text], max_chars=self.max_turn_chars)
             # Check the latest clause separately so a leading call or earlier sentence cannot hide “等一下”.
-            leading = bool(bot_call and bounded_text.casefold().startswith(bot_call.casefold()))
-            clause = bounded_text[len(bot_call):].lstrip(_NAME_SEPARATOR) if leading else bounded_text
             incomplete = self.detector.is_incomplete(candidate) or (
                 bool(slot.direct_speakers) and clause != candidate and self.detector.is_incomplete(clause)
             )
@@ -376,11 +380,9 @@ class DebounceBuffer:
 
             eff_base = max(0.05, float(base_cooldown)) if base_cooldown is not None else self.base_cooldown
             eff_ext = max(eff_base, self.extended_cooldown if eff_base <= self.base_cooldown else eff_base + 1.5)
-            eff_cap = max(eff_ext, self.max_cap)
-            slot.eff_cap = eff_cap
-
-            elapsed = now - slot.cap_started_at
-            remaining_cap = eff_cap - elapsed
+            if not slot.due_at:
+                slot.eff_cap = self.max_cap
+            remaining_cap = slot.cap_started_at + slot.eff_cap - now
 
             desired = eff_ext if incomplete else eff_base
             if slot.direct_speakers and not incomplete:
@@ -388,76 +390,56 @@ class DebounceBuffer:
                 direct_wait = self._effective_direct_tail(bounded_text, name_only=name_only, addressed_clause=clause if bot_call else "")
                 desired = min(direct_wait, desired)
 
-            if is_busy:
-                slot.epoch += 1
-                if slot.timer_task and not slot.timer_task.done():
-                    slot.timer_task.cancel()
-                if immediate or remaining_cap <= 0.0:
-                    slot.timer_task, slot.deferred_while_busy, slot.due_at = None, True, now
-                else:
-                    delay = max(0.0, min(desired, remaining_cap))
-                    slot.due_at = now + delay
-                    slot.timer_task = self._spawn(self._timer_worker(slot, slot.epoch, delay))
-            elif immediate or remaining_cap <= 0.0:
-                slot.epoch += 1
-                if slot.timer_task and not slot.timer_task.done():
-                    slot.timer_task.cancel()
-                flushed = self._extract_locked(slot, now)
+            if immediate or remaining_cap <= 0:
+                self._seal_locked(slot, now)
+                sync_flush = not is_busy and not dispatch_async
             else:
-                delay = max(0.0, min(desired, remaining_cap))
-                slot.epoch += 1
-                if slot.timer_task and not slot.timer_task.done():
-                    slot.timer_task.cancel()
+                delay = min(desired, remaining_cap)
+                if slot.first_direct and slot.first_direct != user_id and slot.due_at:
+                    delay = min(delay, max(0.0, slot.due_at - now))
                 slot.due_at = now + delay
-                slot.timer_task = self._spawn(self._timer_worker(slot, slot.epoch, delay))
+                if is_busy:
+                    self._arm_cap(slot, remaining_cap)
+                else:
+                    self._arm(slot, delay)
 
-        # Dispatch callbacks strictly outside slot.lock.
-        if separated is not None:
-            self._spawn(self._safe_dispatch(on_flush, separated))
-        if flushed is not None:
-            if dispatch_async:
-                self._spawn(self._safe_dispatch(on_flush, flushed))
-            else:
-                await self._safe_dispatch(on_flush, flushed)
+        if sync_flush:
+            await self.ready.flush(umo)
+        else:
+            self.ready.start(umo)
 
     async def _timer_worker(self, slot: _DebounceSlot, epoch: int, delay: float) -> None:
         try:
             await asyncio.sleep(delay)
         except asyncio.CancelledError:
             return
-        result: DebounceResult | None = None
-        callback: Callable[[DebounceResult], Awaitable[None]] | None = None
         async with slot.lock:
             if self._closed or slot.epoch != epoch or not slot.items:
                 return
-            if slot.umo in self._busy_umos:
-                slot.deferred_while_busy = True
+            now = float(self._clock())
+            remaining = slot.cap_started_at + slot.eff_cap - now
+            if slot.umo in self._busy_umos and remaining > 0:
+                self._arm_cap(slot, remaining)
                 return
-            result = self._extract_locked(slot, float(self._clock()))
-            callback = slot.on_flush
-            slot.timer_task = None
-        if result is not None and callback is not None:
-            await self._safe_dispatch(callback, result)
+            self._seal_locked(slot, now)
+        # The timer already owns a background task. Drain its admitted window here
+        # so closing or waiting for the timer also observes the actual dispatch.
+        room = self.ready.rooms.get(slot.umo)
+        if room and not room.running and slot.umo not in self._busy_umos:
+            await self.ready.flush(slot.umo)
 
-    async def _safe_dispatch(
-        self, callback: Callable[[DebounceResult], Awaitable[None]], result: DebounceResult
-    ) -> None:
-        gen = int(result.metadata.get("session_generation", 0))
-        if gen != self._session_generations.get(result.umo, 0):
-            return
-        try:
-            await callback(result)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("Debounce flush callback failed for %s/%s: %s", result.umo, result.user_id, exc)
+    def generation(self, umo: str) -> int:
+        return self._session_generations.get(umo, 0)
 
     def begin_judging(self, result: DebounceResult, *, user_id: str = "", items: list[DebounceItem] | None = None) -> None:
         self.pending.begin_judging(result, user_id=user_id or result.user_id, items=items or result.items)
 
     def is_turn_current(self, result: DebounceResult | None) -> bool:
-        return bool(result is not None and self.pending.is_current(result)
-                    and result.metadata.get("session_generation", 0) == self._session_generations.get(result.umo, 0))
+        if result is None or not self.pending.is_current(result):
+            return False
+        members = result.metadata.get("_members")
+        return (result.metadata.get("session_generation", 0) == self.generation(result.umo)
+                and (not members or any(not token.cancelled for token in members.values())))
 
     def finish_judging(self, result: DebounceResult | None) -> None:
         self.pending.finish_judging(result)
@@ -476,16 +458,21 @@ class DebounceBuffer:
 
     def evict_session(self, umo: str) -> None:
         """Synchronously evict slots and pending state for an LRU-evicted UMO."""
+        self.ready.clear_session(umo)
+        self.queue.clear_session(umo)
         self.pending.clear_session(umo)
         self._session_generations[umo] = self._session_generations.get(umo, 0) + 1
         self._busy_umos.discard(umo)
         for k in [k for k in self._slots if k[0] == umo]:
             slot = self._slots.pop(k)
+            slot.cancel_cap()
             slot.epoch += 1
             if slot.timer_task and not slot.timer_task.done():
                 slot.timer_task.cancel()
 
     async def reset_session(self, umo: str) -> None:
+        self.ready.clear_session(umo)
+        self.queue.clear_session(umo)
         self.pending.clear_session(umo)
         async with self._master_lock:
             self._session_generations[umo] = self._session_generations.get(umo, 0) + 1
@@ -495,7 +482,7 @@ class DebounceBuffer:
         for slot in slots:
             async with slot.lock:
                 slot.epoch += 1
-                self._reset_slot_state_locked(slot)
+                slot.reset(self.max_cap)
                 if slot.timer_task and not slot.timer_task.done():
                     slot.timer_task.cancel()
 
@@ -505,9 +492,9 @@ class DebounceBuffer:
         return sum(1 for s in self._slots.values() if s.items)
 
     def pending_fragment_count(self, umo: str = "") -> int:
-        if umo:
-            return sum(len(s.items) for (s_umo, _), s in self._slots.items() if s_umo == umo)
-        return sum(len(s.items) for s in self._slots.values())
+        return self.ready.pending_count(umo) + sum(
+            len(s.items) for (key, _), s in self._slots.items() if not umo or key == umo
+        )
 
     async def flush_session(self, umo: str, user_id: str = "") -> int:
         """Manually flush pending debounce slots for a UMO (or single user) out-of-lock."""
@@ -518,61 +505,65 @@ class DebounceBuffer:
                 for (s_umo, s_uid), slot in self._slots.items()
                 if s_umo == umo and (not user_id or s_uid == user_id)
             ]
-        flushed: list[tuple[Callable[[DebounceResult], Awaitable[None]], DebounceResult]] = []
+        count = 0
         for slot in slots:
             async with slot.lock:
-                if not slot.items:
-                    continue
+                if slot.items and slot.on_flush:
+                    self._seal_locked(slot, now)
+                    count += 1
+        await self.ready.flush(umo)
+        return count
+
+    def owns_fragment(self, umo: str, user_id: str, msg_id: str) -> bool:
+        """A self-quote can continue this request only if it points into the current window."""
+        if self.ready.owns_fragment(umo, user_id, msg_id):
+            return True
+        if pending := self.pending.pending_for(umo, user_id, now=float(self._clock())):
+            if any(item.msg_id == msg_id for item in pending.items):
+                return True
+        return any(item.user_id == user_id and item.msg_id == msg_id
+                   for key in (user_id, ROOM_SLOT_KEY) if (slot := self._slots.get((umo, key))) for item in slot.items)
+
+    async def discard_user(self, umo: str, user_id: str, *, discarded: list[DebounceItem] | None = None) -> bool:
+        """Cancel exactly the current generation. All slot mutations are synchronous on this loop."""
+        if discarded is not None and (pending := self.pending.pending_for(umo, user_id, now=float(self._clock()))):
+            discarded.extend(pending.items)
+        had = self.queue.cancel(umo, user_id)
+        self.ready.discard_user(umo, user_id)
+        had = self.pending.clear_user(umo, user_id) or had
+        # No await between invalidating member tokens and removing their open fragments.
+        for key in (user_id, ROOM_SLOT_KEY):
+            slot = self._slots.get((umo, key))
+            if not slot or user_id not in slot.windows:
+                continue
+            had = True
+            if discarded is not None:
+                discarded.extend(it for it in slot.items if it.user_id == user_id)
+            slot.items[:] = [it for it in slot.items if it.user_id != user_id]
+            slot.direct_speakers.discard(user_id)
+            slot.windows.pop(user_id)
+            if slot.first_direct == user_id:
+                slot.first_direct = next((it.user_id for it in slot.items if it.user_id in slot.direct_speakers), "")
+            if slot.items:
+                slot.start_time = slot.items[0].timestamp
+            else:
                 slot.epoch += 1
-                if slot.timer_task and not slot.timer_task.done():
+                slot.reset(self.max_cap)
+                if slot.timer_task:
                     slot.timer_task.cancel()
-                res = self._extract_locked(slot, now)
-                if res is not None and slot.on_flush is not None:
-                    flushed.append((slot.on_flush, res))
-        for cb, res in flushed:
-            await self._safe_dispatch(cb, res)
-        return len(flushed)
-
-    async def discard_user(self, umo: str, user_id: str) -> bool:
-        """Cancel and clear pending debounce fragments for a single user without firing on_flush."""
-        async with self._master_lock:
-            per_user_slot = self._slots.get((umo, user_id))
-            room_slot = self._slots.get((umo, ROOM_SLOT_KEY)) if user_id != ROOM_SLOT_KEY else None
-
-        had = self.pending.clear_user(umo, user_id)
-        if per_user_slot is not None:
-            async with per_user_slot.lock:
-                if per_user_slot.items:
-                    had = True
-                per_user_slot.epoch += 1
-                self._reset_slot_state_locked(per_user_slot)
-                if per_user_slot.timer_task and not per_user_slot.timer_task.done():
-                    per_user_slot.timer_task.cancel()
-
-        if room_slot is not None:
-            async with room_slot.lock:
-                kept = [it for it in room_slot.items if it.user_id != user_id]
-                if len(kept) != len(room_slot.items):
-                    had = True
-                    room_slot.direct_speakers.discard(user_id)
-                    if not kept:
-                        room_slot.epoch += 1
-                        self._reset_slot_state_locked(room_slot)
-                        if room_slot.timer_task and not room_slot.timer_task.done():
-                            room_slot.timer_task.cancel()
-                    else:
-                        room_slot.items[:] = kept
-                        room_slot.start_time = kept[0].timestamp
         return had
 
     async def close(self) -> None:
         self._closed = True
+        self.ready.clear()
+        self.queue.clear()
         self.pending.close()
         async with self._master_lock:
             self._busy_umos.clear()
             slots = list(self._slots.values())
             self._slots.clear()
         for slot in slots:
+            slot.cancel_cap()
             if slot.timer_task and not slot.timer_task.done():
                 slot.timer_task.cancel()
         current = asyncio.current_task()

@@ -6,8 +6,20 @@ import time
 from typing import Any
 
 from ..models import BiographyResult, ChronicleEvent, ChronicleVolume, CultureEntry
-from . import culture_reviews
+from . import chronicle_sources, culture_reviews, event_reviews, privacy_state
 from .memory_store import UnifiedMemoryStore
+
+_VISIBLE_BIOGRAPHIES = """
+    SELECT b.* FROM chronicle_biographies b LEFT JOIN privacy_meta p ON p.umo=b.umo
+    WHERE b.privacy_revision=COALESCE(p.revision,0)
+      AND NOT EXISTS (SELECT 1 FROM chronicle_exclusions x WHERE x.umo=b.umo AND x.member=b.member_id)
+      AND NOT EXISTS (SELECT 1 FROM privacy_hides h WHERE h.umo=b.umo
+                      AND h.target_type='member' AND h.target_id=b.member_id)
+"""
+_VISIBLE_VOLUMES = """
+    SELECT v.* FROM chronicle_volumes v LEFT JOIN privacy_meta p ON p.umo=v.umo
+    WHERE v.privacy_revision=COALESCE(p.revision,0)
+"""
 
 
 class ChronicleStore:
@@ -23,21 +35,21 @@ class ChronicleStore:
     def excluded(self, umo: str) -> set[str]:
         return {r["member"] for r in self.store.fetchall("SELECT member FROM chronicle_exclusions WHERE umo=?", (umo,))}
 
-    def withheld(self, umo: str, authors: list[Any], evidence: list[int], exclusions: dict) -> bool:
+    def withheld(
+        self, umo: str, authors: list[Any], evidence: list[int], exclusions: dict, *, expected: str | None = None,
+    ) -> bool:
         if umo not in exclusions:
             exclusions[umo] = self.excluded(umo)
-        hidden = exclusions[umo]
-        if not hidden:
-            return False
-        if hidden.intersection(str(uid) for uid in authors):
+        if exclusions[umo].intersection(str(uid) for uid in authors):
             return True
-        from ..services.preference_access import contributors
-        rows = self.store.fetchall(
-            """SELECT e.sender_id,e.metadata_json FROM json_each(?) j JOIN evidence e ON e.id=j.value
-               WHERE e.umo=?""", (self.store.dumps_json(evidence), umo),
-        )
-        return any(hidden & contributors(row["sender_id"], self.store.loads_json(row["metadata_json"], {}))
-                   for row in rows)
+        key = (umo, "contributors")
+        if key not in exclusions:
+            exclusions[key] = exclusions[umo] | self.hidden_ids(umo, "member")
+        try:
+            chronicle_sources.checked_digest(self, umo, evidence, blocked=exclusions[key], expected=expected)
+        except ValueError:
+            return True
+        return False
 
     def biography_visible(self, umo, member, revision):
         return (revision == self.privacy_revision(umo) and member not in self.excluded(umo)
@@ -99,96 +111,49 @@ class ChronicleStore:
                 (umo, target_type, tid, actor, note, now),
             )
             if target_type == "member":
-                conn.execute("UPDATE evidence SET hidden = 1 WHERE umo = ? AND sender_id = ?", (umo, tid))
-                conn.execute(
-                    """
-                    UPDATE memories SET status = 'hidden'
-                    WHERE umo = ? AND status = 'active' AND EXISTS (
-                        SELECT 1 FROM json_each(memories.evidence_ids_json) je
-                        JOIN evidence e ON e.id = CAST(je.value AS INTEGER)
-                        WHERE e.umo = memories.umo AND e.sender_id = ?
-                    )
-                    """,
-                    (umo, tid),
-                )
-                conn.execute("DELETE FROM chronicle_biographies WHERE umo = ? AND member_id = ?", (umo, tid))
-                conn.execute(
-                    "UPDATE learning_traits SET status = 'hidden' WHERE umo = ? AND member_id = ? AND status = 'active'",
-                    (umo, tid),
-                )
-                conn.execute(
-                    "UPDATE expression_lessons SET status = 'hidden' WHERE umo = ? AND member_id = ? AND status = 'active'",
-                    (umo, tid),
-                )
+                privacy_state.hide_member(conn, umo, tid)
             elif target_type == "event":
-                conn.execute("UPDATE chronicle_events SET status = 'hidden' WHERE umo = ? AND id = ?", (umo, int(tid)))
+                event_reviews.hide(conn, umo, int(tid))
             elif target_type == "culture":
                 culture_reviews.set_privacy(self, conn, umo, int(tid), hidden=True)
-            # Bump privacy revision and invalidate cached volumes/biographies immediately
-            row = conn.execute("SELECT revision FROM privacy_meta WHERE umo = ?", (umo,)).fetchone()
-            new_rev = (int(row["revision"]) if row else 0) + 1
-            conn.execute(
-                "INSERT OR REPLACE INTO privacy_meta(umo, revision, updated_at) VALUES (?, ?, ?)",
-                (umo, new_rev, now),
-            )
+            new_rev = privacy_state.bump_revision(conn, umo)
             conn.execute("DELETE FROM chronicle_biographies WHERE umo = ? AND privacy_revision < ?", (umo, new_rev))
             conn.execute("DELETE FROM chronicle_volumes WHERE umo = ? AND privacy_revision < ?", (umo, new_rev))
         return new_rev
 
     def unhide_target(self, umo: str, target_type: str, target_id: str) -> int:
-        now = time.time()
         tid = str(target_id)
         with self.store.transaction() as conn:
             removed = conn.execute(
                 "DELETE FROM privacy_hides WHERE umo = ? AND target_type = ? AND target_id = ?",
                 (umo, target_type, tid),
             )
+            if not removed.rowcount:
+                return self.privacy_revision(umo)
             if target_type == "member":
-                conn.execute("UPDATE evidence SET hidden = 0 WHERE umo = ? AND sender_id = ?", (umo, tid))
-                conn.execute(
-                    "UPDATE learning_traits SET status = 'active' WHERE umo = ? AND member_id = ? AND status = 'hidden'",
-                    (umo, tid),
-                )
-                conn.execute(
-                    "UPDATE expression_lessons SET status = 'active' WHERE umo = ? AND member_id = ? AND status = 'hidden'",
-                    (umo, tid),
-                )
-                conn.execute(
-                    """
-                    UPDATE memories SET status = 'active'
-                    WHERE umo = ? AND status = 'hidden' AND NOT EXISTS (
-                        SELECT 1 FROM json_each(memories.evidence_ids_json) je
-                        JOIN evidence e ON e.id = CAST(je.value AS INTEGER)
-                        WHERE e.umo = memories.umo AND e.hidden = 1
-                    )
-                    """,
-                    (umo,),
-                )
+                privacy_state.restore_member(conn, umo, tid)
             elif target_type == "event":
-                conn.execute("UPDATE chronicle_events SET status = 'admitted' WHERE umo = ? AND id = ? AND status = 'hidden'", (umo, int(tid)))
-            elif target_type == "culture" and removed.rowcount:
+                event_reviews.restore(self, conn, umo, int(tid))
+            elif target_type == "culture":
                 culture_reviews.set_privacy(self, conn, umo, int(tid), hidden=False)
-            row = conn.execute("SELECT revision FROM privacy_meta WHERE umo = ?", (umo,)).fetchone()
-            new_rev = (int(row["revision"]) if row else 0) + 1
-            conn.execute(
-                "INSERT OR REPLACE INTO privacy_meta(umo, revision, updated_at) VALUES (?, ?, ?)",
-                (umo, new_rev, now),
-            )
-        return new_rev
+            return privacy_state.bump_revision(conn, umo)
 
     # ---- Chronicle Events -------------------------------------------------
 
-    def add_event(self, event: ChronicleEvent) -> ChronicleEvent:
+    def add_event(self, event: ChronicleEvent, *, expected_digest: str | None = None) -> ChronicleEvent:
         now = time.time()
         event.created_at = event.created_at or now
         event.event_at = event.event_at or now
         with self.store.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            digest = chronicle_sources.checked_digest(self, event.umo, event.evidence_ids, expected=expected_digest)
             cur = conn.execute(
                 """
                 INSERT INTO chronicle_events(
                     umo, kind, title, detail, importance, positive, risk, corroborated,
-                    participants_json, evidence_ids_json, status, event_at, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    participants_json, evidence_ids_json, status, event_at, created_at, source_digest
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event.umo,
@@ -204,6 +169,7 @@ class ChronicleStore:
                     event.status,
                     float(event.event_at),
                     float(event.created_at),
+                    digest,
                 ),
             )
             event.id = int(cur.lastrowid or 0)
@@ -214,7 +180,7 @@ class ChronicleStore:
         return self._row_to_event(row) if row else None
 
     def set_event_status(self, event_id: int, status: str) -> None:
-        self.store.execute("UPDATE chronicle_events SET status = ? WHERE id = ?", (status, int(event_id)))
+        self.update_event(event_id, status=status)
 
     def update_event(self, event_id: int, **fields: Any) -> ChronicleEvent | None:
         allowed = {"kind", "title", "detail", "importance", "positive", "risk", "corroborated", "status"}
@@ -235,10 +201,23 @@ class ChronicleStore:
                     continue
             sets.append(f"{k} = ?")
             params.append(v)
-        if sets:
+        if not sets:
+            return self.get_event(event_id)
+        with self.store.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM chronicle_events WHERE id=?", (int(event_id),)).fetchone()
+            if not row:
+                return None
+            if row["status"] == "hidden" or self.is_hidden(row["umo"], "event", str(event_id)):
+                raise ValueError("Event hidden.")
+            if fields.get("status") == "admitted" and not event_reviews.visible_sources(self, row):
+                raise ValueError("Event evidence unavailable.")
             params.append(int(event_id))
-            self.store.execute(f"UPDATE chronicle_events SET {', '.join(sets)} WHERE id = ?", params)
-        return self.get_event(event_id)
+            conn.execute(f"UPDATE chronicle_events SET {', '.join(sets)} WHERE id = ?", params)
+            if row["status"] == "admitted" and fields.get("status") not in (None, "admitted"):
+                privacy_state.bump_revision(conn, row["umo"])
+            return self.get_event(event_id)
 
     def delete_event(self, event_id: int) -> bool:
         return bool(self.store.execute("DELETE FROM chronicle_events WHERE id = ?", (int(event_id),)).rowcount)
@@ -252,9 +231,7 @@ class ChronicleStore:
         since: float = 0.0,
         limit: int = 100,
     ) -> list[ChronicleEvent]:
-        hidden_events = self.hidden_pairs(umo, "event")
-        hidden_members = self.hidden_pairs(umo, "member")
-        clauses: list[str] = []
+        clauses: list[str] = ["status != 'hidden'"]
         params: list[Any] = []
         if umo:
             clauses.append("umo = ?")
@@ -271,12 +248,18 @@ class ChronicleStore:
         out: list[ChronicleEvent] = []
         sql = f"SELECT * FROM chronicle_events {where}ORDER BY event_at DESC, id DESC"
         with self.store.transaction() as db:
+            hidden_events = self.hidden_pairs(umo, "event")
+            hidden_members = self.hidden_pairs(umo, "member")
             for r in db.execute(sql, params):
-                ev = self._row_to_event(r)
+                try:
+                    ev = self._row_to_event(r)
+                except ValueError:
+                    continue
                 if (ev.umo, str(ev.id)) in hidden_events:
                     continue
                 raw_parts = [p for p in ev.participants if isinstance(p, dict)]
-                if self.withheld(ev.umo, [p.get("uid") for p in raw_parts], ev.evidence_ids, excluded):
+                if self.withheld(ev.umo, [p.get("uid") for p in raw_parts], ev.evidence_ids, excluded,
+                                 expected=r["source_digest"]):
                     continue
                 had_participants = bool(raw_parts)
                 ev.participants = [p for p in raw_parts if (ev.umo, str(p.get("uid", ""))) not in hidden_members]
@@ -367,7 +350,9 @@ class ChronicleStore:
         if kind:
             clauses.append("c.kind = ?")
             params.append(kind)
-        sql = f"SELECT c.* FROM chronicle_culture c WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC, id DESC"
+        sql = f"""SELECT c.*, g.source_digest FROM chronicle_culture c
+                  LEFT JOIN chronicle_culture_guard g ON g.culture_id=c.id
+                  WHERE {' AND '.join(clauses)} ORDER BY c.updated_at DESC, c.id DESC"""
         excluded: dict = {}
         out: list[CultureEntry] = []
         cap = max(1, int(limit))
@@ -378,8 +363,11 @@ class ChronicleStore:
                 aliases = [a for a in aliases if isinstance(a, str)] if isinstance(aliases, list) else []
                 if needle and not any(needle in field.casefold() for field in (row["name"], row["meaning"], *aliases)):
                     continue
-                item = self._row_to_culture(dict(row))
-                if self.withheld(item.umo, item.subjects, item.evidence_ids, excluded):
+                try:
+                    item = self._row_to_culture(dict(row))
+                except ValueError:
+                    continue
+                if self.withheld(item.umo, item.subjects, item.evidence_ids, excluded, expected=row["source_digest"]):
                     continue
                 item.aliases = aliases
                 item.subjects = [s for s in item.subjects if (item.umo, str(s)) not in hidden_members]
@@ -391,32 +379,64 @@ class ChronicleStore:
     # ---- Biographies & Volumes --------------------------------------------
 
     def save_biography(self, bio: BiographyResult) -> None:
-        if not self.biography_visible(bio.umo, bio.member_id, bio.privacy_revision):
-            raise ValueError("成员可见性已变更，请重新生成。")
-        self.store.execute(
-            """
-            INSERT INTO chronicle_biographies(
-                umo, member_id, member_name, tier, points, event_count, span_days,
-                style, content, privacy_revision, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(umo, member_id, style) DO UPDATE SET
-                member_name=excluded.member_name, tier=excluded.tier, points=excluded.points,
-                event_count=excluded.event_count, span_days=excluded.span_days,
-                content=excluded.content, privacy_revision=excluded.privacy_revision,
-                updated_at=excluded.updated_at
-            """,
-            (
-                bio.umo, bio.member_id, bio.member_name, bio.tier, int(bio.points),
-                int(bio.event_count), float(bio.span_days), bio.style, bio.content,
-                int(bio.privacy_revision), time.time(),
-            ),
-        )
+        self._write_biography(bio)
+
+    def edit_biography(
+        self, bio: BiographyResult, *, biography_id: int | None = None,
+        original_style: str = "", updated_at: float | None = None,
+    ) -> dict[str, Any]:
+        return self._write_biography(bio, manual=True, biography_id=biography_id,
+                                     original_style=original_style, updated_at=updated_at)
+
+    def _write_biography(
+        self, bio: BiographyResult, *, manual: bool = False, biography_id: int | None = None,
+        original_style: str = "", updated_at: float | None = None,
+    ) -> dict[str, Any]:
+        key = (bio.umo, bio.member_id)
+        with self.store.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            if not self.biography_visible(*key, bio.privacy_revision):
+                raise ValueError("成员可见性已变更，请重新生成。")
+            # Compilation intentionally refreshes the requested style. Editors must
+            # bind their original row before changing a style or writing any text.
+            rows = conn.execute(
+                "SELECT * FROM chronicle_biographies WHERE umo=? AND member_id=?", key,
+            ).fetchall()
+            target = next((r for r in rows if r["style"] == bio.style), None)
+            if biography_id is not None or original_style:
+                current = next((r for r in rows if (r["id"] == biography_id if biography_id is not None
+                                                     else r["style"] == original_style)), None)
+                if (not current or (original_style and current["style"] != original_style)
+                        or (updated_at is not None and updated_at != current["updated_at"])
+                        or current["privacy_revision"] != bio.privacy_revision):
+                    raise ValueError("原传记已变化或不可见，请刷新后重新编辑。")
+                if target and target["id"] != current["id"]:
+                    raise ValueError("目标文风已有独立传记，请打开该版本单独编辑。")
+                target = current
+            elif manual and target:
+                # Legacy clients identify a single document by its natural key only.
+                if len(rows) > 1 or updated_at is not None or target["privacy_revision"] != bio.privacy_revision:
+                    raise ValueError("请刷新并指定原传记和文风后再编辑。")
+            values = (bio.member_name, bio.tier, int(bio.points), int(bio.event_count), float(bio.span_days),
+                      bio.style, bio.content, int(bio.privacy_revision), time.time())
+            if target:
+                conn.execute("""
+                    UPDATE chronicle_biographies SET member_name=?, tier=?, points=?, event_count=?, span_days=?,
+                        style=?, content=?, privacy_revision=?, updated_at=? WHERE id=? AND umo=? AND member_id=?
+                """, (*values, target["id"], *key))
+                tid = target["id"]
+            else:
+                cur = conn.execute("""
+                    INSERT INTO chronicle_biographies(umo,member_id,member_name,tier,points,event_count,
+                        span_days,style,content,privacy_revision,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                """, (*key, *values))
+                tid = cur.lastrowid
+            return dict(conn.execute("SELECT * FROM chronicle_biographies WHERE id=?", (tid,)).fetchone())
 
     def get_cached_biography(self, umo: str, member_id: str, style: str, privacy_rev: int) -> BiographyResult | None:
-        if not self.biography_visible(umo, member_id, privacy_rev):
-            return None
         row = self.store.fetchone(
-            "SELECT * FROM chronicle_biographies WHERE umo = ? AND member_id = ? AND style = ? AND privacy_revision = ?",
+            _VISIBLE_BIOGRAPHIES + "AND b.umo=? AND b.member_id=? AND b.style=? AND b.privacy_revision=?",
             (umo, member_id, style, int(privacy_rev)),
         )
         if not row:
@@ -437,17 +457,15 @@ class ChronicleStore:
 
     def list_biographies(self, umo: str = "") -> list[dict[str, Any]]:
         return self.store.fetchall(
-            """SELECT b.* FROM chronicle_biographies b LEFT JOIN privacy_meta p ON p.umo=b.umo
-               WHERE b.privacy_revision=COALESCE(p.revision,0)
-               AND NOT EXISTS (SELECT 1 FROM chronicle_exclusions x WHERE x.umo=b.umo AND x.member=b.member_id)
-               AND NOT EXISTS (SELECT 1 FROM privacy_hides h WHERE h.umo=b.umo
-                               AND h.target_type='member' AND h.target_id=b.member_id) """
+            _VISIBLE_BIOGRAPHIES
             + ("AND b.umo=? ORDER BY points DESC,b.updated_at DESC" if umo else "ORDER BY b.updated_at DESC LIMIT 100"),
             (umo,) if umo else (),
         )
 
     def save_volume(self, vol: ChronicleVolume) -> ChronicleVolume:
         with self.store.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             if vol.privacy_revision != self.privacy_revision(vol.umo):
                 raise ValueError("群史可见性已变更，请重新生成。")
             if vol.volume_no <= 0:
@@ -470,8 +488,8 @@ class ChronicleStore:
         return vol
 
     def get_volume(self, volume_id: int) -> ChronicleVolume | None:
-        row = self.store.fetchone("SELECT * FROM chronicle_volumes WHERE id = ?", (int(volume_id),))
-        return self._row_to_volume(row) if row and row["privacy_revision"] == self.privacy_revision(row["umo"]) else None
+        row = self.store.fetchone(_VISIBLE_VOLUMES + "AND v.id=?", (int(volume_id),))
+        return self._row_to_volume(row) if row else None
 
     def update_volume(
         self, volume_id: int, *, title: str | None = None, content: str | None = None, style: str | None = None
@@ -496,17 +514,12 @@ class ChronicleStore:
         return bool(self.store.execute("DELETE FROM chronicle_volumes WHERE id = ?", (int(volume_id),)).rowcount)
 
     def list_volumes(self, umo: str = "", *, limit: int = 20) -> list[ChronicleVolume]:
-        if umo:
-            rows = self.store.fetchall(
-                "SELECT * FROM chronicle_volumes WHERE umo = ? AND privacy_revision = ? ORDER BY volume_no DESC LIMIT ?",
-                (umo, self.privacy_revision(umo), max(1, int(limit))),
-            )
-        else:
-            rows = self.store.fetchall(
-                "SELECT v.* FROM chronicle_volumes v LEFT JOIN privacy_meta p ON p.umo=v.umo "
-                "WHERE v.privacy_revision=COALESCE(p.revision,0) ORDER BY v.created_at DESC, volume_no DESC LIMIT ?",
-                (max(1, int(limit)),),
-            )
+        cap = max(1, int(limit))
+        rows = self.store.fetchall(
+            _VISIBLE_VOLUMES + ("AND v.umo=? ORDER BY v.volume_no DESC LIMIT ?" if umo
+                                else "ORDER BY v.created_at DESC, v.volume_no DESC LIMIT ?"),
+            (umo, cap) if umo else (cap,),
+        )
         return [self._row_to_volume(r) for r in rows]
 
     # ---- Decoders ---------------------------------------------------------
@@ -523,7 +536,7 @@ class ChronicleStore:
             risk=bool(row["risk"]),
             corroborated=bool(row["corroborated"]),
             participants=self.store.loads_json(row["participants_json"], []),
-            evidence_ids=[int(i) for i in self.store.loads_json(row["evidence_ids_json"], [])],
+            evidence_ids=chronicle_sources.citations(self.store.loads_json(row["evidence_ids_json"])),
             status=str(row["status"]),
             event_at=float(row["event_at"]),
             created_at=float(row["created_at"]),
@@ -541,7 +554,7 @@ class ChronicleStore:
             origin=self.store.loads_json(row["origin_json"], None),
             timeline=self.store.loads_json(row["timeline_json"], []),
             subjects=self.store.loads_json(row["subjects_json"], []),
-            evidence_ids=[int(i) for i in self.store.loads_json(row["evidence_ids_json"], [])],
+            evidence_ids=chronicle_sources.citations(self.store.loads_json(row["evidence_ids_json"])),
             independent_count=int(row["independent_count"]),
             risk=bool(row["risk"]),
             status=str(row["status"]),

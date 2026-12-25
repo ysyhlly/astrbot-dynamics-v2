@@ -28,7 +28,7 @@ class PendingPool:
         self._blocked: tuple[tuple[int, int], float] | None = None
         self._probe_lock = asyncio.Lock()
 
-    def _limits(self) -> tuple[int, int]:
+    def limits(self) -> tuple[int, int]:
         cfg = self.config()
         count = int(cfg.get("steal_pool_capacity", 200))
         size = int(cfg.get("max_pending_disk_mb", 128))
@@ -53,7 +53,7 @@ class PendingPool:
         # external removal or a different process can reopen the pool within 2 s.
         async with self._probe_lock:
             try:
-                limits = self._limits()
+                limits = self.limits()
                 blocked = self._blocked
                 if blocked and limits == blocked[0] and time.monotonic() < blocked[1]:
                     return False
@@ -83,7 +83,7 @@ class PendingPool:
             existing = self.store.get_sticker_by_sha256(entry.sha256)
             if existing:
                 return existing, False
-            if cancelled.is_set() or not self._fits(db, self._limits(), len(data)):
+            if cancelled.is_set() or not self._fits(db, self.limits(), len(data)):
                 raise PendingLimitReached()
 
         # Stage with exclusive creation. Neither disk I/O nor decoding holds the DB writer.
@@ -99,9 +99,14 @@ class PendingPool:
                 existing = self.store.get_sticker_by_sha256(entry.sha256)
                 if existing:
                     return existing, False
-                if not self._fits(db, self._limits(), len(data)):
+                if not self._fits(db, self.limits(), len(data)):
+                    raise PendingLimitReached()
+                if db.execute("SELECT 1 FROM gallery_reserved WHERE sha256=?", (entry.sha256,)).fetchone():
                     raise PendingLimitReached()
                 if entry.phash and threshold is not None:
+                    archived = db.execute("SELECT phash FROM gallery_reserved WHERE scope_mode='pending' AND phash<>''")
+                    if any(hamming_distance(entry.phash, prior) <= threshold for (prior,) in archived):
+                        raise PendingLimitReached()
                     matches = db.execute(
                         "SELECT sticker_id, phash FROM stickers WHERE scope_mode='pending' "
                         "AND phash<>'' ORDER BY updated_at DESC"

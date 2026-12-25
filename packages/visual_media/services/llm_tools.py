@@ -23,8 +23,24 @@ from .url_guard import UnsafeImageURLError, fetch_safe_image_bytes
 
 logger = logging.getLogger("visual_media.llm_tools")
 
+EDIT_GUIDANCE = "此工具只支持图库图片 ID 和角色档案。要改聊天图片，请附带或引用原图并发送 /改图 <修改要求>。"
+
 _MEME_TAG_RE = re.compile(r"\[\s*MEME\s*[:：]\s*([A-Za-z0-9_-]+)\s*\]", re.IGNORECASE)
 _ANY_MEME_TAG_RE = re.compile(r"\[\s*MEME(?:\s*[:：][^\]\n]{0,80})?\s*\]", re.IGNORECASE)
+_BRACKETED = re.compile(r"[\[［][^\[\]\r\n［］]{1,90}[\]］]")
+_FORMAT_CHARS = re.compile(r"[\u200b-\u200d\u2060\ufeff]")
+_CONTROL_LETTERS = str.maketrans({"М": "M", "Е": "E", "Μ": "M", "Ε": "E", "Ｍ": "M", "Ｅ": "E"})
+
+
+def _clean_alias_tag(match: re.Match[str]) -> str:
+    """Tolerate invisible separators within model controls, never rewrite ordinary text."""
+    raw = match.group()
+    # The model sometimes spells MEME with a Cyrillic Е. Never rewrite the ID.
+    token = _FORMAT_CHARS.sub("", raw[1:-1]).lstrip()
+    candidate = "[" + token[:4].translate(_CONTROL_LETTERS) + token[4:] + "]"
+    return candidate if _ANY_MEME_TAG_RE.fullmatch(candidate) else raw
+
+
 _POS_REACTION_RE = re.compile(r"哈哈|笑死|好可爱|可爱|好图|偷了|收了|草|绝了|👍|😂|🤣|❤️|😍", re.IGNORECASE)
 _NEG_REACTION_RE = re.compile(r"什么鬼|看不懂|发错|别发图|别发表情|闭嘴|刷屏", re.IGNORECASE)
 
@@ -57,12 +73,17 @@ class VisualToolSuite(LegacyIntake):
         return val if isinstance(val, dict) else {}
 
     @staticmethod
-    def _target_allowed(scope_key: str, *, mode: str, whitelist: list[Any], blacklist: list[Any]) -> bool:
+    def _target_allowed(scope_key: str, *, mode: str, whitelist: list[Any], blacklist: list[Any],
+                        group_id: str = "", group_alias: str = "") -> bool:
         cands = _scope_candidates(scope_key)
+        if group_alias:
+            cands.add(group_alias)
         if not cands:
             return True
         wl = {str(x).strip() for x in whitelist if str(x).strip()}
         bl = {str(x).strip() for x in blacklist if str(x).strip()}
+        if group_id and group_id not in cands and group_id in bl:
+            return False
         if mode == "blacklist_first":
             if cands & bl:
                 return False
@@ -70,6 +91,21 @@ class VisualToolSuite(LegacyIntake):
         if wl:
             return bool(cands & wl)
         return not bool(cands & bl)
+
+    def _send_target_allowed(self, cfg: dict[str, Any], umo: str, group_id: str = "") -> bool:
+        scope = umo or group_id
+        parts = scope.split(":")
+        if len(parts) == 3 and parts[1].lower() in {"group", "groupmessage"}:
+            # AstrBot may bind a session to a member as <sender>_<group>.
+            group = parts[2].rsplit("_", 1)[-1]
+        else:
+            group = ""
+        return self._target_allowed(
+            scope, group_id=group_id, mode=str(cfg.get("send_target_filter_mode", "whitelist_first")),
+            whitelist=list(cfg.get("send_target_whitelist") or []),
+            blacklist=list(cfg.get("send_target_blacklist") or []),
+            group_alias=group,
+        )
 
     @staticmethod
     def _sticker_visible_in_scope(entry: Any, scope_key: str) -> bool:
@@ -98,12 +134,7 @@ class VisualToolSuite(LegacyIntake):
     def _preview_limit(self, ctx: ReplyContext, cfg: dict[str, Any]) -> int:
         if not bool(cfg.get("llm_joint_reply", True)) or not bool(cfg.get("auto_send_meme", True)):
             return 0
-        if not self._target_allowed(
-            ctx.group_id or ctx.umo,
-            mode=str(cfg.get("send_target_filter_mode", "whitelist_first")),
-            whitelist=list(cfg.get("send_target_whitelist") or []),
-            blacklist=list(cfg.get("send_target_blacklist") or []),
-        ):
+        if not self._send_target_allowed(cfg, ctx.umo, ctx.group_id):
             return 0
         return sticker_choices.preview_limit(ctx, cfg)
 
@@ -126,7 +157,7 @@ class VisualToolSuite(LegacyIntake):
         max_cand = self._preview_limit(ctx, self._cfg())
         if not max_cand:
             return ctx
-        scope_key = ctx.group_id or ctx.umo
+        scope_key = ctx.umo or ctx.group_id
         policy = await asyncio.to_thread(self.library.get_policy, scope_key, ctx.persona_id)
         if not policy.allow_stickers or policy.frequency == "off":
             return ctx
@@ -162,25 +193,28 @@ class VisualToolSuite(LegacyIntake):
         cap = self._preview_limit(ctx, cfg)
         if not cap:
             return ctx
-        policy = await asyncio.to_thread(self.library.get_policy, ctx.group_id, ctx.persona_id)
+        policy = await asyncio.to_thread(self.library.get_policy, ctx.umo or ctx.group_id, ctx.persona_id)
         if not policy.allow_stickers or policy.frequency == "off":
             return ctx
         choices = await asyncio.to_thread(
             sticker_choices.choose, self.library, self.feedback_store, ctx, pool, policy, cfg, cap,
         )
         self.intake.stats["candidates_offered" if choices else "candidates_empty"] += 1
-        sticker_choices.inject(ctx, choices, exchange=ctx.extra.get("room_sticker_count", 0) >= 2)
+        sticker_choices.inject(ctx, choices, exchange=ctx.extra.get("room_sticker_count", 0) >= 2,
+                               frequency=policy.frequency)
         return ctx
 
     async def after_reply_draft(self, draft: ReplyDraft) -> ReplyDraft:
         """Resolve [MEME:<id>] control tag into a structured sticker attachment."""
         original_text = draft.text or ""
-        matches = list(_MEME_TAG_RE.finditer(original_text))
         offered = draft.metadata.get("visual_sticker_ids")
         aliases = draft.metadata.get("visual_sticker_aliases") if offered else None
+        if offered is not None:
+            original_text = _BRACKETED.sub(_clean_alias_tag, original_text)
+        matches = list(_MEME_TAG_RE.finditer(original_text))
 
         def resolve(value):
-            return aliases.get(value, "") if isinstance(aliases, dict) and aliases else value
+            return aliases.get(value.lower(), "") if isinstance(aliases, dict) and aliases else value
         if offered:
             picked = any(resolve(m.group(1)) in offered for m in matches)
             self.intake.stats["candidate_selected" if picked else "candidate_not_selected"] += 1
@@ -189,19 +223,15 @@ class VisualToolSuite(LegacyIntake):
             return draft
 
         cfg = self._cfg()
-        scope_key = draft.group_id or draft.umo
+        scope_key = draft.umo or draft.group_id
         policy = self.library.get_policy(scope_key, draft.persona_id)
         cleaned = re.sub(r"\n{3,}", "\n\n", _ANY_MEME_TAG_RE.sub("", original_text)).strip()
-        target_ok = self._target_allowed(
-            scope_key,
-            mode=str(cfg.get("send_target_filter_mode", "whitelist_first")),
-            whitelist=list(cfg.get("send_target_whitelist") or []),
-            blacklist=list(cfg.get("send_target_blacklist") or []),
-        )
+        target_ok = self._send_target_allowed(cfg, draft.umo, draft.group_id)
 
-        if (not bool(cfg.get("auto_send_meme", True)) or not target_ok or not policy.allow_stickers or policy.frequency == "off"
-                or (offered is not None and (not cfg.get("llm_joint_reply", True) or draft.attachments
-                                              or cfg.get("joint_reply_max_preview_images") == 0))):
+        joint_disabled = not cfg.get("llm_joint_reply", True) or cfg.get("joint_reply_max_preview_images") == 0
+        if (draft.attachments or draft.suppress or cleaned.upper() == "[SKIP]" or not cfg.get("auto_send_meme", True)
+                or not target_ok or not policy.allow_stickers or policy.frequency == "off"
+                or (offered is not None and joint_disabled)):
             draft.text = cleaned
             if not cleaned and not draft.attachments:
                 draft.suppress = True
@@ -216,7 +246,7 @@ class VisualToolSuite(LegacyIntake):
             entry = self.library.store.get_sticker(sticker_id)
             if (
                 entry is None
-                or not self._sticker_visible_in_scope(entry, draft.umo if ":GroupMessage:" in draft.umo else scope_key)
+                or not self._sticker_visible_in_scope(entry, scope_key)
                 or (offered is not None and not sticker_choices.valid_candidate(entry, scope_key, policy.preferred_character))
                 or not entry.file_path
                 or not await asyncio.to_thread(Path(entry.file_path).is_file)
@@ -469,12 +499,7 @@ class VisualToolSuite(LegacyIntake):
         if not bool(cfg.get("auto_send_meme", True)):
             return {"ok": False, "error": "stickers_disabled_by_config"}
         if scope_key:
-            if not self._target_allowed(
-                scope_key,
-                mode=str(cfg.get("send_target_filter_mode", "whitelist_first")),
-                whitelist=list(cfg.get("send_target_whitelist") or []),
-                blacklist=list(cfg.get("send_target_blacklist") or []),
-            ):
+            if not self._send_target_allowed(cfg, scope_key):
                 return {"ok": False, "error": "stickers_blocked_by_target_filter"}
             policy = self.library.get_policy(scope_key, persona_id)
             if not policy.allow_stickers or policy.frequency == "off":
@@ -503,7 +528,7 @@ class VisualToolSuite(LegacyIntake):
             job = await self.generation.submit_job(
                 prompt=prompt, mode="generate", character_key=character_key, template_id=template_id,
                 reference_ids=reference_ids, aspect_ratio=aspect_ratio, resolution=resolution,
-                requester_scope=scope_key, requester_user=requester_user,
+                requester_scope=scope_key, requester_user=requester_user, persona_id=persona_id,
             )
         except (PermissionError, KeyError, ValueError) as exc:
             return {"ok": False, "error": format_deny_reason(str(exc))}
@@ -516,15 +541,18 @@ class VisualToolSuite(LegacyIntake):
     ) -> dict[str, Any]:
         """Edit one or more library reference images via ``visual.image_backend``."""
         if not reference_ids and not character_key:
-            return {"ok": False, "error": "edit_requires_reference_or_character"}
+            return {"ok": False, "error": "edit_requires_reference_or_character", "message": EDIT_GUIDANCE}
         if scope_key and not self.library.get_policy(scope_key, persona_id).allow_generation:
             return {"ok": False, "error": "generation_disabled_by_policy"}
         try:
             job = await self.generation.submit_job(
                 prompt=prompt, mode="edit", character_key=character_key, reference_ids=reference_ids,
                 aspect_ratio=aspect_ratio, resolution=resolution, requester_scope=scope_key, requester_user=requester_user,
+                persona_id=persona_id,
             )
         except (PermissionError, KeyError, ValueError) as exc:
+            if str(exc).startswith("Character reference sticker not found:"):
+                return {"ok": False, "error": "edit_reference_unavailable", "message": EDIT_GUIDANCE}
             return {"ok": False, "error": format_deny_reason(str(exc))}
         return {"ok": job.status == "completed", "job": job.to_dict()}
 
@@ -556,7 +584,7 @@ class VisualToolSuite(LegacyIntake):
             {"name": "visual_search_stickers", "description": "按情绪、图上文字、标签或角色检索表情包图库。", "handler": self.tool_search_stickers},
             {"name": "visual_send_sticker", "description": "按 visual_search_stickers 返回的 sticker_id 发送表情包。", "handler": self.tool_send_sticker},
             {"name": "visual_generate_image", "description": "根据提示词和可选角色参考形象或提示词模板生成图片。", "handler": self.tool_generate_image},
-            {"name": "visual_edit_image", "description": "根据自然语言指令编辑图库参考图片。", "handler": self.tool_edit_image},
+            {"name": "visual_edit_image", "description": EDIT_GUIDANCE, "handler": self.tool_edit_image},
             {"name": "visual_list_characters", "description": "查询已保存的角色档案与参考形象列表。", "handler": self.tool_list_characters},
             {"name": "visual_list_templates", "description": "查询可用的图像生成提示词模板列表。", "handler": self.tool_list_templates},
         ]

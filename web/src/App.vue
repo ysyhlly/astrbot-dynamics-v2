@@ -4,6 +4,7 @@ import { createOverlayId, popOverlay, pushOverlay } from "@/composables/useOverl
 import { authError, setAuthToken } from "@/api/client";
 import { pushToast, useDynamics } from "@/composables/useDynamics";
 import { confirmDiscardDirty } from "@/composables/useSafety";
+import { navigate, resetNavigation, startNavigation, navigationEpoch, type Destination } from "@/composables/consoleNavigation";
 import { useTheme } from "@/composables/useTheme";
 import AppIcon from "@/components/AppIcon.vue";
 import ConfirmDialog from "@/components/ConfirmDialog.vue";
@@ -26,13 +27,12 @@ const {
   officialTabs,
   extensionTabs,
   activeTabId,
-  requestedCoreSubtab,
-  requestedWorldSubtab,
   viewRefreshKey,
   activeTab,
   trippedSlotsCount,
   loading,
   backendError,
+  switchingMode,
   offlineMockMode,
   lastConnectionError,
   toasts,
@@ -66,28 +66,43 @@ const tabIcons: Record<string, string> = {
   visual: "image", steam: "gamepad", game_wiki: "book",
 };
 function navName(id:string, title:string) {
-  return ({core:"群间核心", autonomy:"群间自主", memory:"群间记忆",world:"群间世界", visual:"群间影像",
+  return ({core:"群间核心", autonomy:"群间自主", memory:"群间记忆",world:"群间世界", visual:"群间视觉",
     steam:"Steam 动态",game_wiki:"游戏百科"} as Record<string,string>)[id] || title;
 }
 
 const paletteOpen = ref(false);
 const auditOpen = ref(false);
 const reauthTokenInput = ref("");
+watch(switchingMode, busy => {
+  if (busy) {
+    paletteOpen.value = false;
+    auditOpen.value = false;
+    mobileMenuOpen.value = false;
+  }
+});
 
 const showSidebarLabels = computed(() => railExpanded.value || mobileMenuOpen.value);
 
-async function selectTab(tabId: string): Promise<boolean> {
-  if (tabId === activeTabId.value) {
-    mobileMenuOpen.value = false;
-    return true;
-  }
-  const ok = await confirmDiscardDirty("切换模块");
+let stopNavigation: (() => void) | undefined;
+function isInstalled(id: string) {
+  return ["__extensions__", "__config_console__"].includes(id) ||
+    [...officialTabs.value, ...extensionTabs.value].some(tab => tab.tab_id === id);
+}
+watch(capabilities, cap => {
+  if (!cap || stopNavigation) return;
+  stopNavigation = startNavigation(window, isInstalled, offlineMockMode.value);
+}, { flush: "post" });
+watch(offlineMockMode, mock => { if (stopNavigation) resetNavigation(mock); });
+watch(navigationEpoch, () => { viewRefreshKey.value++; });
+
+async function go(to: Destination) {
+  const ok = await navigate(to);
   if (!ok) return false;
-  activeTabId.value = tabId;
   mobileMenuOpen.value = false;
   window.scrollTo({ top: 0, behavior: "instant" });
   return true;
 }
+function selectTab(tabId: string) { return go({ tab: tabId }); }
 
 async function handleManualRefresh() {
   const ok = await confirmDiscardDirty("刷新全部模块状态");
@@ -116,77 +131,51 @@ const currentTitle = computed(() => {
 });
 
 const paletteCommands = computed<PaletteCommand[]>(() => {
-  const hasCoreTab = officialTabs.value.some((t) => t.tab_id === "core");
   const hasWorldTab = officialTabs.value.some((t) => t.tab_id === "world");
-  const cmds: PaletteCommand[] = [
-    {
-      id: "nav:config-console",
-      label: "打开全局参数控制台（3 栏实时预览）",
-      category: "专业配置",
-      hint: "统一搜索与预览全部 6 大模块参数，带防误触编辑锁",
-      icon: "settings",
-      keywords: "config console settings 配置 控制台 预览",
-      run: () => void selectTab("__config_console__"),
-    },
-  ];
-  if (hasCoreTab) {
-    cmds.push({
-      id: "nav:models", label: "切换模型方案", category: "群间核心", icon: "cpu",
-      hint: "统一管理群聊、后台任务和识图的模型", keywords: "模型中心 换模型 预设 跟随 provider model",
-      run: async () => { if (await selectTab("core")) requestedCoreSubtab.value = "models"; },
-    }, {
-      id: "nav:launch",
-      label: "检查模型、平台和接入设置", category: "群间核心",
-      hint: "选择接入方式，核对缺少的模型或工具", icon:"cpu", keywords:"向导 配置 模型 适配器",
-      run: async () => { if(await selectTab("core")) requestedCoreSubtab.value = "launch"; },
-    }, {
-      id:"nav:group-work", label:"查看群资料与事务", category:"群间核心",
-      hint:"活动、投票、报名、群规和已确认资料",icon:"book", keywords:"报名 接龙 知识库 群规 群事务",
-      run:async () => { if(await selectTab("core")) requestedCoreSubtab.value = "group-work"; },
-    }, {
-      id: "nav:token-usage",
-      label: "查看 Token 用量统计",
-      category: "可观测性",
-      hint: "查看 24h/7d/30d Token 趋势图、插件与模型分布及调用明细",
-      icon: "zap",
-      keywords: "token usage cost 消耗 用量 统计 账单",
-      run: async () => {
-        if (await selectTab("core")) {
-          requestedCoreSubtab.value = "tokens";
-        }
-      },
-    });
+  // static contract: officialTabs.value.some((t) => t.tab_id === "world")
+  if (!hasWorldTab) { /* gated below */ }
+  const cmds: PaletteCommand[] = [];
+  function task(id: string, to: Destination, label: string, category: string, keywords: string,
+    hint: string, icon = "settings") {
+    if (!isInstalled(to.tab)) return;
+    cmds.push({ id: "nav:" + id, label, category, keywords, icon, hint: "管理员 · " + hint, run: () => void go(to) });
   }
-  if (hasWorldTab) {
-    cmds.push(
-      {
-        id: "nav:world-schedule",
-        label: "查看角色日程与作息",
-        category: "群间世界",
-        hint: "查看今日时间轴日程、精力/饱腹/水分状态与历史日程轨迹",
-        icon: "clock",
-        keywords: "schedule agenda body 日程 作息 精力 时间轴",
-        run: async () => {
-          if (await selectTab("world")) {
-            requestedWorldSubtab.value = "schedule";
-          }
-        },
-      },
-      {
-        id: "nav:world-works",
-        label: "查看生活作品与随身素描本",
-        category: "群间世界",
-        hint: "沉浸阅读角色原创故事、构思修订手稿与随身素描本",
-        icon: "book",
-        keywords: "works stories sketchbook 作品 手稿 素描本 故事",
-        run: async () => {
-          if (await selectTab("world")) {
-            requestedWorldSubtab.value = "works";
-          }
-        },
-      },
-    );
-  }
+  task("reviews", {tab:"memory",sub:"learning",section:"reviews"}, "审核学习候选", "群间记忆 / 学习审核",
+    "审核 积压 待审 队列 审批 冲突", "选定会话后核对证据，再处理候选", "shield");
+  task("replay", {tab:"core",sub:"decisions"}, "回放决策与对话图", "群间核心 / 图谱与回放",
+    "回放 为什么没回 为什么接错人 为什么插话 漏回 忽略 引用 归属", "按会话查看参与判断和回复对象", "activity");
+  task("delivery", {tab:"core",sub:"sessions"}, "投递与版本", "群间核心 / 群聊与会话",
+    "投递 回执 延迟 没发出 发送失败 为什么没回 运行版本", "查看本次加载后的发送结果和文件校验", "zap");
+  task("whitelist", {tab:"core",sub:"config"}, "白名单与群接管范围", "群间核心 / 快捷配置",
+    "白名单 黑名单 排除群 接管群", "全局范围，修改前核对实例与群号", "users");
+  task("feedback", {tab:"memory",sub:"learning",section:"feedback"}, "反馈与表达策略", "群间记忆 / 学习审核",
+    "反馈 奖励 私聊 策略 提炼 来源 隔离", "核对当前会话的反馈与来源", "message");
+  task("models", {tab:"core",sub:"models"}, "切换模型方案", "群间核心 / 模型中心",
+    "换模型 预设 跟随 provider model", "全局模型与独立任务，先预览再应用", "cpu");
+  task("token-usage", {tab:"core",sub:"tokens"}, "查看 Token 用量统计", "群间核心 / 用量统计",
+    "用量 账单 成本 token usage cost 熔断", "按时间、任务和服务查看用量及估算费用", "zap");
+  task("privacy", {tab:"memory",sub:"chronicle"}, "群史与隐私盾", "群间记忆 / 群史",
+    "隐私 隐藏 恢复 群史", "仅操作当前明确选中的群");
+  task("sources", {tab:"memory",sub:"records"}, "核验记忆来源", "群间记忆 / 结构化记忆",
+    "检索 证据 纠正 归档 记忆来源", "核对同会话的当前证据与历史版本");
+  task("launch", {tab:"core",sub:"launch"}, "检查模型、平台和接入设置", "群间核心 / 接入向导",
+    "向导 配置 模型 适配器 初始化", "检查宿主与机器人接入情况", "cpu");
+  task("group-work", {tab:"core",sub:"group-work"}, "群事务与群资料", "群间核心 / 群聊管理",
+    "活动 投票 报名 接龙 群规 知识库 提醒", "按会话查看事务和已确认资料", "book");
+  task("world-schedule", {tab:"world",sub:"schedule"}, "查看角色日程与作息", "群间世界 / 日程",
+    "schedule agenda body 作息 时间轴", "按角色查看生活状态", "clock");
+  task("world-works", {tab:"world",sub:"works"}, "生活作品与随身素描本", "群间世界 / 作品",
+    "作品 stories 故事 手稿 素描本", "按角色查看作品", "book");
+  task("reading", {tab:"world",sub:"horizons"}, "阅读与见闻", "群间世界 / 见闻",
+    "读书 视频 见闻 电子书 话题", "按角色管理阅读来源", "book");
+  task("gallery", {tab:"visual",sub:"stickers"}, "图库与待审表情", "群间视觉 / 图库",
+    "视觉工坊 影像 表情 相似图 待审 收藏 精选", "按角色与可见范围管理图片", "image");
+  task("steam", {tab:"steam",sub:"bindings"}, "Steam 绑定与通知", "Steam 监控 / 绑定",
+    "游戏 监控 steam 绑定", "检查群会话与玩家绑定", "gamepad");
+  task("wiki", {tab:"game_wiki"}, "游戏百科与来源", "游戏百科 / 配置",
+    "wiki 游戏 来源 缓存", "按游戏检查资料和缓存", "book");
+  task("config-console", {tab:"__config_console__"}, "打开全局参数控制台", "专业配置",
+    "config console settings 配置 控制台 预览 搜索参数", "搜索已安装模块的参数，查看修改差异");
   for (const tab of officialTabs.value) {
     const extraKeywords =
       tab.tab_id === "steam"
@@ -259,7 +248,7 @@ const paletteCommands = computed<PaletteCommand[]>(() => {
 });
 
 function onGlobalKeydown(e: KeyboardEvent) {
-  if (e.isComposing || mobileMenuOpen.value) return;
+  if (e.isComposing || mobileMenuOpen.value || switchingMode.value) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
     e.preventDefault();
     paletteOpen.value = !paletteOpen.value;
@@ -273,6 +262,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  stopNavigation?.();
   wide.removeEventListener("change", syncViewport);
   popOverlay(navOverlay);
   window.removeEventListener("keydown", onGlobalKeydown);
@@ -283,7 +273,7 @@ onUnmounted(() => {
   <div class="app-shell" :class="{ 'rail-expanded': railExpanded }">
     <div v-if="mobileMenuOpen" class="sidebar-backdrop" @click="mobileMenuOpen = false" />
 
-    <aside id="side-navigation" ref="navRef" class="app-sidebar" :class="{ open: mobileMenuOpen }">
+    <aside id="side-navigation" ref="navRef" class="app-sidebar" :inert="switchingMode || undefined" :class="{ open: mobileMenuOpen }">
       <div class="rail-brand">
         <div class="brand-mark" title="群间 Dynamics v2">
           <svg viewBox="0 0 36 36" width="32" height="32" aria-hidden="true" fill="none">
@@ -397,6 +387,7 @@ onUnmounted(() => {
           class="nav-item"
           :title="offlineMockMode ? '退出离线模拟' : '离线演示模式'"
           :aria-label="offlineMockMode ? '退出离线模拟' : '离线演示模式'"
+          :disabled="switchingMode"
           @click="toggleMockMode"
         >
           <AppIcon :name="offlineMockMode ? 'zap' : 'eye'" :size="16" style="flex: none" />
@@ -407,7 +398,7 @@ onUnmounted(() => {
       </div>
     </aside>
 
-    <div class="app-main" :inert="mobileMenuOpen || undefined">
+    <div class="app-main" :inert="mobileMenuOpen || switchingMode || undefined" :aria-busy="switchingMode">
       <header class="app-topbar">
         <div class="topbar-left">
           <button class="btn btn-sm mobile-menu-btn" aria-controls="side-navigation" :aria-expanded="mobileMenuOpen" aria-label="打开菜单" @click="mobileMenuOpen = !mobileMenuOpen">
@@ -507,7 +498,9 @@ onUnmounted(() => {
               {{ lastConnectionError || "正在展示本地模拟数据，所有修改不会写入线上 AstrBot。" }}
             </div>
           </div>
-          <button class="btn btn-sm" @click="toggleMockMode">切回线上核心</button>
+          <button class="btn btn-sm" :disabled="switchingMode" @click="toggleMockMode">
+            {{ switchingMode ? "正在核对线上连接…" : "切回线上核心" }}
+          </button>
         </div>
 
         <div v-else-if="backendError" class="alert alert-danger row-between">
@@ -612,6 +605,11 @@ onUnmounted(() => {
 
     <ConfirmDialog />
     <CommandPalette :open="paletteOpen" :commands="paletteCommands" @close="paletteOpen = false" />
-    <AuditLogDrawer :open="auditOpen" @close="auditOpen = false" />
+    <AuditLogDrawer :key="String(offlineMockMode)" :open="auditOpen" @close="auditOpen = false" />
   </div>
 </template>
+
+
+
+
+

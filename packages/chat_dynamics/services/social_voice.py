@@ -27,6 +27,7 @@ _OPINION = re.compile(r"你觉得|喜欢哪个|你选|你喜欢|怎么看|哪个
 _REACT = re.compile(r"(?:哈+|嘿+|笑死(?:我了)?|绷不住了?|好耶|喵+|草|啊+|哇+|诶+|噗+|好家伙|牛[啊哇]?|在吗|安安|饱饱|离谱|绝了|嗯+|哦+|好[哒的嘞]?|收到|谢啦|谢谢|早[呀啊安]?)[~～!！。…]*", re.I)
 _JOKE = re.compile(r"哈哈|笑死|绷不住|好家伙|离谱|逆天|乐死|太草|笑喷|蚌埠")
 _MARKERS = ("吾辈", "确实", "看来", "倒是", "怎么又", "这哪", "这不", "喵", "怕是", "说真的", "好家伙")
+_SELF_LEAD = re.compile(r"^[“「（(\s]*(?:吾辈|我)(?:最|就|还|倒|一般|有点|挺|可|真)")
 _MOOD = (("uneasy", r"不高兴|别闹了|别这么叫|不许这么叫|有点烦|生气了"),
          ("happy", r"好耶|哈哈|笑死|开心|太好了|乐死|好诶"),
          ("curious", r"后来呢|然后呢|好奇|展开说说|想听"),
@@ -54,21 +55,28 @@ def _shape(text: str) -> dict:
     return {"q": bool(re.search(r"[?？]|[吗呢么][~～。!！]*$", clean)),
             "long": len(clean) > 24, "two": bool(re.search(r"[,，\n]", clean)),
             "start": _key(clean[:3]) if len(clean) >= 4 else "",
+            "self_lead": bool(_SELF_LEAD.match(clean)),
             "markers": [word for word in _MARKERS if word in clean]}
 
 
 def _variation(rows: list[dict]) -> str:
     recent = rows[-6:]
     hints = []
+    # Count sentence structures, not the use of a character's personal pronoun.
+    repeat_self = sum(bool(row.get("self_lead")) for row in recent[-4:]) >= 2
+    if repeat_self:
+        hints.append("换个起手，顺着对方的细节说，别又先讲自己的感受。")
     if sum(row["q"] for row in recent[-3:]) >= 2:
         hints.append("最近连续提问，这次能答就直接答。")
     if len(recent) >= 3 and all(row["two"] for row in recent[-3:]):
         hints.append("换成单句，省去后半句点评。")
     starts = Counter(row["start"] for row in recent if row["start"])
-    if max(starts.values(), default=0) >= 2:
+    if not repeat_self and max(starts.values(), default=0) >= 2:
         hints.append("换个起手。")
     markers = Counter(word for row in rows[-30:] for word in row["markers"])
     for word, count in markers.most_common():
+        if repeat_self and word == "吾辈":
+            continue
         if count >= 3 and sum(word in row["markers"] for row in recent) >= 3:
             hints.append("能省略主语就省略，保留人设自称。" if word == "吾辈" else f"这次少用「{word}」。")
             break
@@ -137,7 +145,7 @@ class SocialVoice:
                 turns.pop(next(iter(turns)))
         state["recent"] = (state.get("recent", []) + [shape])[-30:]
         feelings = {k: v for k, v in state.get("feelings", {}).items() if 0 <= now - v[1] < 1800}
-        if uid and (meta.get("is_direct") or meta.get("is_ongoing")):
+        if uid and not meta.get("no_learning") and (meta.get("is_direct") or meta.get("is_ongoing")):
             who = _key(uid)
             if comfort.REFUSE.search(trigger):
                 state.setdefault("comfort_optout", {})[who] = True

@@ -49,6 +49,7 @@ function detectInitialMockFlag(): boolean {
 }
 
 export const offlineMockMode = ref(detectInitialMockFlag());
+export const switchingMode = ref(false);
 export const lastConnectionError = ref("");
 export const authError = ref("");
 
@@ -208,14 +209,32 @@ export async function apiRequest<T = unknown>(
   path: string,
   options: RequestOptions = {},
 ): Promise<T> {
+  return requestForMode<T>(path, options, offlineMockMode.value);
+}
+
+// Only the two bootstrap reads may target a connection before it becomes active.
+export function readPanelEndpoint<T>(
+  path: "/api/dynamics/capabilities" | "/api/dynamics/slots",
+  mock: boolean,
+): Promise<T> {
+  return requestForMode<T>(path, {}, mock);
+}
+
+async function requestForMode<T>(path: string, options: RequestOptions, mock: boolean): Promise<T> {
   const method = (options.method || "GET").toUpperCase();
+  function checkWriteMode() {
+    if (method !== "GET" && (switchingMode.value || mock !== offlineMockMode.value)) {
+      throw new Error("正在切换连接，已取消本次修改。请在连接完成后重新核对。");
+    }
+  }
+  checkWriteMode();
   const trimmedPath = (path || "").trim();
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmedPath) || trimmedPath.startsWith("//")) {
     throw new Error(`Cross-origin or absolute URL is not allowed: ${trimmedPath}`);
   }
   const normalizedPath = trimmedPath.startsWith("/") ? trimmedPath : `/${trimmedPath}`;
 
-  if (offlineMockMode.value) {
+  if (mock) {
     const query = new URLSearchParams(parseQueryParams(normalizedPath, options.query)).toString();
     const mockPath = query ? normalizedPath.split("?")[0] + "?" + query : normalizedPath;
     return handleMockRequest(method, mockPath, options.body) as T;
@@ -225,6 +244,7 @@ export async function apiRequest<T = unknown>(
   const bridge = getPluginPageBridge();
   if (bridge) {
     await ensureBridgeReady(bridge);
+    checkWriteMode();
     const endpoint = toBridgeEndpoint(normalizedPath);
     const params = toPlainCloneable(parseQueryParams(normalizedPath, options.query));
     const plainBody = toPlainCloneable(options.body ?? {});
@@ -246,7 +266,7 @@ export async function apiRequest<T = unknown>(
     }
 
     assertApiPayloadOk(payload);
-    lastConnectionError.value = "";
+    if (!offlineMockMode.value && !switchingMode.value) lastConnectionError.value = "";
     return payload as T;
   }
 
@@ -308,8 +328,10 @@ export async function apiRequest<T = unknown>(
       throw new Error(`HTTP ${res.status}: ${detail}`);
     }
 
-    lastConnectionError.value = "";
-    authError.value = "";
+    if (!offlineMockMode.value && !switchingMode.value) {
+      lastConnectionError.value = "";
+      authError.value = "";
+    }
     if (!isJson) {
       return (await res.text()) as unknown as T;
     }
@@ -319,7 +341,7 @@ export async function apiRequest<T = unknown>(
   } catch (err) {
     // ONLY fall back to offline mock on genuine network failure (TypeError: Failed to fetch),
     // NEVER on HTTP 404/500/502/503 responses from a running server.
-    if (options.allowMockFallback && err instanceof TypeError) {
+    if (options.allowMockFallback && method === "GET" && !switchingMode.value && err instanceof TypeError) {
       offlineMockMode.value = true;
       lastConnectionError.value = `无法连接到后端服务（${err.message}），已自动切换为离线模拟预览。`;
       return handleMockRequest(method, normalizedPath, options.body) as T;

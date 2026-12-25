@@ -187,6 +187,7 @@ def test_background_idle_read_survives_slow_llm_and_derives_group_id(runtime: Dy
     # Bind slow LLM (0.3s per call) and tighten EventBus timeout to 0.1s to prove on_idle_tick is non-blocking!
     hub.bus._timeout = 0.1
     hub.llm.bind_chat(_make_approving_llm(delay=0.2))
+    runtime.horizons.analysis_provider, runtime.horizons.review_provider = "read", "review"
 
     rss_xml = b"""<?xml version="1.0"?><rss version="2.0"><channel><title>Tech</title>
     <item><guid>g1</guid><title>Deep Sea Bioluminescence</title><link>https://example.com/sea</link>
@@ -240,6 +241,7 @@ def test_fail_closed_review_and_prompt_injection_in_title(runtime: DynamicsWorld
 def test_bilibili_up_wbi_subtitles_video_media_and_ebook_continuity(runtime: DynamicsWorldRuntime) -> None:
     hub = get_hub()
     hub.llm.bind_chat(_make_approving_llm())
+    runtime.horizons.analysis_provider, runtime.horizons.review_provider = "read", "review"
     pid = "alice"
 
     # WBI signer determinism

@@ -32,19 +32,25 @@ class SQLiteStore:
             if str(self.db_path) != ":memory:":
                 self.db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "foreign_keys=ON", "busy_timeout=5000"):
-                conn.execute(f"PRAGMA {pragma};")
-            conn.execute("CREATE TABLE IF NOT EXISTS _sdk_schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            row = conn.execute("SELECT value FROM _sdk_schema_meta WHERE key = 'schema_version'").fetchone()
-            cur = int(row["value"]) if row else 0
-            if cur < self.schema_version:
-                self._apply_schema(conn, cur)
-                conn.executemany(
-                    "INSERT OR REPLACE INTO _sdk_schema_meta(key, value) VALUES (?, ?)",
-                    [("schema_version", str(self.schema_version)), ("updated_at", str(time.time()))],
-                )
-                conn.commit()
+            try:
+                conn.row_factory = sqlite3.Row
+                for pragma in ("journal_mode=WAL", "synchronous=NORMAL", "foreign_keys=ON", "busy_timeout=5000"):
+                    conn.execute(f"PRAGMA {pragma};")
+                conn.execute("CREATE TABLE IF NOT EXISTS _sdk_schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                row = conn.execute("SELECT value FROM _sdk_schema_meta WHERE key = 'schema_version'").fetchone()
+                cur = int(row["value"]) if row else 0
+                if cur < self.schema_version:
+                    self._apply_schema(conn, cur)
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO _sdk_schema_meta(key, value) VALUES (?, ?)",
+                        [("schema_version", str(self.schema_version)), ("updated_at", str(time.time()))],
+                    )
+                    conn.commit()
+            except BaseException:
+                # A traceback can keep this local connection alive after init
+                # failed. Close it immediately to release any SQLite write lock.
+                conn.close()
+                raise
             self._conn = conn
 
     def _apply_schema(self, conn: sqlite3.Connection, current_version: int) -> None:
@@ -61,18 +67,23 @@ class SQLiteStore:
         with self._lock:
             conn = self._ensure()
             depth = self._tx_depth
-            self._tx_depth += 1
             sp = f"_sdk_sp_{depth}" if depth > 0 else ""
             if sp:
+                # SQLite treats the first SAVEPOINT as the outer transaction.
+                # Releasing it would commit a nested helper before the caller
+                # can roll back. Keep top-level BEGIN IMMEDIATE choices intact.
+                if not conn.in_transaction:
+                    conn.execute("BEGIN")
                 conn.execute(f"SAVEPOINT {sp}")
+            self._tx_depth += 1
             try:
                 yield conn
                 if sp:
                     conn.execute(f"RELEASE SAVEPOINT {sp}")
                 else:
                     conn.commit()
-            except Exception:
-                if sp:
+            except BaseException:
+                if sp and conn.in_transaction:
                     conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
                     conn.execute(f"RELEASE SAVEPOINT {sp}")
                 else:

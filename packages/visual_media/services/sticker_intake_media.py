@@ -130,11 +130,14 @@ def decode(data: bytes) -> Picture:
 
 
 def duplicate_or_full(db: sqlite3.Connection, pic: Picture, cfg: dict[str, Any]) -> str:
-    if db.execute("SELECT 1 FROM stickers WHERE sha256 IN (?,?)", (pic.original_sha, pic.sha)).fetchone():
+    if db.execute("SELECT 1 FROM stickers WHERE sha256 IN (?,?) UNION ALL "
+                  "SELECT 1 FROM gallery_reserved WHERE sha256 IN (?,?)",
+                  (pic.original_sha, pic.sha) * 2).fetchone():
         return "duplicate"
     threshold = int(cfg.get("phash_hamming_threshold", 20))
     if pic.phash:
-        for (prior,) in db.execute("SELECT phash FROM stickers WHERE phash<>''"):
+        for (prior,) in db.execute("SELECT phash FROM stickers WHERE phash<>'' UNION ALL "
+                                   "SELECT phash FROM gallery_reserved WHERE phash<>''"):
             if hamming_distance(prior, pic.phash) <= threshold:
                 return "similar"
     count, size = db.execute(

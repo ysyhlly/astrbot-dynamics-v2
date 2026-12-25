@@ -12,7 +12,7 @@ from ..defaults import AUTONOMY_DECISION_PROMPT, AUTONOMY_SPEAK_PROMPT
 from ..sdk.expression import preferred_self, wrong_voice
 from ..sdk.followup import followup_problem
 from .autonomy_gate import choice_id, intent_allows_group
-from .autonomy_opening import opening_problem, opening_prompt
+from .autonomy_opening import OPENING_SOURCES, SINGLE_MESSAGE, emission_problem, opening_problem, opening_prompt
 from .graph_support import unwrap_fenced_json
 
 _ACTIONS = ("stay", "observe", "speak", "defer", "drop", "rest", "pursue", "act")
@@ -145,6 +145,8 @@ def build_decision_prompt(*, state: dict[str, Any], clock: dict[str, Any], group
     else:
         lines.append("是否开口先看时机，可以保持沉默。选话题时优先本群已有依据的公开约定、共同兴趣和有后续的旧话题。")
         lines.append("群里没人说话时无法判断反响。有人聊天也不等于在回应你。不要追问没人接的话题，明确拒绝后停止。")
+        lines.append("没人发言也可以从自己的喜好或好奇另起话头。new_thought 写具体对象和吸引你的地方，别编群友提问、经历或成果。"
+                     "有合适的公开后续就选对应 intent_id，不借新念头代替。兴趣可以先留着，没必要每次都分享。")
     for g in groups:
         profile = g.get("autonomy_profile") or {}
         lines.append(
@@ -203,7 +205,7 @@ def build_speak_prompt(*, state: dict[str, Any], clock: dict[str, Any], intent: 
                        thought: str, recent_lines: list[str], group_id: str, character: dict[str, Any] | None = None,
                        idle_minutes: float = 0, prior_openers: list[str] | None = None, retry: bool = False) -> tuple[str, str]:
     """Return (system, user) for the content-generation call."""
-    if intent and intent.get("source") == "reading":
+    if intent and intent.get("source") in OPENING_SOURCES:
         return AUTONOMY_SPEAK_PROMPT, opening_prompt(_character_line(character, 600), intent, retry=retry)
     lines = [
         _character_line(character, 600), "## 此刻",
@@ -237,18 +239,13 @@ def build_speak_prompt(*, state: dict[str, Any], clock: dict[str, Any], intent: 
             lines.append("这是你刚刚已经发过的话 " + seed)
             lines.append("只有上文有具体话题，且能就同一件事补充新信息或修正时才发。不要重复、改写、"
                          "换话题、无依据联想或承诺下次再说。只有犹豫词或省略号时请输出 [SKIP]。")
-        elif source == "spontaneous":
-            lines.append("闪过的一个念头 " + seed)
-            lines.append("这是你自己新起的话头。第一句要让没看上文的人也能懂，点出具体在想什么，别装作在接别人说的话。")
-            lines.append("只说此刻的感受、愿望或偏好，保留想、还没、要是等语气。"
-                         "想做不等于已经做了，不要添加过去动作、时长、刚才发生的事或找人推荐。")
         else:
             lines.append("之前想说的方向 " + seed)
     if prior_openers:
         lines.append("本群最近已经主动说过（不可重复） " + " / ".join(t[:80] for t in prior_openers[:2]))
-    if thought and (not intent or intent.get("source") == "spontaneous") and thought != (intent or {}).get("draft_text"):
+    if thought and not intent:
         lines.append("此刻的念头：" + str(thought)[:300])
-    if recent_lines and (intent or {}).get("source") != "spontaneous":
+    if recent_lines and (intent or {}).get("source") != "memory":
         lines.append("群里最近的发言（仅供理解语境，不要逐句回应）：\n" + "\n".join(recent_lines[-6:]))
     lines.append("")
     if retry:
@@ -273,6 +270,16 @@ def _anchors(text: str) -> set[str]:
     for part in re.findall(r"[\u3400-\u9fff]{2,}", cleaned):
         terms.update(part[i:i + 2] for i in range(len(part) - 1))
     return terms
+
+
+def opening_terms(text: str) -> set[str]:
+    # Generic enthusiasm or the fact of sharing is not a common subject.
+    text = re.sub(r"面馆|馆子|饭馆|餐馆|小饭店", "餐馆", text)
+    return _anchors(re.sub(
+        r"我想|吾辈|好想|有点|真的|特别|好像|喜欢|觉得|分享|聊聊|想聊|好奇|有意思|有没有|是不是|"
+        r"可以|一个|一下|感觉|还是|如果|那种|这种|自己|念头|时候|今天|比较|一点|其实|可能|应该|不想",
+        " ", text,
+    ))
 
 
 def supported_life_draft(text: str, fact: str) -> bool:
@@ -310,6 +317,12 @@ def clean_draft(raw: str, *, intent: dict[str, Any], prior: list[str], context: 
         r"(?:msg|note):|(?:pr|proj|snap|stn)_[a-z0-9]+", text,
     ):
         return "", "unsupported_experience"
+    if intent.get("source") == "memory":
+        seed = str(intent.get("draft_text") or intent.get("topic") or "")
+        if reason := followup_problem(seed, text, (intent.get("cue_facts") or {}).get("phase", "")):
+            return "", reason
+    if problem := emission_problem(text, intent):
+        return "", problem
     if intent.get("source") == "spontaneous":
         if re.search(r"(?:刚|已经|今天|总算|终于|昨晚|我).{0,18}(?:收拾完|收拾出|泡了|浇了|修订了|写完了|做完饭|定稿了|收获了|煮了|做了一份|改好稿|见了面)", text):
             return "", "unsupported_experience"
@@ -323,10 +336,6 @@ def clean_draft(raw: str, *, intent: dict[str, Any], prior: list[str], context: 
         evidence = str(intent.get("draft_text") or "")
         if not supported_life_draft(text, evidence):
             return "", "unsupported_experience"
-    if intent.get("source") == "memory":
-        seed = str(intent.get("draft_text") or intent.get("topic") or "")
-        if reason := followup_problem(seed, text, (intent.get("cue_facts") or {}).get("phase", "")):
-            return "", reason
     if intent.get("source") in {"postscript", "goal", "life_action"}:
         seed = str(intent.get("draft_text") or intent.get("topic") or "")
         if intent.get("source") == "postscript":
@@ -344,9 +353,14 @@ def clean_draft(raw: str, *, intent: dict[str, Any], prior: list[str], context: 
                 return "", "duplicate_text"
     if problem := opening_problem(text, intent):
         return "", problem
+    if intent.get("source") == "spontaneous":
+        seed = str(intent.get("draft_text") or intent.get("topic") or "")
+        terms = opening_terms(seed)
+        if (terms or intent.get("draft_text")) and not terms.intersection(opening_terms(text)):
+            return "", "off_topic"
     if wrong_voice(text, character):
         return "", "voice_mismatch"
-    if intent.get("source") == "reading":
+    if intent.get("source") in SINGLE_MESSAGE:
         text = re.sub(r"\s*\n\s*", " ", text)
     return text, ""
 

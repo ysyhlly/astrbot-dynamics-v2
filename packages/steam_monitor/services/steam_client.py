@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from ..achievement_times import UnlockedAchievements
 from ..defaults import (
     DEFAULT_ITAD_API_BASE,
     DEFAULT_SGDB_API_BASE,
@@ -23,6 +24,7 @@ from ..defaults import (
 )
 from ..models import PlayerStatus
 from ..store import SteamStore
+from .owned_games import UNAVAILABLE, parse_owned_games
 from .steam_parsers import (
     STEAM_STORE_COOKIES,
     decode_steam_invite_code,
@@ -359,9 +361,10 @@ class SteamApiClient:
         return []
 
     async def get_owned_games(self, steam_id: str) -> tuple[int | None, list[dict[str, Any]]]:
+        """Return count and games. None means private, UNAVAILABLE indicates a failed request."""
         key = self.api_key
         if not key or not steam_id.strip():
-            return None, []
+            return UNAVAILABLE, []
         url = f"{self.steam_api_base}/IPlayerService/GetOwnedGames/v1/"
         try:
             status, data = await self._get_json(
@@ -374,15 +377,10 @@ class SteamApiClient:
                 },
                 timeout=15.0,
             )
-            if status == 200 and isinstance(data, dict):
-                resp = data.get("response") or {}
-                if isinstance(resp, dict) and resp:
-                    games = resp.get("games") if isinstance(resp.get("games"), list) else []
-                    cnt = resp.get("game_count")
-                    return (int(cnt) if cnt is not None else len(games)), games
+            return parse_owned_games(status, data)
         except Exception as exc:
-            logger.debug("GetOwnedGames failed (%s): %s", steam_id, exc)
-        return None, []
+            logger.debug("GetOwnedGames failed: %s", type(exc).__name__)
+            return UNAVAILABLE, []
 
     # ------------------------------------------------------------------
     # Achievements & Schema
@@ -403,8 +401,8 @@ class SteamApiClient:
             if status in (200, 400) and isinstance(data, dict):
                 stats = data.get("playerstats") or {}
                 if status == 200 and stats.get("success"):
-                    achs = stats.get("achievements") or []
-                    return {str(a["apiname"]) for a in achs if isinstance(a, dict) and a.get("apiname") and int(a.get("achieved") or 0) == 1}
+                    achs = stats.get("achievements")
+                    return UnlockedAchievements(achs) if isinstance(achs, list) else None
                 if "no stats" in str(stats.get("error") or "").lower():
                     self._no_ach_apps.add(gid)
         except Exception as exc:

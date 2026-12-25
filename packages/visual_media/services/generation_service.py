@@ -11,9 +11,18 @@ from typing import Any
 
 from chat_dynamics.sdk import BUILTIN_PROVIDER_ID, ExtensionHandle
 
+from ..character_check import unchecked, unsupported_reason
 from ..defaults import DEFAULT_JOB_TIMEOUT, MAX_CHARACTER_REFS, SUPPORTED_ASPECT_RATIOS, normalize_image_provider
 from ..models import CharacterProfile, ImageGenRequest, ImageGenResult, ImageJob
 from ..store import VisualStore
+from .generation_inputs import (
+    backend_identity,
+    check_outputs,
+    collect_references,
+    current_check_images,
+    restore_inputs,
+    snapshot,
+)
 from .image_backends import BuiltinImageBackend, CharacterChecker
 from .image_protocols_extra import _XAI_ASPECT_RATIOS
 from .sticker_library import StickerLibraryService
@@ -53,7 +62,6 @@ class GenerationService:
         self.templates = templates
         self.limits = limits
         self._config_getter = config_getter
-        self._job_meta_cache: dict[str, dict[str, Any]] = {}
         self._recent_jobs: dict[str, ImageJob] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._stopped: bool = False
@@ -79,11 +87,14 @@ class GenerationService:
         return self._stopped or bool(getattr(self.handle, "disposed", False))
 
     def _remember_job(self, job: ImageJob, *, persist: bool) -> None:
+        if persist:
+            if not self._is_disposed():
+                self.store.upsert_job(job)
+            self._recent_jobs.pop(job.job_id, None)
+            return
         if len(self._recent_jobs) >= 64 and job.job_id not in self._recent_jobs:
             self._recent_jobs.pop(next(iter(self._recent_jobs)), None)
         self._recent_jobs[job.job_id] = job
-        if persist and not self._is_disposed():
-            self.store.upsert_job(job)
 
     def get_job(self, job_id: str) -> ImageJob | None:
         return self.store.get_job(job_id) or self._recent_jobs.get(job_id)
@@ -252,6 +263,8 @@ class GenerationService:
         profile = self.store.get_character(key)
         if profile is None:
             raise KeyError(f"Character profile not found: {key}")
+        if reason := unsupported_reason(self.checker.provider_id):
+            return unchecked("unsupported_check_provider", reason)
         ref_paths = await asyncio.to_thread(
             self._collect_reference_paths, profile=profile, reference_ids=None, reference_paths=None
         )
@@ -262,13 +275,10 @@ class GenerationService:
             job = self.get_job(job_id)
             if job is None:
                 raise KeyError(f"Generation job not found: {job_id}")
-            target_paths = list(job.output_paths)
+            target_paths = await asyncio.to_thread(check_outputs, self, job)
             used_prompt = used_prompt or job.prompt
         elif sticker_id:
-            entry = self.store.get_sticker(sticker_id)
-            if entry is None:
-                raise KeyError(f"Sticker not found: {sticker_id}")
-            target_paths = [str(await asyncio.to_thread(self._validate_allowed_path, entry.file_path))]
+            target_paths = [str(await asyncio.to_thread(self.resolve_reference_path, sticker_id))]
         elif image_base64:
             raw_b64 = image_base64.strip()
             if "," in raw_b64 and raw_b64.lower().startswith("data:"):
@@ -292,28 +302,18 @@ class GenerationService:
         old = self.get_job(job_id)
         if old is None:
             raise KeyError(f"Generation job not found: {job_id}")
-        meta = self._job_meta_cache.get(job_id) or {}
-        return await self.submit_job(
-            prompt=old.prompt,
-            mode=old.mode,
-            character_key=old.character_key,
-            template_id=str(meta.get("template_id") or ""),
-            reference_paths=old.reference_paths,
-            aspect_ratio=old.aspect_ratio,
-            resolution=old.resolution,
-            provider=str(meta.get("provider") or ""),
-            model=old.model,
-            requester_scope=old.requester_scope,
-            requester_user=str(meta.get("requester_user") or ""),
-            background=background,
-            options=dict(meta.get("options") or {}) or None,
+        req, profile = restore_inputs(self, old)
+        retry = dict(old.retry_snapshot or {})
+        return await self._submit_prepared(
+            req, profile, old.prompt, retry, old.requester_scope, old.requester_user, background,
         )
 
     def delete_job(self, job_id: str, *, remove_files: bool = False) -> bool:
-        job = self.store.get_job(job_id)
+        job = self.get_job(job_id)
         if job is None:
             return False
-        deleted = self.store.delete_job(job_id)
+        cached = self._recent_jobs.pop(job_id, None)
+        deleted = self.store.delete_job(job_id) or cached is not None
         if deleted and remove_files:
             for raw in job.output_paths:
                 try:
@@ -345,26 +345,8 @@ class GenerationService:
         reference_ids: list[str] | None,
         reference_paths: list[str] | None,
     ) -> list[str]:
-        collected: list[str] = []
-        seen: set[str] = set()
-
-        def _add(p: Path) -> None:
-            resolved = str(p.resolve())
-            if resolved not in seen and p.is_file():
-                seen.add(resolved)
-                collected.append(resolved)
-
-        if profile is not None:
-            for ref_id in profile.references:
-                try:
-                    _add(self.resolve_reference_path(ref_id))
-                except (ValueError, PermissionError):
-                    continue
-        for ref_id in reference_ids or []:
-            _add(self.resolve_reference_path(ref_id))
-        for raw_path in reference_paths or []:
-            _add(self._validate_allowed_path(raw_path))
-        return collected[:MAX_CHARACTER_REFS]
+        provider = normalize_image_provider(self.backend.provider)
+        return collect_references(self, profile, reference_ids, reference_paths, provider).paths
 
     async def submit_job(
         self,
@@ -381,6 +363,7 @@ class GenerationService:
         model: str = "",
         requester_scope: str = "",
         requester_user: str = "",
+        persona_id: str = "",
         background: bool = False,
         run_character_check: bool | None = None,
         options: dict[str, Any] | None = None,
@@ -401,14 +384,6 @@ class GenerationService:
             if rendered.get("negative_prompt") and "negative_prompt" not in merged_options:
                 merged_options["negative_prompt"] = rendered["negative_prompt"]
 
-        # Enforce quota & rate limits before executing generation
-        if self.limits is not None:
-            allowed, deny_reason = self.limits.check_allowed(
-                group_id=requester_scope, user_id=requester_user
-            )
-            if not allowed:
-                raise PermissionError(deny_reason)
-
         job_mode = "edit" if mode == "edit" else "generate"
         eff_provider = normalize_image_provider(provider or self.backend.provider, default="google")
         raw_ar = aspect_ratio or tpl_ar or str(cfg.get("default_aspect_ratio") or "1:1")
@@ -421,37 +396,51 @@ class GenerationService:
         if character_key and profile is None:
             raise KeyError(f"Character profile not found: {character_key}")
 
-        refs = self._collect_reference_paths(
-            profile=profile, reference_ids=reference_ids, reference_paths=reference_paths
+        slot = self.handle.slots.get_active("visual.image_backend")
+        builtin = slot == BUILTIN_PROVIDER_ID
+        refs = collect_references(self, profile, reference_ids, reference_paths, eff_provider if builtin else "")
+        if job_mode == "edit" and not refs.paths:
+            raise ValueError("改图需要有效的参考图片，请重新附带原图。")
+        req = ImageGenRequest(
+            prompt=self._compose_prompt(effective_prompt, profile), mode=job_mode, reference_paths=refs.paths,
+            character_key=character_key, aspect_ratio=ar, resolution=res,
+            provider=eff_provider if builtin else normalize_image_provider(provider, default=""),
+            model=(self.backend._effective_model(eff_provider, model)
+                   if builtin and isinstance(self.backend, BuiltinImageBackend) else model),
+            output_dir=str(self.output_dir), options=merged_options,
         )
-        composed_prompt = self._compose_prompt(effective_prompt, profile)
+        if run_character_check is None and not self.checker.enabled:
+            run_character_check = False
+        retry = snapshot(req, refs, profile, slot=slot, run_check=run_character_check, persona_id=persona_id,
+                         destination=backend_identity(self) if builtin else "")
+        return await self._submit_prepared(req, profile, effective_prompt, retry, requester_scope, requester_user, background)
+
+    async def _submit_prepared(
+        self, req: ImageGenRequest, profile: CharacterProfile | None, prompt: str, retry: dict[str, Any],
+        requester_scope: str, requester_user: str, background: bool,
+    ) -> ImageJob:
+        cfg = self._cfg()
+        run_character_check = retry.get("run_check")
+        if self.limits is not None:
+            allowed, reason = self.limits.check_allowed(group_id=requester_scope, user_id=requester_user)
+            if not allowed:
+                raise PermissionError(reason)
         now = time.time()
         job = ImageJob(
-            job_id=f"job_{uuid.uuid4().hex[:12]}", mode=job_mode, status="queued", prompt=effective_prompt,
-            character_key=character_key, provider_id=self.handle.slots.get_active("visual.image_backend"),
-            model=model or self.backend.model, aspect_ratio=ar, resolution=res, reference_paths=refs,
-            requester_scope=requester_scope, created_at=now, updated_at=now,
+            job_id=f"job_{uuid.uuid4().hex[:12]}", mode=req.mode, status="queued", prompt=prompt,
+            character_key=req.character_key, provider_id=self.handle.slots.get_active("visual.image_backend"),
+            model=req.model or self.backend.model, aspect_ratio=req.aspect_ratio, resolution=req.resolution,
+            reference_paths=list(req.reference_paths), requester_scope=requester_scope, requester_user=requester_user,
+            created_at=now, updated_at=now, retry_snapshot=retry,
         )
         self._remember_job(job, persist=bool(cfg.get("history_enabled", True)))
-        if len(self._job_meta_cache) >= 200:
-            self._job_meta_cache.pop(next(iter(self._job_meta_cache)), None)
-        self._job_meta_cache[job.job_id] = {
-            "provider": provider, "requester_user": requester_user, "template_id": template_id, "options": dict(merged_options),
-        }
-
-        req = ImageGenRequest(
-            prompt=composed_prompt, mode=job_mode, reference_paths=refs, character_key=character_key,
-            aspect_ratio=ar, resolution=res, provider=normalize_image_provider(provider, default="") if provider else "",
-            model=model, output_dir=str(self.output_dir), options=merged_options,
-        )
-
         if self.limits is not None:
             self.limits.record_job(group_id=requester_scope, user_id=requester_user, job_id=job.job_id)
 
         if background:
             should_check = self.checker.enabled if run_character_check is None else bool(run_character_check)
             base_timeout = max(float(getattr(self.backend, "timeout", DEFAULT_JOB_TIMEOUT)), 0.05)
-            has_check = should_check and profile is not None and bool(refs)
+            has_check = should_check and profile is not None and bool(job.character_references)
             check_buf = (self.checker.timeout + 15.0) if has_check else 0.0
             auto_redraw = bool(cfg.get("character_check_auto_redraw", True))
             bg_timeout = 2.0 * base_timeout + 2.0 * check_buf if (has_check and auto_redraw) else base_timeout + check_buf
@@ -494,6 +483,20 @@ class GenerationService:
             job, req, profile, run_character_check, requester_user=requester_user, quota_reserved=True
         )
 
+    async def _check_character(self, job: ImageJob, profile: CharacterProfile) -> dict[str, Any]:
+        if reason := unsupported_reason(self.checker.provider_id):
+            return unchecked("unsupported_check_provider", reason)
+        try:
+            outputs, references = await asyncio.to_thread(current_check_images, self, job)
+        except (OSError, ValueError):
+            return unchecked("check_inputs_changed", "输出图或角色参考图已失效或不可用。")
+        if self._is_disposed():
+            return unchecked("check_cancelled", "核对已取消。")
+        try:
+            return await self.checker.check(profile, outputs, references, job.prompt, force_enable=True)
+        except Exception as exc:
+            return unchecked(f"check_failed:{type(exc).__name__}", "核对失败，请检查本地识图授权和模型配置。")
+
     async def _execute_job(
         self, job: ImageJob, req: ImageGenRequest, profile: CharacterProfile | None, run_character_check: bool | None,
         *, requester_user: str = "", timeout_override: float | None = None, quota_reserved: bool = False,
@@ -521,8 +524,10 @@ class GenerationService:
                 self.limits.record_job(group_id=job.requester_scope, user_id=requester_user, job_id=job.job_id)
 
             should_check = self.checker.enabled if run_character_check is None else bool(run_character_check)
-            if should_check and profile is not None and job.output_paths and job.reference_paths and not self._is_disposed():
-                check_res = await self.checker.check(profile, job.output_paths, job.reference_paths, job.prompt, force_enable=True)
+            if run_character_check and profile is None:
+                job.check_result = unchecked("missing_character", "未指定角色档案。")
+            if should_check and profile is not None and job.output_paths and not self._is_disposed():
+                check_res = await self._check_character(job, profile)
                 job.check_result = check_res
                 if check_res.get("status") == "mismatch" and bool(cfg.get("character_check_auto_redraw", True)) and check_res.get("issues"):
                     issues_hint = "; ".join(str(x) for x in check_res["issues"][:4])
@@ -539,7 +544,7 @@ class GenerationService:
                         if redraw_res.output_paths:
                             job.output_paths = list(redraw_res.output_paths)
                             job.text_response = redraw_res.text_response or job.text_response
-                            recheck = await self.checker.check(profile, job.output_paths, job.reference_paths, job.prompt, force_enable=True)
+                            recheck = await self._check_character(job, profile)
                             recheck["auto_redrawn"] = True
                             job.check_result = recheck
                     except Exception:

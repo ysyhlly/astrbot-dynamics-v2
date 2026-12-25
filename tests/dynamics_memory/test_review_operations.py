@@ -150,7 +150,12 @@ def test_board_scoped_dedup_rank_and_page(plugin):
         propose(s, [a], key=str(i))
     page = review_board.board(s, {"umo": U})
     assert sum(len(g["ids"]) for g in page["groups"]) == 120
-    assert review_board.board(s, {"umo": U, "cursor": page["cursor"]})["groups"] == data["groups"]
+    assert page["groups"][0] == data["groups"][0] and page["daily"][0] == second
+    rest = review_board.board(s, {"umo": U, "cursor": page["cursor"]})
+    assert sum(len(g["ids"]) for g in rest["groups"]) == 3
+    assert not set(i for g in page["groups"] for i in g["ids"]) & {i for g in rest["groups"] for i in g["ids"]}
+    newest = review_board.board(s, {"umo": U, "order": "newest"})
+    assert review_board.board(s, {"umo": U, "cursor": newest["cursor"], "order": "newest"})["groups"] == data["groups"]
 
 
 def test_archive_confirmation_scope_staleness_restore_and_manual(plugin):

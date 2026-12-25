@@ -80,9 +80,13 @@ class PersonaClockState:
     timeline_keyframes: list[dict[str, Any]] = field(default_factory=list)
     revision: int = 1
     updated_at: float = field(default_factory=time.time)
+    plan_versions: list[dict[str, Any]] = field(default_factory=list, repr=False)
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    def to_dict(self, *, include_plan_versions: bool = False) -> dict[str, Any]:
+        data = asdict(self)
+        if not include_plan_versions:
+            data.pop("plan_versions")
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PersonaClockState:
@@ -103,6 +107,9 @@ class PersonaClockState:
             plan_date=str(data.get("plan_date") or ""),
             daily_plan=list(data.get("daily_plan") or []) if isinstance(data.get("daily_plan"), list) else [],
             agenda=list(data.get("agenda") or []) if isinstance(data.get("agenda"), list) else [],
+            plan_versions=[
+                v for v in data.get("plan_versions") or [] if isinstance(v, dict) and isinstance(v.get("items"), list)
+            ],
             subjective_state=str(data.get("subjective_state") or ""),
             body=dict(data.get("body") or {}) if isinstance(data.get("body"), dict) else {},
             growth=dict(data.get("growth") or {}) if isinstance(data.get("growth"), dict) else {},
@@ -381,6 +388,7 @@ class HorizonCandidate:
     status: str = "new"  # new | read | skipped
     published_at: float = field(default_factory=time.time)
     meta: dict[str, Any] = field(default_factory=dict)
+    revision: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -401,6 +409,9 @@ class ReadingNote:
     review_reason: str = ""
     fact_kind: str = "external_media"
     created_at: float = field(default_factory=time.time)
+    candidate_revision: str = ""
+    chapter_number: int = 0
+    chapter_total: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -433,6 +444,7 @@ class DiscussionTopic:
     question: str = ""
     status: str = "open"  # open | used | dismissed
     created_at: float = field(default_factory=time.time)
+    revision: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

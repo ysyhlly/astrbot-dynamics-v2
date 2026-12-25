@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from ..models import ExpressionLesson, UtteranceFeedback
 from . import feedback_codec as codec
+from . import feedback_revisions
+from .feedback_candidates import AUTO_RATABLE, PENDING, VISIBLE_TARGET, decode_visible, visible_cases
 from .feedback_codec import _build_where, _clean_ids, _decode, _effectiveness, _fts_text
 
 if TYPE_CHECKING:
@@ -21,6 +23,8 @@ _WINDOW_FILTER = """umo=? AND hidden=0 AND (persona_id='' OR persona_id=?)
 
 def install_feedback_indexes(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_review_target ON review_queue(kind, target_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_pending ON utterance_feedback(replied_at, id) "
+                 "WHERE window_status='pending' AND status='active' AND human_verdict=''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_next_reply ON utterance_feedback(umo, replied_at)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_trigger ON evidence(umo, message_id, id)")
 
@@ -53,9 +57,6 @@ class FeedbackStore:
         conn.execute("DELETE FROM utterance_feedback_fts WHERE feedback_id = ?", (int(feedback_id),))
         if text.strip():
             conn.execute("INSERT INTO utterance_feedback_fts(feedback_id,content) VALUES (?,?)", (int(feedback_id), text))
-
-    def _insert_lesson_rev(self, conn: sqlite3.Connection, *args: Any) -> None:
-        conn.execute("INSERT INTO expression_lesson_revisions(lesson_id,revision,scope_type,umo,kind,situation,guidance,examples_json,source_feedback_ids_json,confidence,reason,actor,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", args)
 
     def _row_to_feedback(self, r: dict[str, Any]) -> UtteranceFeedback:
         return _decode(UtteranceFeedback, r, self.store.loads_json)
@@ -120,12 +121,16 @@ class FeedbackStore:
         self, feedback_id: int, *, emoji_reactions: list[dict[str, Any]], emoji_reaction_bonus: float,
         reward: float | None = None, reward_breakdown: dict[str, Any] | None = None,
         verdict: str | None = None, signal_type: str | None = None, is_cold_room: bool | None = None,
+        confidence: float | None = None,
     ) -> UtteranceFeedback | None:
         now, dm, fid = time.time(), self.store.dumps_json, int(feedback_id)
         with self.store.transaction() as conn:
             if conn.execute("SELECT 1 FROM utterance_feedback WHERE id=?", (fid,)).fetchone() is None:
                 return None
             sets, params = ["emoji_reactions_json=?", "emoji_reaction_bonus=?", "updated_at=?"], [dm(list(emoji_reactions or [])), round(float(emoji_reaction_bonus), 4), now]
+            if confidence is not None:
+                sets.append("confidence=?")
+                params.append(max(0.0, min(1.0, float(confidence))))
             for val, col, conv in ((reward, "reward=?", lambda x: max(-1.0, min(1.0, float(x)))), (reward_breakdown, "reward_breakdown_json=?", dm), (verdict, "verdict=?", lambda x: str(x).strip().lower()), (signal_type, "signal_type=?", lambda x: str(x).strip()), (is_cold_room, "is_cold_room=?", lambda x: int(bool(x)))):
                 if val is not None:
                     sets.append(col)
@@ -136,15 +141,17 @@ class FeedbackStore:
     def find_matured_pending(
         self, umo: str = "", *, now: float | None = None, min_wait_s: float = 60.0, max_wait_s: float = 300.0,
         followup_trigger_count: int = 6, limit: int = 5, force_all: bool = False,
+        persona_id: str = "", accept_umo: Callable[[str], bool] | None = None,
     ) -> list[dict[str, Any]]:
         ref_now = time.time() if now is None else float(now)
         lim, min_w, trig_n = max(1, min(int(limit), 50)), max(0.0, float(min_wait_s)), max(1, int(followup_trigger_count))
         max_w, fcap = max(min_w, float(max_wait_s)), max(8, trig_n)
-        where, params = _build_where(["window_status='pending'"], ((bool(umo), "umo=?", umo), (not force_all, "replied_at<=?", ref_now - min_w)))
-        rows = self.store.fetchall(f"SELECT * FROM utterance_feedback WHERE {where} ORDER BY replied_at ASC, id ASC LIMIT ?", (*params, max(lim * 10, 50)))
+        where, params = _build_where([PENDING], (
+            (bool(umo), "umo=?", umo), (bool(persona_id), "(persona_id='' OR persona_id=?)", persona_id),
+            (not force_all, "replied_at<=?", ref_now - min_w),
+        ))
         matured: list[dict[str, Any]] = []
-        for raw in rows:
-            fb = self._row_to_feedback(raw)
+        for fb in visible_cases(self.store, where, params, accept_umo=accept_umo):
             end = min(ref_now, fb.replied_at + max_w)
             next_bot = self.store.fetchone(
                 "SELECT min(replied_at) AS ts FROM utterance_feedback WHERE umo=? AND replied_at>? AND replied_at<=?",
@@ -213,30 +220,33 @@ class FeedbackStore:
         self, feedback_id: int, *, verdict: str, signal_type: str, is_cold_room: bool, confidence: float,
         reward: float, reward_breakdown: dict[str, Any], tags: list[str], diagnosis: str, suggested_rewrite: str,
         eval_model: str, followup_count: int, reaction_summary: str, reaction_window: list[dict[str, Any]],
-        evidence_ids: list[int], window_closed_at: float, indexed_tokens: str = "",
+        evidence_ids: list[int], window_closed_at: float, indexed_tokens: str = "", emoji_reaction_bonus: float | None = None,
     ) -> UtteranceFeedback | None:
         now, dm, fid = time.time(), self.store.dumps_json, int(feedback_id)
         with self.store.transaction() as conn:
-            row = conn.execute("SELECT * FROM utterance_feedback WHERE id=?", (fid,)).fetchone()
-            if row is None or row["human_verified"] or row["window_status"] != "pending":
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(f"SELECT * FROM utterance_feedback WHERE id=? AND {PENDING}", (fid,)).fetchone()
+            if row is None:
                 return None
             conn.execute(
                 "UPDATE utterance_feedback SET window_status='evaluated',window_closed_at=?,followup_count=?,reaction_summary=?,"
                 "reaction_window_json=?,evidence_ids_json=?,verdict=?,signal_type=?,is_cold_room=?,confidence=?,reward=?,"
-                "reward_breakdown_json=?,tags_json=?,diagnosis=?,suggested_rewrite=?,eval_model=?,eval_error='',updated_at=? WHERE id=?",
+                "reward_breakdown_json=?,tags_json=?,diagnosis=?,suggested_rewrite=?,eval_model=?,eval_error='',"
+                "emoji_reaction_bonus=COALESCE(?,emoji_reaction_bonus),updated_at=? WHERE id=?",
                 (float(window_closed_at), int(followup_count), str(reaction_summary or "")[:1000], dm(reaction_window),
                  dm(_clean_ids([*self.store.loads_json(row["evidence_ids_json"], []), *evidence_ids])), str(verdict or "").strip(), str(signal_type or "").strip(), int(bool(is_cold_room)),
                  max(0.0, min(1.0, float(confidence))), max(-1.0, min(1.0, float(reward))), dm(reward_breakdown or {}),
-                 dm(list(tags or [])[:12]), str(diagnosis or "")[:1000], str(suggested_rewrite or "")[:2000], str(eval_model or "")[:120], now, fid),
+                 dm(list(tags or [])[:12]), str(diagnosis or "")[:1000], str(suggested_rewrite or "")[:2000], str(eval_model or "")[:120], emoji_reaction_bonus, now, fid),
             )
-            self._refresh_fts(conn, fid, indexed_tokens or _fts_text(row["trigger_text"], row["reply_text"], row["context_summary"], diagnosis, tags, suggested_rewrite or row["human_rewrite"], row["target_member_name"]))
+            self._refresh_fts(conn, fid, indexed_tokens or _fts_text(row["trigger_text"], row["reply_text"], row["context_summary"], diagnosis, tags, row["human_rewrite"] or suggested_rewrite, row["target_member_name"]))
             return self._row_to_feedback(dict(conn.execute("SELECT * FROM utterance_feedback WHERE id=?", (fid,)).fetchone()))
 
     def mark_eval_failed(self, feedback_id: int, error: str) -> None:
-        self.store.execute("UPDATE utterance_feedback SET window_status='failed',eval_error=?,updated_at=? WHERE id=? AND human_verified=0 AND window_status='pending'", (str(error or "")[:500], time.time(), int(feedback_id)))
+        self.store.execute(f"UPDATE utterance_feedback SET window_status='failed',eval_error=?,updated_at=? WHERE id=? AND {PENDING}", (str(error or "")[:500], time.time(), int(feedback_id)))
 
     def reset_failed_for_retry(self, umo: str = "", *, persona_id: str = "") -> int:
-        where, params = _build_where(["window_status='failed'"], ((bool(umo), "umo=?", umo), (bool(persona_id), "(persona_id='' OR persona_id=?)", persona_id)))
+        where, params = _build_where(["window_status='failed'", AUTO_RATABLE], ((bool(umo), "umo=?", umo), (bool(persona_id), "(persona_id='' OR persona_id=?)", persona_id)))
         cur = self.store.execute(f"UPDATE utterance_feedback SET window_status='pending',eval_error='',updated_at=? WHERE {where}", (time.time(), *params))
         return int(cur.rowcount or 0)
 
@@ -249,11 +259,32 @@ class FeedbackStore:
                 if not ids:
                     continue
                 ph = ",".join("?" for _ in ids)
-                for r in conn.execute(f"SELECT id,hit_count,status,outcome_pos,outcome_neu,outcome_neg,outcome_cold FROM {table} WHERE id IN ({ph})", ids).fetchall():
-                    p, nu, ng, cd = max(0, int(r["outcome_pos"]) + dp), max(0, int(r["outcome_neu"]) + dnu), max(0, int(r["outcome_neg"]) + dng), max(0, int(r["outcome_cold"]) + dc)
+                lesson = table == "expression_lessons"
+                flag = ",outcome_archived" if lesson else ""
+                rows = conn.execute(
+                    f"SELECT id,hit_count,status,outcome_pos,outcome_neu,outcome_neg,outcome_cold{flag} "
+                    f"FROM {table} WHERE id IN ({ph})", ids,
+                )
+                for r in rows.fetchall():
+                    p, nu = max(0, r["outcome_pos"] + dp), max(0, r["outcome_neu"] + dnu)
+                    ng, cd = max(0, r["outcome_neg"] + dng), max(0, r["outcome_cold"] + dc)
                     eff = _effectiveness(p, nu, ng, cd)
-                    st = "archived" if (table == "expression_lessons" and str(r["status"]) == "active" and int(r["hit_count"] or 0) >= 3 and ng >= 3 and ng > p and eff < 0.30) else str(r["status"])
-                    conn.execute(f"UPDATE {table} SET outcome_pos=?,outcome_neu=?,outcome_neg=?,outcome_cold=?,effectiveness_score=?,status=?,updated_at=? WHERE id=?", (p, nu, ng, cd, eff, st, now, int(r["id"])))
+                    status = r["status"]
+                    extra = []
+                    if lesson:
+                        owned = status == "archived" and r["outcome_archived"]
+                        poor = r["hit_count"] >= 3 and ng >= 3 and ng > p and eff < .30
+                        if status == "active" and poor:
+                            status, owned = "archived", True
+                        elif owned and not poor and (dng < 0 or dc < 0):
+                            status, owned = "active", False
+                        extra.append(int(owned))
+                    marker = ",outcome_archived=?" if lesson else ""
+                    conn.execute(
+                        f"UPDATE {table} SET outcome_pos=?,outcome_neu=?,outcome_neg=?,outcome_cold=?,"
+                        f"effectiveness_score=?,status=?{marker},updated_at=? WHERE id=?",
+                        (p, nu, ng, cd, eff, status, *extra, now, r["id"]),
+                    )
 
     def apply_closed_loop_outcome(self, injected_case_ids: list[int], injected_lesson_ids: list[int], *, verdict: str, is_cold_room: bool) -> None:
         v = str(verdict or "").strip().lower()
@@ -284,7 +315,7 @@ class FeedbackStore:
         where, params = _build_where(
             ["uf.status='active'", "uf.window_status='evaluated'", "(uf.human_verdict!='' OR uf.verdict!='')",
              "(uf.target_member_id='' OR NOT EXISTS (SELECT 1 FROM privacy_hides ph WHERE ph.umo=uf.umo AND ph.target_type='member' AND ph.target_id=uf.target_member_id))"],
-            ((True, "uf.umo=?", umo), (True, "(uf.human_verified=1 OR uf.pinned=1 OR uf.confidence>=?)", float(min_confidence)),
+            ((True, "uf.umo=?", umo), (True, "(uf.target_member_id='' OR uf.target_member_id=?)", sender_id), (True, "(uf.human_verified=1 OR uf.pinned=1 OR uf.confidence>=?)", float(min_confidence)),
              (bool(persona_id), "(uf.persona_id='' OR uf.persona_id=?)", persona_id),
              (cooldown_s > 0, "(uf.last_injected_at<=0 OR (?-uf.last_injected_at)>=?)", (ref_now, float(cooldown_s)))),
         )
@@ -328,51 +359,49 @@ class FeedbackStore:
     def manual_override(
         self, feedback_id: int, *, human_verdict: str | None = None, human_rewrite: str | None = None,
         human_note: str | None = None, pinned: bool | None = None, status: str | None = None, rl_excluded: bool | None = None,
+        manual_layer: str | None = None, review: dict[str, Any] | None = None, config: dict[str, Any] | None = None,
     ) -> UtteranceFeedback | None:
-        now = time.time()
+        from ..services.feedback_lineage import FeedbackLineage
+        from ..services.feedback_override import review_case
+        from ..services.feedback_scoring import reconcile
+
         with self.store.transaction() as conn:
-            row = conn.execute("SELECT * FROM utterance_feedback WHERE id=?", (int(feedback_id),)).fetchone()
-            if row is None:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            cur = self.get_feedback(feedback_id)
+            if cur is None:
                 return None
-            cur = self._row_to_feedback(dict(row))
-            sets, params, new_hr = ["updated_at=?"], [now], cur.human_rewrite
-            if human_verdict is not None:
-                hv = str(human_verdict).strip().lower()
-                sets.append("human_verdict=?")
-                params.append(hv)
-                if hv in codec._HUMAN_REWARD:
-                    bd = dict(cur.reward_breakdown)
-                    if "auto_confidence" not in bd and not cur.human_verdict:
-                        bd["auto_confidence"] = float(cur.confidence)
-                        sets.append("reward_breakdown_json=?")
-                        params.append(self.store.dumps_json(bd))
-                    sets.extend(["human_verified=1", "confidence=1.0", "reward=?"])
-                    params.append(codec._HUMAN_REWARD[hv])
-                    if hv in ("positive", "neutral"):
-                        sets.append("is_cold_room=0")
-                    if cur.window_status != "evaluated":
-                        sets.append("window_status='evaluated'")
-                elif not hv and not (human_rewrite if human_rewrite is not None else cur.human_rewrite):
-                    sets.append("human_verified=0")
-            if human_rewrite is not None:
-                new_hr = str(human_rewrite).strip()[:2000]
-                sets.append("human_rewrite=?")
-                params.append(new_hr)
-                if new_hr:
-                    sets.append("human_verified=1")
-            if human_rewrite is not None or human_verdict is not None:
-                verified = bool((new_hr if human_rewrite is not None else cur.human_rewrite)
-                                or (hv if human_verdict is not None else cur.human_verdict))
-                sets.extend(["human_verified=?", "distilled=0"])
-                params.append(int(verified))
-            for val, col, conv in ((human_note, "human_note=?", lambda x: str(x).strip()[:1000]), (pinned, "pinned=?", lambda x: int(bool(x))), (status, "status=?", lambda x: "disabled" if str(x).strip().lower() == "disabled" else "active"), (rl_excluded, "rl_excluded=?", lambda x: int(bool(x)))):
+            sets, params = ["updated_at=?"], [time.time()]
+            if human_rewrite is not None or human_verdict is not None or manual_layer is not None:
+                updated = review_case(cur, human_verdict=human_verdict, human_rewrite=human_rewrite,
+                                      manual_layer=manual_layer, review=review, config=config)
+                if (cur.window_status == updated.window_status == "evaluated" and status != "disabled"
+                        and FeedbackLineage(self.store).case(cur, allow_conflict=True)):
+                    origin = updated.reward_breakdown.get("rating_origin")
+                    if updated.human_verdict and origin and origin.get("window_status") == "evaluated":
+                        updated.reward_breakdown["rating_origin"] = dict(origin, settled=True)
+                    reconcile(self, cur, updated)
+                sets.extend(["human_verdict=?", "human_rewrite=?", "human_verified=?", "window_status=?",
+                             "reward=?", "confidence=?", "is_cold_room=?", "reward_breakdown_json=?",
+                             "verdict=?", "signal_type=?", "emoji_reaction_bonus=?"])
+                params.extend([updated.human_verdict, updated.human_rewrite, int(updated.human_verified),
+                               updated.window_status, updated.reward, updated.confidence, int(updated.is_cold_room),
+                               self.store.dumps_json(updated.reward_breakdown), updated.verdict, updated.signal_type,
+                               updated.emoji_reaction_bonus])
+                if human_rewrite is not None:
+                    self._refresh_fts(conn, cur.id, _fts_text(cur.trigger_text, cur.reply_text, cur.context_summary,
+                                      cur.diagnosis, cur.tags, updated.effective_rewrite, cur.target_member_name))
+            for val, col, conv in (
+                (human_note, "human_note=?", lambda x: str(x).strip()[:1000]),
+                (pinned, "pinned=?", lambda x: int(bool(x))),
+                (status, "status=?", lambda x: "disabled" if str(x).strip().lower() == "disabled" else "active"),
+                (rl_excluded, "rl_excluded=?", lambda x: int(bool(x))),
+            ):
                 if val is not None:
                     sets.append(col)
                     params.append(conv(val))
             conn.execute(f"UPDATE utterance_feedback SET {','.join(sets)} WHERE id=?", (*params, cur.id))
-            if human_rewrite is not None or human_note is not None:
-                self._refresh_fts(conn, cur.id, _fts_text(cur.trigger_text, cur.reply_text, cur.context_summary, cur.diagnosis, cur.tags, new_hr or cur.suggested_rewrite, cur.target_member_name))
-            return self._row_to_feedback(dict(conn.execute("SELECT * FROM utterance_feedback WHERE id=?", (cur.id,)).fetchone()))
+            return self.get_feedback(cur.id)
 
     def delete_case(self, feedback_id: int) -> bool:
         with self.store.transaction() as conn:
@@ -407,7 +436,7 @@ class FeedbackStore:
                 before, new_rev = prev.to_dict(), prev.revision + 1
                 src_ids = _clean_ids([*prev.source_feedback_ids, *lesson.source_feedback_ids])
                 src_j = dm(src_ids)
-                conn.execute("UPDATE expression_lessons SET kind=?,situation=?,guidance=?,examples_json=?,source_feedback_ids_json=?,confidence=?,revision=?,status=?,updated_at=? WHERE id=?", (lesson.kind, lesson.situation, lesson.guidance, ex_j, src_j, conf, new_rev, status, now, prev.id))
+                conn.execute("UPDATE expression_lessons SET kind=?,situation=?,guidance=?,examples_json=?,source_feedback_ids_json=?,confidence=?,revision=?,status=?,outcome_archived=0,updated_at=? WHERE id=?", (lesson.kind, lesson.situation, lesson.guidance, ex_j, src_j, conf, new_rev, status, now, prev.id))
                 lesson.id, lesson.revision, lesson.created_at = prev.id, new_rev, prev.created_at
             else:
                 src_ids = _clean_ids(lesson.source_feedback_ids)
@@ -415,28 +444,29 @@ class FeedbackStore:
                 cur = conn.execute("INSERT INTO expression_lessons(scope_type,umo,persona_id,member_id,lesson_key,kind,situation,guidance,examples_json,source_feedback_ids_json,confidence,revision,status,effectiveness_score,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?)", (scope, umo, lesson.persona_id, mid, lesson.lesson_key, lesson.kind, lesson.situation, lesson.guidance, ex_j, src_j, conf, status, float(lesson.effectiveness_score or 0.5), now, now))
                 lesson.id, lesson.revision, lesson.created_at = int(cur.lastrowid or 0), 1, now
             lesson.scope_type, lesson.umo, lesson.member_id, lesson.status, lesson.source_feedback_ids, lesson.updated_at = scope, umo, mid, status, src_ids, now
-            self._insert_lesson_rev(conn, lesson.id, lesson.revision, scope, umo, lesson.kind, lesson.situation, lesson.guidance, ex_j, src_j, conf, reason, actor, now)
+            feedback_revisions.snapshot(conn, lesson.id, reason, actor)
         return lesson, before
 
     def get_lesson(self, lesson_id: int) -> ExpressionLesson | None:
         row = self.store.fetchone("SELECT * FROM expression_lessons WHERE id = ?", (int(lesson_id),))
         return self._row_to_lesson(row) if row else None
 
-    def _eligible(self, rows, umo, lineage=None, *, persona_id="", take=None, accept=None):
+    def _eligible(self, rows, umo, lineage=None, *, persona_id="", member_id=None, take=None, accept=None):
         from ..services.feedback_lineage import FeedbackLineage
         lineage = lineage or FeedbackLineage(self.store)
         selected = []
         for row in rows:
             if take is not None and len(selected) >= take:
                 break
-            if (accept is None or accept(self._row_to_lesson(row))) and lineage.lesson(row, umo, persona_id=persona_id):
+            if (lineage.lesson(row, umo, persona_id=persona_id, member_id=member_id)
+                    and (accept is None or accept(self._row_to_lesson(row)))):
                 selected.append(row)
         return selected
 
-    def list_active_lessons(self, umo: str, *, persona_id: str = "", include_global: bool = True, member_id: str = "", lineage=None, take=None, accept=None) -> list[ExpressionLesson]:
+    def list_active_lessons(self, umo: str, *, persona_id: str = "", include_global: bool = True, member_id: str | None = None, lineage=None, take=None, accept=None) -> list[ExpressionLesson]:
         grp_w, params = _build_where(
             ["scope_type='group'", "(member_id='' OR NOT EXISTS (SELECT 1 FROM privacy_hides ph WHERE ph.umo=expression_lessons.umo AND ph.target_type='member' AND ph.target_id=expression_lessons.member_id))"],
-            ((True, "umo=?", umo), (bool(persona_id), "(persona_id='' OR persona_id=?)", persona_id), (bool(member_id), "(member_id='' OR member_id=?)", member_id)),
+            ((True, "umo=?", umo), (bool(persona_id), "(persona_id='' OR persona_id=?)", persona_id), (bool(member_id), "(member_id='' OR member_id=? OR id IN (SELECT lesson_id FROM feedback_lesson_guard WHERE universal_revision>0))", member_id)),
         )
         branch = f"({grp_w})"
         if include_global:
@@ -447,7 +477,7 @@ class FeedbackStore:
                 branch = f"({branch} OR (scope_type='persona_global' AND umo=''))"
         rows = self.store.fetchall(f"SELECT * FROM expression_lessons WHERE status='active' AND {branch} ORDER BY CASE WHEN scope_type='group' THEN 0 ELSE 1 END, CASE WHEN member_id!='' THEN 0 ELSE 1 END, effectiveness_score DESC, confidence DESC, updated_at DESC", params)
         return [self._row_to_lesson(row) for row in self._eligible(
-            rows, umo, lineage, persona_id=persona_id, take=take, accept=accept)]
+            rows, umo, lineage, persona_id=persona_id, member_id=member_id, take=take, accept=accept)]
 
     def paginate_lessons(
         self, umo: str = "", *, persona_id: str = "", scope_type: str = "all", status: str = "all",
@@ -497,104 +527,68 @@ class FeedbackStore:
             nk, nsit, nguid = (cur.kind if kind is None else str(kind).strip()), (cur.situation if situation is None else str(situation).strip()[:500]), (cur.guidance if guidance is None else str(guidance).strip()[:1000])
             nst, changed = (cur.status if status is None else str(status).strip()), any(x is not None for x in (guidance, situation, kind, scope_type)) or (nu != cur.umo)
             nrev = cur.revision + 1 if changed else cur.revision
-            conn.execute("UPDATE expression_lessons SET scope_type=?,umo=?,member_id=?,kind=?,situation=?,guidance=?,revision=?,status=?,updated_at=? WHERE id=?", (ns, nu, nm, nk, nsit, nguid, nrev, nst, now, cur.id))
+            conn.execute("UPDATE expression_lessons SET scope_type=?,umo=?,member_id=?,kind=?,situation=?,guidance=?,revision=?,status=?,outcome_archived=0,updated_at=? WHERE id=?", (ns, nu, nm, nk, nsit, nguid, nrev, nst, now, cur.id))
             if changed:
-                self._insert_lesson_rev(conn, cur.id, nrev, ns, nu, nk, nsit, nguid, self.store.dumps_json(cur.examples), self.store.dumps_json(cur.source_feedback_ids), cur.confidence, reason, actor, now)
+                feedback_revisions.snapshot(conn, cur.id, reason, actor)
             return self._row_to_lesson(dict(conn.execute("SELECT * FROM expression_lessons WHERE id=?", (cur.id,)).fetchone()))
 
     def rollback_lesson(self, lesson_id: int, *, target_revision: int | None = None, actor: str = "admin") -> ExpressionLesson | None:
-        now = time.time()
-        with self.store.transaction() as conn:
-            cur_row = conn.execute("SELECT * FROM expression_lessons WHERE id=?", (int(lesson_id),)).fetchone()
-            if cur_row is None:
-                return None
-            cur = self._row_to_lesson(dict(cur_row))
-            rev = conn.execute(
-                "SELECT * FROM expression_lesson_revisions WHERE lesson_id=? AND revision=?" if target_revision is not None
-                else "SELECT * FROM expression_lesson_revisions WHERE lesson_id=? AND revision<? ORDER BY revision DESC LIMIT 1",
-                (cur.id, int(target_revision) if target_revision is not None else cur.revision),
-            ).fetchone()
-            if rev is None:
-                conn.execute("UPDATE expression_lessons SET status='rolled_back',updated_at=? WHERE id=?", (now, cur.id))
-                cur.status, cur.updated_at = "rolled_back", now
-                return cur
-            nrev = cur.revision + 1
-            conn.execute("UPDATE expression_lessons SET scope_type=?,umo=?,kind=?,situation=?,guidance=?,examples_json=?,source_feedback_ids_json=?,confidence=?,revision=?,status='active',updated_at=? WHERE id=?", (rev["scope_type"], rev["umo"], rev["kind"], rev["situation"], rev["guidance"], rev["examples_json"], rev["source_feedback_ids_json"], float(rev["confidence"]), nrev, now, cur.id))
-            self._insert_lesson_rev(conn, cur.id, nrev, rev["scope_type"], rev["umo"], rev["kind"], rev["situation"], rev["guidance"], rev["examples_json"], rev["source_feedback_ids_json"], float(rev["confidence"]), f"rollback to r{rev['revision']}", actor, now)
-            return self._row_to_lesson(dict(conn.execute("SELECT * FROM expression_lessons WHERE id=?", (cur.id,)).fetchone()))
+        return feedback_revisions.restore(self.store, lesson_id, target_revision, actor)
 
     def list_lesson_revisions(self, lesson_id: int) -> list[dict[str, Any]]:
-        rows = self.store.fetchall("SELECT * FROM expression_lesson_revisions WHERE lesson_id=? ORDER BY revision ASC", (int(lesson_id),))
-        out, prev = [], {}
-        for r in rows:
-            snap = {"scope_type": str(r["scope_type"]), "kind": str(r["kind"]), "situation": str(r["situation"]), "guidance": str(r["guidance"]), "confidence": float(r["confidence"])}
-            out.append({"id": int(r["id"]), "lesson_id": int(r["lesson_id"]), "revision": int(r["revision"]), **snap, "umo": str(r["umo"]), "examples": self.store.loads_json(r["examples_json"], []), "source_feedback_ids": self.store.loads_json(r["source_feedback_ids_json"], []), "diff": {k: {"before": prev.get(k), "after": snap[k]} for k in snap if prev.get(k) != snap[k]}, "reason": str(r["reason"]), "actor": str(r["actor"]), "created_at": float(r["created_at"])})
-            prev = snap
-        out.reverse()
-        return out
+        return feedback_revisions.list_revisions(self.store, lesson_id)
 
     def enforce_avoid_lesson_cap(self, umo: str = "", *, persona_id: str = "", max_avoid: int = 6) -> int:
         cap, now, archived = max(1, int(max_avoid)), time.time(), 0
         with self.store.transaction() as conn:
             for sc, sc_umo in ([("group", umo), ("persona_global", "")] if umo else [("persona_global", "")]):
-                rows = conn.execute("SELECT id FROM expression_lessons WHERE status='active' AND kind='avoid' AND scope_type=? AND umo=? AND persona_id=? ORDER BY effectiveness_score DESC, confidence DESC, updated_at DESC, id DESC", (sc, sc_umo, persona_id)).fetchall()
+                rows = conn.execute("""SELECT l.id FROM expression_lessons l
+                    JOIN expression_lesson_revisions r ON r.lesson_id=l.id AND r.revision=l.revision
+                    WHERE l.status='active' AND l.kind='avoid' AND l.scope_type=? AND l.umo=? AND l.persona_id=?
+                    AND r.actor='system' AND r.reason='feedback_distill'
+                    AND NOT EXISTS (SELECT 1 FROM feedback_lesson_guard g WHERE g.lesson_id=l.id)
+                    ORDER BY l.effectiveness_score DESC, l.confidence DESC, l.updated_at DESC, l.id DESC""",
+                    (sc, sc_umo, persona_id)).fetchall()
                 if excess := [int(r["id"]) for r in self._eligible(rows, sc_umo)[cap:]]:
-                    archived += int(conn.execute(f"UPDATE expression_lessons SET status='archived',updated_at=? WHERE id IN ({','.join('?' for _ in excess)})", (now, *excess)).rowcount or 0)
+                    archived += int(conn.execute(f"UPDATE expression_lessons SET status='archived',outcome_archived=0,updated_at=? WHERE id IN ({','.join('?' for _ in excess)})", (now, *excess)).rowcount or 0)
         return archived
 
     def delete_lesson(self, lesson_id: int) -> bool:
         return bool(self.store.execute("DELETE FROM expression_lessons WHERE id = ?", (int(lesson_id),)).rowcount)
 
-    def get_stats(self, umo: str = "", *, persona_id: str = "") -> dict[str, Any]:
-        from .quote_links import late_count
-        fb_w, fb_p = _build_where([], ((bool(umo), "umo=?", umo), (bool(persona_id), "(persona_id='' OR persona_id=?)", persona_id)))
-        eff = "CASE WHEN human_verdict!='' THEN human_verdict ELSE verdict END"
-        tm = (
-            f"({eff}='negative' AND (tags_json LIKE '%不应插话%' OR tags_json LIKE '%误插话%' OR tags_json LIKE '%插话跑偏%' OR tags_json LIKE '%话题绕开%' "
-            "OR (signal_type IN ('cold_room_ignored','topic_shift') AND emoji_reaction_bonus>=-0.05 AND tags_json NOT LIKE '%AI腔%' AND tags_json NOT LIKE '%客服腔%' "
-            "AND tags_json NOT LIKE '%机械复读%' AND tags_json NOT LIKE '%空泛附和%' AND tags_json NOT LIKE '%说教%' AND tags_json NOT LIKE '%答非所问%' AND tags_json NOT LIKE '%OOC%')))"
-        )
-        row = self.store.fetchone(
-            f"SELECT COUNT(*) AS total, SUM(CASE WHEN window_status='pending' THEN 1 ELSE 0 END) AS pending,"
-            f"SUM(CASE WHEN window_status='evaluated' THEN 1 ELSE 0 END) AS evaluated, SUM(CASE WHEN window_status='failed' THEN 1 ELSE 0 END) AS failed,"
-            f"SUM(CASE WHEN window_status='evaluated' AND {eff}='positive' THEN 1 ELSE 0 END) AS positive,"
-            f"SUM(CASE WHEN window_status='evaluated' AND {eff}='neutral' THEN 1 ELSE 0 END) AS neutral,"
-            f"SUM(CASE WHEN window_status='evaluated' AND {eff}='negative' THEN 1 ELSE 0 END) AS negative,"
-            f"SUM(CASE WHEN window_status='evaluated' AND is_cold_room=1 THEN 1 ELSE 0 END) AS cold_room,"
-            f"SUM(CASE WHEN window_status='evaluated' AND {tm} THEN 1 ELSE 0 END) AS timing_miss,"
-            f"SUM(CASE WHEN human_verified=1 THEN 1 ELSE 0 END) AS human_verified, SUM(CASE WHEN emoji_reactions_json!='[]' THEN 1 ELSE 0 END) AS with_emoji,"
-            f"SUM(CASE WHEN window_status='evaluated' AND rl_excluded=0 AND NOT {tm} AND {eff}='negative' AND (TRIM(human_rewrite)!='' OR TRIM(suggested_rewrite)!='') THEN 1 ELSE 0 END) AS rl_dpo_ready,"
-            f"SUM(CASE WHEN window_status='evaluated' AND rl_excluded=0 AND NOT {tm} AND {eff} IN ('positive','negative') THEN 1 ELSE 0 END) AS rl_kto_ready,"
-            f"SUM(CASE WHEN window_status='evaluated' AND rl_excluded=0 AND NOT {tm} AND ({eff}='positive' OR TRIM(human_rewrite)!='' OR ({eff}='negative' AND TRIM(suggested_rewrite)!='')) THEN 1 ELSE 0 END) AS rl_sft_ready,"
-            f"SUM(CASE WHEN window_status='evaluated' AND rl_excluded=0 AND {tm} THEN 1 ELSE 0 END) AS rl_decision_ready "
-            f"FROM utterance_feedback{f' WHERE {fb_w}' if fb_w else ''}", fb_p,
-        ) or {}
-        l_w, l_p = _build_where(["status='active'"], ((bool(umo), "((scope_type='group' AND umo=?) OR scope_type='persona_global')", umo), (bool(persona_id), "(persona_id='' OR persona_id=?)", persona_id)))
-        lr = self.store.fetchone(f"SELECT SUM(CASE WHEN scope_type='group' THEN 1 ELSE 0 END) AS lg, SUM(CASE WHEN scope_type='persona_global' THEN 1 ELSE 0 END) AS lgl FROM expression_lessons WHERE {l_w}", l_p) or {}
-        ev, pos, cold, tm_cnt, lg, lgl = int(row.get("evaluated") or 0), int(row.get("positive") or 0), int(row.get("cold_room") or 0), int(row.get("timing_miss") or 0), int(lr.get("lg") or 0), int(lr.get("lgl") or 0)
-        return {
-            "total": int(row.get("total") or 0), "pending": int(row.get("pending") or 0), "evaluated": ev, "failed": int(row.get("failed") or 0),
-            "positive": pos, "neutral": int(row.get("neutral") or 0), "negative": int(row.get("negative") or 0), "cold_room": cold,
-            "late_quotes": late_count(self.store, umo, persona_id), "timing_miss": tm_cnt, "timing_miss_rate": round(tm_cnt / ev, 4) if ev else 0.0,
-            "human_verified": int(row.get("human_verified") or 0), "with_emoji": int(row.get("with_emoji") or 0),
-            "positive_rate": round(pos / ev, 4) if ev else 0.0, "cold_room_rate": round(cold / ev, 4) if ev else 0.0,
-            "lessons_active": lg + lgl, "lessons_group": lg, "lessons_global": lgl,
-            "rl_dpo_ready": int(row.get("rl_dpo_ready") or 0), "rl_kto_ready": int(row.get("rl_kto_ready") or 0),
-            "rl_sft_ready": int(row.get("rl_sft_ready") or 0), "rl_decision_ready": int(row.get("rl_decision_ready") or 0),
-        }
+    def get_stats(self, umo: str = "", *, persona_id: str = "", reviewed_only: bool = False) -> dict[str, Any]:
+        """Keep the legacy candidate view for callers. The panel requests the reviewed export defaults."""
+        from .feedback_stats import feedback_stats
+
+        return feedback_stats(self.store, umo, persona_id, reviewed_only=reviewed_only)
 
     def query_rl_records(
         self, *, umo: str = "", persona_id: str = "", min_confidence: float = 0.55, include_cold_room: bool = True,
         human_verified_only: bool = False, human_signal_only: bool = False, since_ts: float = 0.0, until_ts: float = 0.0, limit: int = 5000,
     ) -> list[UtteranceFeedback]:
+        rows = self._query_rl_rows(
+            umo=umo, persona_id=persona_id, min_confidence=min_confidence, include_cold_room=include_cold_room,
+            human_verified_only=human_verified_only, human_signal_only=human_signal_only, since_ts=since_ts,
+            until_ts=until_ts, limit=limit,
+        )
+        return list(decode_visible(self.store, rows))
+
+    def _query_rl_rows(
+        self, *, umo: str = "", persona_id: str = "", min_confidence: float = 0.55, include_cold_room: bool = True,
+        human_verified_only: bool = False, human_signal_only: bool = False, since_ts: float = 0.0, until_ts: float = 0.0, limit: int = 5000,
+        ids_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Raw candidates for scan accounting. Verify their source graph before decoding or exporting."""
         where, params = _build_where(
-            ["window_status='evaluated'", "rl_excluded=0",
-             "(target_member_id='' OR NOT EXISTS (SELECT 1 FROM privacy_hides ph WHERE ph.umo=utterance_feedback.umo AND ph.target_type='member' AND ph.target_id=utterance_feedback.target_member_id))"],
+            ["window_status='evaluated'", "rl_excluded=0", VISIBLE_TARGET],
             ((bool(umo), "umo=?", umo), (bool(persona_id), "(persona_id='' OR persona_id=?)", persona_id),
              (float(min_confidence) > 0, "(human_verified=1 OR confidence>=?)", float(min_confidence)),
              (not include_cold_room, "is_cold_room=0", None), (human_verified_only, "human_verified=1", None),
              (human_signal_only, "(human_verified=1 OR emoji_reactions_json!='[]')", None),
              (float(since_ts) > 0, "replied_at>=?", float(since_ts)), (float(until_ts) > 0, "replied_at<=?", float(until_ts))),
         )
-        rows = self.store.fetchall(f"SELECT * FROM utterance_feedback WHERE {where} ORDER BY replied_at ASC, id ASC LIMIT ?", (*params, max(1, min(int(limit), 20000))))
-        return [self._row_to_feedback(r) for r in rows]
+        columns = "id" if ids_only else "*"
+        return self.store.fetchall(
+            f"SELECT {columns} FROM utterance_feedback WHERE {where} ORDER BY replied_at ASC, id ASC LIMIT ?",
+            (*params, max(1, min(int(limit), 20000))),
+        )

@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from "vue";
 import { apiGet, apiPost } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
+import { useLatestRequest } from "@/composables/useLatestRequest";
 import { logAudit } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import UsagePanel from "./UsagePanel.vue";
@@ -97,6 +98,9 @@ const resetting = ref(false);
 const resetVersion = ref(0);
 const hoveredIdx = ref<number | null>(null);
 const data = ref<TokensPayload | null>(null);
+const beginLoad = useLatestRequest();
+const beginReset = useLatestRequest();
+let displayedPlugin = "";
 
 const RANGE_OPTIONS: Array<{ value: "24h" | "7d" | "30d" | "all"; label: string }> = [
   { value: "24h", label: "近 24 小时" },
@@ -153,6 +157,7 @@ const pluginOptions = computed(() => {
       known.set(p.plugin_id, p.title || p.plugin_id);
     }
   }
+  if (pluginFilter.value && !known.has(pluginFilter.value)) known.set(pluginFilter.value, pluginFilter.value);
   return Array.from(known.entries()).map(([id, label]) => ({ id, label }));
 });
 
@@ -241,42 +246,65 @@ function pluginColor(id: string): string {
 }
 
 async function loadTokens() {
+  const latest = beginLoad();
+  const prefix = props.apiPrefix;
+  const period = range.value;
+  const plugin = pluginFilter.value;
+  const current = () => latest() && prefix === props.apiPrefix && period === range.value && plugin === pluginFilter.value;
+  if (period !== data.value?.range || plugin !== displayedPlugin) {
+    data.value = null;
+    hoveredIdx.value = null;
+  }
   loading.value = true;
   try {
-    const res = await apiGet<TokensPayload>(`${props.apiPrefix}/tokens`, {
-      range: range.value,
-      plugin_id: pluginFilter.value || undefined,
+    const res = await apiGet<TokensPayload>(`${prefix}/tokens`, {
+      range: period,
+      plugin_id: plugin || undefined,
     });
+    if (!current()) return;
+    if (res?.range && res.range !== period) throw Error("返回的时间范围与请求不符");
+    displayedPlugin = plugin;
     data.value = res;
     hoveredIdx.value = null;
   } catch (err) {
+    if (!current()) return;
     pushToast(`加载 Token 用量统计失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    loading.value = false;
+    if (latest()) loading.value = false;
   }
 }
 
 async function resetTokens() {
-  const ok = await confirmAction({
-    title: "清空全部 Token 用量统计记录",
-    target: `当前累计 ${summary.value.total_calls} 次调用 / ${fmtNum(summary.value.total_tokens)} tokens`,
-    message: "确定永久清空 SQLite 中的 token_usage_log 历史记录吗？此操作仅清除统计数据，不影响记忆或配置。",
-    warning: "所有会话的历史、入口消息计数和预算冷却将清空，今日后台限额重新计算。预算设置保留，历史无法恢复。",
-    confirmLabel: "确认清空统计",
-    danger: true,
-    highDanger: true,
-  });
-  if (!ok) return;
+  if (resetting.value) return;
+  const latest = beginReset();
+  const prefix = props.apiPrefix;
   resetting.value = true;
   try {
-    await apiPost(`${props.apiPrefix}/tokens/reset`, {});
+    const all = await apiGet<TokensPayload>(`${prefix}/tokens`, { range: "all" }).catch(() => null);
+    if (!latest() || props.apiPrefix !== prefix) return;
+    const count = all?.range === "all" ? all.summary?.total_calls : undefined;
+    const previous = count != null && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+    const ok = await confirmAction({
+      title: "清空全部 Token 用量统计记录",
+      target: "全部插件 · 全部时间 · " + (previous == null ? "无法读取全量条数" : `查询时共 ${previous} 条调用记录`),
+      message: "确定永久清空全部用量记录吗？当前筛选条件不会限制清空范围，记忆和配置不受影响。",
+      warning: "所有会话的用量历史、入口消息计数和预算冷却将清空，今日后台限额重新计算。预算设置保留，历史无法恢复。",
+      confirmLabel: "确认清空统计",
+      danger: true,
+      highDanger: true,
+    });
+    if (!ok || !latest() || props.apiPrefix !== prefix) return;
+    const result = await apiPost<{ deleted?: number }>(`${prefix}/tokens/reset`, {});
+    if (!latest()) return;
     resetVersion.value++;
-    void logAudit("core", "reset_tokens", { previous_calls: summary.value.total_calls });
-    pushToast("已清空全部 Token 用量统计记录", "success");
+    data.value = null;
+    void logAudit("core", "reset_tokens", { previous_calls: previous, deleted: result?.deleted });
+    const deleted = result?.deleted;
+    pushToast(deleted == null ? "已清空全部 Token 用量统计记录" : `已清空全部统计，共删除 ${deleted} 条调用记录`, "success");
     await loadTokens();
-    emit("changed");
+    if (latest()) emit("changed");
   } catch (err) {
-    pushToast(`清空统计失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (latest()) pushToast(`清空统计失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
     resetting.value = false;
   }

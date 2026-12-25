@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import math
 import sqlite3
 import time
@@ -10,6 +9,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from ..models import CultureEntry, EvidenceTurn, ReviewItem
+from . import chronicle_sources
 
 if TYPE_CHECKING:
     from .chronicle_store import ChronicleStore
@@ -70,28 +70,8 @@ def quarantine_legacy(conn: sqlite3.Connection) -> None:
     """)
 
 
-def _digest(repo: ChronicleStore, turns: list[EvidenceTurn]) -> str:
-    data = sorted((t.id, t.persona_id, t.sender_id, t.role, t.text, float(t.timestamp), t.message_id) for t in turns)
-    return hashlib.sha256(repo.store.dumps_json(data).encode()).hexdigest()
-
-
 def check_sources(repo: ChronicleStore, entry: CultureEntry, *, persona: str = "", expected: str | None = None) -> str:
-    ids = entry.evidence_ids
-    if not isinstance(ids, list) or any(type(i) is not int or not 0 < i < 2**63 for i in ids):
-        raise ValueError("Invalid culture evidence.")
-    # Manual and historical entries can legitimately have no citations.
-    turns = repo.store.get_evidence_by_ids(entry.umo, ids)
-    personas = {t.persona_id for t in turns if t.persona_id}
-    if persona:
-        personas.add(persona)
-    if len(turns) != len(set(ids)) or len(personas) > 1:
-        raise ValueError("Missing or out-of-scope culture evidence.")
-    if turns and repo.hidden_ids(entry.umo, "member").intersection(t.sender_id for t in turns):
-        raise ValueError("Hidden culture evidence author.")
-    digest = _digest(repo, turns)
-    if expected is not None and digest != expected:
-        raise ValueError("Stale culture evidence conflict.")
-    return digest
+    return chronicle_sources.checked_digest(repo, entry.umo, entry.evidence_ids, persona=persona, expected=expected)
 
 
 def _saved_digest(conn: sqlite3.Connection, tid: int) -> str | None:
@@ -221,7 +201,7 @@ def _quarantined(conn: sqlite3.Connection, tid: int) -> bool:
 def propose(repo: ChronicleStore, entry: CultureEntry, reason: str, turns: list[EvidenceTurn]) -> dict[str, Any]:
     with repo.store.transaction() as conn:
         current = _locked_current(repo, conn, entry)
-        digest = _digest(repo, turns)
+        digest = chronicle_sources.digest(repo, turns)
         persona = next((t.persona_id for t in turns if t.persona_id), "")
         if current and current.status == "approved" and conn.execute(
             f"SELECT 1 WHERE ? IN ({LEGACY_IDS})", (current.id,)

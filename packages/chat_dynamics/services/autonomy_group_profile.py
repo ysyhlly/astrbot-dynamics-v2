@@ -12,7 +12,7 @@ PROFILE_STALE_SECONDS = 3600.0
 FATIGUE_WINDOW_SECONDS = 900.0
 FATIGUE_MESSAGE_THRESHOLD = 30
 MIN_REPLY_SAMPLES = 3
-_FEEDBACK_VERSION = 4
+_FEEDBACK_VERSION = 5
 _WEEK = 14 * 86400.0
 
 
@@ -33,11 +33,13 @@ def feedback_counts(store: Any, *, umo: str | None = None, since: float = 0.0) -
         f"SELECT {_FEEDBACK_KIND} AS kind, COUNT(*) AS c FROM autonomy_outcomes {where} GROUP BY kind",
         (umo, since) if umo is not None else (),
     )
-    counts = dict.fromkeys(("replied", "ignored", "negative", "pending", "legacy", "no_activity", "no_direct_response"), 0)
+    counts = dict.fromkeys(("replied", "ignored", "negative", "pending", "legacy", "invalid", "no_activity", "no_direct_response"), 0)
     for row in rows:
         if row["kind"] in counts:
             counts[row["kind"]] = int(row["c"])
+    counts["sent"] = sum(counts.values())
     counts["ignored"] += counts["no_direct_response"]
+    counts["scored"] = counts["replied"] + counts["ignored"] + counts["negative"]
     return counts
 
 
@@ -59,12 +61,8 @@ def refresh_profile(scheduler: Any, repo: Any, umo: str, *, now: float, tz_name:
     store = scheduler.store
     cutoff = float(now) - _WEEK
     counts = feedback_counts(store, umo=umo, since=cutoff)
-    decided = counts["replied"] + counts["ignored"] + counts["negative"]
+    decided = counts["scored"]
     reply_rate = round(counts["replied"] / decided, 4) if decided else 0.0
-    attempts = int((store.fetchone(
-        "SELECT COUNT(*) AS c FROM autonomy_cycles WHERE umo = ? AND action = 'speak' AND mode = 'live' AND created_at >= ?",
-        (umo, cutoff),
-    ) or {}).get("c") or 0)
     pid = group_activity.active_persona(scheduler, umo)
     hist_rows = group_activity.hourly_rows(store, umo, pid, now)
     zone = _zone(tz_name) or timezone(timedelta(hours=8))
@@ -85,13 +83,14 @@ def refresh_profile(scheduler: Any, repo: Any, umo: str, *, now: float, tz_name:
     profile = {
         "umo": umo,
         "window_days": 14, "feedback_version": _FEEDBACK_VERSION,
-        "sent_14d": decided + counts["no_activity"], "scored_14d": decided,
+        "sent_14d": counts["sent"] - counts["legacy"], "scored_14d": decided,
+        "pending_14d": counts["pending"], "legacy_14d": counts["legacy"],
         "no_activity_14d": counts["no_activity"], "no_direct_response_14d": counts["no_direct_response"],
         "negative_14d": counts["negative"],
         "replied_14d": counts["replied"],
         "ignored_14d": counts["ignored"],
         "reply_rate": reply_rate,
-        "attempts_14d": attempts,
+        "attempts_14d": counts["sent"],
         "hour_hist": hour_hist, "activity_persona": pid, "activity_days": len(dates),
         "hour_total": sum(hour_hist),
         "recent_15m": recent_15m,
@@ -166,6 +165,7 @@ def profile_view(profile: dict[str, Any], *, now: float, tz_name: str = "Asia/Sh
         "umo": profile.get("umo", ""),
         "reply_rate": profile.get("reply_rate", 0.0),
         "sent_14d": profile.get("sent_14d", 0), "scored_14d": profile.get("scored_14d", 0),
+        "pending_14d": profile.get("pending_14d", 0), "legacy_14d": profile.get("legacy_14d", 0),
         "no_activity_14d": profile.get("no_activity_14d", 0),
         "no_direct_response_14d": profile.get("no_direct_response_14d", 0),
         "replied_14d": profile.get("replied_14d", 0),

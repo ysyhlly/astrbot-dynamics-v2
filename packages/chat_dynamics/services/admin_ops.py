@@ -295,7 +295,7 @@ def export_core_config(scheduler: CoreDialogueScheduler) -> dict[str, Any]:
     }
 
 
-def import_core_config(scheduler: CoreDialogueScheduler, payload: dict[str, Any]) -> dict[str, Any]:
+def import_core_config(scheduler: CoreDialogueScheduler, payload: dict[str, Any], *, audit=None) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("导入数据必须是 JSON 对象。")
     raw_cfg = payload.get("config")
@@ -303,21 +303,25 @@ def import_core_config(scheduler: CoreDialogueScheduler, payload: dict[str, Any]
     raw_slots = payload.get("slot_selections")
     if raw_cfg is None and raw_profiles is None and raw_slots is None:
         raise ValueError("导入 JSON 中缺少 'config'、'group_profiles' 或 'slot_selections'。")
-    if raw_cfg is not None and not isinstance(raw_cfg, dict):
+    if "config" in payload and not isinstance(raw_cfg, dict):
         raise ValueError("'config' 必须是对象。")
 
     validated_profiles: dict[str, dict[str, Any]] | None = None
-    if raw_profiles is not None:
+    if "group_profiles" in payload:
         if not isinstance(raw_profiles, dict):
             raise ValueError("'group_profiles' 必须是对象。")
         validated_profiles = {}
         now = time.time()
         for gid, prof in raw_profiles.items():
-            clean_gid = str(gid or "").strip()
-            if not clean_gid or not isinstance(prof, dict):
-                continue
+            clean_gid = gid.strip() if isinstance(gid, str) else ""
+            if not clean_gid or clean_gid in validated_profiles or not isinstance(prof, dict):
+                raise ValueError("群画像需要非空且唯一的群号，每项内容必须为对象。")
             scope.write_key(scheduler, clean_gid)
             entry: dict[str, Any] = {}
+            if set(prof) - {"presence_knob", "debounce_seconds", "shadow_mode", "updated_at"}:
+                raise ValueError(f"群 '{clean_gid}' 含未知的画像字段。")
+            if any(prof[key] is None for key in prof if key != "updated_at"):
+                raise ValueError(f"群 '{clean_gid}' 的画像配置不能为 null。")
             if "presence_knob" in prof and prof["presence_knob"] is not None:
                 val = str(prof["presence_knob"]).strip().lower()
                 if val not in {"ghost", "sensible", "lively"}:
@@ -325,26 +329,31 @@ def import_core_config(scheduler: CoreDialogueScheduler, payload: dict[str, Any]
                 entry["presence_knob"] = val
             if "debounce_seconds" in prof and prof["debounce_seconds"] is not None:
                 try:
+                    if isinstance(prof["debounce_seconds"], bool):
+                        raise ValueError
                     sec = float(prof["debounce_seconds"])
-                except (TypeError, ValueError) as exc:
+                except (OverflowError, TypeError, ValueError) as exc:
                     raise ValueError(f"群 '{clean_gid}' 的 debounce_seconds 必须为数字。") from exc
                 if not math.isfinite(sec) or not 0.2 <= sec <= 15.0:
                     raise ValueError(f"群 '{clean_gid}' 的 debounce_seconds 超出范围 [0.2, 15.0]。")
                 entry["debounce_seconds"] = sec
             if "shadow_mode" in prof and prof["shadow_mode"] is not None:
-                entry["shadow_mode"] = _coerce_bool(prof["shadow_mode"], False)
-            if entry:
-                entry["updated_at"] = now
-                validated_profiles[clean_gid] = entry
+                flag = prof["shadow_mode"]
+                if str(flag).strip().lower() not in {"1", "0", "true", "false", "on", "off", "yes", "no"}:
+                    raise ValueError(f"群 '{clean_gid}' 的 shadow_mode 必须为布尔值。")
+                entry["shadow_mode"] = _coerce_bool(flag, False)
+            if not entry:
+                raise ValueError(f"群 '{clean_gid}' 未提供任何画像配置。")
+            validated_profiles[clean_gid] = {**entry, "updated_at": now}
 
     validated_slots: dict[str, str | list[str]] | None = None
-    if raw_slots is not None:
+    if "slot_selections" in payload:
         if not isinstance(raw_slots, dict):
             raise ValueError("'slot_selections' 必须是对象。")
         validated_slots = {}
         for sid, active in raw_slots.items():
             clean_sid = str(sid or "").strip()
-            if not clean_sid or clean_sid not in scheduler.hub.slots._specs:
+            if not clean_sid or clean_sid in validated_slots or clean_sid not in scheduler.hub.slots._specs:
                 raise ValueError(f"未知策略插槽：{clean_sid}")
             spec = scheduler.hub.slots._specs[clean_sid]
             if spec.mode == "single":
@@ -352,27 +361,22 @@ def import_core_config(scheduler: CoreDialogueScheduler, payload: dict[str, Any]
                     raise ValueError(f"单选插槽 '{clean_sid}' 的配置值必须为字符串。")
                 validated_slots[clean_sid] = active.strip()
             else:
-                if not isinstance(active, list) or not all(isinstance(p, str) for p in active):
+                if not isinstance(active, list) or not all(isinstance(p, str) and p.strip() for p in active):
                     raise ValueError(f"多选插槽 '{clean_sid}' 的配置值必须为字符串列表。")
                 validated_slots[clean_sid] = list(dict.fromkeys(p.strip() for p in active if p.strip()))
 
-    # All inputs validated; now apply atomically.
+    from .console_ops import commit_core_settings
+
+    commit_core_settings(scheduler, patch=raw_cfg, profiles=validated_profiles, selections=validated_slots, audit=audit)
     updated_cfg = scheduler.config
-    if raw_cfg is not None:
-        merged = {**scheduler.config.to_dict(), **raw_cfg}
-        updated_cfg = scheduler.apply_config(CoreConfig.from_mapping(merged), persist=True)
-    if validated_profiles is not None:
-        _save_group_profiles(scheduler, validated_profiles)
-    if validated_slots is not None:
-        for sid, active in validated_slots.items():
-            scheduler.hub.slots.set_desired_active(sid, active)
-            scheduler.store.save_slot_selection(sid, active)
+    pending = {sid: scheduler.hub.slots.slot_snapshot(sid)["pending"] for sid in validated_slots or {}}
 
     return {
         "ok": True,
         "config": updated_cfg.to_dict(),
         "group_profiles": load_group_profiles(scheduler),
         "slot_selections": scheduler.store.load_slot_selections(),
+        "pending_slots": {sid: providers for sid, providers in pending.items() if providers},
         "warnings": compute_config_warnings(updated_cfg),
     }
 

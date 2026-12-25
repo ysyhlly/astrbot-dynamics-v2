@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { apiGet, apiPost, unwrapWorld } from "@/api/client";
 import { pushToast, useDynamics } from "@/composables/useDynamics";
+import { navigate } from "@/composables/consoleNavigation";
 import { confirmDiscardDirty } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import SchemaConfigEditor from "@/components/SchemaConfigEditor.vue";
@@ -158,9 +159,7 @@ function handlePersonaChange(nextId: string) {
 
 async function selectSubtab(next: WorldSubtab) {
   if (next === subtab.value) return;
-  const ok = await confirmDiscardDirty("切换子标签页");
-  if (!ok) return;
-  subtab.value = next;
+  if (typeof navigate === "function" ? await navigate({tab:"world", sub:next}) : await confirmDiscardDirty("切换子标签页")) subtab.value = next;
 }
 
 async function consumeRequestedWorldSubtab(skipDirtyCheck = false) {
@@ -297,3 +296,6 @@ onMounted(() => {
     />
   </div>
 </template>
+
+
+

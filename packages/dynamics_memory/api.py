@@ -13,6 +13,9 @@ from .api_configuration import config_handlers
 from .api_extra import register_learning_chronicle_api
 from .api_feedback import register_feedback_api, resolve_feedback_services
 from .api_growth import register_persona_growth_api
+from .api_review_batch import batch_scopes, decide_batch, record_batch, review_subset
+from .api_sources import bind_sources
+from .api_write_guards import integer
 from .defaults import API_PREFIX
 from .models import MemoryRecord, compute_ttl
 from .services import (
@@ -23,6 +26,7 @@ from .services import (
     estimate_tokens,
     index_text,
 )
+from .services.feedback_health import review_data
 from .services.scoped_opinions import check_sources_before_approval
 from .store import ChronicleStore, UnifiedMemoryStore, culture_reviews, review_board
 
@@ -229,6 +233,7 @@ def register_memory_api(
                 persona_id=str(q.get("persona_id", "")).strip(),
                 status=str(q.get("status", "active")).strip(),
                 atom_type=str(q.get("atom_type", "")).strip(),
+                source_kind=str(q.get("source_kind", "")).strip(), describe=True,
                 query=str(q.get("q", q.get("query", ""))).strip(),
                 limit=_as_int(q.get("limit"), 50),
                 offset=_as_int(q.get("offset"), 0),
@@ -254,6 +259,7 @@ def register_memory_api(
             persona_id=str(q.get("persona_id", "")).strip(),
             atom_type=atom_type,
             content=content,
+            metadata={"source": "manual"},
             entities=[str(e).strip() for e in raw_entities if str(e).strip()][:20],
             evidence_ids=[_as_int(i, 0) for i in raw_eids if _as_int(i, 0) > 0],
             importance=importance,
@@ -262,6 +268,10 @@ def register_memory_api(
             ttl_days=ttl_days,
         )
         tok = str(recall.config.get("tokenizer", "builtin"))
+        if rec.evidence_ids:
+            from .store.memory_conflicts import source_digest
+
+            digest = await store.arun(lambda: source_digest(store, rec.umo, rec.persona_id, rec.evidence_ids))
         emb: list[float] | None = None
         if recall.config.get("enable_vectors", True):
             try:
@@ -269,7 +279,18 @@ def register_memory_api(
                 emb = vecs[0] if vecs else None
             except Exception:
                 emb = None
-        saved = await store.arun(lambda: store.add_memory(rec, indexed_tokens=index_text(content, tokenizer=tok), embedding=emb))
+        def add_checked():
+            with store.transaction() as db:
+                if not db.in_transaction:
+                    db.execute("BEGIN IMMEDIATE")
+                if rec.evidence_ids:
+                    from .store.memory_conflicts import source_digest
+
+                    if digest != source_digest(store, rec.umo, rec.persona_id, rec.evidence_ids):
+                        raise ValueError("来源已变更，请重新核对。")
+                return store.add_memory(rec, indexed_tokens=index_text(content, tokenizer=tok), embedding=emb)
+
+        saved = await store.arun(add_checked)
         return {"memory": saved.to_dict()}
 
     async def update_memory(body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
@@ -413,14 +434,19 @@ def register_memory_api(
                 page["items"] = [store._row_to_review(r).to_dict() for r in page["items"]]
                 culture_reviews.annotate(chronicle_store, page)
                 return page
-            page = store.list_reviews(
-                umo=scope, domain=str(q.get("domain", "")).strip(),
-                status=str(q.get("status", "pending")).strip(),
-                limit=_as_int(q.get("limit"), 50), offset=_as_int(q.get("offset"), 0),
-            )
+            limit, offset = _as_int(q.get("limit"), 50), _as_int(q.get("offset"), 0)
+            if "review_ids" in q:
+                page = review_subset(store, scope, q["review_ids"], limit, offset)
+            else:
+                page = store.list_reviews(
+                    umo=scope, domain=str(q.get("domain", "")).strip(),
+                    status=str(q.get("status", "pending")).strip(), limit=limit, offset=offset,
+                )
             culture_reviews.annotate(chronicle_store, page)
+            visibility = review_board.FeedbackVisibility(store)
             for item in page["items"]:
-                item["manual_only"] = review_board.manual_only(store, store.get_review(item["id"]))
+                review_data(store, item)
+                item["manual_only"] = review_board.manual_only(store, store.get_review(item["id"]), visibility)
                 if item.get("kind") == "memory_conflict":
                     old_id = _as_int((item.get("payload") or {}).get("old_memory_id"), 0)
                     old_mem = store.get_memory(old_id) if old_id > 0 else None
@@ -441,7 +467,7 @@ def register_memory_api(
         if review_id <= 0 or action not in {"approve", "reject", "rollback"}:
             raise ValueError("review_id (>0) and action ('approve'|'reject'|'rollback') are required.")
         if action == "approve":
-            await check_sources_before_approval(handle, store, review_id, growth_access)
+            await check_sources_before_approval(handle, store, review_id, growth_access, config=runtime_config)
             return await store.arun(lambda: extraction.approve_review(review_id, actor=actor))
         if action == "reject":
             return await store.arun(lambda: extraction.reject_review(review_id, actor=actor))
@@ -461,43 +487,21 @@ def register_memory_api(
         actor = str(q.get("actor", "admin")).strip() or "admin"
         if not isinstance(raw_ids, list) or not raw_ids or action not in {"approve", "reject"}:
             raise ValueError("review_ids (non-empty list) and action ('approve'|'reject') are required.")
-        clean_ids = [_as_int(i, 0) for i in raw_ids[:100] if _as_int(i, 0) > 0]
-        if not clean_ids:
-            raise ValueError("review_ids must contain positive integers.")
+        if len(raw_ids) > 100:
+            raise ValueError("一次最多审核 100 条记录。")
+        rooms = batch_scopes(q, [integer(i, "review_id") for i in raw_ids])
 
         invalid: dict[int, str] = {}
         if action == "approve":
-            for rid in dict.fromkeys(clean_ids):
+            for rid in rooms:
                 try:
-                    await check_sources_before_approval(handle, store, rid, growth_access)
+                    await check_sources_before_approval(handle, store, rid, growth_access, config=runtime_config)
                 except Exception as exc:
                     invalid[rid] = str(exc)
 
-        def _run() -> dict[str, Any]:
-            processed: list[dict[str, Any]] = []
-            failed: list[dict[str, Any]] = []
-            for rid in dict.fromkeys(clean_ids):
-                try:
-                    review_board.require_batch(store, rid)
-                    if rid in invalid:
-                        raise ValueError(invalid[rid])
-                    res = (
-                        extraction.approve_review(rid, actor=actor)
-                        if action == "approve"
-                        else extraction.reject_review(rid, actor=actor)
-                    )
-                    processed.append(res)
-                except Exception as exc:
-                    failed.append({"review_id": rid, "error": str(exc)})
-            return {
-                "action": action,
-                "processed": processed,
-                "failed": failed,
-                "succeeded_count": len(processed),
-                "failed_count": len(failed),
-            }
-
-        return await store.arun(_run)
+        result = await store.arun(lambda: decide_batch(store, extraction, action, actor, rooms, invalid))
+        result["audit_recorded"] = await record_batch(handle, actor, result)
+        return result
 
     routes = (
         ("GET", f"{API_PREFIX}/stats", get_stats, "记忆、学习与群史记总览统计"),
@@ -518,8 +522,9 @@ def register_memory_api(
     )
     for method, path, fn, summary in routes:
         handle.register_api(method, path, fn, summary=summary)
+    bind_sources(handle, store, recall)
     register_autonomy_candidates_api(handle, store, args=_args, as_int=_as_int, allowed=growth_access, config=runtime_config)
-    register_persona_growth_api(handle, store, args=_args, allowed=growth_access)
+    register_persona_growth_api(handle, store, args=_args, allowed=growth_access, config=runtime_config)
 
     register_learning_chronicle_api(
         handle, store, chronicle_store, learning, chronicle,

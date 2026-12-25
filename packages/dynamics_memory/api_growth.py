@@ -10,15 +10,17 @@ from chat_dynamics.sdk.growth import SCHEDULER_RECEIPT
 from .defaults import API_PREFIX
 from .services import persona_growth as pg
 from .services import scoped_opinions
+from .services.command_helpers import normalize_persona_id
 from .services.growth_sources import anchored, observations
 
 
-def register_persona_growth_api(handle: Any, store: Any, *, args: Any, allowed: Any = None) -> None:
+def register_persona_growth_api(handle: Any, store: Any, *, args: Any, allowed: Any = None, config: dict | None = None) -> None:
     reflecting: set[str] = set()
 
     async def materials(params=None, body=None, **kwargs: Any) -> dict[str, Any]:
         q = args(params, body, **kwargs)
         pid, umo, gid = (str(q.get(k) or "").strip() for k in ("persona_id", "umo", "group_id"))
+        pid = normalize_persona_id(pid, config)
         if q.get("mode") in {"response", "lookup", "shared", "recall"}:
             if kwargs.get("receipt") is not SCHEDULER_RECEIPT:
                 return {"ok": False}
@@ -30,7 +32,8 @@ def register_persona_growth_api(handle: Any, store: Any, *, args: Any, allowed: 
 
     async def scoped(params=None, body=None, **kwargs: Any) -> dict[str, Any]:
         q = args(params, body, **kwargs)
-        pid, umo = str(q.get("persona_id") or ""), str(q.get("umo") or "")
+        host = str(q.get("persona_id") or "").strip()
+        pid, umo = normalize_persona_id(host, config), str(q.get("umo") or "")
         if not pid:
             raise ValueError("persona_id is required")
         if umo and allowed and not allowed(umo):
@@ -41,18 +44,21 @@ def register_persona_growth_api(handle: Any, store: Any, *, args: Any, allowed: 
             notes = [r for r in q.get("refs", []) if isinstance(r, str) and r.startswith("note:")]
             if notes:
                 result = await handle.panel.dispatch("GET", "/api/dynamics/world/autonomy/goals",
-                    params={"persona_id": pid, "umo": umo, "view": "validate", "refs": notes})
+                    params={"persona_id": host, "umo": umo, "view": "validate", "refs": notes})
                 if not result.get("ok") or set(result["valid"]) != set(notes):
                     return {"ok": False, "reason": "note_unavailable"}
             try:
                 if q["operation"] == "opinion":
-                    return scoped_opinions.propose(store, pid, umo, q, allowed=allowed)
+                    return scoped_opinions.propose(store, pid, umo, q, allowed=allowed, host_persona=host)
                 return scoped_opinions.record_reflection(store, pid, umo, q, allowed)
             except ValueError as exc:
                 return {"ok": False, "reason": str(exc)}
         def collect() -> dict:
             rows = [s for s in pg.list_stances(store, pid, limit=30) if s["scope_umo"] == umo and s["autonomous"]]
             reflections = [s for s in pg.list_reflections(store, pid, limit=24) if s["scope_umo"] == umo and s["autonomous"]]
+            # Core checks each record against the originating host persona.
+            for row in (*rows, *reflections):
+                row["persona_id"] = host
             return {"ok": True, "stances": rows, "reflections": reflections[:3]}
         return await store.arun(collect)
 
@@ -62,7 +68,7 @@ def register_persona_growth_api(handle: Any, store: Any, *, args: Any, allowed: 
 
     async def reflect(params=None, body=None, **kwargs: Any) -> dict[str, Any]:
         q = args(params, body, **kwargs)
-        pid = str(q.get("persona_id") or "").strip()
+        pid = normalize_persona_id(q.get("persona_id"), config)
         if not pid:
             raise ValueError("persona_id is required")
         if pid in reflecting:
@@ -82,16 +88,24 @@ def register_persona_growth_api(handle: Any, store: Any, *, args: Any, allowed: 
 
     async def overview(params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = args(params, body, **kwargs)
-        pid = str(q.get("persona_id") or q.get("persona") or "").strip()
-        if not pid:
-            pid = str(q.get("umo") or "")
-        stances = pg.list_stances(store, pid, status="active", limit=50)
-        reflections = pg.list_reflections(store, pid, limit=20)
-        reviews = store.list_reviews(umo="", domain=pg.REVIEW_DOMAIN, status="pending", limit=50).get("items", [])
-        reviews = [r for r in reviews if str(r.get("persona_id") or "") == pid] if pid else reviews
-        approved = store.list_reviews(domain=pg.REVIEW_DOMAIN, status="approved", limit=50)["items"]
-        return {"persona_id": pid, "stances": stances, "reflections": reflections, "pending_reviews": reviews,
-                "approved_reviews": [r for r in approved if r.get("persona_id") == pid]}
+        host = str(q.get("persona_id") or q.get("persona") or q.get("umo") or "").strip()
+        pid = normalize_persona_id(host, config)
+
+        def collect() -> dict[str, Any]:
+            def reviews(status):
+                if not pid:
+                    return []
+                return store.list_reviews(domain=pg.REVIEW_DOMAIN, persona_id=pid, status=status, limit=50)["items"]
+
+            return {
+                "persona_id": host,
+                "stances": pg.list_stances(store, pid, status="active", limit=50),
+                "reflections": pg.list_reflections(store, pid, limit=20),
+                "pending_reviews": reviews("pending"),
+                "approved_reviews": reviews("approved"),
+            }
+
+        return await store.arun(collect)
 
     async def stance_detail(params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = args(params, body, **kwargs)
@@ -103,7 +117,7 @@ def register_persona_growth_api(handle: Any, store: Any, *, args: Any, allowed: 
 
     async def create_stance(params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = args(params, body, **kwargs)
-        pid = str(q.get("persona_id") or "").strip()
+        pid = normalize_persona_id(q.get("persona_id"), config)
         if not pid:
             raise ValueError("persona_id is required")
         evidence = q.get("evidence_refs") if isinstance(q.get("evidence_refs"), list) else []
@@ -123,7 +137,7 @@ def register_persona_growth_api(handle: Any, store: Any, *, args: Any, allowed: 
 
     async def add_reflection(params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = args(params, body, **kwargs)
-        pid = str(q.get("persona_id") or "").strip()
+        pid = normalize_persona_id(q.get("persona_id"), config)
         if not pid:
             raise ValueError("persona_id is required")
         evidence = q.get("evidence_refs") if isinstance(q.get("evidence_refs"), list) else []

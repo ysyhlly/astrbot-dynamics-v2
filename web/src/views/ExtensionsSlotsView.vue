@@ -206,6 +206,9 @@ async function resetToBuiltin(slot: SlotSnapshot) {
                 </span>
               </div>
               <p class="card-desc">{{ slot.description }}</p>
+              <p v-if="slot.pending?.length" class="alert alert-warn" role="status">
+                等待加载 {{ slot.pending.join('、') }}。{{ slot.mode === 'single' ? '当前回退至内置策略。' : '当前仅启用已加载的提供方。' }}
+              </p>
             </div>
             <button
               class="btn btn-sm"
@@ -318,3 +321,5 @@ async function resetToBuiltin(slot: SlotSnapshot) {
   accent-color: var(--ds-accent);
 }
 </style>
+
+

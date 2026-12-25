@@ -9,12 +9,36 @@ from pathlib import Path
 
 import pytest
 
+from tools.release_split import RELEASE_PLUGINS
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
 def run_isolated(root, script, *args):
+    # -I still exposes the installed wheel. Resolve only our six top-level
+    # packages from paths explicitly added by the scenario. Keep third-party
+    # dependencies (including httpx and Pillow) and normal submodule imports.
+    isolation = textwrap.dedent(f"""
+        import sys
+        from importlib.machinery import PathFinder
+
+        class SplitPackages:
+            startup_paths = frozenset(sys.path)
+
+            @classmethod
+            def find_spec(cls, fullname, path=None, target=None):
+                if fullname not in {tuple(RELEASE_PLUGINS)!r}:
+                    return None
+                paths = [p for p in sys.path if p not in cls.startup_paths]
+                spec = PathFinder.find_spec(fullname, paths, target)
+                if spec is None:
+                    raise ModuleNotFoundError(fullname, name=fullname)
+                return spec
+
+        sys.meta_path.insert(0, SplitPackages)
+    """)
     proc = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", textwrap.dedent(script), str(root), *args],
+        [sys.executable, "-I", "-B", "-c", isolation + textwrap.dedent(script), str(root), *args],
         cwd=root, capture_output=True, text=True, timeout=60,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
@@ -119,7 +143,7 @@ def test_stub_does_not_mask_missing_sdk_dependency(tmp_path):
 
 
 def test_split_archives_extension_first(tmp_path):
-    from tools.release_split import RELEASE_PLUGINS, package_release
+    from tools.release_split import package_release
 
     result = package_release(out_dir=tmp_path / "out", skip_web_build=True)
     assert not result["errors"]

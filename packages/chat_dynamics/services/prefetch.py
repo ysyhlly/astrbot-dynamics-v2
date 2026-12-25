@@ -144,7 +144,12 @@ async def resolve_reply_context(
                 if cancelled:
                     return True, None
                 ctx = prefetched_ctx
-                trace.prefetch_hit = True
+                check = getattr(ctx, "prefetch_valid", None)
+                if check is not None:
+                    ctx.prefetch_valid = None
+                    if not await asyncio.to_thread(check):
+                        ctx = None
+                trace.prefetch_hit = ctx is not None
                 trace.reply_ctx_plugins = dict(prefetch.hook_timings)
                 trace.reply_ctx_timeouts = list(prefetch.timed_out_plugins)
             except asyncio.CancelledError:

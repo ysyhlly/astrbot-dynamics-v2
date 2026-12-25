@@ -5,24 +5,28 @@ import time
 
 from .feedback_lineage import FeedbackLineage, is_group_umo
 from .feedback_quality import grade
+from .feedback_verdict import needs_review
 from .text_utils import parse_json_object
 
 
 def queue(store, umo):
     rows = store.fetchall(
         """SELECT * FROM utterance_feedback WHERE status='active' AND window_status='evaluated'
-        AND is_private=0 AND human_verified=0 AND human_rewrite='' AND rl_excluded=0
-        AND (?='' OR umo=?) ORDER BY CASE WHEN signal_type IN ('explicit_correction','explicit_negative')
+        AND is_private=0 AND human_verdict='' AND rl_excluded=0
+        AND ((human_verified=0 AND human_rewrite='') OR (json_valid(reward_breakdown_json)
+             AND json_extract(reward_breakdown_json,'$.rating_conflict')=1))
+        AND (?='' OR umo=?) ORDER BY CASE WHEN json_valid(reward_breakdown_json) AND json_extract(reward_breakdown_json,'$.rating_conflict')=1
+        THEN -1 WHEN signal_type IN ('explicit_correction','explicit_negative')
         THEN 0 WHEN emoji_reaction_bonus<0 THEN 1 ELSE 2 END, replied_at DESC LIMIT 100""", (umo,umo))
     items = []
     lineage = FeedbackLineage(store)
     for row in rows:
-        f = store.feedback._row_to_feedback(row)
-        if not is_group_umo(f.umo) or not lineage.case(f):
+        if not is_group_umo(row["umo"]) or not lineage.case_row(row, allow_conflict=True):
             continue
+        f = store.feedback._row_to_feedback(row)
         b = f.reward_breakdown
         items.append(dict(id=f.id, trigger=f.trigger_text, reply=f.reply_text, grade=grade(f),
-                          signal=f.signal_type, dimensions=b.get("dimensions",{}),
+                          signal=f.signal_type, rating_conflict=needs_review(f), dimensions=b.get("dimensions",{}),
                           exact=b.get("exact_count"), model=f.model_name, draft=f.draft_text,
                           lessons=f.injected_lesson_ids, cases=f.injected_case_ids,
                           diagnosis=f.diagnosis, reactions=[r.get("text","") for r in f.reaction_window

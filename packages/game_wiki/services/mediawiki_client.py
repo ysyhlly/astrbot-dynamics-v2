@@ -12,6 +12,8 @@ import httpx
 
 from ..defaults import FOREGROUND_MAX_WAIT_SEC, USER_AGENT, WikiSourceSpec, validate_public_http_url
 from .html_cleaner import clean_snippet, format_toc, html_to_markdown
+from .search_results import SearchHits
+from .sections import Toc, match_section, missing_section
 
 
 class WikiRateLimitDeferred(Exception):
@@ -60,10 +62,10 @@ class DomainRateLimiter:
             if cooldown > 0:
                 raise WikiRateLimitDeferred(host, cooldown)
             wait_sec = 0.0
-            if min_interval > 0:
-                wait_sec = max(wait_sec, (self._last_req.get(host, 0.0) + min_interval) - now)
-            if is_parse and parse_interval > 0:
-                wait_sec = max(wait_sec, (self._last_parse.get(host, 0.0) + parse_interval) - now)
+            if min_interval > 0 and host in self._last_req:
+                wait_sec = max(wait_sec, (self._last_req[host] + min_interval) - now)
+            if is_parse and parse_interval > 0 and host in self._last_parse:
+                wait_sec = max(wait_sec, (self._last_parse[host] + parse_interval) - now)
             if max_wait_sec is not None and wait_sec > max_wait_sec:
                 raise WikiRateLimitDeferred(host, wait_sec)
             if wait_sec > 0:
@@ -84,6 +86,7 @@ class MediaWikiClient:
         self._proxy_getter = proxy_getter
         self._foreground_max_wait_sec = float(foreground_max_wait_sec)
         self._limiter = DomainRateLimiter()
+        self._pending_tocs: dict[tuple[WikiSourceSpec, str], tuple[float, Toc]] = {}
         self._client: httpx.AsyncClient | None = None
         self._client_proxy: str = ""
 
@@ -118,6 +121,7 @@ class MediaWikiClient:
         return self._client
 
     async def aclose(self) -> None:
+        self._pending_tocs.clear()
         client, self._client = self._client, None
         if client is not None and not client.is_closed:
             await client.aclose()
@@ -206,42 +210,47 @@ class MediaWikiClient:
 
         # Also query opensearch when exact match wasn't ranked #1 or fulltext missed (e.g. 1-char CJK on BWIKI, PRTS exact operator name)
         has_exact = bool(hits and hits[0]["title"].lower() == term.lower())
+        warning = ""
         if not has_exact and not source.is_esports:
             try:
                 os_data = await self._request_json(
                     source,
                     {"action": "opensearch", "search": term, "limit": min(5, cap), "redirects": "resolve"},
                 )
-                if isinstance(os_data, list) and len(os_data) >= 2 and isinstance(os_data[1], list):
-                    descs = os_data[2] if len(os_data) >= 3 and isinstance(os_data[2], list) else []
-                    urls = os_data[3] if len(os_data) >= 4 and isinstance(os_data[3], list) else []
-                    prefix_hits: list[dict[str, Any]] = []
-                    for idx, title in enumerate(os_data[1]):
-                        t = str(title or "").strip()
-                        if not t or t.lower() in seen_titles:
-                            continue
-                        seen_titles.add(t.lower())
-                        prefix_hits.append(
-                            {
-                                "title": t,
-                                "source_id": source.source_id,
-                                "source_label": source.label,
-                                "lang": source.lang,
-                                "is_esports": source.is_esports,
-                                "snippet": str(descs[idx]) if idx < len(descs) else "",
-                                "url": str(urls[idx]) if idx < len(urls) and urls[idx] else self.build_page_url(source, t),
-                            }
-                        )
-                    hits = [*prefix_hits, *hits]
-            except WikiRateLimitDeferred:
+                if not isinstance(os_data, list) or len(os_data) < 2 or not isinstance(os_data[1], list):
+                    raise ValueError("OpenSearch 响应缺少标题列表。")
+                descs = os_data[2] if len(os_data) >= 3 and isinstance(os_data[2], list) else []
+                urls = os_data[3] if len(os_data) >= 4 and isinstance(os_data[3], list) else []
+                prefix_hits: list[dict[str, Any]] = []
+                for idx, title in enumerate(os_data[1]):
+                    if not isinstance(title, str) or not title.strip():
+                        raise ValueError("OpenSearch 响应包含无效标题。")
+                    t = title.strip()
+                    if t.lower() in seen_titles:
+                        continue
+                    seen_titles.add(t.lower())
+                    prefix_hits.append(
+                        {
+                            "title": t,
+                            "source_id": source.source_id,
+                            "source_label": source.label,
+                            "lang": source.lang,
+                            "is_esports": source.is_esports,
+                            "snippet": str(descs[idx]) if idx < len(descs) else "",
+                            "url": str(urls[idx]) if idx < len(urls) and urls[idx] else self.build_page_url(source, t),
+                        }
+                    )
+                hits = [*prefix_hits, *hits]
+            except Exception as exc:
                 if not hits:
-                    raise
-            except Exception:
-                pass
+                    if isinstance(exc, WikiRateLimitDeferred):
+                        raise
+                    raise ValueError(f"OpenSearch 补查失败（{type(exc).__name__}）") from exc
+                warning = f"{source.label} OpenSearch 补查失败，仅返回主搜索结果。"
 
         # Promote exact title match to #1
         hits.sort(key=lambda h: (0 if str(h.get("title") or "").lower() == term.lower() else 1))
-        return hits[:cap]
+        return SearchHits(hits[:cap], warning=warning)
 
     async def get_sections(self, source: WikiSourceSpec, title: str) -> tuple[str, list[dict[str, str]]]:
         data = await self._request_json(
@@ -271,26 +280,25 @@ class MediaWikiClient:
     ) -> dict[str, Any]:
         sec_req = str(section or "").strip()
         sec_index = ""
-        toc_preloaded: list[dict[str, str]] = []
+        toc_preloaded: Toc = []
+        toc_key = (source, title)
+        entry: dict[str, str] = {}
         if sec_req:
             if sec_req.isdigit():
                 sec_index = sec_req
             else:
-                try:
-                    _, toc_preloaded = await self.get_sections(source, title)
-                except KeyError as exc:
-                    return {"ok": False, "error": str(exc), "not_found": True}
-                low = sec_req.lower()
-                for entry in toc_preloaded:
-                    if low == entry["title"].lower() or low in entry["title"].lower():
-                        sec_index = entry["index"]
-                        break
-                if not sec_index:
-                    return {
-                        "ok": False,
-                        "error": f"页面「{title}」未找到名为「{sec_req}」的章节。",
-                        "toc": toc_preloaded,
-                    }
+                pending = self._pending_tocs.get(toc_key)
+                if pending and pending[0] > time.monotonic():
+                    toc_preloaded = pending[1]
+                else:
+                    try:
+                        _, toc_preloaded = await self.get_sections(source, title)
+                    except KeyError as exc:
+                        return {"ok": False, "error": str(exc), "not_found": True}
+                entry, failure = match_section(title, sec_req, toc_preloaded)
+                if failure:
+                    return failure
+                sec_index = entry["index"]
 
         params: dict[str, Any] = {
             "action": "parse",
@@ -303,12 +311,27 @@ class MediaWikiClient:
         if sec_index:
             params["section"] = sec_index
 
-        data = await self._request_json(source, params, is_parse=True)
+        try:
+            data = await self._request_json(source, params, is_parse=True)
+        except WikiRateLimitDeferred as exc:
+            # Both requests are heavy parses. Resume with the section number after
+            # cooldown, without lengthening the foreground wait or bypassing the limiter.
+            if toc_preloaded:
+                if len(self._pending_tocs) >= 64 and toc_key not in self._pending_tocs:
+                    self._pending_tocs.pop(next(iter(self._pending_tocs)))
+                self._pending_tocs[toc_key] = (time.monotonic() + exc.wait_sec + 90, toc_preloaded)
+            raise
+        if not sec_req.isdigit():
+            self._pending_tocs.pop(toc_key, None)
         if "error" in data:
             error = data["error"] or {}
-            if error.get("code") not in ("missingtitle", "nosuchsection", "invalidtitle"):
-                raise ValueError(f"MediaWiki 正文读取失败（{error.get('code', 'unknown')}）")
-            return {"ok": False, "error": str(error.get("info") or "页面不存在"), "not_found": True}
+            if error.get("code") == "nosuchsection":
+                return missing_section(title, sec_req, toc_preloaded)
+            if error.get("code") == "missingtitle":
+                return {"ok": False, "error": str(error.get("info") or "页面不存在"), "not_found": True}
+            if error.get("code") == "invalidtitle":
+                return {"ok": False, "error": f"页面标题「{title}」无效。", "invalid_title": True}
+            raise ValueError(f"MediaWiki 正文读取失败（{error.get('code', 'unknown')}）")
 
         parsed = data.get("parse")
         if not isinstance(parsed, dict) or "text" not in parsed:
@@ -332,10 +355,11 @@ class MediaWikiClient:
             "lang": source.lang,
             "title": canonical,
             "section": sec_req or "",
+            **({"section_title": entry["title"]} if entry else {}),
             "revid": parsed.get("revid"),
             "url": self.build_page_url(source, canonical),
             "categories": cats,
-            "toc": toc[:40],
+            "toc": toc,
             "content_markdown": content_md,
             "truncated": truncated,
         }

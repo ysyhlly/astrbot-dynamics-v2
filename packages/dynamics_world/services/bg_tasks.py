@@ -4,12 +4,75 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable, Coroutine
+from copy import copy
 from typing import Any
 
 from ..defaults import PLUGIN_ID
+from .persona_clock import is_in_quiet_hours
+from .snapshot_service import SnapshotService
 
 logger = logging.getLogger("dynamics_world.bg_tasks")
+
+# A single render plus its character check routinely outlasts a 30-second text job.
+# Bound the wait independently of unrelated weather and conversation tasks.
+_HIGHLIGHT_TIMEOUT = 390.0
+
+
+def _current_time(now: float | None, started: float) -> float:
+    """An injected heartbeat timestamp must still advance while an async job waits."""
+    return time.time() if now is None else float(now) + max(0.0, time.monotonic() - started)
+
+
+def _can_share(clock: Any, pid: str, ts: float) -> bool:
+    state = clock.get_state(pid)
+    return state.state in {"awake", "idle"} and not is_in_quiet_hours(ts, state.quiet_hours, state.timezone)
+
+
+class _HighlightCancelled(Exception):
+    """The clock or sharing permission changed during rendering."""
+
+
+class ClockedSnapshotService(SnapshotService):
+    """Apply the World clock only to spontaneous sharing, including text-only fallbacks."""
+
+    def __init__(self, *args: Any, enabled: Callable[[], bool], **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._enabled = enabled
+
+    async def maybe_share_highlight(
+        self, persona_id: str, *, highlight_kind: str, highlight_text: str, target_umo: str = "",
+        group_id: str = "", now: float | None = None,
+    ) -> dict[str, Any] | None:
+        started = time.monotonic()
+
+        def allowed() -> bool:
+            return (not self.handle.disposed and self._enabled() and self.snapshot_proactive_enabled
+                    and _can_share(self.clock, persona_id, _current_time(now, started)))
+
+        if not allowed():
+            return None
+
+        async def capture(*args: Any, **options: Any) -> dict[str, Any]:
+            result = await self.capture(*args, **options)
+            # The next operation is synchronous postcard storage followed by
+            # dispatch or a fallback intent. Don't start either after bedtime.
+            if not allowed():
+                raise _HighlightCancelled
+            return result
+
+        # Each call wraps its own capture only. Concurrent manual snapshots and
+        # other personas keep the original camera and share the same cooldown map.
+        attempt = copy(self)
+        attempt.capture = capture
+        try:
+            return await SnapshotService.maybe_share_highlight(
+                attempt, persona_id, highlight_kind=highlight_kind, highlight_text=highlight_text,
+                target_umo=target_umo, group_id=group_id, now=now,
+            )
+        except _HighlightCancelled:
+            return None
 
 
 class WorldBackgroundTasks:
@@ -85,12 +148,15 @@ class WorldBackgroundTasks:
         now: float | None = None,
     ) -> bool:
         rt = self.rt
+        started_at = time.monotonic()
+        clock = getattr(rt, "clock", None)
         if (
             rt.handle.disposed
             or not rt._is_enabled()
             or not rt.snapshot.snapshot_proactive_enabled
             or persona_id in rt._queued_highlights
             or not self._has_running_loop()
+            or (clock is not None and not _can_share(clock, persona_id, _current_time(now, started_at)))
         ):
             return False
         umo, gid = target_umo, group_id
@@ -99,10 +165,18 @@ class WorldBackgroundTasks:
         if not umo:
             return False
         rt._queued_highlights.add(persona_id)
+        started = False
 
         async def _job() -> None:
+            nonlocal started
+            # The shared gateway can re-queue preempted work. Never repeat a paid request.
+            if started:
+                return
+            started = True
             try:
-                if rt.handle.disposed or not rt._is_enabled():
+                current = _current_time(now, started_at)
+                if (rt.handle.disposed or not rt._is_enabled() or not rt.snapshot.snapshot_proactive_enabled
+                        or (clock is not None and not _can_share(clock, persona_id, current))):
                     return
                 await rt.snapshot.maybe_share_highlight(
                     persona_id,
@@ -110,7 +184,7 @@ class WorldBackgroundTasks:
                     highlight_text=highlight_text,
                     target_umo=umo,
                     group_id=gid,
-                    now=now,
+                    now=current,
                 )
             finally:
                 rt._queued_highlights.discard(persona_id)
@@ -118,7 +192,7 @@ class WorldBackgroundTasks:
         if not rt.handle.llm.submit_background(
             _job,
             name=f"world_highlight:{persona_id}",
-            timeout=30.0,
+            timeout=_HIGHLIGHT_TIMEOUT,
             plugin_id=PLUGIN_ID,
             on_drop=lambda _p=persona_id: rt._queued_highlights.discard(_p),
         ):
@@ -128,6 +202,7 @@ class WorldBackgroundTasks:
 
     def schedule_weather_refresh(self, persona_id: str, now: float | None = None) -> bool:
         rt = self.rt
+        started_at = time.monotonic()
         if rt.handle.disposed or persona_id in rt._queued_weather or not self._has_running_loop():
             return False
         rt._queued_weather.add(persona_id)
@@ -149,7 +224,7 @@ class WorldBackgroundTasks:
                         persona_id,
                         highlight_kind="weather_shift",
                         highlight_text=f"外面天气转成{new_lbl}了",
-                        now=now,
+                        now=_current_time(now, started_at),
                     )
             finally:
                 rt._queued_weather.discard(persona_id)
@@ -168,6 +243,7 @@ class WorldBackgroundTasks:
         self, persona_id: str, *, include_traffic: bool = False, now: float | None = None
     ) -> bool:
         rt = self.rt
+        started_at = time.monotonic()
         if rt.handle.disposed or persona_id in rt._queued_pois or not self._has_running_loop():
             return False
         refresh_fn = getattr(rt.geo_weather, "refresh_nearby_pois", None)
@@ -190,7 +266,7 @@ class WorldBackgroundTasks:
                             persona_id,
                             highlight_kind="new_poi",
                             highlight_text=f"发现附近有家「{fresh_pois[0]['name']}」",
-                            now=now,
+                            now=_current_time(now, started_at),
                         )
             finally:
                 rt._queued_pois.discard(persona_id)
@@ -209,6 +285,7 @@ class WorldBackgroundTasks:
         rt = self.rt
         if (
             rt.handle.disposed
+            or not rt.horizons.autonomous_reading_enabled
             or persona_id in rt._queued_reads
             or persona_id in rt.horizons._inflight
             or not self._has_running_loop()
@@ -225,7 +302,7 @@ class WorldBackgroundTasks:
 
         async def _job() -> None:
             try:
-                if rt.handle.disposed:
+                if rt.handle.disposed or not rt.horizons.autonomous_reading_enabled:
                     return
                 await rt.horizons.run_idle_reading_cycle(persona_id, group_id=group_id, target_umo=umo, now=now)
             finally:

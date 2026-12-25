@@ -4,8 +4,10 @@ import { apiGet, apiPost } from "@/api/client";
 import { confirmAction } from "@/composables/useConfirm";
 import { pushToast } from "@/composables/useDynamics";
 
+import LearningSignals from "./LearningSignals.vue";
+
 type Group = { category: string; manual: boolean; evidence: number; ids: number[]; eligible: number[] };
-type Page = { groups: Group[]; cursor: number; daily: number[] };
+type Page = { total?: number; individual?: number; oldest_days?: number; groups: Group[]; cursor: number; daily: number[] };
 const props = defineProps<{ apiPrefix: string; umo: string }>();
 const emit = defineEmits<{ inspect: [id: number]; changed: [] }>();
 const mode = ref("pending");
@@ -28,14 +30,18 @@ async function load(after = 0) {
   error.value = false;
   try {
     const data = await apiGet<Page>(props.apiPrefix + "/reviews/board", {
-      umo: props.umo, mode: mode.value, cursor: after || undefined,
+      umo: props.umo, mode: mode.value, order: "priority", cursor: after || undefined,
     });
     if (seq === ticket) page.value = data;
   } catch {
     if (seq === ticket) error.value = true;
   }
 }
-watch(() => [props.umo, mode.value], () => load(), { immediate: true });
+watch(() => [props.umo, props.apiPrefix, mode.value], () => load(), { immediate: true, flush: "sync" });
+function submitted(id: number) {
+  emit("inspect", id);
+  void load();
+}
 async function preview(ids: number[]) {
   const action = mode.value === "archived" ? "restore" : "archive";
   const label = action === "restore" ? "恢复待审" : "归档";
@@ -79,12 +85,14 @@ async function preview(ids: number[]) {
         <button class="btn btn-sm" :disabled="busy" @click="load()">刷新首页</button>
       </div>
     </div>
-    <p class="muted">每页最多 120 条，按群、人设和对象分别归类，按去重证据数排序。隐私与冲突请逐条核查。</p>
+    <LearningSignals :api-prefix="apiPrefix" :umo="umo" @submitted="submitted" />
+    <p class="muted">待审项跨页排序。先核查需单审的画像、冲突和风险项，再按去重证据数排序，每页最多 120 条。</p>
+    <p v-if="page && mode === 'pending'">待审 {{ page.total }} 项 · 单审 {{ page.individual }} 项 · 最早已等待 {{ page.oldest_days }} 天</p>
     <p v-if="error" class="muted">工作台不可用，请确认已选择群并刷新。</p>
     <p v-else-if="!page" class="muted">正在整理候选…</p>
     <template v-else>
       <div v-if="page.daily.length" class="row" style="flex-wrap: wrap">
-        <strong>每日精选 · 本页</strong>
+        <strong>每日精选 · 全群待审</strong>
         <button v-for="id in page.daily" :key="id" class="btn btn-sm" @click="emit('inspect', id)">查看 #{{ id }}</button>
       </div>
       <p v-if="!page.groups.length" class="muted">当前范围暂无候选</p>

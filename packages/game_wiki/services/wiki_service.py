@@ -7,15 +7,20 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from chat_dynamics.sdk.games import Game, GameCatalog
+from chat_dynamics.sdk.games import Game, GameCatalog, key
 
-from ..defaults import DEFAULT_GAMES, ESPORTS_KEYWORDS, TERM_GLOSSARY, GameWikiSpec, WikiSourceSpec, parse_custom_games
+from ..defaults import DEFAULT_GAMES, TERM_GLOSSARY, GameWikiSpec, WikiSourceSpec, parse_custom_games
 from ..store import WikiCacheStore
-from .duckov import article_snippet, duckov_terms, english_section, english_title
+from ..store.cache_keys import SourceKeys
+from .duckov import duckov_terms, english_section, english_title
 from .mediawiki_client import MediaWikiClient, WikiRateLimitDeferred
+from .previews import article_preview, with_previews
 from .query_rewrite import build_query_variants
+from .routing import enabled_sources, find_source, no_source, select_sources, split_command
+from .search_results import SearchHits
+from .sections import cached_section
 from .singleflight import Flights, singleflight
-from .spire_codex_client import SpireCodexClient
+from .spire_codex_client import SpireCodexClient, catalog_request
 
 
 class GameWikiService:
@@ -54,6 +59,13 @@ class GameWikiService:
             games = {g.game_id: g for g in DEFAULT_GAMES}
             for custom in parse_custom_games(raw):
                 games[custom.game_id] = custom
+            if self._registry_key is not None:
+                active = {SourceKeys(g.game_id, s).scope for g in games.values() for s in g.sources}
+                for previous in self._games.values():
+                    for source in previous.sources:
+                        keys = SourceKeys(previous.game_id, source)
+                        if keys.scope not in active:
+                            self.cache.invalidate_source(keys)
             self._games = games
             self._catalog = GameCatalog(tuple(Game(g.game_id, g.name, g.aliases, g.steam_appid) for g in games.values()))
             self._registry_key = raw
@@ -65,7 +77,7 @@ class GameWikiService:
         return self._catalog
 
     def resolve_game(self, game: str) -> GameWikiSpec | None:
-        raw = " ".join(str(game or "").casefold().split()).strip("《》")
+        raw = key(game)
         if not raw:
             return None
         games = self.all_games()
@@ -83,68 +95,10 @@ class GameWikiService:
         return None
 
     def split_command(self, args: str) -> tuple[str, str]:
-        """Match the longest complete game alias so a title can contain spaces too."""
-        text = " ".join(args.split())
-        folded = text.casefold()
-        aliases = (alias for game in self.all_games() for alias in (game.game_id, game.name, game.steam_appid, *game.aliases) if alias)
-        for alias in sorted(aliases, key=len, reverse=True):
-            if folded == alias.casefold() or folded.startswith(alias.casefold() + " "):
-                return alias, text[len(alias):].strip()
-        game, _, query = text.partition(" ")
-        return game, query
+        return split_command(self.catalog, args)
 
-    def _find_source(self, game_spec: GameWikiSpec, source_id: str) -> WikiSourceSpec | None:
-        sid = str(source_id or "").strip().lower()
-        if not sid:
-            return None
-        for src in game_spec.sources:
-            if src.source_id.lower() == sid:
-                return src
-        return None
-
-    def _select_sources(
-        self,
-        game_spec: GameWikiSpec,
-        *,
-        query: str = "",
-        lang: str = "auto",
-        include_esports: bool = False,
-        source_id: str = "",
-    ) -> list[WikiSourceSpec]:
-        if source_id:
-            hit = self._find_source(game_spec, source_id)
-            return [hit] if hit else []
-
-        cfg = self._cfg()
-        allow_esports = bool(cfg.get("enable_esports_liquipedia", True))
-        allow_en_fallback = bool(cfg.get("enable_english_fallback", True))
-
-        qlow = str(query or "").lower()
-        want_esports = allow_esports and (include_esports or any(kw in qlow for kw in ESPORTS_KEYWORDS))
-        lang_mode = str(lang or "auto").strip().lower()
-
-        general = [s for s in game_spec.sources if not s.is_esports]
-        esports = [s for s in game_spec.sources if s.is_esports] if want_esports else []
-
-        if lang_mode == "zh":
-            ordered = [s for s in general if s.lang in ("zh", "multi")]
-        elif lang_mode == "en":
-            ordered = [s for s in general if s.lang in ("en", "multi")]
-        else:
-            zh_first = [s for s in general if s.lang in ("zh", "multi")]
-            en_rest = [s for s in general if s.lang == "en"]
-            if zh_first and not allow_en_fallback:
-                ordered = zh_first
-            else:
-                ordered = [*zh_first, *en_rest]
-
-        if want_esports and esports:
-            # If query looks strongly esports-oriented or explicitly requested, put esports high
-            if include_esports:
-                ordered = [*esports, *ordered]
-            else:
-                ordered = [*ordered, *esports]
-        return ordered or list(game_spec.sources)
+    def _select_sources(self, game_spec: GameWikiSpec, **kwargs: Any) -> list[WikiSourceSpec]:
+        return select_sources(game_spec, self._cfg(), **kwargs)
 
     def list_sources(self) -> dict[str, Any]:
         games_out = []
@@ -164,7 +118,7 @@ class GameWikiService:
                             "is_esports": s.is_esports,
                             "url": s.page_base,
                         }
-                        for s in g.sources
+                        for s in enabled_sources(g, self._cfg())
                     ],
                 }
             )
@@ -173,22 +127,6 @@ class GameWikiService:
             "game_count": len(games_out),
             "games": games_out,
             "cache_stats": self.cache.stats(),
-        }
-
-    async def _cached_title(self, source: WikiSourceSpec, term: str) -> dict[str, Any] | None:
-        """Reuse a full article when the search index is missing or temporarily unavailable."""
-        cap = max(1000, min(int(self._cfg().get("default_max_chars", 6000)), 20000))
-        key = f"page:{source.source_id}:{term.strip().lower()}:sec=:max={cap}"
-        page, fresh = await asyncio.to_thread(self.cache.get_page, key)
-        if not fresh or not isinstance(page, dict) or not page.get("ok") or not page.get("title"):
-            return None
-        body = str(page.get("content_markdown") or "")
-        snippet = article_snippet(body) if source.source_id == "duckov:bwiki" else ""
-        return {
-            "title": page["title"], "source_id": source.source_id, "source_label": source.label,
-            "lang": source.lang, "is_esports": source.is_esports,
-            "url": page.get("url") or MediaWikiClient.build_page_url(source, page["title"]),
-            "snippet": snippet or " ".join(body.split())[:180],
         }
 
     @singleflight
@@ -204,29 +142,36 @@ class GameWikiService:
         if source.kind == "spire_codex":
             try:
                 hits = await self.spire_codex.search(source, query, limit=limit, force_refresh=force_refresh)
-                return hits, any(h.get("stale") for h in hits), ""
+                if isinstance(hits, SearchHits):
+                    return hits, hits.cached, hits.warning
+                return hits, any(h.get("cached") for h in hits), ""
             except Exception as exc:
                 return [], False, f"{source.label}: {exc}"
 
-        ckey = f"search:{source.source_id}:{query.strip().lower()}:{limit}"
+        keys = SourceKeys(game_spec.game_id, source)
+        ckey = keys.search(query, limit)
         ttl = float(self._cfg().get("search_cache_ttl_hours", 6)) * 3600.0
+        article = None
         if not force_refresh:
             cached, fresh = await asyncio.to_thread(self.cache.get_json, ckey)
-            if fresh and isinstance(cached, list) and cached:
-                return cached, True, ""
-            if fresh or limit == 1 or source.source_id == "duckov:bwiki":
-                article = await self._cached_title(source, query)
-                if article:
-                    return [article], True, ""
-            if fresh and cached == []:
-                return [], True, ""
+            article = await asyncio.to_thread(article_preview, self.cache, keys, source, query)
+            if fresh and isinstance(cached, list):
+                hits = await asyncio.to_thread(with_previews, self.cache, keys, source, cached, query, article, limit)
+                return hits, True, ""
+            if article and (limit == 1 or source.source_id == "duckov:bwiki"):
+                return [article], True, ""
 
         try:
             key_list = source.source_id == "duckov:fandom" and query.casefold() == "key"
             hits = await self.mediawiki.search(source, query, limit=max(8, limit) if key_list else limit)
+            warning = getattr(hits, "warning", "")
             if key_list:
                 # Fandom has individual key pages but no Keys index. Exclude achievement names.
                 hits = [h for h in hits if re.search(r" key(?: [xoz])?$", str(h.get("title") or ""), re.I)][:limit]
+            if not force_refresh:
+                hits = await asyncio.to_thread(with_previews, self.cache, keys, source, hits, query, article, limit)
+            if warning:
+                return hits, False, warning
             await asyncio.to_thread(
                 self.cache.set_json,
                 ckey,
@@ -238,7 +183,7 @@ class GameWikiService:
             )
             return hits, False, ""
         except WikiRateLimitDeferred as exc:
-            article = await self._cached_title(source, query)
+            article = await asyncio.to_thread(article_preview, self.cache, keys, source, query)
             if article:
                 return [article], True, f"{source.label} 暂时限流，已返回缓存中的同名条目。"
             stale, fresh = await asyncio.to_thread(self.cache.get_json, ckey, allow_stale=True)
@@ -246,7 +191,7 @@ class GameWikiService:
                 return [dict(h, stale=not fresh) for h in stale], True, f"{source.label} 触发频控（需等待约 {exc.wait_sec:.0f}s），已优先返回本地缓存。"
             return [], False, f"{source.label} 处于频控冷却期（约 {exc.wait_sec:.0f}s 后可重试），已快速返回以避免阻塞对话。"
         except Exception as exc:
-            article = await self._cached_title(source, query)
+            article = await asyncio.to_thread(article_preview, self.cache, keys, source, query)
             if article:
                 return [article], True, f"{source.label} 暂时不可用，已返回缓存中的同名条目。"
             stale, fresh = await asyncio.to_thread(self.cache.get_json, ckey, allow_stale=True)
@@ -254,6 +199,7 @@ class GameWikiService:
                 return [dict(h, stale=not fresh) for h in stale], True, f"{source.label} 网络异常，已返回本地缓存：{exc}"
             return [], False, f"{source.label}: {exc}"
 
+    @catalog_request
     async def search(
         self,
         game: str,
@@ -276,7 +222,7 @@ class GameWikiService:
         cap = max(1, min(int(limit or 8), 20))
         sources = self._select_sources(spec, query=term, lang=lang, include_esports=include_esports, source_id=source_id)
         if not sources:
-            return {"ok": False, "error": f"游戏「{spec.name}」未找到数据源「{source_id}」。"}
+            return no_source(spec, source_id, lang)
 
         max_variants = max(1, min(int(self._cfg().get("max_query_variants", 3) or 3), 5))
         if spec.game_id == "duckov":
@@ -354,6 +300,8 @@ class GameWikiService:
         errors: list[str] = []
         queried_sources: list[str] = []
         any_cached = False
+        partial = False
+        stale_empty = False
         lookups: dict[str, str] = {}
         exact_titles: set[tuple[str, str]] = set()
         for index, src in enumerate(sources):
@@ -364,6 +312,9 @@ class GameWikiService:
             )
             lookups[src.source_id] = lookup
             any_cached = any_cached or from_cache
+            if isinstance(hits, SearchHits):
+                partial = partial or bool(hits.warning)
+                stale_empty = stale_empty or (not hits and hits.stale)
             if err:
                 errors.append(err)
             for h in hits:
@@ -395,25 +346,13 @@ class GameWikiService:
         return {
             "queried_sources": queried_sources,
             "matched_query": matched_query,
-            "all_sources_failed": not merged_hits and len(errors) == len(queried_sources),
+            "all_sources_failed": not merged_hits and not partial and len(errors) == len(queried_sources),
             "cached": any_cached,
-            "stale": any(h.get("stale") for h in merged_hits[:cap]),
+            "stale": any(h.get("stale") for h in merged_hits[:cap]) or (not merged_hits and stale_empty),
             "count": len(merged_hits[:cap]),
             "hits": merged_hits[:cap],
             "warnings": errors,
         }
-
-    @staticmethod
-    def _extract_section(markdown: str, section: str) -> str:
-        """Extract one complete named section including its subsections from cached Markdown."""
-        headings = list(re.finditer(r"^(#{2,6})[ \t]+(.+)$", markdown, re.MULTILINE))
-        for i, match in enumerate(headings):
-            if match[2].strip().casefold() != section.strip().casefold():
-                continue
-            end = next((m.start() for m in headings[i + 1:] if len(m[1]) <= len(match[1])), len(markdown))
-            if markdown[match.end():end].strip():
-                return markdown[match.start():end].strip()
-        return ""
 
     @singleflight
     async def _fetch_page_from_source(
@@ -431,20 +370,19 @@ class GameWikiService:
             res.setdefault("cached", False)
             return res
 
-        ckey = f"page:{source.source_id}:{title.strip().lower()}:sec={section.strip().lower()}:max={max_chars}"
+        keys = SourceKeys(game_spec.game_id, source)
+        ckey = keys.page(title, section, max_chars)
         ttl = float(self._cfg().get("page_cache_ttl_hours", 24)) * 3600.0
         if not force_refresh:
             cached, fresh = await asyncio.to_thread(self.cache.get_page, ckey)
             if fresh and isinstance(cached, dict) and cached.get("ok"):
                 return {**cached, "cached": True}
-            if source.source_id == "duckov:bwiki" and section and not section.isdigit():
-                full_key = f"page:{source.source_id}:{title.strip().lower()}:sec=:max=20000"
+            if section and not section.isdigit():
+                full_key = keys.page(title, "", 20000)
                 full, valid = await asyncio.to_thread(self.cache.get_page, full_key)
                 if valid and isinstance(full, dict) and full.get("ok") and not full.get("truncated"):
-                    body = self._extract_section(full.get("content_markdown", ""), section)
-                    if body:
-                        return {**full, "section": section, "content_markdown": body[:max_chars],
-                                "truncated": len(body) > max_chars, "cached": True}
+                    if result := cached_section(full, section, max_chars):
+                        return result
 
         try:
             res = await self.mediawiki.get_page(source, title, section=section, max_chars=max_chars)
@@ -483,6 +421,7 @@ class GameWikiService:
                 return {**stale, "cached": True, "stale": not fresh, "warning": f"实时拉取失败，已回退本地缓存：{exc}"}
             return {"ok": False, "source_error": True, "error": f"{source.label} 读取失败：{exc}"}
 
+    @catalog_request
     async def get_page(
         self,
         game: str,
@@ -502,14 +441,15 @@ class GameWikiService:
             return {"ok": False, "error": "条目名称 title 不能为空。"}
 
         cap = int(max_chars or self._cfg().get("default_max_chars", 6000))
-        cap = max(1000, min(cap, 20000))
+        cap = max(1, min(cap, 20000))
         sources = self._select_sources(spec, query=page_title, include_esports=include_esports, source_id=source_id)
         if not sources:
-            return {"ok": False, "error": f"游戏「{spec.name}」未找到数据源「{source_id}」。"}
+            return no_source(spec, source_id)
 
         errors: list[str] = []
         rate_limited_wait: float | None = None
         source_error = False
+        titles_missing = True
         preferred = duckov_terms(page_title, spec.aliases)[0] if spec.game_id == "duckov" and not source_id else page_title
         for src in sources:
             lookup = english_title(preferred) if src.source_id == "duckov:fandom" else preferred
@@ -520,8 +460,9 @@ class GameWikiService:
             if res.get("ok"):
                 resolved = {"resolved_from_query": page_title} if lookup != page_title else {}
                 return {"game_id": spec.game_id, "game_name": spec.name, **resolved, **res}
-            if res.get("toc") and section:
+            if res.get("invalid_title") or (section and ("toc" in res or res.get("section_not_found"))):
                 return {"game_id": spec.game_id, "game_name": spec.name, **res}
+            titles_missing = titles_missing and bool(res.get("not_found"))
             source_error = source_error or bool(res.get("source_error"))
             if res.get("rate_limited"):
                 wait_val = float(res.get("retry_after_sec") or 0.0)
@@ -529,7 +470,7 @@ class GameWikiService:
             errors.append(f"{src.label}: {res.get('error', '未找到')}")
 
         # Auto-resolve via search if direct title lookup missed
-        if not source_id and rate_limited_wait is None and not source_error:
+        if not source_id and titles_missing and rate_limited_wait is None and not source_error:
             search_res = await self.search(
                 spec.game_id, page_title, limit=3, include_esports=include_esports, force_refresh=force_refresh
             )
@@ -539,7 +480,7 @@ class GameWikiService:
             hits = search_res.get("hits") or []
             if hits:
                 top = hits[0]
-                top_src = self._find_source(spec, str(top.get("source_id") or ""))
+                top_src = find_source(sources, str(top.get("source_id") or ""))
                 if top_src is not None:
                     page_section = english_section(section) if top_src.source_id == "duckov:fandom" else section
                     res = await self._fetch_page_from_source(
@@ -548,7 +489,7 @@ class GameWikiService:
                     if res.get("rate_limited"):
                         rate_limited_wait = float(res.get("retry_after_sec") or 0.0)
                     source_error = source_error or bool(res.get("source_error"))
-                    if res.get("ok"):
+                    if res.get("ok") or res.get("invalid_title") or (section and ("toc" in res or res.get("section_not_found"))):
                         return {
                             "game_id": spec.game_id,
                             "game_name": spec.name,

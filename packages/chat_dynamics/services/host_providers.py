@@ -125,10 +125,16 @@ async def resolve_chat_provider_chain(context: Any, umo: str, configured_provide
 
 
 def resolve_embedding_provider(context: Any, provider_id: str = "") -> Any:
-    """Resolve an explicit embedding provider ID or fall back to AstrBot's default embedding provider."""
-    if (pid := (provider_id or "").strip()) and callable(getter := getattr(context, "get_provider_by_id", None)):
-        if (prov := getter(pid)) is not None:
-            return prov
+    """Only an empty configuration may inherit the default embedding provider."""
+    if pid := (provider_id or "").strip():
+        getter = getattr(context, "get_provider_by_id", None)
+        if callable(getter):
+            with contextlib.suppress(Exception):
+                prov = getter(pid)
+                cfg = getattr(prov, "provider_config", None) or {}
+                if prov is not None and (_provider_id_of(prov) or pid) == pid and cfg.get("enable") is not False:
+                    return prov
+        return None
     if callable(get_all := getattr(context, "get_all_embedding_providers", None)):
         with contextlib.suppress(Exception):
             if provs := list(get_all() or ()):

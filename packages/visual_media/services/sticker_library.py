@@ -27,8 +27,12 @@ from ..defaults import (
 )
 from ..models import MediaPreference, StickerEntry, StickerSearchResult
 from ..store import VisualStore
+from ..store.gallery import ensure_gallery
+from .gallery_archive import GalleryArchive
+from .gallery_scan import GalleryScan
+from .gallery_scope import edit_scope
 from .pending_pool import PendingPool
-from .sticker_index import StickerSearchIndex, collect_recent_receipts
+from .sticker_index import StickerIndexSnapshot, StickerSearchIndex, collect_recent_receipts
 from .sticker_utils import (
     build_search_document,
     hamming_distance,
@@ -64,6 +68,9 @@ class StickerLibraryService:
         self.enable_embeddings = enable_embeddings
         self.embedding_provider_id = str(embedding_provider_id or "").strip()
         self._config_getter = config_getter
+        ensure_gallery(store)
+        self.scan = GalleryScan(store)
+        self.archive = GalleryArchive(self)
         self.index = StickerSearchIndex(store)
         self.pending = PendingPool(store, self._cfg)
 
@@ -142,16 +149,13 @@ class StickerLibraryService:
             image_base64=image_base64,
             file_path=file_path,
         )
-        scope = scope_mode if scope_mode in VALID_SCOPE_MODES else "public"
+        if scope_mode not in VALID_SCOPE_MODES:
+            raise ValueError("无效的表情可见范围。")
+        scope = scope_mode
         sha256 = hashlib.sha256(data).hexdigest()
         existing = None if automatic_pending else self.store.get_sticker_by_sha256(sha256)
         if existing is not None:
-            if scope == "public" and existing.scope_mode in {"group", "pending"} and not existing.sticker_id.startswith("pick_"):
-                existing.scope_mode = "public"
-                existing.updated_at = time.time()
-                self.store.upsert_sticker(existing)
-                self.pending.invalidate()
-                await self.refresh_embedding(existing)
+            # Uploading an identical file is not an explicit review decision.
             return existing, False
 
         width, height, fmt, phash = await asyncio.to_thread(inspect_image_bytes, data)
@@ -196,42 +200,36 @@ class StickerLibraryService:
         )
         if automatic_pending:
             return await self.pending.add(entry, data, None if allow_visual_dup else eff_threshold)
-        await asyncio.to_thread(dest.write_bytes, data)
-        self.store.upsert_sticker(entry)
+        duplicate = await asyncio.to_thread(self._insert_sticker, entry, data)
+        if duplicate is not None:
+            return duplicate, False
         await self.refresh_embedding(entry)
-        if scope in {"public", "group"}:
-            await asyncio.to_thread(self._enforce_storage_limits, entry.sticker_id, scope == "group")
         return entry, True
 
-    def _enforce_storage_limits(self, keep_id: str = "", enforce_count: bool = False) -> None:
-        cfg = self._cfg()
-        raw_disk, raw_reg = cfg.get("max_disk_mb"), cfg.get("max_reg_num")
-        max_disk_mb = 256 if raw_disk is None or raw_disk == "" else int(raw_disk)
-        max_reg = (100 if raw_reg is None or raw_reg == "" else int(raw_reg)) if enforce_count else 0
-        if max_disk_mb <= 0 and max_reg <= 0:
-            return
-        candidates = [
-            e for e in self.store.all_stickers(scope_modes=("group",) if enforce_count else ("public", "group"))
-            if not e.is_favorite and e.sticker_id != keep_id
-        ]
-        if not candidates:
-            return
-        raw_w = cfg.get("eviction_usage_weight")
-        w_use = 0.7 if raw_w is None or raw_w == "" else max(0.0, min(1.0, float(raw_w)))
-        now, max_u = time.time(), max((e.use_count for e in candidates), default=1) or 1
-        candidates.sort(
-            key=lambda e: w_use * (e.use_count / max_u) + (1.0 - w_use) / (1.0 + max(0.0, (now - (e.last_used_at or e.created_at)) / 86400.0))
-        )
-        usage = self.store.fetchone(
-            "SELECT coalesce(sum(byte_size),0) AS n FROM stickers WHERE scope_mode IN ('public','group')"
-        )
-        total_bytes = int(usage["n"]) if usage else 0
-        max_bytes, count = (max_disk_mb * 1024 * 1024 if max_disk_mb > 0 else 0), len(candidates)
-        for item in candidates:
-            if not ((max_bytes > 0 and total_bytes > max_bytes) or (max_reg > 0 and count > max_reg)):
-                break
-            if self.delete_sticker(item.sticker_id, remove_file=True):
-                total_bytes, count = max(0, total_bytes - item.byte_size), count - 1
+    def _insert_sticker(self, entry: StickerEntry, data: bytes) -> StickerEntry | None:
+        """A retry can overlap the first request after both passed the fast SHA check."""
+        path = Path(entry.file_path)
+        owned = committed = False
+        try:
+            with path.open("xb") as stream:
+                owned = True
+                stream.write(data)
+            with self.store.pending_transaction() as db:
+                if not db.in_transaction:
+                    db.execute("BEGIN IMMEDIATE")
+                if duplicate := self.store.get_sticker_by_sha256(entry.sha256):
+                    return duplicate
+                if db.execute("SELECT 1 FROM gallery_reserved WHERE sha256=?", (entry.sha256,)).fetchone():
+                    raise ValueError("此图已隔离，请从隔离区恢复。")
+                if entry.scope_mode in {"group", "public"}:
+                    from .gallery_pools import check_insert_capacity
+                    check_insert_capacity(db, entry, self._cfg())
+                self.store.upsert_sticker(entry)
+            committed = True
+            return None
+        finally:
+            if owned and not committed:
+                path.unlink(missing_ok=True)
 
     async def refresh_embedding(self, entry: StickerEntry) -> bool:
         if (entry.scope_mode == "pending" or entry.sticker_id.startswith("pick_")
@@ -249,10 +247,11 @@ class StickerLibraryService:
             return True
         return False
 
-    async def update_sticker(self, sticker_id: str, changes: dict[str, Any]) -> StickerEntry:
+    async def update_sticker(self, sticker_id: str, changes: dict[str, Any], *, gallery: bool = False) -> StickerEntry:
         entry = self.store.get_sticker(sticker_id)
         if entry is None:
             raise KeyError(f"Sticker not found: {sticker_id}")
+        entry.scope_mode, entry.origin_scope = edit_scope(entry, changes, gallery=gallery)
         if "category" in changes and changes["category"]:
             entry.category = str(changes["category"]).strip()[:32]
         if "description" in changes:
@@ -267,8 +266,6 @@ class StickerLibraryService:
             entry.emotions = normalize_labels(changes["emotions"], max_items=MAX_EMOTIONS)
         if "character" in changes:
             entry.character = str(changes["character"] or "").strip()[:64]
-        if "scope_mode" in changes and changes["scope_mode"] in VALID_SCOPE_MODES:
-            entry.scope_mode = str(changes["scope_mode"])
         if "is_favorite" in changes:
             entry.is_favorite = bool(changes["is_favorite"])
         entry.updated_at = time.time()
@@ -304,23 +301,50 @@ class StickerLibraryService:
         use_embeddings: bool = True,
     ) -> list[StickerSearchResult]:
         """Hybrid tag/BM25 + optional semantic embedding search with repetition cooldown."""
+        hits, _ = await self.search_stickers_page(
+            query, character=character, scope_modes=scope_modes, scope_key=scope_key, persona_id=persona_id,
+            limit=limit, use_embeddings=use_embeddings,
+        )
+        return hits
+
+    async def search_stickers_page(
+        self,
+        query: str,
+        *,
+        character: str = "",
+        scope_modes: tuple[str, ...] = ("public", "group"),
+        scope_key: str = "",
+        persona_id: str = "",
+        limit: int = 8,
+        use_embeddings: bool = True,
+        category: str = "",
+        favorite_only: bool = False,
+        offset: int = 0,
+    ) -> tuple[list[StickerSearchResult], int]:
+        """Return a bounded page and total from the same scoped, ranked snapshot."""
         origin_scope = scope_key if ("group" in scope_modes and scope_key) else (None if "group" not in scope_modes else "")
         q_clean = str(query or "").strip()
         cfg = self._cfg()
         want_embed = bool(use_embeddings and self.enable_embeddings and q_clean and self.llm is not None)
 
+        def _score(snap: StickerIndexSnapshot, vector: list[float] | None) -> tuple[list[StickerSearchResult], int]:
+            if not snap.entries:
+                return [], 0
+            recent_ids, recent_phashes = collect_recent_receipts(
+                self.store, self.get_policy, scope_key=scope_key, persona_id=persona_id, cfg=cfg
+            )
+            hits = self.index.score_snapshot(
+                snap, query=q_clean, query_vec=vector, cfg=cfg,
+                recent_ids=recent_ids, recent_phashes=recent_phashes, limit=None,
+                category=category, favorite_only=favorite_only,
+            )
+            start = max(0, int(offset))
+            return hits[start : start + max(1, min(int(limit), 50))], len(hits)
+
         if not want_embed:
-            def _run_lexical() -> list[StickerSearchResult]:
+            def _run_lexical() -> tuple[list[StickerSearchResult], int]:
                 snap = self.index.get_snapshot(scope_modes=scope_modes, character=character, origin_scope=origin_scope)
-                if not snap.entries:
-                    return []
-                recent_ids, recent_phashes = collect_recent_receipts(
-                    self.store, self.get_policy, scope_key=scope_key, persona_id=persona_id, cfg=cfg
-                )
-                return self.index.score_snapshot(
-                    snap, query=q_clean, query_vec=None, cfg=cfg,
-                    recent_ids=recent_ids, recent_phashes=recent_phashes, limit=limit,
-                )
+                return _score(snap, None)
 
             return await asyncio.to_thread(_run_lexical)
 
@@ -330,7 +354,7 @@ class StickerLibraryService:
                 self.index.get_snapshot, scope_modes=scope_modes, character=character, origin_scope=origin_scope
             )
         if not snap.entries:
-            return []
+            return [], 0
 
         query_vec: list[float] | None = None
         if snap.has_embeddings and self.llm is not None:
@@ -341,100 +365,51 @@ class StickerLibraryService:
             except Exception:
                 query_vec = None
 
-        def _score_hybrid() -> list[StickerSearchResult]:
-            recent_ids, recent_phashes = collect_recent_receipts(
-                self.store, self.get_policy, scope_key=scope_key, persona_id=persona_id, cfg=cfg
-            )
-            return self.index.score_snapshot(
-                snap, query=q_clean, query_vec=query_vec, cfg=cfg,
-                recent_ids=recent_ids, recent_phashes=recent_phashes, limit=limit,
-            )
+        return await asyncio.to_thread(_score, snap, query_vec)
 
-        return await asyncio.to_thread(_score_hybrid)
+    def duplicate_threshold(self) -> int:
+        try:
+            return max(0, min(128, int(self._cfg().get("phash_hamming_threshold", PHASH_HAMMING_THRESHOLD))))
+        except (ValueError, TypeError):
+            return PHASH_HAMMING_THRESHOLD
 
     def find_duplicate_clusters(self, *, threshold: int = PHASH_HAMMING_THRESHOLD) -> list[list[str]]:
-        """Cluster visually similar stickers using Union-Find over pHash Hamming distance."""
-        entries = [e for e in self.store.all_stickers() if e.phash]
-        n = len(entries)
-        if n < 2:
-            return []
-        parent = list(range(n))
-
-        def find(x: int) -> int:
-            while parent[x] != x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        for i in range(n):
-            for j in range(i + 1, n):
-                if hamming_distance(entries[i].phash, entries[j].phash) <= threshold:
-                    ri, rj = find(i), find(j)
-                    if ri != rj:
-                        parent[rj] = ri
-
-        groups: dict[int, list[str]] = {}
-        for idx, entry in enumerate(entries):
-            groups.setdefault(find(idx), []).append(entry.sticker_id)
-        return sorted([g for g in groups.values() if len(g) >= 2], key=len, reverse=True)
+        return [list(group) for group in self.scan.run(threshold).groups]
 
     def duplicate_clusters_detailed(self, *, threshold: int = PHASH_HAMMING_THRESHOLD) -> list[dict[str, Any]]:
-        """Return duplicate clusters with full sticker metadata and recommended keeper."""
-        raw_clusters = self.find_duplicate_clusters(threshold=threshold)
-        out: list[dict[str, Any]] = []
-        for ids in raw_clusters:
-            members = [e for sid in ids if (e := self.store.get_sticker(sid)) is not None]
-            if len(members) < 2:
-                continue
-            members.sort(
-                key=lambda m: (int(m.is_favorite), m.use_count, m.width * m.height, -m.created_at),
-                reverse=True,
-            )
-            out.append(
-                {
-                    "keeper_id": members[0].sticker_id,
-                    "members": [{**m.to_dict(), "file_size": m.byte_size} for m in members],
-                }
-            )
+        # Project fresh metadata (favorites and usage do not invalidate similarity).
+        for _ in range(3):
+            result = self.scan.run(threshold)
+            with self.store.pending_transaction() as db:
+                if not db.in_transaction:
+                    db.execute("BEGIN")
+                if db.execute("SELECT revision FROM gallery_version").fetchone()[0] != result.revision:
+                    continue
+                ids = [sid for group in result.groups for sid in group]
+                entries = {}
+                for start in range(0, len(ids), 500):
+                    chunk = ids[start:start + 500]
+                    rows = db.execute(f"SELECT * FROM stickers WHERE sticker_id IN ({','.join('?' for _ in chunk)})", chunk)
+                    entries.update((r["sticker_id"], self.store._row_to_sticker(r)) for r in rows)
+                break
+        else:
+            raise ValueError("图库正在变化，请稍后重试。")
+        out = []
+        for group in result.groups:
+            members = [entries[sid] for sid in group]
+            members.sort(key=lambda m: (int(m.is_favorite), m.use_count, m.width * m.height, -m.created_at), reverse=True)
+            out.append({"keeper_id": members[0].sticker_id,
+                        "members": [{**m.to_dict(), "file_size": m.byte_size} for m in members]})
         return out
 
     async def merge_duplicates(
-        self,
-        keeper_id: str,
-        remove_ids: list[str],
-        *,
-        merge_tags: bool = True,
-        remove_file: bool = True,
+        self, keeper_id: str, remove_ids: list[str], *, merge_tags: bool = True, remove_file: bool = True,
+        preview_token: str | None = None,
     ) -> dict[str, Any]:
-        """Merge duplicate sticker metadata into keeper and delete duplicates."""
-        keeper = self.store.get_sticker(keeper_id)
-        if keeper is None:
-            raise KeyError(f"Keeper sticker not found: {keeper_id}")
-        removed: list[str] = []
-        for sid in list(dict.fromkeys(str(x).strip() for x in remove_ids if str(x or "").strip())):
-            if sid == keeper_id:
-                continue
-            dup = self.store.get_sticker(sid)
-            if dup is None:
-                continue
-            if merge_tags:
-                keeper.tags = normalize_labels([*keeper.tags, *dup.tags], max_items=MAX_TAGS)
-                keeper.scenes = normalize_labels([*keeper.scenes, *dup.scenes], max_items=MAX_SCENES)
-                keeper.emotions = normalize_labels([*keeper.emotions, *dup.emotions], max_items=MAX_EMOTIONS)
-                if not keeper.description and dup.description:
-                    keeper.description = dup.description
-                if not keeper.overlay_text and dup.overlay_text:
-                    keeper.overlay_text = dup.overlay_text
-                if not keeper.character and dup.character:
-                    keeper.character = dup.character
-                keeper.is_favorite = keeper.is_favorite or dup.is_favorite
-                keeper.use_count += dup.use_count
-            if self.delete_sticker(sid, remove_file=remove_file):
-                removed.append(sid)
-        keeper.updated_at = time.time()
-        self.store.upsert_sticker(keeper)
-        await self.refresh_embedding(keeper)
-        return {"keeper": keeper.to_dict(), "removed_count": len(removed), "removed_ids": removed}
+        """Legacy remove_file is accepted but never unlinks an original."""
+        if not keeper_id or not keeper_id.strip():
+            raise ValueError("请选择主图。")
+        return await asyncio.to_thread(self.archive.commit, keeper_id, remove_ids, merge_tags, preview_token)
 
     async def batch_operate(
         self,
@@ -457,6 +432,11 @@ class StickerLibraryService:
         if action == "update":
             patch = dict(changes or {})
             add_tags = normalize_labels(patch.pop("add_tags", None), max_items=MAX_TAGS)
+            if "scope_mode" in patch or "origin_scope" in patch:
+                # Fail a mixed selection before changing any of its valid entries.
+                for sid in ids:
+                    if current := self.store.get_sticker(sid):
+                        edit_scope(current, patch, gallery=True)
             for sid in ids:
                 entry = self.store.get_sticker(sid)
                 if entry is None:
@@ -464,7 +444,7 @@ class StickerLibraryService:
                 item_patch = dict(patch)
                 if add_tags and "tags" not in item_patch:
                     item_patch["tags"] = normalize_labels([*entry.tags, *add_tags], max_items=MAX_TAGS)
-                await self.update_sticker(sid, item_patch)
+                await self.update_sticker(sid, item_patch, gallery=True)
                 affected.append(sid)
             return {"action": "update", "affected": len(affected), "sticker_ids": affected}
         raise ValueError(f"Unsupported batch action: {action}")

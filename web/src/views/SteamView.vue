@@ -1,8 +1,10 @@
 <script setup lang="ts">
+import { navigate } from "@/composables/consoleNavigation";
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { apiGet, apiPost, resolveClampedPageOffset } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
+import { useLatestRequest } from "@/composables/useLatestRequest";
 import { confirmDiscardDirty, copyText as copyToClipboard, logAudit } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import BaseDrawer from "@/components/BaseDrawer.vue";
@@ -117,6 +119,7 @@ interface SteamAchievementItem {
   icon_url?: string;
   global_percent?: number;
   unlocked_at?: number;
+  time_source?: "steam" | "observed" | "legacy";
 }
 
 const props = defineProps<{ apiPrefix: string }>();
@@ -135,9 +138,7 @@ const subtab = ref<SteamSubtab>("bindings");
 
 async function selectSubtab(next: SteamSubtab) {
   if (next === subtab.value) return;
-  const ok = await confirmDiscardDirty("切换子标签页");
-  if (!ok) return;
-  subtab.value = next;
+  if (typeof navigate === "function" ? await navigate({tab:"steam", sub:next}) : await confirmDiscardDirty("切换子标签页")) subtab.value = next;
 }
 const loading = ref(false);
 const pollingBusy = ref(false);
@@ -160,10 +161,13 @@ const periodLabel = ref("本周");
 const dateLabel = ref("");
 const leaderboard = ref<SteamLeaderboardRow[]>([]);
 const topGames = ref<SteamTopGameRow[]>([]);
+const beginSessions = useLatestRequest();
+const beginAchievements = useLatestRequest();
 
 // Achievements
 const achievements = ref<SteamAchievementItem[]>([]);
 const achievementsTotal = ref(0);
+let bindingRequest = 0;
 
 // Bind Drawer
 const bindDrawerOpen = ref(false);
@@ -251,67 +255,106 @@ async function loadOverview() {
 }
 
 async function loadBindings() {
+  const request = ++bindingRequest;
   try {
     const res = await apiGet<{ items?: SteamBindingItem[]; total?: number }>(`${props.apiPrefix}/bindings`, {
       group_id: groupFilter.value || undefined,
     });
+    if (request !== bindingRequest) return;
     bindings.value = res?.items ?? [];
     bindingsTotal.value = res?.total ?? bindings.value.length;
   } catch (err) {
-    pushToast(`加载 Steam 绑定失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (request === bindingRequest) pushToast(`加载 Steam 绑定失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 async function loadSessions(resetOffset = false, allowClampRetry = true) {
-  if (resetOffset) sessionOffset.value = 0;
+  const latest = beginSessions();
+  const prefix = props.apiPrefix;
+  const group = groupFilter.value;
+  const period = sessionPeriod.value;
+  if (resetOffset) {
+    sessionOffset.value = 0;
+    sessions.value = [];
+    sessionsTotal.value = 0;
+    leaderboard.value = [];
+    topGames.value = [];
+    periodLabel.value = PERIOD_OPTIONS.find(opt => opt.id === period)?.label ?? period;
+    dateLabel.value = "";
+  }
+  const offset = sessionOffset.value;
+  const current = () => latest() && prefix === props.apiPrefix && group === groupFilter.value
+    && period === sessionPeriod.value && offset === sessionOffset.value;
   try {
     const res = await apiGet<{
       items?: SteamSessionItem[];
       total?: number;
+      period?: string;
       period_label?: string;
       date_label?: string;
       leaderboard?: SteamLeaderboardRow[];
       top_games?: SteamTopGameRow[];
-    }>(`${props.apiPrefix}/sessions`, {
-      group_id: groupFilter.value || undefined,
-      period: sessionPeriod.value,
+    }>(`${prefix}/sessions`, {
+      group_id: group || undefined,
+      period,
       limit: SESSION_LIMIT,
-      offset: sessionOffset.value,
+      offset,
     });
+    if (!current()) return;
+    if (res?.period && res.period !== period) throw Error("返回的统计周期与请求不符");
     const items = res?.items ?? [];
     const total = res?.total ?? items.length;
     sessions.value = items;
     sessionsTotal.value = total;
-    periodLabel.value = res?.period_label || sessionPeriod.value;
+    periodLabel.value = res?.period_label || period;
     dateLabel.value = res?.date_label || "";
     leaderboard.value = res?.leaderboard ?? [];
     topGames.value = res?.top_games ?? [];
-    const clamped = resolveClampedPageOffset(sessionOffset.value, items.length, total, SESSION_LIMIT);
-    if (clamped.nextOffset !== sessionOffset.value) {
+    const clamped = resolveClampedPageOffset(offset, items.length, total, SESSION_LIMIT);
+    if (clamped.nextOffset !== offset) {
       sessionOffset.value = clamped.nextOffset;
       if (clamped.shouldReload && allowClampRetry) {
         await loadSessions(false, false);
       }
     }
   } catch (err) {
+    if (!current()) return;
     pushToast(`加载游玩记录失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 async function loadAchievements() {
+  const latest = beginAchievements();
+  const group = groupFilter.value;
   try {
     const res = await apiGet<{ items?: SteamAchievementItem[]; total?: number }>(
       `${props.apiPrefix}/achievements`,
       {
-        group_id: groupFilter.value || undefined,
+        group_id: group || undefined,
         limit: 40,
       },
     );
+    if (!latest() || group !== groupFilter.value) return;
     achievements.value = res?.items ?? [];
     achievementsTotal.value = res?.total ?? achievements.value.length;
   } catch (err) {
+    if (!latest() || group !== groupFilter.value) return;
     pushToast(`加载成就动态失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
+}
+
+function reloadGroupRecords() {
+  // Membership is part of every record filter. Invalidate before awaiting the
+  // refresh so a failed request cannot leave the previous group's rows visible.
+  bindings.value = [];
+  bindingsTotal.value = 0;
+  sessions.value = [];
+  sessionsTotal.value = 0;
+  leaderboard.value = [];
+  topGames.value = [];
+  achievements.value = [];
+  achievementsTotal.value = 0;
+  return Promise.all([loadBindings(), loadSessions(true), loadAchievements()]);
 }
 
 async function refreshAll() {
@@ -384,7 +427,7 @@ async function submitBinding() {
     });
     pushToast("已保存 Steam 账号绑定", "success");
     bindDrawerOpen.value = false;
-    await Promise.all([loadOverview(), loadBindings()]);
+    await Promise.all([loadOverview(), reloadGroupRecords()]);
   } catch (err) {
     pushToast(`绑定失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
@@ -393,7 +436,8 @@ async function submitBinding() {
 }
 
 async function deleteBinding(item: SteamBindingItem) {
-  const scopeLabel = groupFilter.value ? `群 ${groupFilter.value}` : "全局所有群";
+  const group = groupFilter.value;
+  const scopeLabel = group ? `群 ${group}` : "全局所有群";
   const ok = await confirmAction({
     title: "解除 Steam 账号绑定",
     target: `${item.display_name || item.steam_id} (${item.steam_id})`,
@@ -406,14 +450,14 @@ async function deleteBinding(item: SteamBindingItem) {
     await apiPost(`${props.apiPrefix}/bindings`, {
       action: "delete",
       steam_id: item.steam_id,
-      group_id: groupFilter.value || undefined,
+      group_id: group || undefined,
     });
     void logAudit("steam", "delete_binding", {
       steam_id: item.steam_id,
-      group_id: groupFilter.value || "all",
+      group_id: group || "all",
     });
     pushToast(`已解绑 ${item.display_name || item.steam_id}`, "success");
-    await Promise.all([loadOverview(), loadBindings()]);
+    await Promise.all([loadOverview(), reloadGroupRecords()]);
   } catch (err) {
     pushToast(`解绑失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
@@ -462,7 +506,7 @@ function pageSessions(delta: number) {
 }
 
 watch(groupFilter, () => {
-  void Promise.all([loadBindings(), loadSessions(true), loadAchievements()]);
+  void reloadGroupRecords();
 });
 
 onMounted(() => {
@@ -1010,7 +1054,10 @@ onMounted(() => {
                 <span class="badge badge-accent">{{ a.player_name || a.steam_id }}</span>
                 <span v-if="a.game_name" class="badge">{{ a.game_name }}</span>
               </div>
-              <span class="muted mono" style="font-size: 11px">{{ formatTs(a.unlocked_at) }}</span>
+              <span class="muted mono" style="font-size: 11px">
+                {{ a.time_source === "observed" ? "发现于" : a.time_source === "steam" ? "解锁于" : "记录于" }}
+                {{ formatTs(a.unlocked_at) }}
+              </span>
             </div>
           </div>
         </article>
@@ -1052,7 +1099,7 @@ onMounted(() => {
         <div class="grid-2">
           <label class="field">
             <span class="field-label">归属群号（可选）</span>
-            <input v-model="bindForm.group_id" list="steam-group-list" class="input mono" placeholder="留空仅全局绑定" />
+            <input v-model="bindForm.group_id" list="steam-group-list" class="input mono" placeholder="例如 bot1:42，留空仅全局绑定" />
             <datalist id="steam-group-list">
               <option v-for="g in groups" :key="g.group_id" :value="g.group_id" />
             </datalist>
@@ -1162,3 +1209,6 @@ onMounted(() => {
   color: var(--ds-accent);
 }
 </style>
+
+
+

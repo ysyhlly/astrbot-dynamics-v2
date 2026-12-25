@@ -20,10 +20,12 @@ from ..defaults import (
 )
 from ..models import ExpressionLesson, ReviewItem, UtteranceFeedback
 from ..store import UnifiedMemoryStore, feedback_retry
-from .feedback_eval import _cfg_float, _cfg_int, _safe_int, find_redline_violation
+from .feedback_audience import check_existing, recipient, support
+from .feedback_batches import BATCH_LIMIT, select_batch
+from .feedback_eval import _cfg_float, _cfg_int, find_redline_violation
 from .feedback_lineage import FeedbackLineage, is_group_umo, source_ids
-from .feedback_quality import uncertain
-from .feedback_utils import find_duplicate_lesson, is_timing_miss
+from .feedback_utils import find_duplicate_lesson
+from .feedback_verdict import effective_signal
 from .learning import LearningService, PersonaRedlineError, _clip
 from .text_utils import parse_json_object
 
@@ -223,7 +225,7 @@ class FeedbackDistillService:
             ],
             "cases": [
                 {
-                    "id": c.id, "verdict": c.effective_verdict, "signal_type": c.signal_type,
+                    "id": c.id, "verdict": c.effective_verdict, "signal_type": effective_signal(c),
                     "is_cold_room": bool(c.is_cold_room), "confidence": c.confidence, "reward": c.reward,
                     "human_verified": bool(c.human_verified), "target_member_id": c.target_member_id,
                     "trigger_text": _clip(c.trigger_text, 220), "reply_text": _clip(c.reply_text, 260),
@@ -254,19 +256,8 @@ class FeedbackDistillService:
         pid = self._select_provider_id()
         local = supports_local(pid, "structured")
 
-        def _load_cases():
-            rows = feedback_retry.available(self.store, umo, persona_id, 120 if local else 40)
-            lineage = FeedbackLineage(self.store)
-            eligible = [c for c, _ in rows if lineage.case(c)]
-            # Do not combine different personae, private chats, or group material into the same prompt.
-            batches: dict[tuple[str, bool], list[UtteranceFeedback]] = {}
-            for c in eligible:
-                batches.setdefault((c.persona_id, c.is_private), []).append(c)
-            return max(batches.values(), key=len, default=[]), {c.id: n for c, n in rows}
-
-        raw_cases, failures = await self.store.arun(_load_cases)
-        timing_cases = [c for c in raw_cases if is_timing_miss(c) or uncertain(c)]
-        cases = [c for c in raw_cases if not is_timing_miss(c) and not uncertain(c)][:30]
+        batch = await self.store.arun(lambda: select_batch(self.store, umo, persona_id, min_cases))
+        timing_cases, cases = batch.skipped, batch.content
         if timing_cases:
             def mark_timing():
                 with self.store.transaction() as conn:
@@ -282,34 +273,46 @@ class FeedbackDistillService:
         if not force and len(cases) < min_cases:
             return _empty("below_min_cases", timing_miss_skipped=len(timing_cases))
 
+        cases = cases[:BATCH_LIMIT]
         attempt = 0
         if local:
-            attempt = max(failures[c.id] for c in cases[:max(12, min_cases)])
+            selected = [c.id for c in cases[:max(12, min_cases)]]
+            placeholders = ",".join("?" for _ in selected)
+            retry = await self.store.arun(lambda: self.store.fetchone(
+                f"SELECT MAX(attempts) AS n FROM feedback_retry WHERE case_id IN ({placeholders})", selected,
+            ))
+            attempt = int(retry["n"] or 0)
             # Shrink only on a later scheduled pass. Never acknowledge the tail.
             cases = cases[:max(min_cases, 12 >> attempt)]
         private = not is_group_umo(umo) or any(c.is_private for c in cases)
         eff_persona = persona_id or next((c.persona_id for c in reversed(cases) if c.persona_id), "")
 
+        audience = support(cases)
+        member = audience.sole if not audience.unknown else ""
+
         def _load_ctx() -> tuple[list[ExpressionLesson], set[str], set[str], list[str]]:
-            existing = self.store.feedback.list_active_lessons(umo, persona_id=eff_persona, include_global=bool(self.config.get("feedback_cross_group_lessons_enabled", True)))
+            existing = self.store.feedback.list_active_lessons(umo, persona_id=eff_persona, member_id=member, include_global=bool(self.config.get("feedback_cross_group_lessons_enabled", True)))
             names, slang = self._collect_desensitize_terms(umo, cases)
             return existing, names, slang, self._forbidden_phrases()
 
         existing_lessons, member_names, group_slang, forbidden = await self.store.arun(_load_ctx)
         allow_global = (not private and bool(self.config.get("feedback_cross_group_lessons_enabled", True))
-                        and len({c.target_member_id for c in cases if c.target_member_id}) >= 2)
+                        and audience.general)
         prompt = self._build_distill_prompt(
             cases, existing_lessons[:8] if local else existing_lessons,
             output_limits={"compact": bool(attempt), "allow_global": allow_global} if local else None,
         )
-        rules = _LOCAL_RULES if local else ""
+        rules = (_LOCAL_RULES if local else "") + (
+            "\n按实际引用案例判断适用对象。仅一人时保留给本人。跨人规则需至少两位已知成员、相隔一小时的支持。"
+        )
         if local and attempt:
             rules += "\n两数组合计最多一条，场景和建议各不超过16字。"
         if private:
             rules += "\n私聊只可形成本会话内的建议，persona_global_lessons 必须为空。"
-        elif local and not allow_global:
+        elif not allow_global:
             rules += "\n本批仅可形成本群建议，persona_global_lessons 必须为空。"
         options = {"group_sampling": "feedback_distill", "call_type": "feedback_distill"} if local else {}
+        valid_ids = {c.id for c in cases}
         received = False
         try:
             raw_reply = await self.handle.llm.chat(
@@ -318,6 +321,19 @@ class FeedbackDistillService:
             )
             received = True
             parsed = json.loads(raw_reply, object_pairs_hook=_unique_fields) if local else parse_json_object(raw_reply)
+            if not local:
+                # Only omission qualifies for compatibility with old providers. Never
+                # replace explicit bad references with examples from another source.
+                for field in ("group_lessons", "persona_global_lessons"):
+                    rows = parsed.get(field)
+                    for row in rows if isinstance(rows, list) else ():
+                        if isinstance(row, dict) and "source_feedback_ids" in row:
+                            refs = source_ids(row["source_feedback_ids"])
+                            if not refs or not refs <= valid_ids:
+                                raise ValueError("Invalid feedback sources")
+                        if isinstance(row, dict) and row.get("member_id"):
+                            ids = row.get("source_feedback_ids", [c.id for c in cases])
+                            recipient(umo, str(row["member_id"]).strip(), support([c for c in cases if c.id in ids]))
             if local:
                 _local_output(parsed, cases, compact=bool(attempt))
                 if attempt and sum(map(len, parsed.values())) > 1:
@@ -333,12 +349,12 @@ class FeedbackDistillService:
             return _empty("llm_error", error=code, **state)
 
         self.last_error, self.last_error_at = "", 0.0
-        valid_ids = {c.id for c in cases}
-        fallback_ids = [c.id for c in cases[:5]]
+        fallback_ids = [c.id for c in cases]
         cross_enabled = not private and bool(self.config.get("feedback_cross_group_lessons_enabled", True))
         review_mode = str(self.config.get("feedback_lesson_review_mode", "auto") or "auto").strip().lower()
 
         candidates: list[ExpressionLesson] = []
+        downgraded = set()
         dedup_merged = 0
         dedup_skipped = 0
         pool_for_dedup: list[ExpressionLesson] = list(existing_lessons)
@@ -360,19 +376,17 @@ class FeedbackDistillService:
                     logger.debug("Dropped redline-violating lesson '%s' in %s", key, umo)
                     continue
 
-                raw_src = entry.get("source_feedback_ids")
-                src_ids = ([i for x in raw_src if (i := _safe_int(x)) is not None and i in valid_ids] if isinstance(raw_src, list) else []) or fallback_ids
+                src_ids = entry.get("source_feedback_ids", fallback_ids)
                 scope = target_scope
                 lesson_umo = "" if scope == "persona_global" else umo
-                member_id = "" if scope == "persona_global" else str(entry.get("member_id") or "").strip()[:120]
+                cited = support([c for c in cases if c.id in src_ids])
+                member_id = recipient(umo, str(entry.get("member_id") or "").strip(), cited)
 
                 if scope == "persona_global":
                     ok = self._validate_desensitized_lesson(f"{key} {situation} {guidance}", umo=umo, member_names=member_names, group_slang=group_slang)
-                    if local:
-                        contributors = {c.target_member_id for c in cases if c.id in src_ids and c.target_member_id}
-                        ok = ok and allow_global and len(contributors) >= 2 and not entry.get("member_id")
-                    if not cross_enabled or not ok:
-                        logger.debug("Downgrading persona_global lesson '%s' to group scope in %s", key, umo)
+                    if not (cross_enabled and ok and cited.general and not member_id and "source_feedback_ids" in entry):
+                        # Never sidestep quarantine by silently changing an existing global key.
+                        downgraded.add(key)
                         scope, lesson_umo = "group", umo
 
                 cand = ExpressionLesson(
@@ -380,7 +394,9 @@ class FeedbackDistillService:
                     lesson_key=key, kind=kind, situation=situation, guidance=guidance,
                     source_feedback_ids=list(dict.fromkeys(src_ids)),
                     confidence=max(0.0, min(1.0, _cfg_float(entry, "confidence", 0.75))),
-                    status="pending_review" if review_mode == "review_queue" else "active",
+                    # The old auto setting may retain a personal/local rule. It
+                    # must never approve a proposal for use with other members.
+                    status="pending_review" if review_mode != "auto" or (not private and not member_id) else "active",
                 )
                 dup = find_duplicate_lesson(cand, pool_for_dedup)
                 if dup is not None:
@@ -401,7 +417,12 @@ class FeedbackDistillService:
         def _commit() -> tuple[int, int, int, int]:
             g_cnt, gl_cnt, q_cnt = 0, 0, 0
             for ls in candidates:
-                if review_mode == "review_queue":
+                if ls.lesson_key in downgraded:
+                    previous = self.store.fetchone("""SELECT id FROM expression_lessons WHERE scope_type='persona_global'
+                        AND persona_id=? AND lesson_key=?""", (ls.persona_id, ls.lesson_key))
+                    if previous and not FeedbackLineage(self.store).lesson(previous, umo):
+                        raise ValueError("Lesson has unavailable sources")
+                if ls.status == "pending_review":
                     resolved_ev_ids = list(
                         dict.fromkeys(
                             eid
@@ -417,6 +438,7 @@ class FeedbackDistillService:
                     ))
                     q_cnt += 1
                 else:
+                    check_existing(self.store, ls, automatic=True)
                     saved, _ = self.store.feedback.upsert_lesson(ls, reason="feedback_distill", actor="system")
                     if not FeedbackLineage(self.store).lesson(saved.to_dict(), umo):
                         raise ValueError("Lesson has unavailable sources")
@@ -426,7 +448,7 @@ class FeedbackDistillService:
                         g_cnt += 1
             archived_avoid = self.store.feedback.enforce_avoid_lesson_cap(
                 umo, persona_id=eff_persona, max_avoid=max_avoid
-            )
+            ) if g_cnt or gl_cnt else 0
             self.store.feedback.mark_cases_distilled([c.id for c in cases])
             return g_cnt, gl_cnt, q_cnt, archived_avoid
 
@@ -440,7 +462,7 @@ class FeedbackDistillService:
                     if saved != case or saved.distilled or not lineage.case(saved):
                         raise ValueError("Feedback changed during distillation")
                 for lesson in existing_lessons[:8 if local else 24]:
-                    if not lineage.lesson(lesson.to_dict(), umo) or self.store.feedback.get_lesson(lesson.id) != lesson:
+                    if not lineage.lesson(lesson.to_dict(), umo, member_id=member) or self.store.feedback.get_lesson(lesson.id) != lesson:
                         raise ValueError("Lesson changed during distillation")
                 result = _commit()
                 feedback_retry.clear(conn, cases)
@@ -495,10 +517,16 @@ class FeedbackDistillService:
             raise ValueError("Missing or conflicting lesson origin")
         lineage = FeedbackLineage(self.store)
         sources = [self.store.feedback.get_feedback(i) for i in src_ids]
-        if any(not c or c.umo != review.umo or c.rl_excluded or not lineage.case(c) for c in sources):
+        if (review.kind != "expression_lesson" or review.domain != "learning"
+                or payload.get("persona_id", review.persona_id) != review.persona_id
+                or any(not c or c.umo != review.umo or c.window_status != "evaluated"
+                       or c.rl_excluded or c.persona_id not in ("", review.persona_id)
+                       or not lineage.case(c) for c in sources)):
             raise ValueError("Unavailable lesson sources")
+        cited = support(sources)
+        member = recipient(review.umo, str(payload.get("member_id") or "").strip(), cited)
         if scope == "persona_global":
-            if not is_group_umo(review.umo) or not self.config.get("feedback_cross_group_lessons_enabled", True):
+            if member or not cited.general or not is_group_umo(review.umo) or not self.config.get("feedback_cross_group_lessons_enabled", True):
                 raise ValueError("Cannot promote this lesson")
             names, slang = self._collect_desensitize_terms(review.umo, sources)
             if not self._validate_desensitized_lesson(
@@ -507,13 +535,13 @@ class FeedbackDistillService:
                 raise ValueError("Lesson is not desensitized")
         lesson = ExpressionLesson(
             scope_type=scope, umo="" if scope == "persona_global" else str(payload.get("umo") or review.umo),
-            persona_id=str(payload.get("persona_id") or review.persona_id),
-            member_id="" if scope == "persona_global" else str(payload.get("member_id") or ""),
+            persona_id=review.persona_id, member_id=member,
             lesson_key=key, kind=kind, situation=situation, guidance=guidance,
             examples=list(payload.get("examples") or []) if isinstance(payload.get("examples"), list) else [],
             source_feedback_ids=src_ids, confidence=max(0.0, min(1.0, _cfg_float(payload, "confidence", 0.75))),
             status="active",
         )
+        check_existing(self.store, lesson, automatic=False)
         saved, before = self.store.feedback.upsert_lesson(lesson, reason=review.reason or "review_approved", actor=actor)
         self.store.set_review_status(review.id, "approved", actor=actor, before=before, target_id=str(saved.id))
         if not FeedbackLineage(self.store).lesson(saved.to_dict(), review.umo):
@@ -522,10 +550,19 @@ class FeedbackDistillService:
 
     def rollback_review(self, review: ReviewItem, *, actor: str = "admin") -> dict[str, Any]:
         """Roll back an approved expression_lesson review item to its previous revision."""
-        if not str(review.target_id).isdigit():
-            raise ValueError("Review has no applied lesson target_id to roll back.")
-        lesson_id = int(review.target_id)
-        prev_rev = review.before.get("revision") if isinstance(review.before, dict) and review.before else None
-        rolled = self.store.feedback.rollback_lesson(lesson_id, target_revision=prev_rev, actor=actor)
-        self.store.set_review_status(review.id, "rolled_back", actor=actor)
-        return {"review_id": review.id, "domain": "learning", "status": "rolled_back", "lesson": rolled.to_dict() if rolled else None}
+        with self.store.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            if (self.store.get_review(review.id) != review or review.status != "approved"
+                    or review.kind != "expression_lesson" or not review.target_id.isdigit()):
+                raise ValueError("策略审核状态已改变")
+            lesson_id = int(review.target_id)
+            current = self.store.feedback.get_lesson(lesson_id)
+            prev_rev = review.before.get("revision", 0)
+            if (not current or current.status != "active" or current.revision != prev_rev + 1
+                    or current.persona_id != review.persona_id or current.umo not in ("", review.umo)
+                    or current.updated_at > review.updated_at):
+                raise ValueError("策略状态或版本已改变")
+            rolled = self.store.feedback.rollback_lesson(lesson_id, target_revision=prev_rev or None, actor=actor)
+            self.store.set_review_status(review.id, "rolled_back", actor=actor)
+            return {"review_id": review.id, "domain": "learning", "status": "rolled_back", "lesson": rolled.to_dict()}

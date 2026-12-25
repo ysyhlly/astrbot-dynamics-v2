@@ -9,9 +9,9 @@ from typing import Any
 from chat_dynamics.sdk import IdleTickEvent, TurnEvent
 from chat_dynamics.sdk.model_profiles import supports as supports_local
 
-from ..store.feedback_retry import ELIGIBLE, available
 from .command_helpers import normalize_persona_id
 from .extraction_policy import BASE_BATCH, BUSY_BATCH, TAIL_SECONDS
+from .feedback_batches import select_batch
 
 MAINTENANCE_INTERVAL_S = 3600.0
 EXTRACT_FAILURE_COOLDOWN_S = 300.0
@@ -198,33 +198,19 @@ def find_ready_feedback_target(rt: Any, event_umo: str, persona_id: str, now: fl
     fup_n = max(1, int(cfg_float(rt.config, "feedback_window_followup_count", 6.0)))
     min_distill = max(1, int(cfg_float(rt.config, "feedback_distill_min_cases", 10.0)))
 
-    matured = rt.store.feedback.find_matured_pending(
-        event_umo, now=now, min_wait_s=min_w, max_wait_s=max_w, followup_trigger_count=fup_n, limit=15
-    )
-    for cand in matured:
-        fb = cand["feedback"]
-        if persona_id and fb.persona_id and fb.persona_id != persona_id:
-            continue
-        u = str(fb.umo)
-        if rt._is_umo_allowed(u) and u not in rt._inflight_feedback and now >= rt._feedback_cooldown_until.get(u, 0.0):
-            return u, True, False
+    def allowed(u: str) -> bool:
+        return rt._is_umo_allowed(u) and u not in rt._inflight_feedback and now >= rt._feedback_cooldown_until.get(u, 0.0)
 
-    where_sql = ELIGIBLE
-    params: list[Any] = [now]
-    if event_umo:
-        where_sql += " AND umo = ?"
-        params.append(event_umo)
-    if persona_id:
-        where_sql += " AND (persona_id = '' OR persona_id = ?)"
-        params.append(persona_id)
-    rows = rt.store.fetchall(
-        f"SELECT umo FROM utterance_feedback WHERE {where_sql} GROUP BY umo,persona_id,is_private HAVING COUNT(*) >= ? ORDER BY MAX(replied_at) DESC LIMIT 32",
-        (*params, min_distill),
+    matured = rt.store.feedback.find_matured_pending(
+        event_umo, persona_id=persona_id, now=now, min_wait_s=min_w, max_wait_s=max_w,
+        followup_trigger_count=fup_n, limit=1, accept_umo=allowed,
     )
-    for r in rows:
-        u = str(r["umo"])
-        if rt._is_umo_allowed(u) and u not in rt._inflight_feedback and now >= rt._feedback_cooldown_until.get(u, 0.0):
-            return u, False, True
+    if matured:
+        return matured[0]["feedback"].umo, True, False
+
+    ready = select_batch(rt.store, event_umo, persona_id, min_distill, now=now, ready_only=True, accept_umo=allowed)
+    if ready.content:
+        return ready.content[0].umo, False, True
     return "", False, False
 
 
@@ -240,7 +226,7 @@ async def schedule_feedback_cycle(rt: Any, event: IdleTickEvent, now: float) -> 
     min_distill = max(1, int(cfg_float(rt.config, "feedback_distill_min_cases", 10.0)))
 
     async def _run_feedback(u: str = target_umo, p: str = eff_p, do_eval: bool = has_eval, do_distill: bool = has_distill) -> None:
-        if rt.handle.disposed:
+        if rt.handle.disposed or not rt._is_umo_allowed(u) or rt.config.get("feedback_learning_enabled", True) is False:
             rt._inflight_feedback.discard(u)
             return
         failed = cancelled = False
@@ -251,10 +237,8 @@ async def schedule_feedback_cycle(rt: Any, event: IdleTickEvent, now: float) -> 
             if not failed and not rt.handle.disposed:
                 should_distill = do_distill
                 if not should_distill:
-                    undistilled = await rt.store.arun(
-                        lambda: available(rt.store, u, p, min_distill)
-                    )
-                    should_distill = len(undistilled) >= min_distill
+                    ready = await rt.store.arun(lambda: select_batch(rt.store, u, p, min_distill, ready_only=True))
+                    should_distill = bool(ready.content)
                 if should_distill and not rt.handle.disposed:
                     # Distillation has durable per-case backoff. Keep evaluation available.
                     await rt.feedback_distill.distill_lessons(u, persona_id=p)
@@ -287,7 +271,8 @@ async def schedule_feedback_cycle(rt: Any, event: IdleTickEvent, now: float) -> 
 def schedule_impression_refresh(
     rt: Any, umo: str, member_id: str, *, persona_id: str = "", member_name: str = "", reason: str = ""
 ) -> bool:
-    if not umo or not member_id or rt.handle.disposed or rt.config.get("impression_enabled", True) is False:
+    if (not umo or not member_id or rt.handle.disposed or rt.config.get("impression_enabled", True) is False
+            or rt.config.get("learning_enabled") is False):
         return False
     key = (umo, str(member_id))
     now = time.time()

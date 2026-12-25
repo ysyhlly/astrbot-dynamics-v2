@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import shutil
 import subprocess
@@ -202,6 +203,49 @@ def _zip_directory(src_dir: Path, zip_path: Path) -> None:
                 zf.write(file_path, arcname.as_posix())
 
 
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _file_manifest(folder: Path) -> dict[str, str]:
+    return {p.relative_to(folder).as_posix(): _sha(p) for p in sorted(folder.rglob("*"))
+            if p.is_file() and p != folder / "_build.json"}
+
+
+def _stamp_packages(summary: dict[str, Any], out_dir: Path, image_host: str, tested_hosts: list[str]) -> None:
+    manifests = {}
+    for key, info in summary["packages"].items():
+        if info["valid"]:
+            folder = Path(info["dir"])
+            meta = yaml.safe_load((folder / "metadata.yaml").read_text("utf-8"))
+            manifests[key] = {"module": key, "version": str(meta["version"]).removeprefix("v"),
+                              "files": _file_manifest(folder)}
+    if not manifests or summary["errors"]:
+        return
+    payload = {"image_host": image_host, "tested_hosts": sorted(set(tested_hosts)), "modules": manifests}
+    batch = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+    payload["build_id"] = summary["build_id"] = batch
+    for key, manifest in manifests.items():
+        info = summary["packages"][key]
+        folder = Path(info["dir"])
+        stamp = {**manifest, "build_id": batch, "image_host": image_host, "tested_hosts": payload["tested_hosts"]}
+        path = folder / "_build.json"
+        path.write_text(json.dumps(stamp, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        info["files"] = len(manifest["files"]) + 1
+        archive = Path(info["zip"])
+        _zip_directory(folder, archive)
+        expected = {**manifest["files"], "_build.json": _sha(path)}
+        with zipfile.ZipFile(archive) as zf:
+            if len(zf.namelist()) != len(expected) or any(
+                hashlib.sha256(zf.read(key + "/" + rel)).hexdigest() != value for rel, value in expected.items()
+            ):
+                raise ValueError(f"Packaged bytes differ from staging: {key}")
+        manifest.update(stamp_sha256=_sha(path), zip_sha256=_sha(archive))
+    dest = out_dir / "release-manifest.json"
+    dest.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    summary["manifest"] = str(dest)
+
+
 def package_release(
     *,
     packages_dir: Path = PACKAGES_DIR,
@@ -209,6 +253,8 @@ def package_release(
     skip_web_build: bool = False,
     require_web_dist: bool | None = None,
     plugins: list[str] | None = None,
+    image_host: str = "",
+    tested_hosts: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build web SPA (unless skipped), package plugin directories + zips, and validate."""
     if not skip_web_build:
@@ -231,9 +277,7 @@ def package_release(
         errs = validate_packaged_plugin(dst_dir, pkg_name, release_name, require_web_dist=enforce_web)
         summary["errors"].extend(errs)
         zip_path = out_dir / f"{release_name}.zip"
-        if not errs:
-            _zip_directory(dst_dir, zip_path)
-        elif zip_path.exists():
+        if errs and zip_path.exists():
             zip_path.unlink()
         summary["packages"][release_name] = {
             "dir": str(dst_dir),
@@ -242,6 +286,7 @@ def package_release(
             "valid": len(errs) == 0,
         }
 
+    _stamp_packages(summary, out_dir, image_host, tested_hosts or [])
     return summary
 
 
@@ -251,6 +296,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-web-build", action="store_true", help="Skip npm run build in web/")
     parser.add_argument("--verify", action="store_true", help="Package and verify all release bundles (reuses existing web_dist if built)")
     parser.add_argument("--plugin", action="append", choices=list(RELEASE_PLUGINS), help="Package specific plugin(s) only")
+    parser.add_argument("--image-host", default="", help="Version read from the unmodified host image")
+    parser.add_argument("--tested-host", action="append", help="An AstrBot host version verified in isolated tests")
     args = parser.parse_args(argv)
 
     has_web_dist = (PACKAGES_DIR / "chat_dynamics" / "web_dist" / "index.html").exists()
@@ -261,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_web_build=skip_build,
         require_web_dist=require_web,
         plugins=args.plugin,
+        image_host=args.image_host, tested_hosts=args.tested_host,
     )
     for name, info in result["packages"].items():
         status = "OK" if info["valid"] else "INVALID"
@@ -273,6 +321,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {err}")
         return 1
 
+    print(f"Build: {result.get('build_id', 'unknown')}  Manifest: {result.get('manifest', 'none')}")
     print(f"\nOK: Packaged {len(result['packages'])} plugin(s) into {result['out_dir']}")
     return 0
 

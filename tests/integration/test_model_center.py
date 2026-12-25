@@ -33,7 +33,7 @@ def context():
     chat = {
         "a": provider("a", modalities=["text", "tool_use"]),
         "b": provider("b", modalities=["text"]),
-        "c": provider("c"),
+        "c": provider("c", "https://review.invalid/v1"),  # Independent review must use a distinct service.
         LOCAL: provider(LOCAL, "http://127.0.0.1:8085/v1", model_profiles.GEMMA_MODEL,
                         modalities=["text", "image", "tool_use"], provider_source_id="localhost"),
         "loop": provider("loop", "http://localhost:8123/v1", provider_source_id="mine"),

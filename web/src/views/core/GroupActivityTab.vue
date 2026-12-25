@@ -3,7 +3,7 @@ import { defineComponent, h, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { apiGet, apiPost, offlineMockMode } from "@/api/client";
 import {
   checkReview, type ReviewMode, type ReviewPage, type Snapshot,
-  availableGroups, dueLabel, guides, memberCommands, scopedWork,
+  availableGroups, dueLabel, guides, memberCommands, reviewCommands, scopedWork,
   type GroupScope, type GroupWork,
 } from "./activity";
 
@@ -218,9 +218,9 @@ const CopyCommand = defineComponent({
                 <p>出处　{{ detail.source }}</p>
                 <div class="body">{{ detail.body }}</div>
                 <template v-if="snapshots.mode === 'pending'">
-                  <p>请核实内容和出处。通过后全群可查，以下指令仅含编号与版本。</p>
-                  <CopyCommand v-for="choice in ['通过', '驳回']" :key="choice"
-                    :text="'/群资料 审核 #' + row.id + ' v' + row.version + ' ' + choice + ' 确认'" />
+                  <p>请核实内容和出处。通过后全群可查。审核指令仅限当前会话与人格，10 分钟内有效，请完整发送。</p>
+                  <p v-if="!reviewCommands(detail).length" class="warning">未取得审核范围确认码，请刷新后重新审阅。</p>
+                  <CopyCommand v-for="cmd in reviewCommands(detail)" :key="cmd" :text="cmd" />
                 </template>
               </template>
               <button v-else class="btn" type="button" @click="inspectBook(snapshots.mode, snapshots.page, row)">查看正文和出处</button>

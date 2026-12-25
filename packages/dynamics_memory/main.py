@@ -52,19 +52,16 @@ class DynamicsMemoryPlugin(Star):
         self.recall_service, self.learning_service = self.runtime.recall_service, self.runtime.learning_service
         self.chronicle_service, self.extraction_service = self.runtime.chronicle_service, self.runtime.extraction_service
         self.commands, self._inflight_extractions = self.runtime.commands, self.runtime._inflight_extractions
-
     @filter.command("补课")
     async def cmd_catchup(self, event: AstrMessageEvent, query: str = "") -> Any:
         """按时长、提到我、决定或话题查本群原文。"""
         async for result in self.commands.cmd_catchup(self.runtime, self.context, event, query):
             yield result
-
     @filter.command("事件线")
     async def cmd_timeline(self, event: AstrMessageEvent, query: str = "") -> Any:
         """查看指定话题的事件线。"""
         async for result in self.commands.cmd_catchup(self.runtime, self.context, event, query, timeline=True):
             yield result
-
     @filter.command("记忆", alias={"记忆状态"})
     async def cmd_memory(self, event: AstrMessageEvent) -> Any:
         """查看当前群的记忆、证据、学习与群史统计。"""
@@ -73,7 +70,6 @@ class DynamicsMemoryPlugin(Star):
             yield cmd_plain(event, await self.commands.cmd_memory_status(helpers.event_umo(event)))
         finally:
             stop_event(event)
-
     @filter.command("搜索记忆", alias={"查记忆"})
     async def cmd_search_memory(self, event: AstrMessageEvent, query: str = "") -> Any:
         """按关键词混合召回当前群的长期记忆。"""
@@ -84,7 +80,6 @@ class DynamicsMemoryPlugin(Star):
             yield cmd_plain(event, await self.commands.cmd_search_memory(helpers.event_umo(event), q, persona_id=pid))
         finally:
             stop_event(event)
-
     @filter.command("遗忘", alias={"忘掉记忆"})
     @filter.permission_type(filter.PermissionType.ADMIN)
     async def cmd_forget(self, event: AstrMessageEvent, memory_id: str = "") -> Any:
@@ -94,7 +89,16 @@ class DynamicsMemoryPlugin(Star):
             yield cmd_plain(event, await self.commands.cmd_forget_memory(helpers.event_umo(event), memory_id, is_admin=helpers.event_is_admin(event)))
         finally:
             stop_event(event)
+    @filter.command("确认记忆")
+    async def cmd_confirm(self, event: AstrMessageEvent, query: str = "") -> Any:
+        """使用记忆编号和本人证据编号确认本会话来源。"""
+        from .services.source_verification import confirm
 
+        suppress_llm(event)
+        try:
+            yield cmd_plain(event, await confirm(self, event, query))
+        finally:
+            stop_event(event)
     @filter.command("学习状态", alias={"群关系"})
     async def cmd_learning_status(self, event: AstrMessageEvent, query: str = "") -> Any:
         """查看本群社交学习特征与成员互动亲密度榜单。"""
@@ -103,7 +107,6 @@ class DynamicsMemoryPlugin(Star):
             yield cmd_plain(event, await self.commands.cmd_learning_status(helpers.event_umo(event), helpers.extract_after_cmd(event, query)))
         finally:
             stop_event(event)
-
     @filter.command("关系图", alias={"群关系图"})
     async def cmd_relation_graph(self, event: AstrMessageEvent, target: str = "", top_n: str = "") -> Any:
         """渲染本群核心圈层关系图或 @指定成员 的个人关系星图。"""
@@ -113,7 +116,6 @@ class DynamicsMemoryPlugin(Star):
             yield helpers.build_image_chain(event, str(res["image_path"]), str(res["text"])) if (res.get("ok") and res.get("image_path")) else cmd_plain(event, str(res.get("text") or "暂无法生成关系图。"))
         finally:
             stop_event(event)
-
     @filter.command("群史", alias={"群史记"})
     async def cmd_chronicle(self, event: AstrMessageEvent, style: str = "") -> Any:
         """查看最新或编纂本群的群史记卷宗。"""
@@ -122,7 +124,6 @@ class DynamicsMemoryPlugin(Star):
             yield cmd_plain(event, await self.commands.cmd_chronicle(helpers.event_umo(event), style=style, is_admin=helpers.event_is_admin(event)))
         finally:
             stop_event(event)
-
     @filter.command("小传", alias={"列传", "人物传"})
     async def cmd_biography(self, event: AstrMessageEvent, target_id: str = "", style: str = "") -> Any:
         """查看自己或指定成员的小记/小传/列传人物传记。"""
@@ -139,7 +140,6 @@ class DynamicsMemoryPlugin(Star):
             ))
         finally:
             stop_event(event)
-
     @filter.command("群梗", alias={"群文化"})
     async def cmd_culture(self, event: AstrMessageEvent, query: str = "") -> Any:
         """检索或浏览本群黑话与梗文化词典。"""
@@ -148,7 +148,6 @@ class DynamicsMemoryPlugin(Star):
             yield cmd_plain(event, await self.commands.cmd_culture(helpers.event_umo(event), helpers.extract_after_cmd(event, query)))
         finally:
             stop_event(event)
-
     @filter.command("那年今日")
     async def cmd_on_this_day(self, event: AstrMessageEvent) -> Any:
         """回顾群史记中的历史同日事件。"""

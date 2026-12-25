@@ -134,7 +134,7 @@ class PendingInputManager:
         prev = self._entries.get(key)
         if prev is not None and prev.result is not result:
             self._cancel_entry(prev)
-        started_at = float(result.metadata.get("pending_started_at") or result.start_time or cur)
+        started_at = float(result.metadata.get("pending_started_at", result.start_time or cur))
         raw_deadline = result.metadata.get("input_deadline")
         deadline = float(raw_deadline) if isinstance(raw_deadline, (int, float)) and raw_deadline > 0 else (started_at + self.pending_input_timeout)
         self._epoch += 1
@@ -170,17 +170,12 @@ class PendingInputManager:
         uid = (user_id or "").strip()
         if not uid:
             return [], 0.0, None, 0
-        entry = self._entries.pop((umo, uid), None)
-        if entry is None:
-            return [], 0.0, None, 0
         cur = float(self._clock()) if now is None else float(now)
-        if entry.timer_task and not entry.timer_task.done():
-            entry.timer_task.cancel()
-        entry.timer_task = None
-        entry.result.metadata["superseded"] = True
-        entry.result.metadata["awaiting_input"] = False
-        if cur >= entry.deadline:
+        entry = self.pending_for(umo, uid, now=cur)
+        if entry is None or not entry.items or not self.is_current(entry.result):
             return [], 0.0, None, 0
+        self._entries.pop((umo, uid))
+        self._cancel_entry(entry)
         return list(entry.items), entry.started_at, entry.deadline, entry.coalesce_count
 
     def defer_turn(
@@ -205,7 +200,7 @@ class PendingInputManager:
         started_at = (
             existing.started_at
             if existing is not None and existing.result is result
-            else float(result.metadata.get("pending_started_at") or result.start_time or cur)
+            else float(result.metadata.get("pending_started_at", result.start_time or cur))
         )
         raw_deadline = result.metadata.get("input_deadline")
         deadline = float(raw_deadline) if isinstance(raw_deadline, (int, float)) and raw_deadline > 0 else (started_at + self.pending_input_timeout)
@@ -261,15 +256,16 @@ class PendingInputManager:
         entry = self._entries.get(key)
         if entry is None or entry.epoch != epoch or not self.is_current(entry.result):
             return
-        self._entries.pop(key, None)
-        entry.awaiting_input = False
         entry.timer_task = None
         entry.result.metadata["awaiting_input"] = False
         if not soft or on_soft_timeout is None:
-            entry.result.metadata["superseded"] = True
+            self._entries.pop(key, None)
+            self._cancel_entry(entry)
             return
         retry_meta = {
             **entry.result.metadata,
+            # The original batch has released its queue registrations. This entry owns the retry.
+            "_members": {},
             "awaiting_input": False,
             "superseded": False,
             "force_complete": True,
@@ -283,12 +279,18 @@ class PendingInputManager:
             items=list(entry.items),
             metadata=retry_meta,
         )
+        # Keep an addressable entry through the turn-lock wait. Once judging starts the
+        # scheduler installs its own entry, which this timer must never tear down.
+        entry.result = retry_turn
         try:
             await on_soft_timeout(retry_turn)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.warning("Pending input soft-timeout callback failed for %s/%s: %s", entry.umo, entry.user_id, exc)
+        finally:
+            if self._entries.get(key) is entry:
+                self._entries.pop(key)
 
     @staticmethod
     def _cancel_entry(entry: PendingUtterance) -> None:

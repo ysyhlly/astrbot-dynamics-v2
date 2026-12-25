@@ -8,6 +8,7 @@ from typing import Any
 from chat_dynamics.sdk import ExtensionHandle, register_extension
 
 from .api import register_visual_api
+from .character_check import validate_change
 from .defaults import (
     API_PREFIX,
     DEFAULT_JOB_TIMEOUT,
@@ -61,6 +62,12 @@ class VisualMediaRuntime:
         return build_visual_config_payload(self.config)
 
     def _activate_models(self, patch):
+        binding = getattr(self, "_model_binding", None)
+        key = "character_check_provider"
+        # Restoring the original selection must remain possible. The runtime checker
+        # will report unsupported legacy settings without sending any image.
+        if binding and key in patch and patch[key] != binding.native()[key]:
+            validate_change(self.config, {**self.config, **patch})
         self.config.update(patch)
         self.library.embedding_provider_id = str(self.config.get("embedding_provider_id") or "")
         self.generation.checker.provider_id = str(self.config.get("character_check_provider") or "")

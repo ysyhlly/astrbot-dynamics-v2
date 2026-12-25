@@ -18,7 +18,7 @@ from chat_dynamics.sdk.followup import matches_topic
 from ..defaults import DEFAULT_CONFIG
 from ..models import EvidenceTurn, MemoryRecord
 from ..store import UnifiedMemoryStore
-from ..store.cue_sources import VISIBLE_CUE
+from ..store.cue_sources import VISIBLE_CUE, cue_origin
 from .command_helpers import normalize_persona_id
 from .cue_context import inspect_cue
 from .decision_context import compute_speaker_familiarity
@@ -112,6 +112,7 @@ class FollowupQueueService:
         is_private: bool | None = None,
         group_id: str = "",
         source_evidence_ids: Sequence[int] = (),
+        source_memory_id: int | None = None,
         delay_hours: float | None = None,
         ttl_hours: float | None = None,
         now: float | None = None,
@@ -158,6 +159,10 @@ class FollowupQueueService:
                 if not times:
                     return 0
                 anchor = min(ref_now, max(times))
+            origin = cue_origin(self.store, umo, persona_id, ev_ids, source_memory_id, clean_sum, anchor, eff_ttl)
+            if not origin:
+                return 0
+            revision, digest, anchor, eff_ttl = origin
             due_at = anchor + eff_delay * 3600.0
             expires_at = anchor + eff_ttl * 3600.0
             conn.execute(
@@ -166,7 +171,7 @@ class FollowupQueueService:
                 f"AND (expires_at<=? OR expires_at<=due_at OR NOT ({VISIBLE_CUE}))",
                 (ref_now, umo, mid, persona_id, ref_now),
             )
-            if expires_at <= ref_now or self._is_hidden(umo, mid):
+            if expires_at <= max(due_at, ref_now) or self._is_hidden(umo, mid):
                 return 0
             existing = conn.execute(
                 "SELECT id FROM followup_cues WHERE umo=? AND member_id=? AND persona_id=? "
@@ -199,13 +204,14 @@ class FollowupQueueService:
                 """
                 INSERT INTO followup_cues(
                     umo, persona_id, member_id, member_name, is_private, cue_key, series_key, category, summary,
-                    source_evidence_ids_json, due_at, expires_at, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                    source_evidence_ids_json, source_memory_id, source_memory_revision, source_evidence_digest,
+                    due_at, expires_at, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                 """,
                 (
                     umo, persona_id, mid, str(member_name or "").strip()[:80], priv_flag, f"{cue_key}:{uuid.uuid4().hex}", cue_key,
                     str(category or "event")[:32], clean_sum, self.store.dumps_json(ev_ids),
-                    due_at, expires_at, ref_now, ref_now,
+                    source_memory_id or None, revision, digest, due_at, expires_at, ref_now, ref_now,
                 ),
             )
             return int(cur.lastrowid or 0)
@@ -251,6 +257,7 @@ class FollowupQueueService:
                 is_private=is_priv,
                 group_id=group_id,
                 source_evidence_ids=mem.evidence_ids,
+                source_memory_id=mem.id or None,
                 now=now,
             )
             if cid > 0:
@@ -383,6 +390,7 @@ class FollowupQueueService:
         """Ultra-low-frequency proactive followup ONLY in high-familiarity private chats (NEVER group!)."""
         if (
             self.config.get("followup_queue_enabled", True) is False
+            or self.config.get("learning_enabled") is False
             or self.config.get("followup_private_proactive_enabled", True) is False
         ):
             return {"dispatched": False, "reason": "disabled"}
@@ -467,6 +475,7 @@ class FollowupQueueService:
             if not (_DAYTIME_START_HOUR <= datetime.fromtimestamp(check_at).hour < _DAYTIME_END_HOUR):
                 return False
             if (self.config.get("followup_queue_enabled") is False
+                    or self.config.get("learning_enabled") is False
                     or self.config.get("followup_private_proactive_enabled") is False or handle.disposed):
                 return False
             row = self.store.fetchone(
@@ -475,6 +484,7 @@ class FollowupQueueService:
             )
             return bool(row and all(row[k] == cand[k] for k in (
                 "member_id", "persona_id", "summary", "category", "source_evidence_ids_json",
+                "source_memory_id", "source_memory_revision", "source_evidence_digest",
             )) and _eligible(row))
 
         async def _before_segment() -> bool:

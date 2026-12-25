@@ -33,6 +33,7 @@ interface ProjectPart {
 
 interface CreativeProject {
   project_id: string;
+  revision?: number;
   title: string;
   outline?: string;
   status: string;
@@ -145,6 +146,12 @@ const projectModalOpen = ref(false);
 const activeProject = ref<CreativeProject | null>(null);
 const newProjectForm = reactive({ title: "", outline: "", target_parts: 3 });
 const chapterDraft = reactive({ title: "", text: "", section: 1 });
+const chapterBusy = ref(false);
+const chapterChars = computed(() => Array.from(chapterDraft.text).length);
+const chapterError = computed(() => {
+  if (!chapterDraft.text.trim()) return "章节正文不能为空";
+  return chapterChars.value > 1000 ? "每节正文最多 1000 字，请分节保存" : "";
+});
 
 function formatTime(ts?: number): string {
   if (!ts) return "";
@@ -430,41 +437,62 @@ async function openProjectDetail(projectId: string) {
 }
 
 async function actProject(action: string) {
-  if (!activeProject.value) return;
+  const project = activeProject.value;
+  if (!project || chapterBusy.value) return;
+  const editing = action === "write" || action === "revise";
+  if (editing && chapterError.value) {
+    pushToast(chapterError.value, "error");
+    return;
+  }
+  const { title, text, section } = chapterDraft;
+  if (action === "revise" && (!Number.isInteger(section) || section < 1)) {
+    pushToast("请选择要修订的节号", "error");
+    return;
+  }
   if (action === "delete") {
     const ok = await confirmAction({
       title: "删除创作项目",
-      target: activeProject.value.title,
-      message: `确定永久删除创作项目《${activeProject.value.title}》及其全部章节正文吗？`,
+      target: project.title,
+      message: `确定永久删除创作项目《${project.title}》及其全部章节正文吗？`,
       confirmLabel: "确认删除项目",
       danger: true,
       highDanger: true,
     });
     if (!ok) return;
   }
+  chapterBusy.value = true;
   try {
     const res = await apiPost(`${props.apiPrefix}/projects`, {
       persona_id: props.personaId,
-      project_id: activeProject.value.project_id,
+      project_id: project.project_id,
       action,
-      title: chapterDraft.title,
-      text: chapterDraft.text,
-      section: chapterDraft.section,
+      ...(editing ? { expected_revision: project.revision, title, text, section } : {}),
     });
     const updated = unwrapWorld<CreativeProject>(res);
-    if (action === "delete") {
+    if (editing) {
+      const parts = updated?.parts ?? [];
+      const saved = parts[action === "write" ? parts.length - 1 : section - 1];
+      if (updated?.project_id !== project.project_id || saved?.text !== text) {
+        throw new Error("保存结果与提交的正文不一致，已保留输入，请刷新核对");
+      }
+    }
+    if (action === "delete" && activeProject.value === project) {
       projectModalOpen.value = false;
       activeProject.value = null;
-    } else if (updated?.project_id) {
+    } else if (updated?.project_id && activeProject.value === project) {
       activeProject.value = updated;
-      chapterDraft.text = "";
-      chapterDraft.section = (updated.parts?.length ?? 0) + 1;
+      if (editing && chapterDraft.text === text && chapterDraft.section === section && chapterDraft.title === title) {
+        chapterDraft.text = "";
+        chapterDraft.section = (updated.parts?.length ?? 0) + 1;
+      }
     }
     pushToast("项目已更新", "success");
     await loadAll();
     emit("changed");
   } catch (err) {
     pushToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
+  } finally {
+    chapterBusy.value = false;
   }
 }
 
@@ -737,10 +765,14 @@ onMounted(() => {
             <input v-model="chapterDraft.title" class="input" placeholder="章节标题" />
             <input v-model.number="chapterDraft.section" type="number" step="1" min="1" class="input" placeholder="节号" />
           </div>
-          <textarea v-model="chapterDraft.text" class="textarea" placeholder="输入本章正文内容..." />
+          <textarea v-model="chapterDraft.text" class="textarea" placeholder="输入本章正文内容..." :aria-invalid="!!chapterError" />
+          <span class="muted" aria-live="polite">
+            {{ chapterChars }} / 1000 字
+            <strong v-if="chapterDraft.text && chapterError" style="color: var(--ds-danger)">{{ chapterError }}</strong>
+          </span>
           <div class="row">
-            <button class="btn btn-primary btn-sm" @click="actProject('write')">写入新章节</button>
-            <button class="btn btn-sm" @click="actProject('revise')">润色当前节</button>
+            <button class="btn btn-primary btn-sm" :disabled="chapterBusy" @click="actProject('write')">写入新章节</button>
+            <button class="btn btn-sm" :disabled="chapterBusy" @click="actProject('revise')">润色当前节</button>
           </div>
         </div>
       </template>

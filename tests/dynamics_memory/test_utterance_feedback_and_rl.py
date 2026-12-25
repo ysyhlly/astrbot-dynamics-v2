@@ -788,7 +788,7 @@ def test_distill_dual_layer_desensitization_persona_inference_and_cross_group_in
         {
             "group_lessons": [
                 {
-                    "lesson_key": "group_meme_pace",
+                    "lesson_key": "group_meme_pace", "source_feedback_ids": [1, 2, 3],
                     "kind": "rhythm",
                     "situation": "本群晚上聊游戏时",
                     "guidance": "回复控制在两句以内，别抢话。",
@@ -804,21 +804,21 @@ def test_distill_dual_layer_desensitization_persona_inference_and_cross_group_in
             ],
             "persona_global_lessons": [
                 {
-                    "lesson_key": "clean_global_tone",
+                    "lesson_key": "clean_global_tone", "source_feedback_ids": [1, 2, 3],
                     "kind": "tone",
                     "situation": "群友自嘲倒霉时",
                     "guidance": "用轻快幽默的方式简短共情，避免长篇说教。",
                     "confidence": 0.88,
                 },
                 {
-                    "lesson_key": "leaky_member_name",
+                    "lesson_key": "leaky_member_name", "source_feedback_ids": [1, 2, 3],
                     "kind": "do",
                     "situation": "和张铁柱聊天时",
                     "guidance": "顺着张铁柱的段子接梗。",
                     "confidence": 0.8,
                 },
                 {
-                    "lesson_key": "leaky_qq_and_slang",
+                    "lesson_key": "leaky_qq_and_slang", "source_feedback_ids": [1, 2, 3],
                     "kind": "avoid",
                     "situation": "聊到老王暗号时",
                     "guidance": "别提 88776655 或 老王暗号，容易冷场。",
@@ -842,14 +842,18 @@ def test_distill_dual_layer_desensitization_persona_inference_and_cross_group_in
             CultureEntry(umo=umo_a, name="老王暗号", kind="slang", meaning="本群专属黑话", status="approved")
         )
         c1 = _seed_evaluated_case(plugin, umo=umo_a, persona_id="maid_chan", target_member_name="张铁柱", reply_text="回复1", verdict="positive")
-        c2 = _seed_evaluated_case(plugin, umo=umo_a, persona_id="maid_chan", target_member_name="张铁柱", reply_text="回复2", verdict="negative", is_cold_room=True)
-        c3 = _seed_evaluated_case(plugin, umo=umo_a, persona_id="maid_chan", target_member_name="张铁柱", reply_text="回复3", verdict="positive")
+        c2 = _seed_evaluated_case(plugin, umo=umo_a, persona_id="maid_chan", target_member_name="张铁柱", reply_text="回复2", verdict="negative", signal_type="explicit_negative", is_cold_room=True)
+        c3 = _seed_evaluated_case(plugin, umo=umo_a, persona_id="maid_chan", target_member_name="另一个人", target_member_id="u2", replied_at=time.time()-7200, reply_text="回复3", verdict="positive")
 
         # Call distill_lessons with persona_id="" (simulating WebUI button!) -> must infer "maid_chan" from cases
         res = asyncio.run(plugin.runtime.feedback_distill.distill_lessons(umo_a, persona_id="", force=False))
         assert res["distilled_cases"] == 3
-        assert res["global_lessons"] == 1  # only clean_global_tone survives desensitization
-        assert res["group_lessons"] == 3   # group_meme_pace + 2 downgraded leaky globals (bad_redline_lesson dropped)
+        assert res["global_lessons"] == res["group_lessons"] == 0 and res["queued_reviews"] == 4
+        assert not plugin.store.feedback.list_active_lessons(umo_a)
+        scopes = [plugin.runtime.extraction_service.approve_review(row["id"])["lesson"]["scope_type"]
+                  for row in plugin.store.list_reviews(umo_a, domain="learning")["items"]]
+        assert scopes.count("persona_global") == 1  # only clean_global_tone survives desensitization
+        assert scopes.count("group") == 3   # group_meme_pace + 2 downgraded leaky globals (bad_redline_lesson dropped)
 
         # Verify cases marked distilled
         assert plugin.store.feedback.get_feedback(c1.id).distilled is True  # type: ignore[union-attr]
@@ -904,7 +908,7 @@ def test_distill_review_queue_approve_and_rollback_flow(tmp_path: Path) -> None:
     )
     try:
         umo = "qq:GroupMessage:7101"
-        _seed_evaluated_case(plugin, umo=umo, persona_id="p1", reply_text="硬接旧话题", verdict="negative", is_cold_room=True)
+        _seed_evaluated_case(plugin, umo=umo, persona_id="p1", reply_text="硬接旧话题", verdict="negative", signal_type="explicit_negative", is_cold_room=True)
         res = asyncio.run(plugin.runtime.feedback_distill.distill_lessons(umo, persona_id="p1", force=True))
         assert res["queued_reviews"] == 1 and res["group_lessons"] == 0
 
@@ -962,7 +966,7 @@ def test_idle_tick_background_feedback_eval_and_distill(tmp_path: Path) -> None:
                 "group_lessons": [],
                 "persona_global_lessons": [
                     {
-                        "lesson_key": "idle_distilled_rule",
+                        "lesson_key": "idle_distilled_rule", "source_feedback_ids": [1, 2],
                         "kind": "do",
                         "situation": "日常闲聊",
                         "guidance": "保持轻松短句互动。",
@@ -982,7 +986,7 @@ def test_idle_tick_background_feedback_eval_and_distill(tmp_path: Path) -> None:
     try:
         umo = "qq:GroupMessage:7201"
         # Seed 2 already-evaluated undistilled cases + 1 matured pending case -> eval brings undistilled to 3 -> triggers distill!
-        _seed_evaluated_case(plugin, umo=umo, persona_id="p_idle", reply_text="已评案例1", verdict="positive")
+        _seed_evaluated_case(plugin, umo=umo, persona_id="p_idle", reply_text="已评案例1", verdict="positive", target_member_id="u2", replied_at=time.time()-7200)
         _seed_evaluated_case(plugin, umo=umo, persona_id="p_idle", reply_text="已评案例2", verdict="positive")
         plugin.store.feedback.create_pending_utterance(
             UtteranceFeedback(umo=umo, persona_id="p_idle", reply_text="测试空闲评估", replied_at=time.time() - 400.0)
@@ -997,6 +1001,9 @@ def test_idle_tick_background_feedback_eval_and_distill(tmp_path: Path) -> None:
 
         asyncio.run(_drive_idle())
         assert calls == ["eval", "distill"]
+        assert not plugin.store.feedback.list_active_lessons(umo)
+        pending, = plugin.store.list_reviews(umo, domain="learning")["items"]
+        plugin.runtime.extraction_service.approve_review(pending["id"])
         stats = plugin.store.feedback.get_stats(umo=umo, persona_id="p_idle")
         assert stats["evaluated"] == 3 and stats["pending"] == 0 and stats["lessons_global"] == 1
     finally:
@@ -1341,6 +1348,9 @@ def test_all_12_feedback_rest_api_endpoints_and_stats_contract(tmp_path: Path) -
                     },
                 )
             )
+        with pytest.raises(ValueError, match="多成员"):
+            asyncio.run(hub.panel.dispatch("POST", f"{API_PREFIX}/feedback/lessons/update",
+                                           body={"lesson_id": lesson_id, "scope_type": "persona_global"}))
         upd = asyncio.run(
             hub.panel.dispatch(
                 "POST",
@@ -1348,7 +1358,7 @@ def test_all_12_feedback_rest_api_endpoints_and_stats_contract(tmp_path: Path) -
                 body={
                     "lesson_id": lesson_id,
                     "kind": "tone",
-                    "scope_type": "persona_global",
+                    "scope_type": "group",
                     "status": "active",
                     "situation": "轻松闲聊时",
                     "guidance": "语气轻快简短，控制在两句话以内。",
@@ -1357,7 +1367,7 @@ def test_all_12_feedback_rest_api_endpoints_and_stats_contract(tmp_path: Path) -
                 },
             )
         )
-        assert upd["lesson"]["revision"] == 2 and upd["lesson"]["scope_type"] == "persona_global"
+        assert upd["lesson"]["revision"] == 2 and upd["lesson"]["scope_type"] == "group" and upd["lesson"]["member_id"] == "u_wang"
         assert len(upd["revisions"]) == 2
 
         # 8. GET /feedback/lessons/revisions

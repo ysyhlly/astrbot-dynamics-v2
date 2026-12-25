@@ -74,61 +74,54 @@ class RelationStore:
         member_a: str,
         member_b: str,
         *,
-        score: float = 0.0,
-        hits: int = 0,
-        friendly_score: float = 0.0,
-        hostile_score: float = 0.0,
+        score: float | None = None,
+        hits: int | None = None,
+        friendly_score: float | None = None,
+        hostile_score: float | None = None,
         directed_hits: int | None = None,
         reply_hits: int | None = None,
         at_hits: int | None = None,
-        active_days: int = 0,
-        reasons: str = "",
+        active_days: int | None = None,
+        reasons: str | None = None,
         last_ts: float | None = None,
+        update_only: bool = False,
     ) -> dict[str, Any]:
         pa, pb = _canonical_pair(member_a, member_b)
-        if not pa or not pb or pa == pb:
-            raise ValueError("member_a and member_b must be two distinct non-empty IDs.")
-        ts = time.time() if last_ts is None else float(last_ts)
+        if not umo.strip() or not pa or not pb or pa == pb:
+            raise ValueError("Select a conversation and two distinct members.")
+        key = (umo, pa, pb)
+        # Write only supplied fields. A note edit cannot round scores or undo
+        # interactions that arrived after the editor loaded the original row.
+        changes = {
+            "score": score, "hits": hits, "friendly_score": friendly_score, "hostile_score": hostile_score,
+            "directed_hits": directed_hits, "reply_hits": reply_hits, "at_hits": at_hits, "active_days": active_days,
+            "reasons": str(reasons)[:240] if reasons is not None else None, "last_ts": last_ts,
+        }
+        fields = [k for k, v in changes.items() if v is not None]
         with self.store.transaction() as conn:
-            existing = conn.execute(
-                "SELECT directed_hits, reply_hits, at_hits FROM social_relations WHERE umo = ? AND member_a = ? AND member_b = ?",
-                (umo, pa, pb),
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            if conn.execute(
+                "SELECT 1 FROM privacy_hides WHERE umo=? AND target_type='member' AND target_id IN (?,?)", key,
+            ).fetchone():
+                raise ValueError("成员已隐藏，无法修改关系。")
+            if not update_only:
+                conn.execute("""
+                    INSERT INTO social_relations(umo,member_a,member_b,last_ts) VALUES(?,?,?,?)
+                    ON CONFLICT(umo,member_a,member_b) DO NOTHING
+                """, (*key, time.time()))
+            if fields:
+                assignments = ", ".join(f"{field}=?" for field in fields)
+                conn.execute(
+                    f"UPDATE social_relations SET {assignments} WHERE umo=? AND member_a=? AND member_b=?",
+                    (*(changes[k] for k in fields), *key),
+                )
+            row = conn.execute(
+                "SELECT * FROM social_relations WHERE umo=? AND member_a=? AND member_b=?", key,
             ).fetchone()
-            eff_directed = int(directed_hits) if directed_hits is not None else (int(existing["directed_hits"]) if existing else 0)
-            eff_reply = int(reply_hits) if reply_hits is not None else (int(existing["reply_hits"]) if existing else 0)
-            eff_at = int(at_hits) if at_hits is not None else (int(existing["at_hits"]) if existing else 0)
-            conn.execute(
-                """
-                INSERT INTO social_relations(
-                    umo, member_a, member_b, score, hits, friendly_score, hostile_score,
-                    directed_hits, reply_hits, at_hits, active_days, reasons, last_ts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(umo, member_a, member_b) DO UPDATE SET
-                    score = excluded.score,
-                    hits = excluded.hits,
-                    friendly_score = excluded.friendly_score,
-                    hostile_score = excluded.hostile_score,
-                    directed_hits = excluded.directed_hits,
-                    reply_hits = excluded.reply_hits,
-                    at_hits = excluded.at_hits,
-                    active_days = excluded.active_days,
-                    reasons = excluded.reasons,
-                    last_ts = excluded.last_ts
-                """,
-                (
-                    umo, pa, pb, float(score), int(hits), float(friendly_score), float(hostile_score),
-                    eff_directed, eff_reply, eff_at, int(active_days), str(reasons)[:240], ts,
-                ),
-            )
-        return self._format_row(
-            {
-                "umo": umo, "member_a": pa, "member_b": pb, "score": float(score), "hits": int(hits),
-                "friendly_score": float(friendly_score), "hostile_score": float(hostile_score),
-                "directed_hits": eff_directed, "reply_hits": eff_reply, "at_hits": eff_at,
-                "active_days": int(active_days), "reasons": str(reasons)[:240], "last_ts": ts,
-            },
-            self._load_name_map(umo),
-        )
+            if row is None:
+                raise ValueError("该会话的关系记录已不存在，请刷新后重试。")
+            return self._format_row(dict(row), self._load_name_map(umo))
 
     def record_turn_interaction(
         self,
@@ -219,6 +212,8 @@ class RelationStore:
         umo: str = "",
         *,
         member_id: str = "",
+        member_a: str = "",
+        member_b: str = "",
         query: str = "",
         limit: int = 50,
         offset: int = 0,
@@ -237,6 +232,12 @@ class RelationStore:
         if member_id:
             clauses.append("(member_a = ? OR member_b = ?)")
             params.extend([member_id, member_id])
+        if member_a or member_b:
+            pa, pb = _canonical_pair(member_a, member_b)
+            if not umo or not pa or not pb or pa == pb:
+                raise ValueError("查询指定关系需要选择会话和两位成员。")
+            clauses.append("member_a = ? AND member_b = ?")
+            params.extend((pa, pb))
         if query:
             q_low = query.casefold()
             matched_ids = [uid for (u, uid), nm in name_map.items() if (not umo or u == umo) and q_low in nm.casefold()]
@@ -292,7 +293,8 @@ class RelationStore:
             if r["member_name"]:
                 names[(str(r["umo"]), str(r["member_id"]))] = str(r["member_name"])
         for r in self.store.fetchall(
-            f"SELECT umo, sender_id, sender_name FROM evidence {where} ORDER BY timestamp DESC, id DESC LIMIT 2000",
+            "SELECT umo, sender_id, sender_name FROM evidence WHERE hidden=0 "
+            + ("AND umo=? " if umo else "") + "ORDER BY timestamp DESC, id DESC LIMIT 2000",
             params,
         ):
             key = (str(r["umo"]), str(r["sender_id"]))

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from ..sdk import SQLiteStore
+from ..sdk.usage import token_total
 
 _RETENTION_SECONDS = 30 * 86400.0
 _RANGE_WINDOWS: dict[str, float | None] = {"24h": 86400.0, "7d": 7 * 86400.0, "30d": 30 * 86400.0, "all": None}
@@ -72,6 +73,8 @@ class TokenUsageStore:
             for column, kind in {
                 "cached_tokens": "INTEGER", "background": "INTEGER", "estimated_cost": "REAL",
                 "locality": "TEXT DEFAULT 'unknown'", "usage_source": "TEXT DEFAULT 'legacy'",
+                "reported_total_tokens": "INTEGER", "total_source": "TEXT DEFAULT 'legacy'",
+                "usage_scope": "TEXT DEFAULT 'unknown'",
             }.items():
                 if column not in existing:
                     conn.execute(f"ALTER TABLE token_usage_log ADD COLUMN {column} {kind}")
@@ -93,13 +96,18 @@ class TokenUsageStore:
         g = rec.get if isinstance(rec, dict) else lambda k, d=None: getattr(rec, k, d)
         now = float(g("created_at", 0.0) or time.time())
         p_tok, c_tok = max(0, int(g("prompt_tokens", 0) or 0)), max(0, int(g("completion_tokens", 0) or 0))
-        t_tok = max(p_tok + c_tok, int(g("total_tokens", 0) or 0))
+        raw = g("reported_total_tokens") if g("total_source") in {"derived", "estimated", "reported", "inconsistent"} else g("total_tokens")
+        t_tok, reported, source = token_total(p_tok, c_tok, raw, bool(g("estimated", True)))
+        if g("total_source") == "inconsistent":
+            source = "inconsistent"
+        scope = "session" if str(g("umo") or "").strip() else ("public" if g("usage_scope") == "public" else "unknown")
         policy = self._policy
         if policy is not None and g("background") is None:
             # JEV and other host adapters can write directly, outside the SDK gateway.
             record = SimpleNamespace(
                 provider_id=g("provider_id", ""), model=g("model", ""), call_type=g("call_type", "chat"),
                 prompt_tokens=p_tok, completion_tokens=c_tok, total_tokens=t_tok, cached_tokens=g("cached_tokens"),
+                total_source=source,
                 locality="unknown", estimated_cost=None, background=False,
                 usage_source=("estimated" if g("estimated", True) else "reported") if t_tok else "unknown",
             )
@@ -117,22 +125,23 @@ class TokenUsageStore:
                     plugin_id, call_type, provider_id, model, umo,
                     prompt_tokens, completion_tokens, total_tokens,
                     latency_ms, estimated, ok, error, created_at,
-                    cached_tokens, background, estimated_cost, locality, usage_source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    cached_tokens, background, estimated_cost, locality, usage_source,
+                    reported_total_tokens, total_source, usage_scope
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(g("plugin_id", "chat_dynamics") or "chat_dynamics")[:64],
                     str(g("call_type", "chat") or "chat")[:64],
-                    str(g("provider_id", "") or "")[:128],
-                    str(g("model", "") or "")[:128],
+                    str(g("provider_id", "") or ""),
+                    str(g("model", "") or ""),
                     str(g("umo", "") or "").strip(),
                     p_tok, c_tok, t_tok,
                     max(0, int(g("latency_ms", 0) or 0)),
                     1 if bool(g("estimated", True)) else 0,
                     1 if bool(g("ok", True)) else 0,
                     str(g("error", "") or "")[:200],
-                    now, g("cached_tokens"), g("background"), g("estimated_cost"),
-                    g("locality", "unknown"), g("usage_source", "legacy"),
+                    now, g("cached_tokens"), g("background"), None if source == "inconsistent" else g("estimated_cost"),
+                    g("locality", "unknown"), g("usage_source", "legacy"), reported, source, scope,
                 ),
             )
             if self._writes_since_prune >= 50:
@@ -166,7 +175,11 @@ class TokenUsageStore:
         plugin_titles: dict[str, str] | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
-        cur = time.time() if now is None else float(now)
+        # Totals, chart and recent rows must refer to the same database snapshot.
+        with self.usage_transaction():
+            return self._query_stats(range_key, plugin_id, umo, plugin_titles, time.time() if now is None else float(now))
+
+    def _query_stats(self, range_key, plugin_id, umo, plugin_titles, cur):
         rk = range_key if range_key in _RANGE_WINDOWS else "24h"
         clauses, params = ["created_at <= ?"], [cur]
         if (window := _RANGE_WINDOWS[rk]) is not None:
@@ -189,6 +202,7 @@ class TokenUsageStore:
                 COALESCE(SUM(completion_tokens), 0) AS c,
                 COALESCE(SUM(total_tokens), 0) AS t,
                 COUNT(*) AS cnt,
+                COUNT(CASE WHEN total_source='inconsistent' THEN 1 END) AS inconsistent,
                 COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS errs,
                 COALESCE(AVG(latency_ms), 0.0) AS avg_lat,
                 COALESCE(SUM(CASE WHEN estimated != 0 THEN 1 ELSE 0 END), 0) AS est
@@ -247,21 +261,30 @@ class TokenUsageStore:
             for r in model_rows
         ]
 
-        umo_where = f"{where} AND TRIM(umo) != ''" if where else "WHERE TRIM(umo) != ''"
         umo_rows = self._store.fetchall(
             f"""
-            SELECT TRIM(umo) AS u, COUNT(*) AS calls, COALESCE(SUM(total_tokens), 0) AS tt
-            FROM token_usage_log {umo_where}
-            GROUP BY u ORDER BY tt DESC LIMIT 15
+            SELECT TRIM(COALESCE(umo,'')) AS u, COUNT(*) AS calls, COALESCE(SUM(total_tokens), 0) AS tt,
+                   CASE WHEN TRIM(COALESCE(umo,''))<>'' THEN 'session'
+                        WHEN usage_scope='public' THEN 'public' ELSE 'unknown' END AS scope
+            FROM token_usage_log {where}
+            GROUP BY u, scope ORDER BY tt DESC
             """,
             params,
         )
-        by_umo = [{"umo": str(r["u"]), "calls": int(r["calls"]), "total_tokens": int(r["tt"])} for r in umo_rows]
+        by_umo = [{"umo": str(r["u"]), "scope": r["scope"], "calls": int(r["calls"]), "total_tokens": int(r["tt"])} for r in umo_rows]
 
-        sql_fmt = "%Y-%m-%d %H" if rk == "24h" else "%Y-%m-%d"
+        if window is None:
+            bucket = "strftime('%Y-%m-%d', created_at, 'unixepoch', 'localtime')"
+            bucket_args = []
+        else:
+            # Relative bins use elapsed seconds so clock changes cannot create
+            # gaps. The inclusive upper endpoint belongs to the final bin.
+            width = 3600 if rk == "24h" else 86400
+            bucket = "MIN(?, CAST((created_at - ?) / ? AS INTEGER))"
+            bucket_args = [int(window / width) - 1, cur - window, width]
         series_rows = self._store.fetchall(
             f"""
-            SELECT strftime('{sql_fmt}', created_at, 'unixepoch', 'localtime') AS bucket,
+            SELECT {bucket} AS bucket,
                    COALESCE(SUM(prompt_tokens), 0) AS pt,
                    COALESCE(SUM(completion_tokens), 0) AS ct,
                    COALESCE(SUM(total_tokens), 0) AS tt,
@@ -269,7 +292,7 @@ class TokenUsageStore:
             FROM token_usage_log {where}
             GROUP BY bucket
             """,
-            params,
+            [*bucket_args, *params],
         )
         recent_rows = self._store.fetchall(
             f"SELECT * FROM token_usage_log {where} ORDER BY created_at DESC LIMIT 30",
@@ -284,6 +307,7 @@ class TokenUsageStore:
                 "avg_latency_ms": round(float(sum_row.get("avg_lat") or 0.0), 1) if tot_calls else 0.0,
                 "today_tokens": today["today_tokens"], "today_calls": today["today_calls"],
                 "estimated_calls": int(sum_row.get("est") or 0),
+                "inconsistent_total_calls": int(sum_row.get("inconsistent") or 0),
             },
             "by_plugin": by_plugin,
             "by_model": by_model,
@@ -299,6 +323,8 @@ class TokenUsageStore:
                     "created_at": float(r["created_at"]), "cached_tokens": r["cached_tokens"],
                     "background": None if r["background"] is None else bool(r["background"]),
                     "locality": r["locality"], "estimated_cost": r["estimated_cost"], "usage_source": r["usage_source"],
+                    "reported_total_tokens": r["reported_total_tokens"], "total_source": r["total_source"],
+                    "usage_scope": "session" if r["umo"] else r["usage_scope"],
                 }
                 for r in recent_rows
             ],
@@ -306,26 +332,33 @@ class TokenUsageStore:
 
     @staticmethod
     def _build_series(rows: list[dict[str, Any]], rk: str, now: float) -> list[dict[str, Any]]:
-        buckets: dict[str, dict[str, Any]] = {}
-        if rk == "24h":
-            base = datetime.datetime.fromtimestamp(now).replace(minute=0, second=0, microsecond=0)
-            for off in range(23, -1, -1):
-                dt = base - datetime.timedelta(hours=off)
-                k = dt.strftime("%Y-%m-%d %H")
-                buckets[k] = {"bucket": k, "label": dt.strftime("%H:00"), "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0}
-        else:
-            days, base_d = (7 if rk == "7d" else 30), datetime.date.fromtimestamp(now)
-            for off in range(days - 1, -1, -1):
-                d = base_d - datetime.timedelta(days=off)
-                k = d.isoformat()
-                buckets[k] = {"bucket": k, "label": d.strftime("%m-%d"), "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0}
-        for r in rows:
-            if (b := buckets.get(str(r.get("bucket") or ""))) is not None:
-                b["prompt_tokens"] += int(r.get("pt") or 0)
-                b["completion_tokens"] += int(r.get("ct") or 0)
-                b["total_tokens"] += int(r.get("tt") or 0)
-                b["calls"] += int(r.get("cnt") or 0)
-        return list(buckets.values())
+        def point(row, key, label):
+            return {
+                "bucket": key, "label": label, "prompt_tokens": int(row.get("pt") or 0),
+                "completion_tokens": int(row.get("ct") or 0), "total_tokens": int(row.get("tt") or 0),
+                "calls": int(row.get("cnt") or 0),
+            }
+
+        grouped = {row["bucket"]: row for row in rows}
+        window = _RANGE_WINDOWS[rk]
+        if window is None:
+            # Rows past the rolling retention cutoff can still exist until the
+            # next pruning batch. Include them without filling unbounded gaps.
+            today = datetime.date.fromtimestamp(now)
+            days = {(today - datetime.timedelta(days=i)).isoformat() for i in range(30)}
+            days.update(key for key in grouped if key)
+            result = [point(grouped.get(k, {}), k, k[5:]) for k in sorted(days)]
+            if None in grouped:
+                result.insert(0, point(grouped[None], "unknown", "时间未知"))
+            return result
+        width = 3600 if rk == "24h" else 86400
+        result = []
+        for i in range(int(window / width)):
+            start = now - window + i * width
+            dt = datetime.datetime.fromtimestamp(start).astimezone()
+            label = dt.strftime("%H:%M" if rk == "24h" else "%m-%d")
+            result.append(point(grouped.get(i, {}), dt.isoformat(timespec="seconds"), label))
+        return result
 
     def reset(self) -> int:
         with self._store.transaction() as conn:

@@ -86,7 +86,7 @@
           "type": "bool",
           "default": false,
           "label": "控制台显示消息正文",
-          "hint": "默认关闭以减少群聊内容暴露；开启后管理员控制台详情会显示截断后的 DAG 和最近回复正文。",
+          "hint": "默认关闭，隐藏对话图、最近回复和决策快照（含回放、备注、引用）正文。普通快照导出始终隐藏正文，开启后可为单个会话另行确认原文导出。记忆管理等独立数据页不受此开关控制。",
           "tier": "advanced"
         },
         {
@@ -1188,7 +1188,7 @@
           "type": "bool",
           "default": false,
           "label": "允许理解接话（默认关）",
-          "hint": "在本地识图开启后，按当前发言和引用选择图片。闲聊中无关的配图不自动读取。",
+          "hint": "按当前发言和引用选择图片。闲聊中无关的配图不自动读取。使用 Astra 还需要单独授权识图范围。",
           "tier": "advanced"
         },
         {
@@ -1635,7 +1635,21 @@
           "type": "string",
           "default": "",
           "label": "系列共享视觉多模态模型（可选）",
-          "hint": "选择已验证的本机视觉服务。能力与实际地址均须符合本地档案，异常时不转发原图。",
+          "hint": "支持已验证的本机视觉服务。夏目安安也可选择已配置的 GPT-6.3 Astra 并单独开启下方授权。识图失败时不向其他模型转发图片。",
+          "tier": "advanced"
+        },
+        {
+          "key": "astra_vision_scope",
+          "type": "string",
+          "default": "off",
+          "label": "安安 · Astra 识图范围",
+          "hint": "Astra 会通过当前网关把选中的图片发送给上游服务。只用于回复，保留严格隐私和拒绝识图限制。不会自动上传群内所有图片，也不用于表情收录。群视频另设开关。",
+          "options": ["off", "groups", "groups_private"],
+          "labels": {
+            "off": "关闭 Astra 识图",
+            "groups": "仅群聊中发给安安的图片",
+            "groups_private": "群聊和私聊中发给安安的图片"
+          },
           "tier": "advanced"
         },
         {
@@ -1660,8 +1674,18 @@
           "key": "media_video_vision",
           "type": "bool",
           "default": false,
-          "label": "本地视频帧描述",
-          "hint": "仅在跨媒体资料开启且本地视觉模型验证通过后描述帧画面。",
+          "label": "允许视频抽帧",
+          "hint": "允许本机抽取视频画面。启用 Astra 群视频还需要开启识图范围和跨媒体宿主模式。",
+          "tier": "advanced"
+        },
+        {
+          "key": "astra_group_video",
+          "type": "string",
+          "default": "off",
+          "label": "安安 · Astra 群视频",
+          "hint": "仅在群里回应时读取本轮直接发送或引用的 QQ 视频。每次一段，最长 2 分钟、最大 32 MiB。本机抽帧，按选择把采样画面和可选音轨发给 Astra。关闭时不向 Astra 发送视频资料。",
+          "options": ["off", "frames", "av"],
+          "labels": {"off": "关闭", "frames": "只看画面", "av": "看画面并听声音"},
           "tier": "advanced"
         },
         {

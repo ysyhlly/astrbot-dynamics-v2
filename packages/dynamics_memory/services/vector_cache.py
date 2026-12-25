@@ -156,7 +156,7 @@ class MemoryVectorCache:
 
     def __init__(self, *, max_mb: float = 64.0, force_fallback: bool = False) -> None:
         self._lock = threading.RLock()
-        self._entries: OrderedDict[tuple[tuple[str, ...], str], _CacheEntry] = OrderedDict()
+        self._entries: OrderedDict[tuple[tuple[str, ...], str, tuple | None], _CacheEntry] = OrderedDict()
         self._total_bytes: int = 0
         self._max_bytes: int = max(0, int(float(max_mb) * 1024 * 1024))
         self._force_fallback = bool(force_fallback)
@@ -196,7 +196,7 @@ class MemoryVectorCache:
             self._total_bytes = max(0, self._total_bytes - evicted.byte_size)
             self._evictions += 1
 
-    def _put(self, key: tuple[tuple[str, ...], str], entry: _CacheEntry) -> None:
+    def _put(self, key: tuple[tuple[str, ...], str, tuple | None], entry: _CacheEntry) -> None:
         with self._lock:
             old = self._entries.pop(key, None)
             if old is not None:
@@ -219,7 +219,8 @@ class MemoryVectorCache:
         if not umos:
             return []
 
-        key = (tuple(sorted(umos)), str(persona_id or ""))
+        space = getattr(query_vec, "space", None)
+        key = (tuple(sorted(umos)), str(persona_id or ""), space)
         priv_fn = getattr(store, "get_privacy_revision", None)
         version = (int(getattr(store, "vector_version", 0)), int(priv_fn(umos)) if callable(priv_fn) else 0)
         np_mod = None if self._force_fallback else _lazy_numpy()
@@ -234,7 +235,7 @@ class MemoryVectorCache:
         if entry is None:
             with self._lock:
                 self._misses += 1
-            rows = store.fetch_memory_vector_rows(umos, persona_id=persona_id, limit=fetch_limit)
+            rows = store.fetch_memory_vector_rows(umos, persona_id=persona_id, limit=fetch_limit, space=space)
             entry = _build_entry(rows, version, np_mod=np_mod)
             self._put(key, entry)
 

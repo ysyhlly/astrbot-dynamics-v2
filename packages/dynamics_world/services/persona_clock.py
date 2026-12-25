@@ -20,6 +20,7 @@ from ..store import WorldSQLiteStore
 from .schedule_rollover import rollover_daily_plan_if_needed, settle_body_and_active_slot
 
 _QUIET_RE = re.compile(r"^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$")
+_MAX_CHAPTER_CHARS = 1000
 
 
 def parse_quiet_hours(spec: str) -> tuple[int, int] | None:
@@ -84,7 +85,7 @@ class PersonaClockService:
         self.narrative_provider_id = str(cfg.get("narrative_provider_id") or "").strip()
         if new_tz != old_tz or new_qh != old_qh:
             for pid in self.store.list_personas():
-                clk = self.store.get_clock(pid)
+                clk = self.store.get_clock(pid, default_tz=old_tz, default_quiet_hours=old_qh)
                 changed = False
                 if new_tz != old_tz and (not clk.timezone or clk.timezone == old_tz):
                     clk.timezone = new_tz
@@ -97,12 +98,9 @@ class PersonaClockService:
                     self.store.save_clock(clk)
 
     def get_state(self, persona_id: str) -> PersonaClockState:
-        clock = self.store.get_clock(persona_id)
-        if not clock.timezone:
-            clock.timezone = self.default_tz
-        if not clock.quiet_hours:
-            clock.quiet_hours = self.default_quiet_hours
-        return clock
+        return self.store.get_clock(
+            persona_id, default_tz=self.default_tz, default_quiet_hours=self.default_quiet_hours
+        )
 
     def transition(
         self,
@@ -368,10 +366,6 @@ class PersonaClockService:
         dedupe_key: str = "",
     ) -> OutreachIntent:
         now = time.time()
-        if self.outreach_hourly_budget > 0:
-            recent = [r for r in self.store.list_outreach(persona_id) if (now - float(r.get("created_at") or 0.0)) < 3600.0]
-            if len(recent) >= self.outreach_hourly_budget:
-                raise ValueError(f"本小时外联意图已达上限（{self.outreach_hourly_budget}）")
         targets = [str(x).strip() for x in (target_umos or ([target_umo] if target_umo else [])) if str(x).strip()]
         scope = str(audience_scope or "").strip() or (f"umo:{targets[0]}" if targets else "free")
         intent = OutreachIntent(
@@ -393,7 +387,11 @@ class PersonaClockService:
             dedupe_key=str(dedupe_key or "")[:200],
             updated_at=now,
         )
-        return self.store.save_outreach(intent)
+        with self.store.transaction():
+            budget = self.outreach_hourly_budget
+            if budget > 0 and self.store.count_recent_outreach(persona_id, intent.target_umo, now=now) >= budget:
+                raise ValueError(f"本小时外联意图已达上限（{budget}）")
+            return self.store.save_outreach(intent)
 
     def update_outreach_status(self, persona_id: str, intent_id: str, status: str) -> dict[str, Any] | None:
         if status not in OUTREACH_STATUSES:
@@ -437,6 +435,11 @@ class PersonaClockService:
         proj = self.store.get_project(project_id)
         if proj is None:
             raise KeyError(f"Project not found: {project_id}")
+        if action in {"write", "revise"}:
+            if not text or not text.strip():
+                raise ValueError("章节正文不能为空")
+            if len(text) > _MAX_CHAPTER_CHARS:
+                raise ValueError(f"每节正文最多 {_MAX_CHAPTER_CHARS} 字，当前 {len(text)} 字，请分节保存")
         if action == "pause":
             proj.status = "paused"
         elif action == "resume":
@@ -447,7 +450,7 @@ class PersonaClockService:
             if len(proj.parts) >= proj.target_parts:
                 raise ValueError("初稿段落已齐，请修订或定稿")
             num = len(proj.parts) + 1
-            proj.parts.append({"number": num, "title": title or f"第{num}段", "text": text[:1000], "revised": False})
+            proj.parts.append({"number": num, "title": title or f"第{num}段", "text": text, "revised": False})
             proj.stage = "revision" if len(proj.parts) >= proj.target_parts else "draft"
         elif action == "revise":
             idx = max(1, int(section)) - 1
@@ -455,7 +458,7 @@ class PersonaClockService:
                 raise ValueError("段落编号不存在")
             part = proj.parts[idx]
             part.setdefault("draft", part.get("text", ""))
-            part.update(text=text[:1000], revised=True, revision=text[:1000], revised_at=time.time())
+            part.update(text=text, revised=True, revision=text, revised_at=time.time())
             proj.stage = "ready" if all(p.get("revised") or p.get("revision") for p in proj.parts) else "revision"
         elif action == "finish":
             proj.status = "completed"

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 from ..adapters.bilibili import parse_bilibili_video_ref
@@ -75,6 +77,14 @@ async def run_tool_take_life_snapshot(
 ) -> str:
     if err := cmd_svc._check_world_enabled():
         return err
+    try:
+        from chat_dynamics.sdk.snapshot_turn import current
+    except ImportError:  # Older Core versions keep the original gallery-only behavior.
+        binding = None
+    else:
+        binding = current()
+    if binding is not None and not binding.claim(umo, sender_id, persona_id):
+        return "本轮不能再次拍照。不要重试或声称又发了一张。"
     cd_key = umo or f"tool:{sender_id or persona_id or 'anon'}"
     res = await cmd_svc.cmd_life_snapshot(
         persona_id=persona_id,
@@ -88,7 +98,17 @@ async def run_tool_take_life_snapshot(
     text = str(res.get("text") or "随手拍生成失败。")
     snap = res.get("snapshot") if isinstance(res.get("snapshot"), dict) else {}
     if res.get("ok") and snap.get("renderer") == "visual_media":
-        return f"{text}\n（随手拍图片已生成并存入画廊；如需在聊天中直接发送原图，可使用 /随手拍 指令。）"
+        # Never send directly. The current reply can still be interrupted or cancelled.
+        handle = getattr(cmd_svc.snapshot, "handle", None)
+        path = str(snap.get("file_path") or "").strip()
+        job_id = str(snap.get("job_id") or "").strip()
+        if (binding is not None and path and job_id and Path(path).suffix.lower() in {".jpg", ".png", ".jpeg", ".webp"}
+                and await asyncio.to_thread(Path(path).is_file) and not getattr(handle, "disposed", False)):
+            if binding.attach(path, job_id):
+                return "随手拍已保存到画廊，照片已附在本轮回复中，等待发送。用一句口语配文即可，不要重复拍摄。"
+        return "随手拍已存入画廊，但未附到当前回复。不要说已经发出，也不要重复拍摄。"
+    if res.get("ok"):
+        return f"{text}\n本次没有生成照片。不要声称已拍摄或发送，也不要重复拍摄。"
     return text
 
 

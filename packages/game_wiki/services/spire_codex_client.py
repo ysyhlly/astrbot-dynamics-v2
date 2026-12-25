@@ -3,38 +3,40 @@
 from __future__ import annotations
 
 import asyncio
-import re
+import time
 from collections.abc import Callable
+from contextvars import ContextVar
+from functools import wraps
 from typing import Any
 
 import httpx
 
 from ..defaults import USER_AGENT, WikiSourceSpec, validate_public_http_url
 from ..store import WikiCacheStore
+from ..store.cache_keys import SourceKeys
+from .codex_catalog import CATEGORIES, Catalog, CatalogPart
+from .codex_catalog import clean_codex_text as _clean_codex_text
+from .search_results import SearchHits
+from .singleflight import Flights
 
-_CODEX_CATEGORIES: tuple[tuple[str, str], ...] = (
-    ("cards", "卡牌"),
-    ("relics", "遗物"),
-    ("characters", "角色"),
-    ("monsters", "怪物"),
-    ("potions", "药水"),
-    ("events", "事件"),
-    ("powers", "能力/状态"),
-    ("enchantments", "附魔"),
-    ("keywords", "关键词"),
-)
-
-_COLOR_TAG_RE = re.compile(r"\[/?(?:gold|blue|green|red|purple|orange|b|i|sine|jitter|rainbow)[^\]]*\]", re.IGNORECASE)
-_ENERGY_TAG_RE = re.compile(r"\[energy:(\d+)\]", re.IGNORECASE)
-_STAR_TAG_RE = re.compile(r"\[star:(\d+)\]", re.IGNORECASE)
+_REQUEST_CATALOGS: ContextVar[dict[tuple, Catalog] | None] = ContextVar("wiki_request_catalogs", default=None)
+_RETRY_SECONDS = 30.0
 
 
-def _clean_codex_text(raw: Any) -> str:
-    txt = str(raw or "")
-    txt = _ENERGY_TAG_RE.sub(r"[\1能量]", txt)
-    txt = _STAR_TAG_RE.sub(r"[\1星辉]", txt)
-    txt = _COLOR_TAG_RE.sub("", txt)
-    return txt.strip()
+def catalog_request(method):
+    """Keep one snapshot across lookup, fuzzy resolution and rewrites, including force_refresh."""
+
+    @wraps(method)
+    async def wrapped(*args, **kwargs):
+        if _REQUEST_CATALOGS.get() is not None:
+            return await method(*args, **kwargs)
+        token = _REQUEST_CATALOGS.set({})
+        try:
+            return await method(*args, **kwargs)
+        finally:
+            _REQUEST_CATALOGS.reset(token)
+
+    return wrapped
 
 
 def _format_entity_markdown(category: str, cat_label: str, item: dict[str, Any], en_item: dict[str, Any] | None = None) -> str:
@@ -113,6 +115,8 @@ class SpireCodexClient:
         self.cache = cache
         self._proxy_getter = proxy_getter
         self._ttl_getter = ttl_getter
+        self._flights = Flights()
+        self._retry_at: dict[str, float] = {}
         self._client: httpx.AsyncClient | None = None
         self._client_proxy: str = ""
 
@@ -143,110 +147,91 @@ class SpireCodexClient:
         return self._client
 
     async def aclose(self) -> None:
+        await self._flights.close()
+        self._retry_at.clear()
         client, self._client = self._client, None
         if client is not None and not client.is_closed:
             await client.aclose()
 
     async def _fetch_category(
         self, source: WikiSourceSpec, category: str, lang: str, *, force_refresh: bool = False
-    ) -> list[dict[str, Any]]:
-        ckey = f"spire_codex:{lang}:{category}"
+    ) -> CatalogPart:
+        game_id = source.game_id or "slay_the_spire_2"
+        key = SourceKeys(game_id, source).codex(lang, category)
         if not force_refresh:
-            cached, fresh = await asyncio.to_thread(self.cache.get_json, ckey)
+            cached, fresh = await asyncio.to_thread(self.cache.get_json, key, allow_stale=True)
             if fresh and isinstance(cached, list):
-                return cached
+                return CatalogPart(cached, cached=True)
+            if self._retry_at.get(key.value, 0) > time.monotonic():
+                if isinstance(cached, list):
+                    return CatalogPart(cached, cached=True, stale=True, failed=True)
+                return CatalogPart(None, failed=True)
 
-        base = validate_public_http_url(source.api_url).rstrip("/")
-        url = f"{base}/{category}"
-        client = await self._ensure_client()
         try:
-            resp = await client.get(url, params={"lang": lang})
+            base = validate_public_http_url(source.api_url).rstrip("/")
+            client = await self._ensure_client()
+            resp = await client.get(f"{base}/{category}", params={"lang": lang})
             resp.raise_for_status()
             data = resp.json()
-            if isinstance(data, list):
-                await asyncio.to_thread(
-                    self.cache.set_json,
-                    ckey,
-                    game_id="slay_the_spire_2",
-                    source_id=source.source_id,
-                    kind=f"codex:{category}",
-                    payload=data,
-                    ttl_seconds=self._ttl_getter(),
-                )
-                return data
+            if not isinstance(data, list) or any(not isinstance(item, dict) or not item.get("id") for item in data):
+                raise ValueError("Invalid Spire Codex category")
         except Exception:
-            stale, fresh = await asyncio.to_thread(self.cache.get_json, ckey, allow_stale=True)
-            if isinstance(stale, list):
-                return [dict(item, _stale=True) for item in stale if isinstance(item, dict)] if not fresh else stale
-        return []
+            if len(self._retry_at) >= 512 and key.value not in self._retry_at:
+                self._retry_at.pop(next(iter(self._retry_at)))
+            self._retry_at[key.value] = time.monotonic() + _RETRY_SECONDS
+            cached, fresh = await asyncio.to_thread(self.cache.get_json, key, allow_stale=True)
+            if isinstance(cached, list):
+                return CatalogPart(cached, cached=True, stale=not fresh, failed=True)
+            return CatalogPart(None, failed=True)
 
-    async def _load_all_catalogs(
-        self, source: WikiSourceSpec, lang: str, *, force_refresh: bool = False
-    ) -> dict[str, list[dict[str, Any]]]:
-        tasks = [self._fetch_category(source, cat, lang, force_refresh=force_refresh) for cat, _ in _CODEX_CATEGORIES]
-        results = await asyncio.gather(*tasks)
-        return {cat: items for (cat, _), items in zip(_CODEX_CATEGORIES, results, strict=False)}
+        self._retry_at.pop(key.value, None)
+        await asyncio.to_thread(
+            self.cache.set_json, key, game_id=game_id, source_id=source.source_id,
+            kind=f"codex:{category}", payload=data, ttl_seconds=self._ttl_getter(),
+        )
+        return CatalogPart(data)
+
+    async def _load_catalog(self, source: WikiSourceSpec, force_refresh: bool) -> Catalog:
+        keys = [(category, lang) for category, _ in CATEGORIES for lang in ("zhs", "eng")]
+        parts = await asyncio.gather(*(
+            self._fetch_category(source, cat, lang, force_refresh=force_refresh) for cat, lang in keys
+        ))
+        return Catalog(dict(zip(keys, parts, strict=True)))
+
+    async def _catalog(self, source: WikiSourceSpec, force_refresh: bool) -> Catalog:
+        snapshots = _REQUEST_CATALOGS.get()
+        key = (self, source, force_refresh)
+        if snapshots is not None and key in snapshots:
+            return snapshots[key]
+        catalog = await self._flights.run(
+            (asyncio.get_running_loop(), source, force_refresh),
+            lambda: self._load_catalog(source, force_refresh), copy_result=False,
+        )
+        if snapshots is not None:
+            snapshots[key] = catalog
+        return catalog
 
     async def search(
         self, source: WikiSourceSpec, query: str, *, limit: int = 8, force_refresh: bool = False
     ) -> list[dict[str, Any]]:
-        term = str(query or "").strip().lower()
+        term = str(query or "").strip()
         if not term:
             return []
-        cap = max(1, min(int(limit or 8), 20))
-        zhs_map, eng_map = await asyncio.gather(
-            self._load_all_catalogs(source, "zhs", force_refresh=force_refresh),
-            self._load_all_catalogs(source, "eng", force_refresh=force_refresh),
-        )
-
-        scored: list[tuple[int, dict[str, Any]]] = []
-        for cat, cat_label in _CODEX_CATEGORIES:
-            zhs_items = zhs_map.get(cat) or []
-            eng_by_id = {str(it.get("id") or ""): it for it in (eng_map.get(cat) or []) if isinstance(it, dict)}
-            for item in zhs_items:
-                if not isinstance(item, dict):
-                    continue
-                eid = str(item.get("id") or "")
-                zh_name = str(item.get("name") or "")
-                en_item = eng_by_id.get(eid) or {}
-                en_name = str(en_item.get("name") or "")
-                zh_desc = _clean_codex_text(item.get("description") or "")
-                en_desc = _clean_codex_text(en_item.get("description") or "")
-
-                score = 0
-                if term in (zh_name.lower(), en_name.lower(), eid.lower(), f"{cat}:{eid}".lower()):
-                    score = 100
-                elif zh_name.lower().startswith(term) or en_name.lower().startswith(term):
-                    score = 80
-                elif term in zh_name.lower() or term in en_name.lower() or term in eid.lower():
-                    score = 60
-                elif term in zh_desc.lower() or term in en_desc.lower():
-                    score = 25
-                if score <= 0:
-                    continue
-
-                title_token = f"{cat}:{eid}"
-                display = f"{zh_name} ({en_name})" if en_name and en_name != zh_name else (zh_name or en_name or eid)
-                scored.append(
-                    (
-                        score,
-                        {
-                            "title": title_token,
-                            "stale": bool(item.get("_stale") or en_item.get("_stale")),
-                            "display_name": display,
-                            "category": cat_label,
-                            "source_id": source.source_id,
-                            "source_label": source.label,
-                            "lang": "zh",
-                            "is_esports": False,
-                            "snippet": f"[{cat_label}] {zh_desc[:180]}" if zh_desc else f"[{cat_label}] {display}",
-                            "url": f"{source.page_base.rstrip('/')}/{cat}/{eid.lower()}",
-                        },
-                    )
-                )
-
-        scored.sort(key=lambda pair: (-pair[0], pair[1]["display_name"]))
-        return [entry for _, entry in scored[:cap]]
+        catalog = await self._catalog(source, force_refresh)
+        matches = catalog.matches(term, max(1, min(int(limit or 8), 20)))
+        if catalog.unavailable and not matches:
+            raise RuntimeError(catalog.warning)
+        hits = []
+        for entity in matches:
+            desc = _clean_codex_text(entity.item.get("description") or (entity.english or {}).get("description"))
+            hits.append({
+                "title": entity.token, "display_name": entity.display_name, "category": entity.label,
+                "source_id": source.source_id, "source_label": source.label,
+                "lang": entity.lang, "is_esports": False, "cached": entity.cached, "stale": entity.stale,
+                "snippet": f"[{entity.label}] {desc[:180] or entity.display_name}",
+                "url": f"{source.page_base.rstrip('/')}/{entity.category}/{str(entity.item['id']).lower()}",
+            })
+        return SearchHits(hits, warning=catalog.warning, cached=catalog.cached, stale=catalog.stale)
 
     async def get_page(
         self, source: WikiSourceSpec, title: str, *, max_chars: int = 6000, force_refresh: bool = False
@@ -254,63 +239,31 @@ class SpireCodexClient:
         raw = str(title or "").strip()
         if not raw:
             return {"ok": False, "error": "条目名称不能为空。"}
+        catalog = await self._catalog(source, force_refresh)
+        matches = catalog.matches(raw, 1)
+        if not matches:
+            if catalog.warning:
+                return {"ok": False, "source_error": True, "error": catalog.warning}
+            return {"ok": False, "not_found": True, "error": f"未在杀戮尖塔 2 Spire Codex 找到「{raw}」。"}
 
-        zhs_map, eng_map = await asyncio.gather(
-            self._load_all_catalogs(source, "zhs", force_refresh=force_refresh),
-            self._load_all_catalogs(source, "eng", force_refresh=force_refresh),
-        )
-        cat_labels = dict(_CODEX_CATEGORIES)
-
-        target_cat, target_id = "", ""
-        if ":" in raw:
-            c_part, id_part = raw.split(":", 1)
-            if c_part.strip().lower() in cat_labels:
-                target_cat, target_id = c_part.strip().lower(), id_part.strip().upper()
-
-        found: tuple[str, dict[str, Any], dict[str, Any] | None] | None = None
-        low = raw.lower()
-        search_cats = [(target_cat, cat_labels[target_cat])] if target_cat else list(_CODEX_CATEGORIES)
-
-        for cat, _ in search_cats:
-            zhs_items = zhs_map.get(cat) or []
-            eng_by_id = {str(it.get("id") or ""): it for it in (eng_map.get(cat) or []) if isinstance(it, dict)}
-            for it in zhs_items:
-                if not isinstance(it, dict):
-                    continue
-                eid = str(it.get("id") or "")
-                en_it = eng_by_id.get(eid)
-                zh_name = str(it.get("name") or "")
-                en_name = str(en_it.get("name") or "") if en_it else ""
-                if (target_id and eid.upper() == target_id) or low in {eid.lower(), zh_name.lower(), en_name.lower()}:
-                    found = (cat, it, en_it)
-                    break
-            if found:
-                break
-
-        if not found:
-            hits = await self.search(source, raw, limit=1, force_refresh=False)
-            if hits:
-                return await self.get_page(source, hits[0]["title"], max_chars=max_chars, force_refresh=False)
-            return {"ok": False, "error": f"未在杀戮尖塔 2 Spire Codex 找到「{raw}」。"}
-
-        cat, it, en_it = found
-        stale = bool(it.get("_stale") or (en_it or {}).get("_stale"))
-        md = _format_entity_markdown(cat, cat_labels[cat], it, en_it)
-        truncated = len(md) > max_chars
+        entity = matches[0]
+        md = _format_entity_markdown(entity.category, entity.label, entity.item, entity.english)
+        cap = max(1, int(max_chars or 6000))
+        truncated = len(md) > cap
         if truncated:
-            md = md[:max_chars].rstrip() + "\n…"
-        eid = str(it.get("id") or "")
+            md = md[:cap - 1].rstrip() + "…"
         return {
             "ok": True,
             "source_id": source.source_id,
             "source_label": source.label,
-            "lang": "zh",
-            "title": str(it.get("name") or eid),
-            "stale": stale,
-            "cached": stale,
-            "canonical_id": f"{cat}:{eid}",
-            "category": cat_labels[cat],
-            "url": f"{source.page_base.rstrip('/')}/{cat}/{eid.lower()}",
+            "lang": entity.lang,
+            "title": entity.name,
+            "stale": entity.stale,
+            "cached": entity.cached,
+            **({"warning": catalog.warning} if catalog.warning else {}),
+            "canonical_id": entity.token,
+            "category": entity.label,
+            "url": f"{source.page_base.rstrip('/')}/{entity.category}/{str(entity.item['id']).lower()}",
             "toc": [],
             "content_markdown": md,
             "truncated": truncated,

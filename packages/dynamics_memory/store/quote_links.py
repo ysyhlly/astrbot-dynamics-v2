@@ -5,6 +5,8 @@ import hashlib
 import json
 from typing import Any
 
+from chat_dynamics.sdk.growth import group_id
+
 from ..services.feedback_lineage import FeedbackLineage
 from ..services.speaker_recall import is_group_umo
 
@@ -17,6 +19,13 @@ def install(conn) -> None:
         outside_window INTEGER NOT NULL
     )""")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_quote_feedback ON feedback_quote_links(feedback_id)")
+    conn.execute("""CREATE TABLE IF NOT EXISTS member_address (
+        umo TEXT NOT NULL, persona_id TEXT NOT NULL, member_id TEXT NOT NULL,
+        evidence_id INTEGER NOT NULL UNIQUE, corrected_at REAL NOT NULL,
+        PRIMARY KEY(umo,persona_id,member_id)
+    )""")
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS drop_address_link AFTER DELETE ON feedback_quote_links
+        BEGIN DELETE FROM member_address WHERE evidence_id=OLD.evidence_id; END""")
     for table, ref in (("evidence", "evidence_id"), ("utterance_feedback", "feedback_id")):
         conn.execute(f"""CREATE TRIGGER IF NOT EXISTS drop_quote_link_{table} AFTER DELETE ON {table}
             BEGIN DELETE FROM feedback_quote_links WHERE {ref}=OLD.id; END""")
@@ -35,9 +44,9 @@ def _match(meta, ref):
             and (not author or author == bot))
 
 
-def record(store: Any, turn: Any, max_wait: float) -> bool:
+def record(store: Any, turn: Any, max_wait: float, *, config=None) -> bool:
     if (turn.role != "user" or turn.hidden or not turn.message_id or not turn.sender_id
-            or not turn.group_id or not is_group_umo(turn.umo) or turn.group_id != turn.umo.split(":")[-1]):
+            or not turn.group_id or not is_group_umo(turn.umo) or turn.group_id != group_id(turn.umo)):
         return False
     meta = turn.metadata
     ref = str(meta.get("reply_to_id") or "").strip()
@@ -60,10 +69,15 @@ def record(store: Any, turn: Any, max_wait: float) -> bool:
         if not lineage.case(fb) or not lineage.visibility.evidence(turn.umo, turn.persona_id, {turn.id}):
             return False
         key = hashlib.sha256(json.dumps([turn.umo, turn.persona_id, turn.message_id]).encode()).hexdigest()
-        return bool(conn.execute(
+        inserted = bool(conn.execute(
             "INSERT OR IGNORE INTO feedback_quote_links(event_hash,feedback_id,evidence_id,outside_window) VALUES(?,?,?,?)",
             (key, fb.id, turn.id, int(fb.window_status != "pending" or turn.timestamp > fb.replied_at + max_wait)),
         ).rowcount)
+        if inserted and config is not None:
+            from ..services.address_preferences import enabled, remember
+            if enabled(config):
+                remember(conn, turn, fb)
+        return inserted
 
 
 def late_count(store: Any, umo: str, persona_id: str) -> int:

@@ -8,7 +8,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -17,6 +17,7 @@ import httpx
 
 from ..sdk.gateway import sanitize_error_text
 from ..sdk.model_profiles import JEV_CLOSURE_MODEL, jev_enabled, profile
+from ..sdk.usage import token_total
 from .bge_context import bge_state
 from .closure_confirmation import (
     _CLOSURE_NATIVE_INSTRUCTIONS,
@@ -152,10 +153,11 @@ def _record_decision_usage(
         if ok and isinstance(usage, Mapping):
             in_tok = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
             out_tok = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
-            tot_tok = int(usage.get("total_tokens") or (in_tok + out_tok))
+            tot_tok, reported, source = token_total(in_tok, out_tok, usage.get("total_tokens"))
             est = False
         else:
             in_tok = out_tok = tot_tok = 0
+            reported, source = None, "unknown"
             est = ok
         usage_recorder(
             {
@@ -167,6 +169,8 @@ def _record_decision_usage(
                 "prompt_tokens": in_tok,
                 "completion_tokens": out_tok,
                 "total_tokens": tot_tok,
+                "reported_total_tokens": reported,
+                "total_source": source,
                 "latency_ms": round((time.perf_counter() - started) * 1000),
                 "estimated": est,
                 "ok": ok,
@@ -469,16 +473,36 @@ def bind_host_jev_evaluator(
     usage_recorder: Any = None,
 ) -> None:
     """Bind AstrBot native `DecisionProvider` / System One evaluator onto `decider`."""
-    warned_missing: set[str] = set()
 
-    async def _evaluate_jev(state: dict[str, Any], questions: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
-        cfg = get_config()
-        configured_pid = str(
-            getattr(decider, "decision_provider", "") or getattr(cfg, "decision_provider", "") or ""
-        ).strip()
-        resolved_pid, provider = resolve_decision_provider(context, configured_pid)
-        if configured_pid and resolved_pid != configured_pid and configured_pid not in warned_missing:
-            warned_missing.add(configured_pid)
+    def provider_id() -> str:
+        return str(getattr(decider, "decision_provider", "") or getattr(get_config(), "decision_provider", "") or "")
+
+    decider.bind_jev_evaluator(HostJevEvaluator(context, provider_id, usage_recorder))
+
+
+@dataclass(repr=False)
+class HostJevEvaluator:
+    """Live bindings follow the host. A replay captures only its own provider selection."""
+
+    context: Any
+    provider_id: Callable[[], str]
+    usage_recorder: Any = None
+    strict: bool = False
+    warned_missing: set[str] = field(default_factory=set, init=False)
+
+    def for_provider(self, pid: str, *, strict: bool) -> HostJevEvaluator:
+        return HostJevEvaluator(self.context, lambda: pid, self.usage_recorder, strict)
+
+    async def __call__(self, state: dict[str, Any], questions: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+        configured_pid = self.provider_id().strip()
+        resolved_pid, provider = resolve_decision_provider(self.context, configured_pid)
+        if self.strict and configured_pid and (
+            resolved_pid != configured_pid or _extract_provider_id(provider) not in ("", configured_pid)
+        ):
+            # Never grade an explicitly different draft with the active provider.
+            return None
+        if configured_pid and resolved_pid != configured_pid and configured_pid not in self.warned_missing:
+            self.warned_missing.add(configured_pid)
             if provider is not None:
                 logger.warning(
                     "Configured decision_provider '%s' not found; falling back to active DecisionProvider '%s'.",
@@ -493,6 +517,7 @@ def bind_host_jev_evaluator(
         if provider is None:
             return None
 
+        usage_recorder = self.usage_recorder
         safe_state = _ensure_non_empty_state(state)
         model = _provider_model(provider)
         local_jev = jev_enabled(resolved_pid, model, provider)
@@ -523,5 +548,3 @@ def bind_host_jev_evaluator(
                 usage_recorder, provider_id=resolved_pid, model=model, started=started, ok=False, error=f"{type(exc).__name__}: {exc}"
             )
             raise
-
-    decider.bind_jev_evaluator(_evaluate_jev)

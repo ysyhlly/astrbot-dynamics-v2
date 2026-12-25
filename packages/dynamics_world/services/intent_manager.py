@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 from typing import Any
+
+from chat_dynamics.sdk.growth import group_id, group_scope
 
 DEFAULT_TTL_SECONDS = 7200.0
 STALE_CLAIM_SECONDS = 300.0
@@ -115,13 +118,14 @@ class IntentManager:
         args.append(max(1, min(500, int(limit))))
         return [d for r in self.store.fetchall(sql, args) if (d := _row(r)) is not None]
 
-    def claim(self, intent_id: str, claimed_by: str, *, now: float | None = None) -> dict[str, Any] | None:
+    def claim(self, intent_id: str, claimed_by: str, *, now: float | None = None,
+              claimed_umo: str = "") -> dict[str, Any] | None:
         ts = time.time() if now is None else float(now)
         cur = self.store.execute(
-            "UPDATE outreach_intents SET status = 'claimed', claimed_by = ?, claimed_at = ?, "
+            "UPDATE outreach_intents SET status = 'claimed', claimed_by = ?, claimed_at = ?, claimed_umo = ?, "
             "last_considered_at = ?, updated_at = ? WHERE intent_id = ? AND status IN ('pending', 'deferred') "
             "AND (expires_at = 0 OR expires_at > ?) AND (next_consider_after = 0 OR next_consider_after <= ?)",
-            (str(claimed_by or ""), ts, ts, ts, str(intent_id or ""), ts, ts),
+            (str(claimed_by or ""), ts, claimed_umo, ts, ts, str(intent_id or ""), ts, ts),
         )
         if cur.rowcount <= 0:
             return None
@@ -136,7 +140,7 @@ class IntentManager:
         status = "dropped" if fails >= MAX_FAIL_COUNT else "pending"
         reason = "send_failed_x3" if fails >= MAX_FAIL_COUNT else str(row.get("drop_reason") or "")
         self.store.execute(
-            "UPDATE outreach_intents SET status = ?, claimed_by = '', claimed_at = 0, fail_count = ?, "
+            "UPDATE outreach_intents SET status = ?, claimed_by = '', claimed_umo = '', claimed_at = 0, fail_count = ?, "
             "drop_reason = ?, updated_at = ? WHERE intent_id = ? AND status = 'claimed' AND claimed_by = ?",
             (status, fails, reason, ts, str(intent_id or ""), row["claimed_by"]),
         )
@@ -146,7 +150,7 @@ class IntentManager:
         ts = time.time() if now is None else float(now)
         cur = self.store.execute(
             "UPDATE outreach_intents SET status = 'deferred', next_consider_after = ?, defer_count = defer_count + 1, "
-            "claimed_by = '', claimed_at = 0, last_considered_at = ?, updated_at = ? "
+            "claimed_by = '', claimed_umo = '', claimed_at = 0, last_considered_at = ?, updated_at = ? "
             "WHERE intent_id = ? AND status IN ('pending', 'deferred', 'claimed')",
             (max(ts + 60.0, float(until)), ts, ts, str(intent_id or "")),
         )
@@ -155,42 +159,77 @@ class IntentManager:
     def drop(self, intent_id: str, reason: str = "", *, now: float | None = None) -> dict[str, Any] | None:
         ts = time.time() if now is None else float(now)
         cur = self.store.execute(
-            "UPDATE outreach_intents SET status = 'dropped', drop_reason = ?, claimed_by = '', claimed_at = 0, "
+            "UPDATE outreach_intents SET status = 'dropped', drop_reason = ?, claimed_by = '', claimed_umo = '', claimed_at = 0, "
             "updated_at = ? WHERE intent_id = ? AND status IN ('pending', 'deferred', 'claimed')",
             (str(reason or "")[:200], ts, str(intent_id or "")),
         )
         return self.get(intent_id) if cur.rowcount > 0 else None
 
-    def mark_sent(self, intent_id: str, umo: str, *, now: float | None = None) -> dict[str, Any] | None:
+    def mark_sent(self, intent_id: str, umo: str, *, now: float | None = None, claimed_by: str = "",
+                  sent_at: float | None = None) -> dict[str, Any] | None:
+        """Only Core's authenticated delivery receipt can settle a recovered or closed lease."""
         ts = time.time() if now is None else float(now)
+        if sent_at is not None:
+            if not claimed_by or not math.isfinite(sent_at) or sent_at <= 0 or not group_scope(umo):
+                return None
+            with self.store.transaction() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                item = self.get(intent_id)
+                if not item:
+                    return None
+                if item["status"] == "sent":
+                    return item if item["sent_umo"] == umo else None
+                if (item["status"] == "claimed" and item["claimed_by"] != claimed_by
+                        and item["claimed_at"] > ts - STALE_CLAIM_SECONDS):
+                    return None
+                gid = group_id(umo)
+                targets = item["target_umos"] or ([item["target_umo"]] if item["target_umo"] else [])
+                # A subscription change can narrow a multi-room audience after
+                # the first bubble. Only the verified original room may settle it.
+                original_room = item["claimed_umo"] if item["claimed_by"] == claimed_by else ""
+                if original_room and original_room != umo:
+                    return None
+                if targets and not (umo in targets or gid in targets or original_room == umo):
+                    return None
+                if item["audience_scope"] not in {"", "free", f"umo:{umo}", f"group:{gid}"}:
+                    return None
+                # The platform confirmed delivery before the acknowledgement was
+                # lost. Recording that fact never grants a new lease or sends text.
+                conn.execute(
+                    "UPDATE outreach_intents SET status='sent',sent_at=?,sent_umo=?,claimed_by='',claimed_umo='',"
+                    "claimed_at=0,updated_at=? WHERE intent_id=?",
+                    (sent_at, umo, ts, intent_id),
+                )
+                return self.get(intent_id)
         cur = self.store.execute(
-            "UPDATE outreach_intents SET status = 'sent', sent_at = ?, sent_umo = ?, claimed_by = '', claimed_at = 0, "
-            "updated_at = ? WHERE intent_id = ? AND status = 'claimed'",
-            (ts, str(umo or ""), ts, str(intent_id or "")),
+            "UPDATE outreach_intents SET status = 'sent', sent_at = ?, sent_umo = ?, claimed_by = '', claimed_umo = '', claimed_at = 0, "
+            "updated_at = ? WHERE intent_id = ? AND status = 'claimed' AND (?='' OR claimed_by=?)",
+            (ts, str(umo or ""), ts, str(intent_id or ""), claimed_by, claimed_by),
         )
         return self.get(intent_id) if cur.rowcount > 0 else None
 
-    def expire_due(self, persona_id: str, *, now: float | None = None) -> int:
+    def expire_due(self, persona_id: str, *, now: float | None = None, delivered: tuple[str, ...] = ()) -> int:
         ts = time.time() if now is None else float(now)
         cur = self.store.execute(
             "UPDATE outreach_intents SET status = 'expired', updated_at = ? WHERE persona_id = ? "
-            "AND status IN ('pending', 'deferred', 'claimed') AND expires_at > 0 AND expires_at <= ?",
-            (ts, str(persona_id or ""), ts),
+            "AND status IN ('pending', 'deferred', 'claimed') AND expires_at > 0 AND expires_at <= ? "
+            "AND intent_id NOT IN (SELECT value FROM json_each(?))",
+            (ts, str(persona_id or ""), ts, json.dumps(delivered)),
         )
         return int(cur.rowcount or 0)
 
-    def recover_stale_claims(self, *, now: float | None = None, lease_seconds: float = STALE_CLAIM_SECONDS) -> int:
+    def recover_stale_claims(self, *, now: float | None = None, lease_seconds: float = STALE_CLAIM_SECONDS,
+                             persona_id: str = "", delivered: tuple[str, ...] = ()) -> int:
         ts = time.time() if now is None else float(now)
-        rows = self.store.fetchall(
-            "SELECT intent_id, fail_count FROM outreach_intents WHERE status = 'claimed' AND claimed_at > 0 AND claimed_at < ?",
-            (ts - max(1.0, float(lease_seconds)),),
+        # One conditional write cannot race a sent acknowledgement back to pending.
+        cur = self.store.execute(
+            "UPDATE outreach_intents SET status=CASE WHEN fail_count+1>=? THEN 'dropped' ELSE 'pending' END, "
+            "claimed_by='',claimed_umo='',claimed_at=0,fail_count=fail_count+1, "
+            "drop_reason=CASE WHEN fail_count+1>=? THEN 'claim_lease_expired' ELSE drop_reason END,updated_at=? "
+            "WHERE status='claimed' AND claimed_at>0 AND claimed_at<=? AND (?='' OR persona_id=?) "
+            "AND intent_id NOT IN (SELECT value FROM json_each(?))",
+            (MAX_FAIL_COUNT, MAX_FAIL_COUNT, ts, ts - max(1.0, float(lease_seconds)), persona_id, persona_id,
+             json.dumps(delivered)),
         )
-        for r in rows:
-            fails = int(r.get("fail_count") or 0) + 1
-            status = "dropped" if fails >= MAX_FAIL_COUNT else "pending"
-            self.store.execute(
-                "UPDATE outreach_intents SET status = ?, claimed_by = '', claimed_at = 0, fail_count = ?, "
-                "drop_reason = CASE WHEN ? = 'dropped' THEN 'claim_lease_expired' ELSE drop_reason END, updated_at = ? "
-                "WHERE intent_id = ?", (status, fails, status, ts, r["intent_id"]),
-            )
-        return len(rows)
+        return int(cur.rowcount)

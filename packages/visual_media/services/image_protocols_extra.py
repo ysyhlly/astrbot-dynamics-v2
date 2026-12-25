@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from ..defaults import DASHSCOPE_API_BASE, DEFAULT_JOB_TIMEOUT, XAI_API_BASE, normalize_image_provider
+from ..defaults import DASHSCOPE_API_BASE, DEFAULT_JOB_TIMEOUT, REFERENCE_LIMITS, XAI_API_BASE, normalize_image_provider
 from ..models import ImageGenRequest, ImageGenResult
 from .sticker_utils import sniff_image_mime
 
@@ -77,20 +77,21 @@ def _save_bytes(data: bytes, output_dir: Path, *, fallback_ext: str = "png") -> 
 
 
 def _read_ref_data_uris(paths: list[str], limit: int) -> list[str]:
+    if len(paths) > limit:
+        raise ValueError(f"参考图片超过后端上限（{limit} 张）。")
     uris: list[str] = []
-    for raw in paths[:limit]:
+    for raw in paths:
         text = str(raw or "").strip()
-        if not text:
-            continue
         if text.startswith(("data:image/", "http://", "https://")):
             uris.append(text)
             continue
         p = Path(text)
-        if p.is_file():
-            data = p.read_bytes()
-            mime = sniff_image_mime(data, p.suffix.lstrip("."))
-            b64 = base64.b64encode(data).decode("ascii")
-            uris.append(f"data:{mime};base64,{b64}")
+        if not p.is_file():
+            raise ValueError("参考图片已失效，请重新提供原图。")
+        data = p.read_bytes()
+        mime = sniff_image_mime(data, p.suffix.lstrip("."))
+        b64 = base64.b64encode(data).decode("ascii")
+        uris.append(f"data:{mime};base64,{b64}")
     return uris
 
 
@@ -234,7 +235,7 @@ class XAIImageBackend:
 
         model = (req.model or self.model or "grok-imagine-image").strip()
         out_dir = Path(req.output_dir) if req.output_dir else self.output_dir
-        ref_uris = await asyncio.to_thread(_read_ref_data_uris, req.reference_paths, 5)
+        ref_uris = await asyncio.to_thread(_read_ref_data_uris, req.reference_paths, REFERENCE_LIMITS["xai"])
         is_edit = bool(ref_uris) or req.mode == "edit"
         if is_edit and not ref_uris:
             raise ValueError("xAI /v1/images/edits requires at least one reference image.")
@@ -358,7 +359,7 @@ class DashScopeImageBackend:
 
         model = (req.model or self.model or "wan2.7-image-pro").strip()
         out_dir = Path(req.output_dir) if req.output_dir else self.output_dir
-        ref_uris = await asyncio.to_thread(_read_ref_data_uris, req.reference_paths, 4)
+        ref_uris = await asyncio.to_thread(_read_ref_data_uris, req.reference_paths, REFERENCE_LIMITS["dashscope"])
         proxy = self.proxy or None
         deadline = time.monotonic() + self.timeout
         timeout_cfg = aiohttp.ClientTimeout(total=self.timeout)

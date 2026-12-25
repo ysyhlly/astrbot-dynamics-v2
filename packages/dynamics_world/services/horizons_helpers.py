@@ -45,11 +45,22 @@ async def invoke_adapter(
     handler: Any, method_name: str, args: tuple[Any, ...], kwargs: dict[str, Any], timeout: float
 ) -> Any:
     """Invoke sync or async adapter method/callable inside an explicit timeout."""
-    if hasattr(handler, method_name):
-        res = getattr(handler, method_name)(*args)
-    else:
-        res = handler(**kwargs)
-    return await asyncio.wait_for(res, timeout=timeout) if inspect.isawaitable(res) else res
+    method = getattr(handler, method_name, None)
+    fn, pos, named = (method, args, {}) if method is not None else (handler, (), kwargs)
+    try:
+        from chat_dynamics.sdk.callbacks import call_with_timeout
+    except ModuleNotFoundError as exc:
+        if exc.name != "chat_dynamics.sdk.callbacks":
+            raise
+        # Independent World installs can still be running the earlier v2 SDK.
+        async def compatible_call():
+            if inspect.iscoroutinefunction(fn):
+                return await fn(*pos, **named)
+            value = await asyncio.to_thread(fn, *pos, **named)
+            return await value if inspect.isawaitable(value) else value
+
+        return await asyncio.wait_for(compatible_call(), timeout=timeout)
+    return await call_with_timeout(fn, pos, named, timeout)
 
 
 def _media_scope(source_kind: str, watch_mode: str) -> str:
@@ -74,6 +85,7 @@ async def run_deep_read(
     source_kind: str = "",
     watch_mode: str = "",
     analysis_provider: str = "",
+    analysis_trace: dict[str, Any] | None = None,
     model_timeout: float = 30.0,
 ) -> tuple[dict[str, Any], bool]:
     cont_block = (
@@ -94,6 +106,8 @@ async def run_deep_read(
     )
     try:
         llm_kw: dict[str, Any] = {"system": STAGE2_DEEP_READ_PROMPT, "timeout": model_timeout}
+        if analysis_trace is not None and callable(getattr(handle.llm, "resolve_chat_service", None)):
+            llm_kw["_service_trace"] = analysis_trace
         if analysis_provider:
             llm_kw["provider_id"] = analysis_provider
             if supports_local(llm_kw["provider_id"], "structured"):
@@ -126,6 +140,7 @@ async def run_independent_review(
     watch_mode: str = "",
     analysis_provider: str = "",
     review_provider: str = "",
+    analysis_trace: dict[str, Any] | None = None,
     allow_same_provider_for_review: bool = False,
     model_timeout: float = 30.0,
 ) -> tuple[str, str]:
@@ -139,15 +154,20 @@ async def run_independent_review(
         return "pending_review", "等待人工审核"
     if not used_llm:
         return "held", "深读阶段未经过 LLM，已按安全策略暂挂待审"
-    if (
-        analysis_provider
-        and review_provider
-        and analysis_provider == review_provider
-        and not allow_same_provider_for_review
-    ):
-        return "pending_review", "分析与审查配置为同一模型，已按安全策略转人工审核"
+    pending = ("pending_review", "精读与审查同源或无法确认服务独立性，已转人工审核")
     try:
         rev_kw: dict[str, Any] = {"system": STAGE3_REVIEW_PROMPT, "timeout": model_timeout}
+        resolve = getattr(handle.llm, "resolve_chat_service", None)
+        trace: dict[str, Any] = {}
+        if not allow_same_provider_for_review:
+            if not callable(resolve):
+                return pending
+            actual = analysis_trace.get("actual") if analysis_trace is not None else resolve(analysis_provider)
+            reviewer = resolve(review_provider)
+            if not actual or not reviewer or actual & reviewer:
+                return pending
+            trace["exclude"] = actual
+            rev_kw["_service_trace"] = trace
         if review_provider:
             rev_kw["provider_id"] = review_provider
             if supports_local(rev_kw["provider_id"], "structured"):
@@ -161,9 +181,13 @@ async def run_independent_review(
             json.dumps(payload, ensure_ascii=False),
             **rev_kw,
         )
+        if not allow_same_provider_for_review and (not trace.get("actual") or trace["actual"] & trace["exclude"]):
+            return pending
         parsed = decode_json_object(raw)
         verdict = str(parsed.get("verdict") or "hold").lower()
-        reason = str(parsed.get("reason") or "独立审查完成")
+        reason = str(parsed.get("reason") or "审查完成")
+        if allow_same_provider_for_review:
+            reason = "已允许同源审查。" + reason
         if verdict == "reject":
             return "rejected", reason
         if verdict != "approve":
@@ -172,7 +196,7 @@ async def run_independent_review(
             return "pending_review", reason
         return "approved", reason
     except Exception:
-        return "held", "独立审查模型不可用，已按 fail-closed 策略暂挂"
+        return "pending_review", "审查服务不可用或无法确认独立性，已转人工审核"
 
 
 def build_horizons_context_block(

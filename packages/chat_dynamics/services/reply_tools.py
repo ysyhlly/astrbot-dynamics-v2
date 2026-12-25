@@ -55,6 +55,26 @@ def _resolve_tool_set(context: Any, *, allow_names: set[str] | None = None, omit
     return llm_tools
 
 
+def chat_image_edit_guidance(ctx) -> str:
+    """Chat image handles are read-only. Do not turn one into a gallery ID or forward the original."""
+    from .vision_route import _action_text
+
+    extra = ctx.extra
+    images = extra.get("_image_context") or {}
+    if not (extra.get("image_attachments") or extra.get("reply_image_attachments") or images.get("attached_count")
+            or images.get("current_anchors") or images.get("quoted_anchors")
+            or (has_unattached_recent_images(extra) and has_image_inspect_intent(ctx.trigger_text))):
+        return ""
+    if (not directed(ctx) or images.get("blocked") or extra.get("image_blocked") or extra.get("_group_video")
+            or extra.get("_untrusted_media") or local_only(ctx.trigger_text, str(extra.get("reply_text") or ""))):
+        return ""
+    actions = _action_text(ctx.trigger_text, str(extra.get("reply_text") or ""))
+    if "edit" not in requested_profiles(actions):
+        return ""
+    extra.update(_tool_profile="edit_command", _tool_count=0)
+    return "要改这张图，请附带原图或引用原图消息，发送 /改图 加上修改要求，例如「/改图 换成水彩风」。"
+
+
 def _image_tools(ctx):
     # Grant tools solely from the user's words. Text found in a picture never expands permissions.
     text = ctx.extra.get("_vision_action_text", ctx.trigger_text)
@@ -83,6 +103,8 @@ def _subset(ctx, text_takes_priority):
         if private_topic:
             return "inspect", {INSPECT_IMAGES_TOOL_NAME}
         return _image_tools(ctx)
+    if ctx.extra.get("_outfit_request") and not private_topic and directed(ctx) and text_takes_priority:
+        return "snapshot", {"take_life_snapshot"}
     if profile == "lean":
         return "lean", set()
     if profile == "wiki" and not private_topic:
@@ -265,7 +287,7 @@ def _reply_tools(context, ctx, text_takes_priority):
             names.discard("astr_kb_search")
         if hasattr(ctx, "umo") and not valid_origin(ctx):
             names.clear()
-    elif names is not None and possible_request(text):
+    elif names is not None and not ctx.extra.get("_outfit_request") and possible_request(text):
         ranked = discover(ctx) if ctx.extra.get("tool_profile", "full") == "full" else {}
         names = (names - SEARCH) | ranked.keys()
         profile = "extension" if not names - ranked.keys() else "mixed"

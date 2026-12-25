@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 PLUGIN_ID = "visual_media"
-PLUGIN_VERSION = "2.5.0"
+PLUGIN_VERSION = "2.5.2+local.20261226.1"
 API_PREFIX = "/api/dynamics/visual"
 OFFICIAL_TAB_ID = "visual"
 OFFICIAL_TAB_ORDER = 40
@@ -31,6 +31,7 @@ DEFAULT_CATEGORIES = (
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_CHARACTER_REFS = 8
+REFERENCE_LIMITS = {"google": 8, "openai": 4, "dashscope": 4, "xai": 5}
 MAX_TAGS = 8
 MAX_SCENES = 4
 MAX_EMOTIONS = 4
@@ -293,8 +294,11 @@ def mask_visual_config(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_visual_config_payload(cfg: dict[str, Any]) -> dict[str, Any]:
+    from .character_check import capability
+
     mgr = get_config_manager()
     payload = mgr.to_api_payload(cfg)
+    payload["character_check"] = capability(cfg)
     key = str(cfg.get("image_api_key") or "")
     payload["config"]["image_api_key_masked"] = (
         f"{key[:4]}***{key[-2:]}" if len(key) >= 8 else ("***" if key else "")
@@ -313,6 +317,8 @@ def build_visual_config_payload(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def apply_visual_config_patch(runtime: Any, patch: dict[str, Any], config_path: Path) -> dict[str, Any]:
+    from .character_check import validate_change
+
     mgr = get_config_manager()
     defs = mgr.defaults()
     base_cfg = getattr(runtime, "_base_config", None)
@@ -321,7 +327,9 @@ def apply_visual_config_patch(runtime: Any, patch: dict[str, Any], config_path: 
 
     if patch.get("reset"):
         raw_gid = str(patch.get("group_id") or "").strip() or None
-        runtime.config = mgr.reset_group(runtime.config, group_id=raw_gid)
+        reset_cfg = mgr.reset_group(runtime.config, group_id=raw_gid)
+        validate_change(runtime.config, reset_cfg)
+        runtime.config = reset_cfg
         if not raw_gid:
             existing_overrides = {
                 k: runtime.config[k] for k in defs if runtime.config.get(k) != base_ref.get(k)
@@ -356,6 +364,7 @@ def apply_visual_config_patch(runtime: Any, patch: dict[str, Any], config_path: 
                 clean_patch["image_model"] = default_model_for_provider(new_prov)
 
         merged_cfg = mgr.merge_patch(runtime.config, clean_patch)
+        validate_change(runtime.config, merged_cfg)
         for skey in cleared_secrets:
             merged_cfg[skey] = ""
         runtime.config = merged_cfg

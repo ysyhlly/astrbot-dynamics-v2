@@ -7,10 +7,24 @@ from typing import Any
 
 from chat_dynamics.sdk import ExtensionHandle
 
+from .api_write_guards import check_privacy, expectations, scope
 from .defaults import API_PREFIX, CHRONICLE_EVENT_KINDS, CULTURE_KINDS
 from .models import BiographyResult, ChronicleEvent, CultureEntry
 from .services import ChronicleService
 from .store import ChronicleStore, UnifiedMemoryStore
+from .store.chronicle_sources import citations
+
+
+def _citations(q: dict[str, Any]) -> list[int]:
+    ids = q.get("evidence_ids")
+    if ids is None:
+        return []
+    if not isinstance(ids, list):
+        raise ValueError("'evidence_ids' must be a list.")
+    # Preserve older clients that send decimal strings. Never drop an invalid
+    # reference and accidentally turn a sourced item into an uncited one.
+    return citations([int(i) if isinstance(i, str) and i.isascii() and i.isdigit() and len(i) <= 19 else i
+                      for i in ids])
 
 
 def _as_float(val: Any, default: float = 0.0) -> float:
@@ -79,7 +93,7 @@ def register_chronicle_api(
             risk=as_bool(q.get("risk"), False),
             corroborated=as_bool(q.get("corroborated"), True),
             participants=norm_parts,
-            evidence_ids=[as_int(i, 0) for i in (q.get("evidence_ids") or []) if as_int(i, 0) > 0],
+            evidence_ids=_citations(q),
             status=str(q.get("status", "admitted")).strip() or "admitted",
         )
         saved = await store.arun(lambda: chronicle_store.add_event(ev))
@@ -95,10 +109,11 @@ def register_chronicle_api(
         )
         pos = as_bool(q["positive"], True) if q.get("positive") is not None else None
         risk = as_bool(q["risk"], False) if q.get("risk") is not None else None
+        corroborated = as_bool(q["corroborated"], False) if q.get("corroborated") is not None else None
         updated = await store.arun(
             lambda: chronicle_store.update_event(
                 event_id, kind=q.get("kind"), title=q.get("title"), detail=q.get("detail"),
-                importance=imp, positive=pos, risk=risk, status=q.get("status"),
+                importance=imp, positive=pos, risk=risk, corroborated=corroborated, status=q.get("status"),
             )
         )
         if updated is None:
@@ -171,8 +186,15 @@ def register_chronicle_api(
         if not umo or not member_id or not content:
             raise ValueError("'umo', 'member_id', and 'content' are required.")
         style = str(q.get("style", "official")).strip() or "official"
+        key = "biography_id" if "biography_id" in q else "id"
+        biography_id = _req_id(q, key) if key in q else None
+        original_style = str(q.get("original_style") or "").strip()
+        if "original_style" in q and not original_style:
+            raise ValueError("请指定原传记文风。")
+        updated_at = _as_float(q["updated_at"], -1) if "updated_at" in q else None
+        rev = (as_int(q["privacy_revision"], -1) if "privacy_revision" in q
+               else await store.arun(lambda: chronicle_store.privacy_revision(umo)))
         grade = await store.arun(lambda: chronicle.evaluate_member_tier(umo, member_id))
-        rev = await store.arun(lambda: chronicle_store.privacy_revision(umo))
         bio = BiographyResult(
             umo=umo,
             member_id=member_id,
@@ -186,8 +208,10 @@ def register_chronicle_api(
             hidden=False,
             privacy_revision=rev,
         )
-        await store.arun(lambda: chronicle_store.save_biography(bio))
-        return {"biography": bio.to_dict()}
+        saved = await store.arun(lambda: chronicle_store.edit_biography(
+            bio, biography_id=biography_id, original_style=original_style, updated_at=updated_at,
+        ))
+        return {"biography": {**saved, "hidden": False}}
 
     async def list_culture(params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = extract_args(params, **kwargs)
@@ -219,7 +243,7 @@ def register_chronicle_api(
             usage=str(q.get("usage", "")).strip()[:200],
             aliases=[str(a).strip() for a in (q.get("aliases") or []) if str(a).strip()][:10],
             subjects=[str(s).strip() for s in (q.get("subjects") or []) if str(s).strip()][:20],
-            evidence_ids=[as_int(i, 0) for i in (q.get("evidence_ids") or []) if as_int(i, 0) > 0],
+            evidence_ids=_citations(q),
             risk=as_bool(q.get("risk"), False),
             status=str(q.get("status", "approved")).strip() or "approved",
         )
@@ -253,24 +277,40 @@ def register_chronicle_api(
     async def list_privacy(params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = extract_args(params, **kwargs)
         umo = str(q.get("umo", "")).strip()
-        items = await store.arun(lambda: chronicle_store.list_privacy_hides(umo))
-        rev = await store.arun(lambda: chronicle_store.privacy_revision(umo)) if umo else 0
-        return {"umo": umo, "privacy_revision": rev, "items": items}
+
+        def _snapshot():
+            with store.transaction() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN")
+                items = chronicle_store.list_privacy_hides(umo)
+                rev = chronicle_store.privacy_revision(umo) if umo else 0
+                return {"umo": umo, "privacy_revision": rev, "items": items}
+
+        return await store.arun(_snapshot)
 
     async def update_privacy(body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = extract_args(body=body, **kwargs)
-        umo = str(q.get("umo", "")).strip()
+        umo = scope(q.get("umo"))
+        guard = expectations(q, minimum=0)
         target_type = str(q.get("target_type", "")).strip()
-        target_id = str(q.get("target_id", "")).strip()
+        target_id = str(q.get("target_id") or "").strip()
         if not umo or not target_type or not target_id:
             raise ValueError("'umo', 'target_type', and 'target_id' are required.")
-        if as_bool(q.get("hidden"), True):
-            return await store.arun(
-                lambda: chronicle.hide_privacy_target(
-                    umo, target_type, target_id, actor=str(q.get("actor", "admin")), note=str(q.get("note", ""))
-                )
-            )
-        return await store.arun(lambda: chronicle.unhide_privacy_target(umo, target_type, target_id))
+        hidden = as_bool(q.get("hidden"), True)
+
+        def _write():
+            with store.transaction() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                if "expected_revision" in guard:
+                    check_privacy(conn, chronicle_store, umo, target_type, target_id, hidden, guard["expected_revision"])
+                if hidden:
+                    return chronicle.hide_privacy_target(
+                        umo, target_type, target_id, actor=str(q.get("actor", "admin")), note=str(q.get("note", ""))
+                    )
+                return chronicle.unhide_privacy_target(umo, target_type, target_id)
+
+        return await store.arun(_write)
 
     async def export_chronicle(params: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q = extract_args(params, **kwargs)

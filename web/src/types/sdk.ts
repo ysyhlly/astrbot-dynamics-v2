@@ -136,6 +136,7 @@ export interface SlotSnapshot {
   owner: string;
   mode: "single" | "multi";
   active: string | string[];
+  pending?: string[];
   candidates: SlotCandidateSnapshot[];
 }
 

@@ -86,6 +86,9 @@ class ReplyContext:
     system_blocks: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
 
+    # Local-only prefetch guard. It must never enter persisted reply metadata.
+    prefetch_valid: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
+
     def add_block(self, tag: str, content: str) -> None:
         if text := content.strip():
             self.system_blocks.append(f"[{tag}]\n{text}")

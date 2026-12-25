@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -18,13 +19,13 @@ from ..defaults import (
     DEFAULT_CIRCUIT_MAX_COOLDOWN,
     DEFAULT_CIRCUIT_THRESHOLD,
 )
+from ..sdk.gateway import sanitize_error_text
 
 logger = logging.getLogger("chat_dynamics.budget")
 T = TypeVar("T")
 
 _PRIORITY_PURPOSES = frozenset({"reply", "routing", "decision"})
-_LOCAL_ERROR_NAMES = frozenset({"ValueError", "KeyError", "TypeError", "AttributeError", "LookupError"})
-_IN_FG_BUDGET: ContextVar[bool] = ContextVar("_dynamics_budget_fg", default=False)
+_LOCAL_ERROR_NAMES = frozenset({"ValueError", "KeyError", "TypeError", "AttributeError", "LookupError", "ExtensionDisposedError"})
 
 
 @dataclass(slots=True)
@@ -35,7 +36,33 @@ class _BgTaskSlot:
     resource_group: str = ""
 
 
-_CURRENT_BG_SLOT: ContextVar[_BgTaskSlot | None] = ContextVar("_dynamics_budget_bg_slot", default=None)
+@dataclass(slots=True)
+class _Admission:
+    owner: AgentBudgetScheduler
+    background: _BgTaskSlot | None
+    active: bool = True
+
+
+_ADMISSION: ContextVar[_Admission | None] = ContextVar("_dynamics_admission", default=None)
+
+
+@dataclass(slots=True)
+class _ProviderCall:
+    """One model attempt, independent of the surrounding concurrency slot."""
+
+    owner: AgentBudgetScheduler
+    gateway: bool = False
+    provider_id: str = ""
+    probe: tuple[int, float, str] | None = None
+    closed: bool = False
+
+    def release(self) -> None:
+        if self.probe is not None:
+            self.owner._probes.discard(self.provider_id)
+        self.provider_id, self.probe = "", None
+
+
+_PROVIDER_CALL: ContextVar[_ProviderCall | None] = ContextVar("_dynamics_provider_call", default=None)
 
 
 def _norm_local_group(group: str) -> str:
@@ -136,10 +163,8 @@ class AgentBudgetScheduler:
 
     def register_bg_provider(self, provider_id: str) -> None:
         """Record the active background task's provider locality for same-origin preemption."""
-        cur = asyncio.current_task()
-        slot = self._active_bg_tasks.get(cur) if cur is not None else None
-        if slot is None:
-            slot = _CURRENT_BG_SLOT.get()
+        admission = _ADMISSION.get()
+        slot = admission.background if admission and admission.active and admission.owner is self else None
         if slot is None:
             return
         pid = str(provider_id or "").strip()
@@ -172,7 +197,23 @@ class AgentBudgetScheduler:
 
     @staticmethod
     def is_in_foreground() -> bool:
-        return bool(_IN_FG_BUDGET.get())
+        grant = _ADMISSION.get()
+        return bool(grant and grant.active and grant.background is None)
+
+    def holds_admission(self) -> bool:
+        grant = _ADMISSION.get()
+        return bool(grant and grant.active and grant.owner is self)
+
+    @contextmanager
+    def _admitted(self, slot: _BgTaskSlot | None = None) -> Iterator[None]:
+        grant = _Admission(self, slot)
+        token = _ADMISSION.set(grant)
+        try:
+            yield
+        finally:
+            # A child can retain the copied context after the parent returns.
+            grant.active = False
+            _ADMISSION.reset(token)
 
     def foreground_busy(self) -> bool:
         return self._active_total > self._active_bg or any(p == 0 and not f.done() for p, _, f in self._waiters)
@@ -268,6 +309,67 @@ class AgentBudgetScheduler:
         entry = self._circuits.get(provider_id)
         return bool(entry and entry[1] > time.monotonic())
 
+    def _check_circuit(self, provider_id: str, *, owns_probe: bool = False) -> bool:
+        """Check without reserving a half-open probe while still queued."""
+        entry = self._circuits.get(provider_id)
+        if not entry or entry[0] < self.circuit_threshold:
+            return False
+        if entry[1] > time.monotonic():
+            self._stats["circuit_skips"] += 1
+            raise BudgetBusyError(f"Circuit open for provider '{provider_id}'.")
+        if provider_id in self._probes and not owns_probe:
+            self._stats["circuit_skips"] += 1
+            raise BudgetBusyError(f"Half-open probe already running for '{provider_id}'.")
+        return True
+
+    def select_provider(self, provider_id: str, previous_error: BaseException | None = None) -> None:
+        """Resolve a host default or move a running gateway call to the next fallback."""
+        call = _PROVIDER_CALL.get()
+        if call is None or call.owner is not self or call.closed:
+            return
+        pid = str(provider_id or "").strip()
+        if call.provider_id != pid:
+            if previous_error is not None:
+                self._record_failure(call.provider_id, previous_error)
+            call.release()
+        owns_probe = call.probe is not None and self._circuits.get(pid) is call.probe
+        if self._check_circuit(pid, owns_probe=owns_probe):
+            self._probes.add(pid)
+            call.probe = self._circuits[pid]
+        call.provider_id = pid
+
+    @contextmanager
+    def provider_circuit(self, provider_id: str, *, nested: bool = False) -> Iterator[None]:
+        """Protect a model call without acquiring a second concurrency slot."""
+        pid = str(provider_id or "").strip()
+        outer = _PROVIDER_CALL.get()
+        if nested and outer is not None and outer.owner is self and not outer.closed and not outer.gateway:
+            # Transfer accounting from run() to the gateway at the semaphore.
+            # The host may still be resolving an empty ID. Retain the original
+            # provider's probe until resolution, but never charge a placeholder
+            # a second time for the same exception escaping the reply.
+            if not pid and outer.provider_id not in {"default", "host_default"}:
+                pid = outer.provider_id
+            outer.release()
+        call = _ProviderCall(self, gateway=nested)
+        token = _PROVIDER_CALL.set(call)
+        try:
+            self.select_provider(pid)
+            yield
+        except Exception as exc:
+            self._record_failure(call.provider_id, exc)
+            raise
+        else:
+            entry = self._circuits.get(call.provider_id)
+            # A probe can recover only the exact opening it observed. Another
+            # in-flight failure may already have started a fresh cooldown.
+            if entry is call.probe or not entry or entry[0] < self.circuit_threshold:
+                self._record_success(call.provider_id)
+        finally:
+            call.closed = True
+            call.release()
+            _PROVIDER_CALL.reset(token)
+
     def _record_success(self, provider_id: str) -> None:
         if provider_id:
             self._circuits.pop(provider_id, None)
@@ -285,7 +387,8 @@ class AgentBudgetScheduler:
             exponent = min(count - self.circuit_threshold, 5)
             cooldown = min(self.circuit_max_cooldown, self.circuit_base_cooldown * (2**exponent))
             open_until = time.monotonic() + cooldown
-        self._circuits[provider_id] = (count, open_until, f"{type(exc).__name__}: {exc}"[:160])
+        detail = sanitize_error_text(f"{type(exc).__name__}: {exc}", max_len=160)
+        self._circuits[provider_id] = (count, open_until, detail)
 
     async def run_topic_rerank(
         self, fn: Callable[[], Awaitable[T]], *, provider_id: str, acquire_timeout: float,
@@ -305,19 +408,8 @@ class AgentBudgetScheduler:
         _topic_confirmed: Callable[[], bool] | None = None,
     ) -> T:
         """Acquire concurrency budget outside session locks and run `fn` with circuit protection."""
-        now = time.monotonic()
-        owns_probe = False
-        if provider_id:
-            fails, open_until, _ = self._circuits.get(provider_id, (0, 0.0, ""))
-            if open_until > now:
-                self._stats["circuit_skips"] += 1
-                raise BudgetBusyError(f"Circuit open for provider '{provider_id}'.")
-            if fails >= self.circuit_threshold:
-                if provider_id in self._probes:
-                    self._stats["circuit_skips"] += 1
-                    raise BudgetBusyError(f"Half-open probe already running for '{provider_id}'.")
-                self._probes.add(provider_id)
-                owns_probe = True
+        provider_id = str(provider_id or "").strip()
+        self._check_circuit(provider_id)
 
         prio = 0 if purpose in _PRIORITY_PURPOSES else 1
         fg_local_group = ""
@@ -390,13 +482,8 @@ class AgentBudgetScheduler:
                     if self.foreground_busy():
                         self._stats["preempted"] += 1
                         raise BackgroundPreemptedError("Foreground arrived before background start.")
-                    tok = _CURRENT_BG_SLOT.set(slot)
-                    fg_tok = _IN_FG_BUDGET.set(False)
-                    try:
+                    with self._admitted(slot), self.provider_circuit(provider_id):
                         return await fn()
-                    finally:
-                        _IN_FG_BUDGET.reset(fg_tok)
-                        _CURRENT_BG_SLOT.reset(tok)
 
                 bg_task = asyncio.create_task(_run_bg())
                 self._active_bg_tasks[bg_task] = slot
@@ -412,30 +499,25 @@ class AgentBudgetScheduler:
                 finally:
                     self._active_bg_tasks.pop(bg_task, None)
             else:
-                fg_tok = _IN_FG_BUDGET.set(True)
                 if fg_local_group:
                     self._active_fg_groups[fg_local_group] = self._active_fg_groups.get(fg_local_group, 0) + 1
                 try:
-                    result = await fn()
+                    with self._admitted(), self.provider_circuit(provider_id):
+                        result = await fn()
                 finally:
                     if fg_local_group:
                         self._active_fg_groups[fg_local_group] -= 1
                         if not self._active_fg_groups[fg_local_group]:
                             del self._active_fg_groups[fg_local_group]
-                    _IN_FG_BUDGET.reset(fg_tok)
             if topic and _topic_confirmed is not None:
                 short_grace = _topic_confirmed()
             self._stats["completed"] += 1
-            self._record_success(provider_id)
             return result
         except Exception as exc:
             if not isinstance(exc, BudgetBusyError):
                 self._stats["errors"] += 1
-                self._record_failure(provider_id, exc)
             raise
         finally:
-            if owns_probe:
-                self._probes.discard(provider_id)
             if acquired:
                 self._active_total = max(0, self._active_total - 1)
                 if prio != 0:

@@ -13,7 +13,9 @@ from chat_dynamics.sdk import SQLiteStore
 
 from ..defaults import SCHEMA_VERSION
 from ..models import EvidenceTurn, LearningTrait, MemoryRecord, ReviewItem, compute_ttl
+from . import privacy_state, source_checks
 from .feedback_store import FeedbackStore
+from .maintenance import sync_memory_index
 from .memory_conflicts import snapshot_review
 from .relation_store import RelationStore
 from .schema import apply_memory_extensions, apply_unified_schema
@@ -90,25 +92,9 @@ class UnifiedMemoryStore(SQLiteStore):
         apply_unified_schema(conn)
 
     def add_evidence(self, turn: EvidenceTurn, *, indexed_tokens: str = "") -> EvidenceTurn:
-        with self.transaction() as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO evidence(
-                    umo, group_id, persona_id, sender_id, sender_name, role,
-                    text, message_id, timestamp, extracted, hidden, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    turn.umo, turn.group_id, turn.persona_id, turn.sender_id, turn.sender_name,
-                    turn.role, turn.text, turn.message_id, float(turn.timestamp),
-                    1 if turn.extracted else 0, 1 if turn.hidden else 0, self.dumps_json(turn.metadata),
-                ),
-            )
-            turn.id = int(cur.lastrowid or 0)
-            fts_text = indexed_tokens or turn.text
-            if fts_text.strip():
-                conn.execute("INSERT INTO evidence_fts(evidence_id, content) VALUES (?, ?)", (turn.id, fts_text))
-        return turn
+        from .evidence_ingress import save_turn
+
+        return save_turn(self, turn, indexed_tokens)[0]
 
     def _umo_clause(self, umo: str | Sequence[str], col: str = "umo") -> tuple[str, list[Any]]:
         if isinstance(umo, str):
@@ -183,6 +169,7 @@ class UnifiedMemoryStore(SQLiteStore):
                 UNION SELECT umo FROM chronicle_culture WHERE status != 'hidden'
                 UNION SELECT umo FROM chronicle_volumes
                 UNION SELECT umo FROM chronicle_biographies
+                UNION SELECT umo FROM privacy_hides
                 UNION SELECT umo FROM social_relations
                 UNION SELECT umo FROM utterance_feedback
                 UNION SELECT umo FROM expression_lessons
@@ -199,35 +186,38 @@ class UnifiedMemoryStore(SQLiteStore):
         self, evidence_id: int, *, text: str | None = None, hidden: bool | None = None, indexed_tokens: str = "",
     ) -> EvidenceTurn | None:
         with self.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM evidence WHERE id = ?", (int(evidence_id),)).fetchone()
             if row is None:
                 return None
-            sets: list[str] = []
-            params: list[Any] = []
-            if text is not None:
-                sets.append("text = ?")
-                params.append(text[:4000])
             if hidden is not None:
-                sets.append("hidden = ?")
-                params.append(1 if hidden else 0)
-            if sets:
-                params.append(int(evidence_id))
-                conn.execute(f"UPDATE evidence SET {', '.join(sets)} WHERE id = ?", params)
-            if text is not None:
+                privacy_state.edit_visibility(conn, row, hidden)
+            changed = text is not None and text[:4000] != row["text"]
+            if changed:
+                source_checks.hold(conn, row)
+                conn.execute("UPDATE evidence SET text=? WHERE id=?", (text[:4000], int(evidence_id)))
                 conn.execute("DELETE FROM evidence_fts WHERE evidence_id = ?", (int(evidence_id),))
                 fts_text = indexed_tokens or text
                 if fts_text.strip():
                     conn.execute("INSERT INTO evidence_fts(evidence_id, content) VALUES (?, ?)", (int(evidence_id), fts_text))
             updated = conn.execute("SELECT * FROM evidence WHERE id = ?", (int(evidence_id),)).fetchone()
-        if hidden is not None:
+            if updated["hidden"] != row["hidden"] or changed:
+                privacy_state.bump_revision(conn, row["umo"])
+        if hidden is not None or changed:
             self._vector_version += 1
         return self._row_to_evidence(dict(updated)) if updated else None
 
     def delete_evidence(self, evidence_id: int) -> bool:
         with self.transaction() as conn:
             conn.execute("DELETE FROM evidence_fts WHERE evidence_id = ?", (int(evidence_id),))
+            row = conn.execute("SELECT id,umo FROM evidence WHERE id=?", (int(evidence_id),)).fetchone()
+            if row:
+                source_checks.hold(conn, row)
             cur = conn.execute("DELETE FROM evidence WHERE id = ?", (int(evidence_id),))
             deleted = bool(cur.rowcount)
+            if deleted:
+                privacy_state.bump_revision(conn, row["umo"])
         if deleted:
             self._vector_version += 1
         return deleted
@@ -251,25 +241,27 @@ class UnifiedMemoryStore(SQLiteStore):
             record.ttl_days, decay = compute_ttl(record.atom_type, record.importance, record.reinforcement_count)
             record.decay_type = decay.value
         blob = pack_vector(embedding)
+        space = getattr(embedding, "space", None)
         with self.transaction() as conn:
+            record.stored_at = time.time()
             cur = conn.execute(
                 """INSERT INTO memories(
                     umo, persona_id, atom_type, content, entities_json, evidence_ids_json,
                     importance, confidence, decay_type, ttl_days, reinforcement_count,
-                    status, superseded_by, embedding, created_at, last_accessed_at, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    status, superseded_by, embedding, created_at, last_accessed_at, metadata_json, stored_at, embedding_space
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     record.umo, record.persona_id, record.atom_type, record.content,
                     self.dumps_json(record.entities), self.dumps_json([int(i) for i in record.evidence_ids]),
                     float(record.importance), float(record.confidence), record.decay_type,
                     float(record.ttl_days), int(record.reinforcement_count), record.status,
                     record.superseded_by, blob, float(record.created_at), float(record.last_accessed_at),
-                    self.dumps_json(record.metadata),
+                    self.dumps_json(record.metadata), record.stored_at, self.dumps_json(space) if blob and space else None,
                 ),
             )
             record.id = int(cur.lastrowid or 0)
             fts_text = indexed_tokens or record.content
-            if fts_text.strip():
+            if record.status != "dormant" and fts_text.strip():
                 conn.execute("INSERT INTO memories_fts(memory_id, content) VALUES (?, ?)", (record.id, fts_text))
         self._vector_version += 1
         return record
@@ -289,7 +281,7 @@ class UnifiedMemoryStore(SQLiteStore):
 
     def list_memories(
         self, umo: str = "", *, persona_id: str = "", status: str = "active",
-        atom_type: str = "", query: str = "", limit: int = 50, offset: int = 0,
+        atom_type: str = "", query: str = "", limit: int = 50, offset: int = 0, source_kind: str = "", describe: bool = False,
     ) -> dict[str, Any]:
         clauses, params = [], []
         if umo:
@@ -301,6 +293,8 @@ class UnifiedMemoryStore(SQLiteStore):
         if status and str(status).strip().lower() != "all":
             clauses.append("status = ?")
             params.append(str(status).strip())
+            if str(status).strip() == "active":
+                clauses.append(privacy_state.visible_sources("memories"))
         if atom_type:
             clauses.append("atom_type = ?")
             params.append(atom_type)
@@ -308,6 +302,8 @@ class UnifiedMemoryStore(SQLiteStore):
             clauses.append("(content LIKE ? OR entities_json LIKE ?)")
             like = f"%{query}%"
             params.extend([like, like])
+        if describe or source_kind:
+            return source_checks.describe_page(self, clauses, params, limit, offset, source_kind)
         page = self.paginate("memories", where=" AND ".join(clauses), params=params, order_by="last_accessed_at DESC, id DESC", limit=limit, offset=offset)
         page["items"] = [self._row_to_memory(r).to_dict() for r in page["items"]]
         return page
@@ -322,6 +318,8 @@ class UnifiedMemoryStore(SQLiteStore):
             row = conn.execute("SELECT * FROM memories WHERE id = ?", (int(memory_id),)).fetchone()
             if row is None:
                 return None
+            if conn.execute("SELECT 1 FROM memory_source_holds WHERE memory_id=?", (memory_id,)).fetchone():
+                raise ValueError("来源已变化，请先核验来源，或使用遗忘操作。")
             sets: list[str] = ["last_accessed_at = ?"]
             params: list[Any] = [time.time()]
             if content is not None:
@@ -343,17 +341,16 @@ class UnifiedMemoryStore(SQLiteStore):
                 sets.append("status = ?")
                 params.append(status)
             if embedding is not None:
-                sets.append("embedding = ?")
-                params.append(pack_vector(embedding))
+                space = getattr(embedding, "space", None)
+                sets.append("embedding = ?, embedding_space = ?")
+                params.extend([pack_vector(embedding), self.dumps_json(space) if embedding and space else None])
             elif clear_embedding:
-                sets.append("embedding = NULL")
+                sets.append("embedding = NULL, embedding_space = NULL")
             params.append(int(memory_id))
             conn.execute(f"UPDATE memories SET {', '.join(sets)} WHERE id = ?", params)
-            if content is not None:
-                conn.execute("DELETE FROM memories_fts WHERE memory_id = ?", (int(memory_id),))
-                fts_text = indexed_tokens or content
-                if fts_text.strip():
-                    conn.execute("INSERT INTO memories_fts(memory_id, content) VALUES (?, ?)", (int(memory_id), fts_text))
+            sync_memory_index(self, conn, row, status, content, indexed_tokens)
+            if (status is not None and status != row["status"]) or (content is not None and content != row["content"]):
+                privacy_state.bump_revision(conn, row["umo"])
             updated = conn.execute("SELECT * FROM memories WHERE id = ?", (int(memory_id),)).fetchone()
         self._vector_version += 1
         return self._row_to_memory(dict(updated)) if updated else None
@@ -370,13 +367,19 @@ class UnifiedMemoryStore(SQLiteStore):
     def update_memory_status(
         self, memory_id: int, status: str, *, superseded_by: int | None = None, clear_superseded: bool = False,
     ) -> None:
-        if clear_superseded:
-            super().execute("UPDATE memories SET status = ?, superseded_by = NULL WHERE id = ?", (status, int(memory_id)))
-        else:
-            super().execute(
-                "UPDATE memories SET status = ?, superseded_by = COALESCE(?, superseded_by) WHERE id = ?",
-                (status, superseded_by, int(memory_id)),
+        with self.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT id,status,content,umo FROM memories WHERE id=?", (int(memory_id),)).fetchone()
+            if row is None:
+                return
+            conn.execute(
+                "UPDATE memories SET status=?, superseded_by=CASE WHEN ? THEN NULL ELSE COALESCE(?,superseded_by) END WHERE id=?",
+                (status, clear_superseded, superseded_by, int(memory_id)),
             )
+            sync_memory_index(self, conn, row, status)
+            if status != row["status"]:
+                privacy_state.bump_revision(conn, row["umo"])
         self._vector_version += 1
 
     def touch_memories(self, memory_ids: list[int], now: float | None = None, *, reinforce: bool = True) -> None:
@@ -397,9 +400,6 @@ class UnifiedMemoryStore(SQLiteStore):
                 (ts, *clean),
             )
 
-    def _has_hidden_evidence(self, umo_sql: str, umo_params: list[Any]) -> bool:
-        return self.fetchone(f"SELECT 1 FROM evidence WHERE {umo_sql} AND hidden = 1 LIMIT 1", umo_params) is not None
-
     def search_memories_fts(
         self,
         umo: str | Sequence[str],
@@ -413,13 +413,7 @@ class UnifiedMemoryStore(SQLiteStore):
         umo_sql, umo_params = self._umo_clause(umo, col="m.umo")
         if not umo_params:
             return []
-        clauses = [umo_sql, "m.status = 'active'"]
-        raw_umo_sql, _ = self._umo_clause(umo)
-        if self._has_hidden_evidence(raw_umo_sql, umo_params):
-            clauses.append(
-                "(m.evidence_ids_json = '[]' OR NOT EXISTS (SELECT 1 FROM json_each(m.evidence_ids_json) je "
-                "JOIN evidence e ON e.id = CAST(je.value AS INTEGER) WHERE e.umo = m.umo AND e.hidden = 1))"
-            )
+        clauses = [umo_sql, "m.status = 'active'", privacy_state.visible_sources("m")]
         params: list[Any] = [fts_query, *umo_params]
         if persona_id:
             clauses.append("(m.persona_id = '' OR m.persona_id = ?)")
@@ -439,18 +433,16 @@ class UnifiedMemoryStore(SQLiteStore):
         return [(self._row_to_memory(r), float(r["bm25_raw"])) for r in rows]
 
     def _memory_vector_where(
-        self, umo: str | Sequence[str], *, persona_id: str = "", limit: int | None = 20000
+        self, umo: str | Sequence[str], *, persona_id: str = "", limit: int | None = 20000, space=...
     ) -> tuple[str, list[Any]] | None:
         umo_sql, umo_params = self._umo_clause(umo)
         if not umo_params:
             return None
-        clauses = [umo_sql, "status = 'active'", "embedding IS NOT NULL"]
-        if self._has_hidden_evidence(umo_sql, umo_params):
-            clauses.append(
-                "(memories.evidence_ids_json = '[]' OR NOT EXISTS (SELECT 1 FROM json_each(memories.evidence_ids_json) je "
-                "JOIN evidence e ON e.id = CAST(je.value AS INTEGER) WHERE e.umo = memories.umo AND e.hidden = 1))"
-            )
+        clauses = [umo_sql, "status = 'active'", "embedding IS NOT NULL", privacy_state.visible_sources("memories")]
         params: list[Any] = [*umo_params]
+        if space is not ...:
+            clauses.append("embedding_space IS ?")
+            params.append(self.dumps_json(space) if space else None)
         if persona_id:
             clauses.append("(persona_id = '' OR persona_id = ?)")
             params.append(persona_id)
@@ -461,9 +453,9 @@ class UnifiedMemoryStore(SQLiteStore):
         return f"WHERE {' AND '.join(clauses)} ORDER BY last_accessed_at DESC{limit_sql}", params
 
     def fetch_memory_vector_rows(
-        self, umo: str | Sequence[str], *, persona_id: str = "", limit: int | None = 20000
+        self, umo: str | Sequence[str], *, persona_id: str = "", limit: int | None = 20000, space=...
     ) -> list[tuple[int, bytes]]:
-        spec = self._memory_vector_where(umo, persona_id=persona_id, limit=limit)
+        spec = self._memory_vector_where(umo, persona_id=persona_id, limit=limit, space=space)
         if spec is None:
             return []
         where_sql, params = spec
@@ -512,19 +504,14 @@ class UnifiedMemoryStore(SQLiteStore):
         return self._row_to_review(row) if row else None
 
     def list_reviews(
-        self, umo: str = "", *, domain: str = "", status: str = "pending", limit: int = 50, offset: int = 0,
+        self, umo: str = "", *, domain: str = "", status: str = "pending", persona_id: str = "",
+        limit: int = 50, offset: int = 0,
     ) -> dict[str, Any]:
-        clauses, params = [], []
-        if umo:
-            clauses.append("umo = ?")
-            params.append(umo)
-        if domain:
-            clauses.append("domain = ?")
-            params.append(domain)
-        if status and str(status).strip().lower() != "all":
-            clauses.append("status = ?")
-            params.append(str(status).strip())
-        page = self.paginate("review_queue", where=" AND ".join(clauses), params=params, order_by="created_at DESC, id DESC", limit=limit, offset=offset)
+        filters = {"umo": umo, "domain": domain, "persona_id": persona_id,
+                   "status": str(status).strip() if status and str(status).strip().lower() != "all" else ""}
+        active = {k: v for k, v in filters.items() if v}
+        page = self.paginate("review_queue", where=" AND ".join(f"{k} = ?" for k in active),
+                             params=list(active.values()), order_by="created_at DESC, id DESC", limit=limit, offset=offset)
         page["items"] = [self._row_to_review(r).to_dict() for r in page["items"]]
         return page
 
@@ -545,8 +532,10 @@ class UnifiedMemoryStore(SQLiteStore):
 
     # ---- Learning Traits & Revisions (delegated to TraitStore) ------------
 
-    def upsert_trait(self, trait: LearningTrait, *, reason: str = "", actor: str = "system") -> tuple[LearningTrait, dict[str, Any]]:
-        return self.traits.upsert_trait(trait, reason=reason, actor=actor)
+    def upsert_trait(
+        self, trait: LearningTrait, *, reason: str = "", actor: str = "system", insert_only: bool = False,
+    ) -> tuple[LearningTrait, dict[str, Any]]:
+        return self.traits.upsert_trait(trait, reason=reason, actor=actor, insert_only=insert_only)
 
     def get_trait(self, trait_id: int) -> LearningTrait | None:
         return self.traits.get_trait(trait_id)
@@ -556,8 +545,10 @@ class UnifiedMemoryStore(SQLiteStore):
     ) -> list[LearningTrait]:
         return self.traits.list_traits(umo, persona_id=persona_id, member_id=member_id, category=category, status=status)
 
-    def rollback_trait(self, trait_id: int, *, target_revision: int | None = None, actor: str = "admin") -> LearningTrait | None:
-        return self.traits.rollback_trait(trait_id, target_revision=target_revision, actor=actor)
+    def rollback_trait(
+        self, trait_id: int, *, target_revision: int | None = None, actor: str = "admin", **expected: Any,
+    ) -> LearningTrait | None:
+        return self.traits.rollback_trait(trait_id, target_revision=target_revision, actor=actor, **expected)
 
     def list_trait_revisions(self, trait_id: int) -> list[dict[str, Any]]:
         return self.traits.list_trait_revisions(trait_id)
@@ -585,7 +576,7 @@ class UnifiedMemoryStore(SQLiteStore):
             reinforcement_count=int(row["reinforcement_count"]), status=str(row["status"]),
             superseded_by=int(row["superseded_by"]) if row["superseded_by"] is not None else None,
             created_at=float(row["created_at"]), last_accessed_at=float(row["last_accessed_at"]),
-            metadata=self.loads_json(row["metadata_json"], {}),
+            metadata=self.loads_json(row["metadata_json"], {}), stored_at=float(row.get("stored_at") or 0),
         )
 
     def _row_to_review(self, row: dict[str, Any]) -> ReviewItem:

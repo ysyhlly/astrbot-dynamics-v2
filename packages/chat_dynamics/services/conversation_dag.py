@@ -14,6 +14,16 @@ from .topic_state import ThreadBook
 _EDGE_KINDS = frozenset({"reply", "mention", "inferred_reply"})
 
 
+class _DispatchReceipts(ReceiptIndex):
+    """A combined bot node can have a different earliest possible time for each platform bubble."""
+
+    def resolve(self, dag: Any, raw: str, now: float, sender: str = "") -> ConversationNode | None:
+        node = super().resolve(dag, raw, now, sender)
+        if node is not None and node.is_bot and now < node.metadata.get("_receipt_starts", {}).get(raw, node.timestamp):
+            return None
+        return node
+
+
 class ConversationDAG:
     """Deterministic, cycle-safe per-UMO conversation graph with reply & topic links."""
 
@@ -32,7 +42,7 @@ class ConversationDAG:
         self._order_dirty = False
         self._waiting_children: dict[str, set[str]] = {}
         self.topics: dict[str, TopicRecord] = {}
-        self.receipts = ReceiptIndex()
+        self.receipts = _DispatchReceipts()
         self.threads = ThreadBook(self)
         self._last_prune = 0.0
 

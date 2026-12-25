@@ -5,8 +5,10 @@ from __future__ import annotations
 import re
 import time
 import zlib
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
+from .. import scope
 from ..defaults import (
     DEFAULT_BASE_THINKING_DELAY,
     DEFAULT_CHARS_PER_SECOND,
@@ -15,23 +17,23 @@ from ..defaults import (
     DEFAULT_INTER_BURST_INTERVAL,
     DEFAULT_MAX_FRAGMENT_CHARS,
     DEFAULT_MAX_REPLY_FRAGMENTS,
-    DEFAULT_NAME_REPLY_THRESHOLD,
     DEFAULT_PRIVATE_DELAY_SCALE,
-    DEFAULT_QUOTE_REPLY_THRESHOLD,
 )
 from ..models import (
     DecisionInput,
     GroupChatMode,
     ParticipationDecision,
     RoomTelemetrics,
-    RoutingResult,
+    coerce_decision,
 )
 from ..sdk.config_schema import _coerce_bool
 from ..store.participation_archive import read_archive
 from ..store.session_store import ALLOWED_DECISION_LABELS
-from .decider import BuiltinParticipationDecider
+from . import snapshot_privacy as privacy
+from .decider import private_boundary_decision
 from .graph_review import review_state
 from .pacer import BuiltinPacer, StyleShaper
+from .replay_routing import bot_identity, normalize_anchors, override_anchors, replay_direction
 
 if TYPE_CHECKING:
     from .scheduler import CoreDialogueScheduler
@@ -56,6 +58,19 @@ def _is_private_umo(umo: str, group_id: str = "") -> bool:
     if low.startswith("group:") or any(tok in low for tok in (":groupmessage:", ":group:")):
         return False
     return True
+
+
+def _replay_scope(scheduler: CoreDialogueScheduler, umo: str, sess: Any) -> tuple[str, bool]:
+    if sess is not None:
+        return sess.group_id, bool(sess.is_private)
+    if umo == "replay:sandbox":
+        # The console's unsaved group simulation has no live group profile or private-chat bypass.
+        return "", False
+    saved = scheduler.store.get_session(umo)
+    group_id = str((saved or {}).get("group_id") or scope.actual_group(umo))
+    if scope.private_key(umo):
+        return "", True
+    return group_id, _is_private_umo(umo, group_id)
 
 
 def _json_safe(val: Any, *, depth: int = 0) -> Any:
@@ -137,7 +152,7 @@ def should_capture_snapshot(
         or meta.get("reply_to_text")
         or meta.get("reply_text")
     )
-    has_at = bool(dec_input.explicit_mention or meta.get("mentioned_ids"))
+    has_at = bool(dec_input.explicit_mention or meta.get("mentioned_ids") or meta.get("at_all"))
     if has_quote or has_at or dec_input.explicit_reply_to_bot or dec_input.vocative_mention:
         return True
     if _QUESTION_RE.search(dec_input.text or ""):
@@ -171,6 +186,11 @@ def capture_decision_snapshot(
     dec_dict["routing"] = dec_input.routing.to_dict()
     if dec_input.group_id and not dec_input.is_private:
         dec_dict["graph"] = {**dec_input.routing.trace, "version": 1, "persona_id": dec_input.persona_id}
+        sess = getattr(scheduler, "_sessions", {}).get(dec_input.umo)
+        if bot_id := getattr(sess, "bot_id", ""):
+            dec_dict["graph"]["bot_id"] = bot_id
+        if meta.get("at_all"):
+            dec_dict["graph"]["at_all"] = True
     if action_override:
         dec_dict["action"] = eff_action
         if eff_action == "ambient_self_skip":
@@ -209,9 +229,11 @@ async def _evaluate_side(
     mode: GroupChatMode,
     tm: RoomTelemetrics,
     history: list[dict[str, Any]],
-    explicit_mention: bool,
-    explicit_reply_to_bot: bool,
+    bot_id: str,
+    group_id: str,
+    is_private: bool,
     sample_reply: str,
+    rebuild: bool = False,
     reply_meta: dict[str, Any] | None = None,
     plugin_blocks: dict[str, Any] | None = None,
     stored_route: dict[str, Any] | None = None,
@@ -222,42 +244,26 @@ async def _evaluate_side(
     shadow_mode = bool(cfg_map.get("shadow_mode", False))
     bot_names = tuple(str(x) for x in (cfg_map.get("bot_names") or ()) if str(x).strip())
     sess = scheduler._sessions.get(umo)
-    is_private = bool(sess.is_private) if sess is not None else _is_private_umo(umo)
-    meta = dict(reply_meta or {})
-    r_sid = str(meta.get("reply_to_sender_id") or meta.get("reply_sender_id") or "").strip()
+    meta = deepcopy(reply_meta or {})
 
-    addressees: tuple[str, ...] = ()
-    if not explicit_reply_to_bot and not explicit_mention and r_sid:
-        addressees = (r_sid,)
-    routing = RoutingResult(
-        bot_is_addressee=explicit_mention or explicit_reply_to_bot,
-        explicit_mention=explicit_mention,
-        explicit_reply_to_bot=explicit_reply_to_bot,
-        addressee_ids=addressees,
-        addressee_confidence=1.0 if (explicit_mention or explicit_reply_to_bot or addressees) else 0.0,
-        reason=(
-            "replay_explicit"
-            if (explicit_mention or explicit_reply_to_bot)
-            else ("replay_other_quote" if addressees else "replay_ambient")
-        ),
+    routing = replay_direction(
+        meta, stored_route, bot=bot_id, names=bot_names, text=text, rebuild=rebuild,
     )
-    if stored_route:
-        fields = {k:stored_route[k] for k in routing.to_dict() if k in stored_route}
-        fields["addressee_ids"] = tuple(fields.get("addressee_ids") or ())
-        routing = RoutingResult(**fields)
-    ctx_blocks = dict(plugin_blocks) if isinstance(plugin_blocks, dict) else {}
+    explicit_mention = routing.explicit_mention
+    explicit_reply_to_bot = routing.explicit_reply_to_bot
+    ctx_blocks = deepcopy(plugin_blocks) if isinstance(plugin_blocks, dict) else {}
     inp = DecisionInput(
         umo=umo,
-        group_id=sess.group_id if sess is not None else "replay",
+        group_id=group_id,
         user_id=user_id,
         sender_name=sender_name or user_id,
         text=text,
         msg_id="replay_msg",
         persona_id=str(meta.pop("_historical_persona", "")) or (sess.persona_id if sess is not None else ""),
         vibe_mode=mode,
-        telemetrics=tm,
+        telemetrics=deepcopy(tm),
         routing=routing,
-        recent_history=history,
+        recent_history=deepcopy(history),
         explicit_mention=explicit_mention,
         explicit_reply_to_bot=explicit_reply_to_bot,
         vocative_mention=routing.vocative_mention,
@@ -269,27 +275,13 @@ async def _evaluate_side(
         context_blocks=ctx_blocks,
         extra=dict(ctx_blocks),
     )
-    p_backend = str(cfg_map.get("participation_backend") or scheduler.config.participation_backend)
-    dec_timeout = float(cfg_map.get("jev_timeout", 6.0) if p_backend == "jev" else cfg_map.get("decision_llm_timeout", 6.0))
-    temp_decider = BuiltinParticipationDecider(
-        scheduler.hub.llm,
-        backend=p_backend,
-        decision_provider=str(cfg_map.get("decision_provider") or ""),
-        decision_llm_provider=str(cfg_map.get("decision_llm_provider") or ""),
-        timeout=min(dec_timeout, float(cfg_map.get("decision_timeout", 8.0))),
-        reply_probability_threshold=float(cfg_map.get("reply_probability_threshold", 70.0)),
-        min_confidence=float(cfg_map.get("jev_min_confidence", 0.60)),
-        quote_reply_threshold=float(cfg_map.get("quote_reply_threshold", DEFAULT_QUOTE_REPLY_THRESHOLD)),
-        name_reply_threshold=float(cfg_map.get("name_reply_threshold", DEFAULT_NAME_REPLY_THRESHOLD)),
-        semantic_completion_enabled=bool(cfg_map.get("semantic_completion_enabled", True)),
-        decision_prompt=str(cfg_map.get("decision_prompt") or ""),
-        jev_evaluator=scheduler.decider._jev_evaluator,
-    )
-    cands = scheduler.hub.slots.get_active_candidates("chat.decider")
-    if cands and cands[0].provider_id != "builtin":
-        decision = await scheduler._invoke_decider(inp, "replay_msg")
-    else:
-        decision = await temp_decider(inp)
+    temp_decider = scheduler.decider.for_replay(cfg_map)
+    decision = private_boundary_decision(inp.text, inp.msg_id) if inp.is_private else None
+    if decision is None:
+        decision = await scheduler._invoke_slot(
+            "chat.decider", lambda handler: handler(deepcopy(inp)), lambda raw: coerce_decision(raw, inp.msg_id),
+            lambda: temp_decider(inp),
+        )
     dec_dict = decision.to_dict()
 
     is_direct_tail = explicit_mention or explicit_reply_to_bot or routing.vocative_mention or is_private
@@ -401,8 +393,10 @@ async def run_turn_replay(scheduler: CoreDialogueScheduler, payload: dict[str, A
             explicit_mention = bool(snap_row.get("explicit_mention", False))
             explicit_reply = bool(snap_row.get("explicit_reply_to_bot", False))
             plugin_blocks = dict(snap_row.get("plugin_decision_blocks") or {})
+            graph = (snap_row.get("decision_json") or {}).get("graph") or {}
             base_reply_meta = {
-                "_historical_persona": ((snap_row.get("decision_json") or {}).get("graph") or {}).get("persona_id", ""),
+                "_historical_persona": graph.get("persona_id", ""),
+                "at_all": bool(graph.get("at_all")),
                 "reply_to_id": str(snap_row.get("reply_to_id") or ""),
                 "reply_to_sender_id": str(snap_row.get("reply_to_sender_id") or ""),
                 "reply_sender_id": str(snap_row.get("reply_to_sender_id") or ""),
@@ -445,58 +439,33 @@ async def run_turn_replay(scheduler: CoreDialogueScheduler, payload: dict[str, A
         payload.get("sample_reply")
         or "收到啦，这边刚看了一下上下文。我觉得这个方向挺靠谱的，晚点我们再补一下细节就好。"
     ).strip()
-    mgr = get_config_schema_manager()
+    group_id, is_private = _replay_scope(scheduler, umo, sess)
     current_cfg = load_full_core_config(scheduler)
+    if not is_private and group_id:
+        current_cfg.update(scope.profile(scheduler.get_group_profiles(), group_id, umo)[0])
     draft_patch = payload.get("draft_config") if isinstance(payload.get("draft_config"), dict) else {}
-    draft_cfg = mgr.merge_patch(current_cfg, draft_patch)
+    draft_cfg = get_config_schema_manager().merge_patch(current_cfg, draft_patch)
 
     overrides = _extract_counterfactual_overrides(payload)
     draft_mode = _parse_vibe_mode(overrides.get("override_vibe_mode", ""), mode)
-    draft_mention = bool(overrides["override_explicit_mention"]) if "override_explicit_mention" in overrides else explicit_mention
-    draft_reply_to_bot = (
-        bool(overrides["override_explicit_reply_to_bot"])
-        if "override_explicit_reply_to_bot" in overrides
-        else explicit_reply
-    )
-    draft_meta = dict(base_reply_meta)
-    if "override_reply_to_sender_id" in overrides:
-        sid = overrides["override_reply_to_sender_id"]
-        draft_meta["reply_to_sender_id"] = draft_meta["reply_sender_id"] = sid
-        if "override_explicit_reply_to_bot" not in overrides:
-            bot_id = sess.bot_id if sess is not None else ""
-            if sid and bot_id and sid == bot_id:
-                draft_reply_to_bot = True
-            elif sid and (not bot_id or sid != bot_id):
-                draft_reply_to_bot = False
-    if "override_reply_to_sender_name" in overrides:
-        draft_meta["reply_to_sender_name"] = draft_meta["reply_sender_name"] = overrides["override_reply_to_sender_name"]
-    if "override_reply_to_text" in overrides:
-        draft_meta["reply_to_text"] = draft_meta["reply_text"] = overrides["override_reply_to_text"]
-
-    if "override_reply_to_sender_id" in overrides and not draft_meta.get("reply_to_sender_id"):
-        draft_meta.pop("reply_to_id", None)
-        if "override_explicit_reply_to_bot" not in overrides:
-            draft_reply_to_bot = False
-        draft_meta["reply_to_sender_name"] = draft_meta["reply_sender_name"] = ""
-        draft_meta["reply_text"] = draft_meta["reply_to_text"] = ""
+    bot_id = bot_identity(snapshot or {}, sess)
+    normalize_anchors(base_reply_meta, bot_id, explicit_mention, explicit_reply)
+    draft_meta, rebuild = override_anchors(base_reply_meta, overrides, bot_id)
     stored_route = ((snapshot or {}).get("decision_json") or {}).get("routing")
     if snapshot and (text != snapshot.get("trigger_text") or umo != snapshot.get("umo")):
         stored_route = None
-    cur_res = await _evaluate_side(
-        scheduler, cfg_map=current_cfg, text=text, umo=umo, user_id=user_id, sender_name=sender_name,
-        mode=mode, tm=tm, history=history, explicit_mention=explicit_mention,
-        explicit_reply_to_bot=explicit_reply, sample_reply=sample_reply,
-        reply_meta=base_reply_meta, plugin_blocks=plugin_blocks, stored_route=stored_route,
+    common = dict(
+        text=text, umo=umo, group_id=group_id, is_private=is_private, user_id=user_id, sender_name=sender_name,
+        tm=tm, history=history, bot_id=bot_id, sample_reply=sample_reply, plugin_blocks=plugin_blocks,
+        stored_route=stored_route,
     )
+    cur_res = await _evaluate_side(scheduler, cfg_map=current_cfg, mode=mode, reply_meta=base_reply_meta, **common)
     draft_res = await _evaluate_side(
-        scheduler, cfg_map=draft_cfg, text=text, umo=umo, user_id=user_id, sender_name=sender_name,
-        mode=draft_mode, tm=tm, history=history, explicit_mention=draft_mention,
-        explicit_reply_to_bot=draft_reply_to_bot, sample_reply=sample_reply,
-        reply_meta=draft_meta, plugin_blocks=plugin_blocks,
-        stored_route=stored_route if not any(k.startswith(("override_explicit_", "override_reply_to_")) for k in overrides) else None,
+        scheduler, cfg_map=draft_cfg, mode=draft_mode, reply_meta=draft_meta, rebuild=rebuild, **common,
     )
     changed = (
         cur_res["routing"] != draft_res["routing"]
+        or cur_res["shadow_blocked"] != draft_res["shadow_blocked"]
         or cur_res["decision"]["should_reply"] != draft_res["decision"]["should_reply"]
         or cur_res["decision"]["action"] != draft_res["decision"]["action"]
         or cur_res["decision"].get("reason") != draft_res["decision"].get("reason")
@@ -504,7 +473,12 @@ async def run_turn_replay(scheduler: CoreDialogueScheduler, payload: dict[str, A
         or len(cur_res["timeline"]) != len(draft_res["timeline"])
         or cur_res["total_ms"] != draft_res["total_ms"]
     )
-    show_text = bool(scheduler.runtime_tuning.get("console_show_message_content", False))
+    show_text = privacy.show_messages(scheduler)
+    if not show_text and from_historical:
+        cur_res, draft_res = privacy.replay_side(cur_res), privacy.replay_side(draft_res)
+        overrides = {k: v for k, v in overrides.items() if k not in {"override_reply_to_text", "override_reply_to_sender_name"}}
+        base_reply_meta = {**base_reply_meta, "reply_to_sender_name": ""}
+    snapshot = privacy.project(snapshot, show_text)
     display_text = text if (show_text or not from_historical) else f"[正文已隐藏 · {len(text)}字]"
     return {
         "input": {
@@ -535,7 +509,8 @@ def query_decision_snapshots(
     items = scheduler.store.list_decision_snapshots(umo=umo, action=action, label=label, limit=lim)
     counts = scheduler.store.count_decision_snapshot_labels(umo=umo, action=action)
     return {
-        "items": items,
+        "items": [privacy.project(row, privacy.show_messages(scheduler)) for row in items],
+        "content_hidden": not privacy.show_messages(scheduler),
         "total": len(items),
         "label_counts": counts,
         "participation_archive": read_archive(scheduler.store, umo, action=action),
@@ -552,7 +527,7 @@ def get_decision_snapshot_detail(scheduler: CoreDialogueScheduler, decision_id: 
     if snap is None:
         raise KeyError(f"未找到决策快照 #{did}。")
     snap["graph_review"],snap["graph_review_revision"] = review_state(scheduler.store, snap)
-    return {"snapshot": snap}
+    return {"snapshot": privacy.project(snap, privacy.show_messages(scheduler))}
 
 
 def label_decision_snapshot_op(scheduler: CoreDialogueScheduler, payload: dict[str, Any]) -> dict[str, Any]:
@@ -562,11 +537,19 @@ def label_decision_snapshot_op(scheduler: CoreDialogueScheduler, payload: dict[s
     except (TypeError, ValueError) as exc:
         raise ValueError("'decision_id' 必须为整数。") from exc
     label = str(payload.get("label") or "").strip()
-    label_note = str(payload.get("label_note") or "").strip()
-    updated = scheduler.store.label_decision_snapshot(did, label=label, label_note=label_note)
+    if label and label not in ALLOWED_DECISION_LABELS:
+        raise ValueError("请选择有效的决策标签。")
+    note = str(payload.get("label_note") or "").strip()
+    # A hidden note cannot be round-tripped by the UI. Keep it until the label is cleared.
+    with scheduler.store.transaction() as db:
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        if label and not note and not privacy.show_messages(scheduler):
+            note = (scheduler.store.get_decision_snapshot(did) or {}).get("label_note", "")
+        updated = scheduler.store.label_decision_snapshot(did, label=label, label_note=note if label else "")
     if updated is None:
         raise KeyError(f"未找到决策快照 #{did}。")
-    return {"ok": True, "snapshot": updated}
+    return {"ok": True, "snapshot": privacy.project(updated, privacy.show_messages(scheduler))}
 
 
 def export_decision_snapshots(
@@ -577,13 +560,16 @@ def export_decision_snapshots(
     label: str = "",
     labeled_only: bool = False,
     limit: int = 500,
+    include_content: bool = False,
 ) -> dict[str, Any]:
     lim = max(1, min(int(limit), 2000))
+    visible = include_content is True and bool(umo.strip()) and privacy.show_messages(scheduler)
     items = scheduler.store.list_decision_snapshots(
         umo=umo, action=action, label=label, labeled_only=labeled_only, limit=lim
     )
     return {
-        "items": items,
+        "items": [privacy.project(row, visible) for row in items],
+        "content_hidden": not visible,
         "total": len(items),
         "exported_at": time.time(),
         "participation_archive": read_archive(scheduler.store, umo, action=action, label=label, limit=lim),

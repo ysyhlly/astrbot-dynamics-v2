@@ -191,6 +191,9 @@ def register_studio_routes(
             raise ValueError("REST API does not accept raw reference_paths; use reference_ids or character_key.")
         run_check = p.get("run_character_check")
         try:
+            scope = str(p.get("requester_scope") or "")
+            if scope and not library.get_policy(scope, str(p.get("persona_id") or "")).allow_generation:
+                raise PermissionError("generation_disabled_by_policy")
             job = await generation.submit_job(
                 prompt=str(p.get("prompt") or ""),
                 mode=str(p.get("mode") or "generate"),
@@ -201,8 +204,9 @@ def register_studio_routes(
                 resolution=str(p.get("resolution") or ""),
                 provider=str(p.get("provider") or ""),
                 model=str(p.get("model") or ""),
-                requester_scope=str(p.get("requester_scope") or ""),
+                requester_scope=scope,
                 requester_user=str(p.get("requester_user") or ""),
+                persona_id=str(p.get("persona_id") or ""),
                 background=_as_bool(p.get("background"), False),
                 run_character_check=None if run_check is None else _as_bool(run_check),
                 options=p.get("options") if isinstance(p.get("options"), dict) else None,
@@ -464,7 +468,7 @@ def register_studio_routes(
                     ("visual_search_stickers", "按情绪、图上文字、标签或角色检索表情包图库"),
                     ("visual_send_sticker", "按 sticker_id 发送图库表情包"),
                     ("visual_generate_image", "根据提示词/角色参考/模板生成图片"),
-                    ("visual_edit_image", "根据自然语言指令编辑参考图片"),
+                    ("visual_edit_image", "仅编辑图库参考图或角色，聊天图片请附带或引用原图并发送 /改图 <修改要求>"),
                     ("visual_list_characters", "查询已保存的角色参考档案列表"),
                     ("visual_list_templates", "查询可用的图像生成提示词模板"),
                 )

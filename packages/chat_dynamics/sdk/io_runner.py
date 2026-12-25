@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from contextvars import Context
+from dataclasses import dataclass, field
 from typing import Any
+
+from .snapshot_turn import job_context
 
 logger = logging.getLogger("chat_dynamics.sdk.io")
 
@@ -19,6 +22,17 @@ class _IOJob:
     timeout: float | None
     on_drop: Callable[[], None] | None = None
     dropped: bool = False
+    context: Context = field(default_factory=job_context, repr=False)
+
+    async def run(self, limit: float) -> Any:
+        if self.dropped:
+            return None
+        try:
+            work = self.factory()
+        except Exception:
+            self.fire_drop()
+            raise
+        return await asyncio.wait_for(work, timeout=limit)
 
     def fire_drop(self) -> None:
         if self.dropped:
@@ -26,7 +40,7 @@ class _IOJob:
         self.dropped = True
         if callable(self.on_drop):
             try:
-                self.on_drop()
+                self.context.copy().run(self.on_drop)
             except Exception as exc:
                 logger.warning("IORunner on_drop callback failed for '%s': %s", self.name, exc)
 
@@ -73,7 +87,7 @@ class IORunner:
             self._owner_counts.clear()
             self._inflight.clear()
             self._tasks = [
-                loop.create_task(self._drain(), name=f"dynamics-sdk-io-{i}")
+                Context().run(loop.create_task, self._drain(), name=f"dynamics-sdk-io-{i}")
                 for i in range(self._workers)
             ]
             self._loop = loop
@@ -113,19 +127,23 @@ class IORunner:
         if self._q is None:
             return 0
         kept: list[_IOJob] = []
-        dropped = 0
+        dropped: list[_IOJob] = []
         while not self._q.empty():
             job = self._q.get_nowait()
             if owner_filter is None or job.owner == owner_filter:
-                dropped += 1
+                dropped.append(job)
                 self._dec_owner(job.owner)
                 self._q.task_done()
-                job.fire_drop()
             else:
                 kept.append(job)
         for job in kept:
             self._q.put_nowait(job)
-        return dropped
+            self._q.task_done()  # Balance the original get without waking join() early.
+        # A cleanup callback can enqueue more work. Restore the retained jobs
+        # first so the callback cannot take their queue space or reorder them.
+        for job in dropped:
+            job.fire_drop()
+        return len(dropped)
 
     def cancel_plugin(self, plugin_id: str) -> int:
         """Cancel queued and in-flight I/O jobs owned by ``plugin_id``."""
@@ -143,17 +161,17 @@ class IORunner:
         assert self._q is not None
         while True:
             job = await self._q.get()
-            limit = self._default_timeout if job.timeout is None else max(0.5, float(job.timeout))
             run_task: asyncio.Task[Any] | None = None
             try:
                 if job.dropped:
                     continue
-                self._stats["inflight"] += 1
-                run_task = asyncio.create_task(
-                    asyncio.wait_for(job.factory(), timeout=limit),
+                limit = self._default_timeout if job.timeout is None else max(0.5, float(job.timeout))
+                run_task = job.context.run(
+                    asyncio.create_task, job.run(limit),
                     name=f"dynamics-io-run:{job.name}",
                 )
                 self._inflight[run_task] = job
+                self._stats["inflight"] += 1
                 await run_task
                 self._stats["completed"] += 1
             except asyncio.CancelledError:
@@ -167,7 +185,7 @@ class IORunner:
                 if (cur := asyncio.current_task()) is not None and cur.cancelling() > 0:
                     raise
             except Exception as exc:
-                if isinstance(exc, TimeoutError):
+                if run_task is None or isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
                     job.fire_drop()
                 self._stats["errors"] += 1
                 logger.warning("IORunner task '%s' failed: %s: %s", job.name, type(exc).__name__, exc)

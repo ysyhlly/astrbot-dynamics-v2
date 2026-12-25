@@ -53,7 +53,7 @@ def _seed_eval(
         UtteranceFeedback(
             umo=umo,
             group_id=umo.rsplit(":", 1)[-1],
-            persona_id=persona_id,
+            target_member_id="u1", persona_id=persona_id,
             trigger_text=trigger_text,
             reply_text=reply_text,
             sent_segments=[reply_text],
@@ -277,10 +277,10 @@ def test_lesson_pool_hygiene_dedup_avoid_cap_and_auto_archive(tmp_path: Path) ->
         # Pre-seed existing active avoid lesson
         orig, _ = fb_store.upsert_lesson(
             ExpressionLesson(
-                scope_type="group", umo=umo, persona_id="p1", lesson_key="avoid_ai_tone",
+                scope_type="group", umo=umo, persona_id="p1", member_id="u1", lesson_key="avoid_ai_tone",
                 kind="avoid", situation="日常群聊回复", guidance="不要使用客服腔和机械复读群友原话。",
                 confidence=0.9, effectiveness_score=0.75,
-            )
+            ), reason="feedback_distill", actor="system",
         )
         _seed_eval(plugin, umo=umo, signal_type="explicit_negative", is_cold_room=False, tags=["AI腔"], reply_text="在呢请问有什么可以帮您")
 

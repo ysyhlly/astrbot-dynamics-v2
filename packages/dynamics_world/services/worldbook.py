@@ -17,6 +17,9 @@ from ..defaults import (
 from ..models import CharacterCard, WorldBook, WorldEntry
 from ..store import WorldSQLiteStore
 
+# ReplyContext.add_block wraps the formatted payload with this tag.
+_WORLD_TAG = "[worldbook]\n"
+
 
 @dataclass(slots=True)
 class MatchedEntry:
@@ -30,6 +33,25 @@ class MatchResult:
     matched: list[MatchedEntry]
     auto_scenario: str = ""
     scanned_text: str = ""
+    skipped_for_budget: int = 0
+    framing: tuple[str, str] | None = field(default=None, repr=False)
+
+
+def _injection_frame(templates: dict[str, str], scenario: str) -> tuple[str, str]:
+    lines = [templates.get(k, "").strip() for k in ("inject_header", "inject_preamble")]
+    if scenario:
+        lines.append(templates.get("inject_scenario_header", "当前场景：{scenario}").replace("{scenario}", scenario).strip())
+        footer = templates.get("inject_footer_with_scenario", "").replace("{scenario}", scenario).strip()
+    else:
+        footer = templates.get("inject_footer_without_scenario", "").strip()
+    return "".join(line + "\n" for line in lines if line), ("\n" + footer if footer else "")
+
+
+def _entry_line(entry: WorldEntry) -> str:
+    body = entry.content
+    if entry.behavior:
+        body = f"{body}\n  行为指引：{entry.behavior}" if body else f"行为指引：{entry.behavior}"
+    return f"• {entry.display_name()}：{body}"
 
 
 def _key_hit(haystack: str, key: str, *, case_sensitive: bool, whole_word: bool) -> bool:
@@ -371,6 +393,8 @@ class WorldBookService:
         max_entries: int | None = None,
         max_constant_entries: int | None = None,
         max_chars: int | None = None,
+        template_overrides: dict[str, Any] | None = None,
+        entry_filter: Callable[[WorldEntry], bool] | None = None,
     ) -> MatchResult:
         books = self.list_worldbooks_cached()
         if book_ids is not None:
@@ -410,51 +434,49 @@ class WorldBookService:
         ordered = sorted(candidates, key=lambda m: (0 if m.entry.constant else 1, -m.entry.priority, m.entry.display_name()))
         selected: list[MatchedEntry] = []
         seen_body: set[str] = set()
-        const_count = kw_count = total_chars = 0
+        const_count = kw_count = skipped = 0
         lim_entries = max(1, int(self.max_entries if max_entries is None else max_entries))
         lim_const = max(0, int(self.max_constant_entries if max_constant_entries is None else max_constant_entries))
-        lim_chars = max(200, int(self.max_chars if max_chars is None else max_chars))
+        lim_chars = max(0, int(self.max_chars if max_chars is None else max_chars))
+        templates = self.templates.copy()
+        for key, value in (template_overrides or {}).items():
+            if key.startswith("inject_") and isinstance(value, str):
+                templates[key] = value
+        frame = _injection_frame(templates, auto_scenario)
+        total_chars = len(_WORLD_TAG) + len(frame[0]) + len(frame[1])
 
         for item in ordered:
-            body_key = f"{item.entry.content}||{item.entry.behavior}"
-            if self.dedupe_same_content and body_key in seen_body:
+            if entry_filter and not entry_filter(item.entry):
                 continue
-            seen_body.add(body_key)
             if item.entry.constant:
                 if lim_const > 0 and const_count >= lim_const:
                     continue
-                const_count += 1
-            else:
-                if kw_count >= lim_entries:
-                    continue
-                kw_count += 1
-            cost = len(item.entry.name) + len(item.entry.content) + len(item.entry.behavior)
-            if total_chars + cost > lim_chars and selected:
-                break
+            elif kw_count >= lim_entries:
+                continue
+            body_key = f"{item.entry.content}||{item.entry.behavior}"
+            if self.dedupe_same_content and body_key in seen_body:
+                continue
+            cost = len(_entry_line(item.entry)) + int(bool(selected))
+            if total_chars + cost > lim_chars:
+                skipped += 1
+                continue
+            # A skipped item consumes neither an entry slot nor a deduplication key.
             total_chars += cost
             selected.append(item)
+            seen_body.add(body_key)
+            if item.entry.constant:
+                const_count += 1
+            else:
+                kw_count += 1
 
-        return MatchResult(matched=selected, auto_scenario=auto_scenario, scanned_text=text[:500])
+        return MatchResult(
+            matched=selected, auto_scenario=auto_scenario, scanned_text=text[:500],
+            skipped_for_budget=skipped, framing=frame,
+        )
 
-    def format_injection(self, result: MatchResult) -> str:
+    def format_injection(self, result: MatchResult, *, include_tag: bool = False) -> str:
         if not result.matched:
             return ""
-        lines: list[str] = []
-        if hdr := self.templates.get("inject_header", "").strip():
-            lines.append(hdr)
-        if pre := self.templates.get("inject_preamble", "").strip():
-            lines.append(pre)
-        if result.auto_scenario:
-            sc_tpl = self.templates.get("inject_scenario_header") or "当前场景：{scenario}"
-            lines.append(sc_tpl.replace("{scenario}", result.auto_scenario))
-        for m in result.matched:
-            header = f"• {m.entry.display_name()}"
-            body = m.entry.content
-            if m.entry.behavior:
-                body = f"{body}\n  行为指引：{m.entry.behavior}" if body else f"行为指引：{m.entry.behavior}"
-            lines.append(f"{header}：{body}")
-        if result.auto_scenario and (f_sc := self.templates.get("inject_footer_with_scenario", "").strip()):
-            lines.append(f_sc.replace("{scenario}", result.auto_scenario))
-        elif not result.auto_scenario and (f_no := self.templates.get("inject_footer_without_scenario", "").strip()):
-            lines.append(f_no)
-        return "\n".join(lines)
+        header, footer = result.framing or _injection_frame(self.templates, result.auto_scenario)
+        entries = "\n".join(_entry_line(m.entry) for m in result.matched)
+        return (_WORLD_TAG if include_tag else "") + header + entries + footer

@@ -7,9 +7,11 @@ import re
 import time
 from typing import Any
 
-from chat_dynamics.sdk.growth import group_scope
+from chat_dynamics.sdk.growth import group_id, group_scope
 
+from .command_helpers import normalize_persona_id
 from .growth_sources import _SENSITIVE
+from .preference_access import learnable
 
 log = logging.getLogger(__name__)
 _STOP = re.compile(r"不想聊|别再|别提|别说了|别闹|别开玩笑|别拿我|不喜欢这样|不好笑|到此为止|忘了这件事|不要记|别记")
@@ -74,15 +76,62 @@ def _state(turns, text: str, now: float) -> dict[str, Any]:
     return signals
 
 
+_UNSAFE_SOURCE = ("deleted", "recalled", "hidden", "no_learning", "is_private", "image_blocked",
+                  "multi_speaker_ambient", "forwarded", "shadow", "proactive", "autonomy")
+
+
+def _verified_prompt(runtime, ctx, pid, pair, bot) -> bool:
+    store, uid = runtime.store, ctx.sender_id
+    meta = store.loads_json(bot["metadata_json"], None)
+    if (not isinstance(meta, dict) or any(meta.get(k) for k in _UNSAFE_SOURCE)
+            or not learnable(runtime._hub, ctx.umo, uid, meta)):
+        return False
+    ids = meta.get("trigger_msg_ids", [pair["mid"]])
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= 16
+            or not all(isinstance(i, str) and i.strip() and len(i) <= 120 for i in ids)
+            or pair["mid"] not in ids or len(set(ids)) != len(ids)):
+        return False
+    marks = ",".join("?" for _ in ids)
+    rows = store.fetchall(
+        f"""SELECT message_id, text, metadata_json, hidden FROM evidence
+            WHERE umo=? AND sender_id=? AND persona_id=? AND group_id=? AND role='user'
+            AND message_id<>'' AND message_id IN ({marks}) AND timestamp BETWEEN ? AND ?
+            ORDER BY timestamp,id LIMIT ?""",
+        (ctx.umo, uid, pid, ctx.group_id, *ids, bot["at"] - 300, bot["at"], len(ids) + 1),
+    )
+    if [r["message_id"] for r in rows] != ids:
+        return False
+    for row in rows:
+        source = store.loads_json(row["metadata_json"], None)
+        if (row["hidden"] or not row["text"].strip() or not isinstance(source, dict)
+                or source.get("scope_kind") == "private" or any(source.get(k) for k in _UNSAFE_SOURCE)
+                or not learnable(runtime._hub, ctx.umo, uid, source)):
+            return False
+        target = source.get("feedback_target")
+        if isinstance(target, dict) and target.get("kind") == "other":
+            return False
+        peers = source.get("mentioned_ids") or []
+        if not isinstance(peers, list):
+            return False
+        bot_id = str(source.get("bot_id") or source.get("self_id") or "")
+        authors = [source.get(k) for k in ("reply_to_sender_id", "reply_sender_id", "quoted_author_id")]
+        if any(str(i) not in ("bot", "self", bot_id) for i in [*peers, *authors] if i):
+            return False
+    # A single platform message may itself contain newlines. Never split or
+    # search by topic. Rebuild only the exact batch using room_rhythm's join.
+    return "\n".join(r["text"].strip() for r in rows) == bot["prompt"].strip()
+
+
 def lookup(runtime, ctx, pid: str, *, now: float | None = None) -> dict[str, Any]:
     uid, gid, umo = ctx.sender_id, ctx.group_id, ctx.umo
     if (
         not pid
-        or pid != ctx.persona_id
+        or pid != normalize_persona_id(ctx.persona_id, runtime.config)
         or not uid
         or uid == "bot"
         or not gid
         or not group_scope(umo, gid)
+        or gid != group_id(umo)
         or ctx.extra.get("is_private")
         or ctx.extra.get("multi_speaker_ambient")
         or _STOP.search(ctx.trigger_text)
@@ -114,9 +163,10 @@ def lookup(runtime, ctx, pid: str, *, now: float | None = None) -> dict[str, Any
     # primary key, then verify the source in a narrow window of the same room.
     # An unbounded self-join on evidence is expensive in an active room.
     pairs = runtime.store.fetchall(
-        """SELECT f.bot_evidence_id AS id,f.trigger_msg_id AS mid,f.replied_at AS at
+        """SELECT f.bot_evidence_id AS id,f.trigger_msg_id AS mid,f.replied_at AS at,
+                  json_extract(f.platform_msg_ids_json,'$[0]') AS receipt
            FROM utterance_feedback f WHERE f.umo=? AND f.group_id=? AND f.persona_id=?
-           AND f.target_member_id=? AND f.is_private=0 AND f.replied_at BETWEEN ? AND ?
+           AND f.target_member_id=? AND f.is_private=0 AND f.status='active' AND f.replied_at BETWEEN ? AND ?
            AND (f.is_direct=1 OR f.is_ongoing=1) AND f.trigger_msg_id<>''
            AND json_valid(f.platform_msg_ids_json) AND json_array_length(f.platform_msg_ids_json)>0
            AND trim(coalesce(json_extract(f.platform_msg_ids_json,'$[0]'),''))<>''
@@ -126,23 +176,18 @@ def lookup(runtime, ctx, pid: str, *, now: float | None = None) -> dict[str, Any
     rows = []
     for pair in pairs:
         b = runtime.store.fetchone(
-            """SELECT timestamp AS at,text AS answer,json_extract(metadata_json,'$.trigger_text') AS prompt
+            """SELECT timestamp AS at,text AS answer,metadata_json,json_extract(metadata_json,'$.trigger_text') AS prompt
                FROM evidence WHERE id=? AND umo=? AND group_id=? AND persona_id=? AND hidden=0
                AND role='assistant' AND sender_id='bot' AND json_valid(metadata_json)
                AND json_extract(metadata_json,'$.trigger_msg_id')=? AND json_extract(metadata_json,'$.trigger_sender_id')=?
                AND (json_extract(metadata_json,'$.is_direct')=1 OR json_extract(metadata_json,'$.is_ongoing')=1)
-               AND trim(coalesce(json_extract(metadata_json,'$.platform_msg_ids[0]'),''))<>''
+               AND json_extract(metadata_json,'$.platform_msg_ids[0]')=?
                AND coalesce(json_extract(metadata_json,'$.is_private'),0)=0 AND timestamp BETWEEN ? AND ?""",
-            (pair["id"], umo, gid, pid, pair["mid"], uid, max(now - 86400, pair["at"] - 1), min(now, pair["at"] + 1)),
+            (pair["id"], umo, gid, pid, pair["mid"], uid, pair["receipt"], max(now - 86400, pair["at"] - 1), min(now, pair["at"] + 1)),
         )
         if not b or not b["prompt"] or not b["answer"]:
             continue
-        u = runtime.store.fetchone(
-            """SELECT 1 FROM evidence WHERE umo=? AND sender_id=? AND hidden=0 AND persona_id=? AND group_id=?
-               AND role='user' AND message_id=? AND timestamp BETWEEN ? AND ? AND text=? LIMIT 1""",
-            (umo, uid, pid, gid, pair["mid"], b["at"] - 300, b["at"], b["prompt"]),
-        )
-        if u:
+        if _verified_prompt(runtime, ctx, pid, pair, b):
             rows.append(b)
     out.update(_state(rows, ctx.trigger_text.strip(), now))
     return out

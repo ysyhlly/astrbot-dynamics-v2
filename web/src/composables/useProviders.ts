@@ -1,5 +1,5 @@
-import { reactive, ref } from "vue";
-import { apiGet } from "@/api/client";
+import { reactive, ref, watch } from "vue";
+import { apiGet, offlineMockMode } from "@/api/client";
 import {
   buildProviderGroups,
   detectProviderPool,
@@ -33,6 +33,16 @@ const providersLoaded = ref(false);
 const providersLoading = ref(false);
 const providersError = ref("");
 let inflightPromise: Promise<void> | null = null;
+let requestVersion = 0;
+
+watch(offlineMockMode, () => {
+  ++requestVersion;
+  inflightPromise = null;
+  providersLoaded.value = false;
+  providersLoading.value = false;
+  providersError.value = "";
+  for (const key of Object.keys(catalog) as (keyof ProviderCatalog)[]) catalog[key] = [];
+}, { flush: "sync" });
 
 function normalizeList(list: unknown): ProviderOption[] {
   if (!Array.isArray(list)) return [];
@@ -53,13 +63,15 @@ function normalizeList(list: unknown): ProviderOption[] {
 }
 
 export async function loadProviders(force = false): Promise<void> {
-  if (providersLoaded.value && !force) return;
   if (inflightPromise && !force) return inflightPromise;
+  if (providersLoaded.value && !force) return;
 
+  const version = ++requestVersion;
   providersLoading.value = true;
   inflightPromise = (async () => {
     try {
       const res = await apiGet<Partial<Record<keyof ProviderCatalog, unknown>>>("/api/dynamics/core/providers");
+      if (version !== requestVersion) return;
       catalog.chat = normalizeList(res?.chat);
       catalog.decision = normalizeList(res?.decision);
       catalog.rerank = normalizeList(res?.rerank);
@@ -78,11 +90,14 @@ export async function loadProviders(force = false): Promise<void> {
       providersLoaded.value = true;
       providersError.value = "";
     } catch (err) {
+      if (version !== requestVersion) return;
       // Keep previous list if offline/error; surface error hint so user can retry or switch to manual mode
       providersError.value = err instanceof Error ? err.message : String(err || "加载提供商列表失败");
     } finally {
-      providersLoading.value = false;
-      inflightPromise = null;
+      if (version === requestVersion) {
+        providersLoading.value = false;
+        inflightPromise = null;
+      }
     }
   })();
 

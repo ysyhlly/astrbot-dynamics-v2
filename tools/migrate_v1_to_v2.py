@@ -19,7 +19,6 @@ ISO-8601 timestamps, batched SQLite commits, and strict idempotency.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import shutil
 import sqlite3
@@ -28,10 +27,38 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
-from datetime import datetime
+from contextlib import closing, contextmanager, nullcontext
+from functools import partial
 from pathlib import Path
 from typing import Any
+
+if not __package__ and str(Path(__file__).resolve().parents[1]) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools.v1_common import (
+    _claim,
+    _dumps,
+    _ensure_ledger,
+    _loads,
+    _normalize_persona_id,
+    _open_ro,
+    _safe_float,
+    _safe_int,
+    _tables,
+    _to_epoch,
+)
+from tools.v1_config import (
+    _merge_non_clobbering_config,
+    _read_v2_runtime_config_ro,
+    core_native_keys,
+    read_config,
+    save_core_extensions,
+    save_file_overrides,
+)
+from tools.v1_memories import migrate_memories
+from tools.v1_memory_config import memory_config_plan
+from tools.v1_projects import _extract_world_works_and_notes, repair_positional_links, reuse_positional_stories
+from tools.v1_worldbook import worldbook_rows
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "packages") not in sys.path:
@@ -62,64 +89,6 @@ def _target_config_path(v2_root: Path, domain: str, astrbot_layout: bool) -> Pat
     return v2_root / "config" / name
 
 
-@contextmanager
-def _open_ro(db_path: Path) -> Iterator[sqlite3.Connection]:
-    resolved = db_path.resolve()
-    wal_path = resolved.with_name(resolved.name + "-wal")
-    has_pending_wal = wal_path.exists() and wal_path.stat().st_size > 0
-    query = "mode=ro" if has_pending_wal else "mode=ro&immutable=1"
-    conn = sqlite3.connect(f"{resolved.as_uri()}?{query}", uri=True)
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-    finally:
-        conn.close()
-
-
-def _tables(conn: sqlite3.Connection) -> set[str]:
-    return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-
-
-def _loads(raw: Any, default: Any) -> Any:
-    expected_type: type | None = type(default) if isinstance(default, (dict, list)) else None
-    fallback = default.copy() if isinstance(default, (dict, list)) else default
-    if isinstance(raw, (dict, list)):
-        if expected_type is not None and not isinstance(raw, expected_type):
-            return fallback
-        return raw
-    if raw is None or raw == "":
-        return fallback
-    try:
-        parsed = json.loads(str(raw).lstrip("\ufeff"))
-    except Exception:
-        return fallback
-    if expected_type is not None and not isinstance(parsed, expected_type):
-        return fallback
-    return parsed
-
-
-def _dumps(obj: Any) -> str:
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-
-
-def _safe_float(val: Any, default: float) -> float:
-    if val is None or isinstance(val, bool):
-        return default
-    try:
-        return float(val)
-    except (TypeError, ValueError):
-        return default
-
-
-def _safe_int(val: Any, default: int) -> int:
-    if val is None or isinstance(val, bool):
-        return default
-    try:
-        return int(float(val))
-    except (TypeError, ValueError):
-        return default
-
-
 def _normalize_presence_knob(raw: Any, fallback_threshold: Any = None) -> str | None:
     if raw is not None:
         val = str(raw).strip().lower()
@@ -134,51 +103,6 @@ def _normalize_presence_knob(raw: Any, fallback_threshold: Any = None) -> str | 
         except (TypeError, ValueError):
             pass
     return None
-
-
-def _to_epoch(value: Any, default: float | None = None) -> float:
-    fallback = time.time() if default is None else float(default)
-    if value is None or value == "":
-        return fallback
-    if isinstance(value, (int, float)):
-        return float(value)
-    text = str(value).strip()
-    if not text:
-        return fallback
-    try:
-        return float(text)
-    except ValueError:
-        pass
-    try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return fallback
-
-
-def _normalize_persona_id(raw: Any, default: str = "default") -> str:
-    """Normalize v1 JSON tuple identities like '[\"wb_natsuume_anan\",\"wb_natsuume_anan\"]|virtual'."""
-    if raw is None:
-        return default
-    text = str(raw).strip()
-    if not text:
-        return default
-    if "|" in text and text.startswith("["):
-        text = text.split("|", 1)[0].strip()
-    if text.startswith("[") and text.endswith("]"):
-        parsed = _loads(text, None)
-        if isinstance(parsed, list):
-            for item in parsed:
-                cleaned = str(item or "").strip()
-                if cleaned:
-                    return cleaned
-    if text.startswith("{") and text.endswith("}"):
-        parsed = _loads(text, None)
-        if isinstance(parsed, dict):
-            for key in ("persona_id", "instance_id", "identity"):
-                cleaned = str(parsed.get(key) or "").strip()
-                if cleaned:
-                    return cleaned
-    return text or default
 
 
 def _find_first(v1_root: Path, candidates: Iterable[str]) -> Path | None:
@@ -217,15 +141,6 @@ def _existing_key_set(db_path: Path, table: str, cols: tuple[str, ...]) -> set[t
             return out
     except Exception:
         return set()
-
-
-def _ensure_ledger(conn: sqlite3.Connection) -> None:
-    conn.execute("CREATE TABLE IF NOT EXISTS _v1_migration_ledger (source_key TEXT PRIMARY KEY, migrated_at REAL NOT NULL)")
-
-
-def _claim(conn: sqlite3.Connection, key: str) -> bool:
-    cur = conn.execute("INSERT OR IGNORE INTO _v1_migration_ledger(source_key, migrated_at) VALUES (?, ?)", (key, time.time()))
-    return cur.rowcount > 0
 
 
 def _flatten_v1_config(raw: Any, prefix: str = "") -> dict[str, Any]:
@@ -391,71 +306,14 @@ def _extract_job_output_paths(item: dict[str, Any]) -> list[str]:
     return [single] if single else []
 
 
-def _merge_non_clobbering_config(mgr: Any, existing_raw: dict[str, Any], v1_raw: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    """Fill v2 config keys from v1 ONLY where existing v2 still equals its default (never clobbering edits or secrets)."""
-    defaults = mgr.defaults()
-    existing = mgr.normalize(existing_raw)
-    v1_norm = mgr.normalize(v1_raw)
-    merged = dict(existing)
-    filled = 0
-    for key, default_val in defaults.items():
-        if key in mgr.secret_keys and str(existing.get(key) or ""):
-            continue
-        if existing.get(key) != default_val:
-            continue
-        if v1_norm.get(key) != default_val:
-            merged[key] = v1_norm[key]
-            filled += 1
-    return merged, filled
-
-
-def _read_v2_runtime_config_ro(domain: str, db_path: Path) -> dict[str, Any]:
-    """Read existing v2 runtime config overrides strictly read-only without mutating SQLite files."""
-    if not db_path.exists():
-        return {}
-    out: dict[str, Any] = {}
-    try:
-        with _open_ro(db_path) as conn:
-            tbls = _tables(conn)
-            if domain == "core" and "core_kv" in tbls:
-                for kv_key in ("config_override", "full_config"):
-                    row = conn.execute("SELECT value_json FROM core_kv WHERE key = ?", (kv_key,)).fetchone()
-                    if row is not None:
-                        val = _loads(row["value_json"], {})
-                        if isinstance(val, dict):
-                            out.update(val)
-            elif domain == "memory" and "memory_settings" in tbls:
-                row = conn.execute("SELECT value_json FROM memory_settings WHERE key = 'plugin_config'").fetchone()
-                if row is not None:
-                    saved = _loads(row["value_json"], {})
-                    if isinstance(saved, dict):
-                        out.update(saved)
-            elif domain == "world" and "world_config" in tbls:
-                rows = conn.execute(
-                    "SELECT key, value_json FROM world_config WHERE key NOT LIKE '\\_%' ESCAPE '\\'"
-                ).fetchall()
-                for r in rows:
-                    out[str(r["key"])] = _loads(r["value_json"], None)
-    except Exception:
-        return out
-    return out
-
-
-def _supplement_all_configs(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: bool) -> dict[str, Any]:
+def _supplement_all_configs(
+    v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: bool, *, steam_stats: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Migrate all schema-driven v1->v2 config keys across plugins without clobbering live edits/secrets."""
     from chat_dynamics.sdk import ConfigSchemaManager
 
     specs: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...] = (
         ("core", "chat_dynamics", (("config/astrbot_plugin_chat_dynamics_config.json", ""), ("chat_dynamics/config.json", ""))),
-        (
-            "memory",
-            "dynamics_memory",
-            (
-                ("config/astrbot_plugin_dynamics_memory_config.json", ""),
-                ("config/astrbot_plugin_dynamics_learning_config.json", "learning"),
-                ("config/astrbot_plugin_group_chronicle_config.json", "chronicle"),
-            ),
-        ),
         (
             "world",
             "dynamics_world",
@@ -479,7 +337,13 @@ def _supplement_all_configs(v1_root: Path, v2_root: Path, dry_run: bool, astrbot
         ),
     )
 
-    stats: dict[str, Any] = {}
+    cfg_file = _target_config_path(v2_root, "memory", astrbot_layout)
+    db_path = _target_db_path(v2_root, "memory", astrbot_layout)
+    merged_cfg, cfg_report, _ = memory_config_plan(v1_root, cfg_file, db_path, supplement=True)
+    stats: dict[str, Any] = {"memory": cfg_report}
+    if cfg_report["source_files"] and merged_cfg != read_config(cfg_file):
+        _write_json(cfg_file, merged_cfg, dry_run=dry_run)
+
     for domain, pkg_name, v1_sources in specs:
         schema_path = ROOT / "packages" / pkg_name / "config_schema.json"
         if not schema_path.exists():
@@ -550,62 +414,25 @@ def _supplement_all_configs(v1_root: Path, v2_root: Path, dry_run: bool, astrbot
             continue
 
         cfg_file = _target_config_path(v2_root, domain, astrbot_layout)
-        existing: dict[str, Any] = _loads(cfg_file.read_text(encoding="utf-8-sig"), {}) if cfg_file.exists() else {}
-
-        # Read existing runtime override store strictly read-only so dry-run never touches SQLite files
         db_path = _target_db_path(v2_root, domain, astrbot_layout)
-        vis_cfg_path = db_path.parent / "visual_config.json"
-        steam_cfg_path = db_path.parent / "steam_config.json"
-        if domain in {"core", "memory", "world"} and db_path.exists():
-            existing = {**existing, **_read_v2_runtime_config_ro(domain, db_path)}
-        elif domain == "visual" and vis_cfg_path.exists():
-            existing = {**existing, **_loads(vis_cfg_path.read_text(encoding="utf-8-sig"), {})}
-        elif domain == "steam" and steam_cfg_path.exists():
-            existing = {**existing, **_loads(steam_cfg_path.read_text(encoding="utf-8-sig"), {})}
-
-        merged, filled = _merge_non_clobbering_config(mgr, existing, v1_flat)
+        native = read_config(cfg_file)
+        overrides = _read_v2_runtime_config_ro(domain, db_path)
+        merged, filled = _merge_non_clobbering_config(
+            mgr, native, v1_flat, overrides=overrides, mirror_steam=domain == "steam",
+        )
         matched = sum(1 for k in mgr.defaults() if k in v1_flat)
         stats[domain] = {"matched_keys": matched, "filled_non_default": filled, "total_schema_keys": mgr.total_keys}
+        if domain == "steam" and steam_stats is not None:
+            steam_stats.update(config_migrated=True, config_filled_non_default=filled,
+                               secrets_preserved=sorted(k for k in mgr.secret_keys if merged.get(k)))
 
         if not dry_run:
-            from chat_dynamics.store.session_store import CoreSessionStore
-            from dynamics_memory.store.memory_store import UnifiedMemoryStore
-            from dynamics_world.store.world_store import WorldSQLiteStore
-
-            _write_json(cfg_file, merged, dry_run=False)
-            diff_only = mgr.diff_from_base(merged)
+            if merged != native or not cfg_file.exists():
+                _write_json(cfg_file, merged, dry_run=False)
             if domain == "core":
-                core_native_keys = {
-                    "enable", "takeover_all", "takeover_groups", "exclude_groups",
-                    "private_chat_enabled", "shadow_mode", "bot_names", "presence_knob",
-                    "participation_backend", "decision_provider", "routing_backend",
-                    "rerank_provider", "reply_provider", "debounce_seconds", "max_concurrent_agents",
-                }
-                ext_diff = {k: v for k, v in diff_only.items() if k not in core_native_keys}
-                st = CoreSessionStore(db_path)
-                st.init()
-                try:
-                    st.save_config_override({"_diff_version": 2})
-                    st.set_kv("full_config", {**ext_diff, "_diff_version": 2})
-                finally:
-                    st.close()
-            elif domain == "memory":
-                st = UnifiedMemoryStore(db_path)
-                st.init()
-                try:
-                    st.set_setting("plugin_config", {"_diff_version": 2})
-                finally:
-                    st.close()
-            elif domain == "world":
-                st = WorldSQLiteStore(db_path)
-                try:
-                    st.save_config_overrides({"_diff_version": 2})
-                finally:
-                    st.close()
-            elif domain == "visual":
-                _write_json(vis_cfg_path, {"_diff_version": 2}, dry_run=False)
-            elif domain == "steam":
-                _write_json(steam_cfg_path, {"_diff_version": 2}, dry_run=False)
+                save_core_extensions(db_path, mgr.diff_from_base(merged))
+            elif domain in {"visual", "steam"}:
+                save_file_overrides(db_path, domain, overrides, mgr)
     return stats
 
 
@@ -640,13 +467,7 @@ def _write_json(path: Path, payload: dict[str, Any], dry_run: bool) -> None:
 
 def _write_non_clobbering_json(path: Path, incoming: dict[str, Any], dry_run: bool) -> dict[str, Any]:
     """Merge incoming v1 config into existing v2 JSON without overwriting existing user values or secrets."""
-    existing = _loads(path.read_text(encoding="utf-8-sig"), {}) if path.exists() else {}
-    if not isinstance(existing, dict):
-        existing = {}
-    merged = dict(existing)
-    for k, v in incoming.items():
-        if k not in merged or merged[k] in ("", None, []):
-            merged[k] = v
+    merged = {**incoming, **read_config(path)}
     _write_json(path, merged, dry_run=dry_run)
     return merged
 
@@ -682,12 +503,7 @@ def _migrate_core(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: b
     raw = _loads(cfg_path.read_text(encoding="utf-8-sig"), {})
     if not isinstance(raw, dict):
         return stats
-    direct_keys = (
-        "enable", "takeover_all", "takeover_groups", "exclude_groups",
-        "private_chat_enabled", "shadow_mode", "bot_names", "presence_knob",
-        "participation_backend", "decision_provider", "routing_backend",
-        "rerank_provider", "reply_provider", "debounce_seconds", "max_concurrent_agents",
-    )
+    direct_keys = core_native_keys()
     migrated: dict[str, Any] = {k: raw[k] for k in direct_keys if k in raw}
     if not migrated.get("decision_provider") and raw.get("decision_llm_provider") and migrated.get("participation_backend") == "llm":
         migrated["decision_provider"] = raw["decision_llm_provider"]
@@ -700,19 +516,12 @@ def _migrate_core(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: b
     stats["config_keys"] = len(migrated)
     stats["skipped_legacy_keys"] = max(0, len(raw) - len(migrated))
 
+    _write_non_clobbering_json(_target_config_path(v2_root, "core", astrbot_layout), migrated, dry_run=dry_run)
     if not dry_run:
-        merged_cfg = _write_non_clobbering_json(_target_config_path(v2_root, "core", astrbot_layout), migrated, dry_run=False)
-        store = CoreSessionStore(_target_db_path(v2_root, "core", astrbot_layout))
-        store.init()
-        try:
-            existing_override = store.load_config_override() or {}
-            clean_diff = {
-                k: v for k, v in existing_override.items()
-                if k in direct_keys and v != merged_cfg.get(k)
-            }
-            store.save_config_override({**clean_diff, "_diff_version": 2})
-        finally:
-            store.close()
+        with closing(CoreSessionStore(_target_db_path(v2_root, "core", astrbot_layout))) as store:
+            store.init()
+            if store.get_kv("config_override", None) is None:
+                store.save_config_override({"_diff_version": 2})
     return stats
 
 
@@ -722,7 +531,7 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
     stats = {
         "memories": 0, "documents": 0, "evidence": 0, "traits": 0,
         "chronicle_events": 0, "chronicle_culture": 0, "chronicle_volumes": 0,
-        "chronicle_biographies": 0, "privacy_hides": 0,
+        "chronicle_biographies": 0, "privacy_hides": 0, "unresolved_event_hides": 0,
         "skipped_duplicates": 0, "config_migrated": False,
     }
     mem_db = _find_first(v1_root, ("plugin_data/astrbot_plugin_dynamics_memory/livingmemory.db", "plugin_data/astrbot_plugin_dynamics_memory/memory.db", "dynamics_memory/livingmemory.db", "dynamics_memory/memory.db", "livingmemory.db"))
@@ -731,8 +540,11 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
     chron_json = _find_first(v1_root, ("plugin_data/astrbot_plugin_group_chronicle/chronicles/chronicles.json", "group_chronicle/chronicles/chronicles.json", "chronicles.json"))
 
     target_db = _target_db_path(v2_root, "memory", astrbot_layout)
+    cfg_file = _target_config_path(v2_root, "memory", astrbot_layout)
+    merged_cfg, cfg_report, tokenizer = memory_config_plan(v1_root, cfg_file, target_db, supplement=False)
+    stats["config_migrated"] = bool(cfg_report["matched_keys"])
+    stats["config"] = cfg_report
     dry_ledger = _existing_ledger_keys(target_db) if dry_run else set()
-    dry_hides = _existing_key_set(target_db, "privacy_hides", ("umo", "target_type", "target_id")) if dry_run else set()
     store: UnifiedMemoryStore | None = None
     if not dry_run:
         store = UnifiedMemoryStore(target_db)
@@ -740,107 +552,9 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
 
     try:
         if mem_db:
+            stats["memory_database"] = mem_db.relative_to(v1_root).as_posix()
             with _open_ro(mem_db) as src:
-                tbls = _tables(src)
-                if "memory_atoms" in tbls:
-                    cur_src = src.execute("SELECT * FROM memory_atoms")
-                    if dry_run:
-                        for batch in _iter_batches(cur_src):
-                            for row in batch:
-                                d = dict(row)
-                                if f"v1_mem_atom:{d.get('id')}" in dry_ledger:
-                                    stats["skipped_duplicates"] += 1
-                                elif str(d.get("content") or "").strip():
-                                    stats["memories"] += 1
-                    else:
-                        assert store is not None
-                        for batch in _iter_batches(cur_src):
-                            with store.transaction() as dst:
-                                _ensure_ledger(dst)
-                                for row in batch:
-                                    d = dict(row)
-                                    if not _claim(dst, f"v1_mem_atom:{d.get('id')}"):
-                                        stats["skipped_duplicates"] += 1
-                                        continue
-                                    content = str(d.get("content") or "").strip()
-                                    if not content:
-                                        continue
-                                    now = time.time()
-                                    cur = dst.execute(
-                                        """
-                                        INSERT INTO memories(
-                                            umo, persona_id, atom_type, content, entities_json, evidence_ids_json,
-                                            importance, confidence, decay_type, ttl_days, reinforcement_count,
-                                            status, created_at, last_accessed_at, metadata_json
-                                        ) VALUES (?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                        """,
-                                        (
-                                            str(d.get("session_id") or d.get("umo") or "default"),
-                                            str(d.get("persona_id") or ""),
-                                            str(d.get("atom_type") or "factual"),
-                                            content,
-                                            _dumps(_loads(d.get("entities"), [])),
-                                            float(d.get("importance") or 0.5),
-                                            float(d.get("confidence") or 0.7),
-                                            str(d.get("decay_type") or "exponential"),
-                                            float(d.get("ttl_days") or 60.0),
-                                            int(d.get("reinforcement_count") or 0),
-                                            str(d.get("status") or "active"),
-                                            _to_epoch(d.get("created_at"), now),
-                                            _to_epoch(d.get("last_accessed_at"), now),
-                                            _dumps({"v1_id": d.get("id")}),
-                                        ),
-                                    )
-                                    dst.execute("INSERT INTO memories_fts(content, memory_id) VALUES (?, ?)", (content, str(cur.lastrowid)))
-                                    stats["memories"] += 1
-                if "documents" in tbls:
-                    cur_src = src.execute("SELECT * FROM documents")
-                    if dry_run:
-                        for batch in _iter_batches(cur_src):
-                            for row in batch:
-                                d = dict(row)
-                                doc_key = d.get("doc_id") or d.get("id")
-                                if f"v1_mem_doc:{doc_key}" in dry_ledger:
-                                    stats["skipped_duplicates"] += 1
-                                elif str(d.get("text") or "").strip():
-                                    stats["documents"] += 1
-                    else:
-                        assert store is not None
-                        for batch in _iter_batches(cur_src):
-                            with store.transaction() as dst:
-                                _ensure_ledger(dst)
-                                for row in batch:
-                                    d = dict(row)
-                                    doc_key = d.get("doc_id") or d.get("id")
-                                    if not _claim(dst, f"v1_mem_doc:{doc_key}"):
-                                        stats["skipped_duplicates"] += 1
-                                        continue
-                                    content = str(d.get("text") or "").strip()
-                                    if not content:
-                                        continue
-                                    meta = _loads(d.get("metadata"), {})
-                                    now = time.time()
-                                    ts = _to_epoch(d.get("created_at"), now)
-                                    cur = dst.execute(
-                                        """
-                                        INSERT INTO memories(
-                                            umo, persona_id, atom_type, content, entities_json, evidence_ids_json,
-                                            importance, confidence, decay_type, ttl_days, reinforcement_count,
-                                            status, created_at, last_accessed_at, metadata_json
-                                        ) VALUES (?, ?, 'episodic', ?, '[]', '[]', ?, 0.8, 'exponential', 90.0, 0, 'active', ?, ?, ?)
-                                        """,
-                                        (
-                                            str(meta.get("session_id") or meta.get("umo") or "default"),
-                                            str(meta.get("persona_id") or ""),
-                                            content,
-                                            float(meta.get("importance") or 0.6),
-                                            ts,
-                                            _to_epoch(d.get("updated_at"), ts),
-                                            _dumps({"v1_doc_id": doc_key}),
-                                        ),
-                                    )
-                                    dst.execute("INSERT INTO memories_fts(content, memory_id) VALUES (?, ?)", (content, str(cur.lastrowid)))
-                                    stats["documents"] += 1
+                migrate_memories(src, store, dry_ledger, stats, tokenizer, BATCH_SIZE)
 
         if learn_db:
             with _open_ro(learn_db) as src:
@@ -922,49 +636,15 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
         if chron_db:
             with _open_ro(chron_db) as src:
                 tbls = _tables(src)
-                if "events" in tbls:
-                    cur_src = src.execute("SELECT * FROM events")
-                    if dry_run:
-                        for batch in _iter_batches(cur_src):
-                            for row in batch:
-                                d = dict(row)
-                                if f"v1_chron_ev:{d.get('id')}" in dry_ledger:
-                                    stats["skipped_duplicates"] += 1
-                                else:
-                                    stats["chronicle_events"] += 1
-                    else:
-                        assert store is not None
-                        for batch in _iter_batches(cur_src):
-                            with store.transaction() as dst:
-                                _ensure_ledger(dst)
-                                for row in batch:
-                                    d = dict(row)
-                                    if not _claim(dst, f"v1_chron_ev:{d.get('id')}"):
-                                        stats["skipped_duplicates"] += 1
-                                        continue
-                                    pl = _loads(d.get("payload"), {})
-                                    ts = _to_epoch(d.get("event_at") or d.get("updated"))
-                                    raw_status = str(d.get("status") or "admitted").lower()
-                                    ev_status = {"approved": "admitted", "merged": "archived", "pending": "pending"}.get(raw_status, raw_status)
-                                    dst.execute(
-                                        """
-                                        INSERT INTO chronicle_events(
-                                            umo, kind, title, detail, importance, participants_json, status, event_at, created_at
-                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                        """,
-                                        (
-                                            str(d.get("umo") or "default"),
-                                            str(pl.get("kind") or "moment"),
-                                            str(pl.get("title") or pl.get("summary") or f"Event {d.get('id')}"),
-                                            str(pl.get("detail") or pl.get("text") or ""),
-                                            int(pl.get("importance") or 1),
-                                            _dumps(pl.get("participants") or []),
-                                            ev_status,
-                                            ts,
-                                            ts,
-                                        ),
-                                    )
-                                    stats["chronicle_events"] += 1
+                from tools.v1_chronicle import migrate_history
+
+                if store is not None:
+                    with store.transaction() as dst:
+                        migrate_history(src, tbls, dst, stats, dry_run=False)
+                else:
+                    preview = _open_ro(target_db) if target_db.exists() else closing(sqlite3.connect(":memory:"))
+                    with preview as dst:
+                        migrate_history(src, tbls, dst, stats, dry_run=True)
                 if "culture_entries" in tbls:
                     cur_src = src.execute("SELECT * FROM culture_entries")
                     if dry_run:
@@ -1003,114 +683,6 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                                         ),
                                     )
                                     stats["chronicle_culture"] += 1
-                if "reports" in tbls:
-                    cur_src = src.execute("SELECT * FROM reports")
-                    if dry_run:
-                        for batch in _iter_batches(cur_src):
-                            for row in batch:
-                                d = dict(row)
-                                if f"v1_chron_rep:{d.get('id')}" in dry_ledger:
-                                    stats["skipped_duplicates"] += 1
-                                    continue
-                                entry = _loads(d.get("entry"), {})
-                                if isinstance(entry, dict) and isinstance(entry.get("biographies"), list):
-                                    stats["chronicle_biographies"] += len(entry["biographies"])
-                                else:
-                                    stats["chronicle_volumes"] += 1
-                    else:
-                        assert store is not None
-                        idx = 0
-                        for batch in _iter_batches(cur_src):
-                            with store.transaction() as dst:
-                                _ensure_ledger(dst)
-                                for row in batch:
-                                    idx += 1
-                                    d = dict(row)
-                                    if not _claim(dst, f"v1_chron_rep:{d.get('id')}"):
-                                        stats["skipped_duplicates"] += 1
-                                        continue
-                                    entry = _loads(d.get("entry"), {})
-                                    ts = _to_epoch(d.get("created"))
-                                    umo = str(d.get("umo") or "default")
-                                    if isinstance(entry, dict) and isinstance(entry.get("biographies"), list):
-                                        for bio in entry["biographies"]:
-                                            if not isinstance(bio, dict):
-                                                continue
-                                            mid = str(bio.get("sender_id") or bio.get("member_id") or "").strip()
-                                            text = str(bio.get("text") or bio.get("content") or "").strip()
-                                            if not mid or not text:
-                                                continue
-                                            dst.execute(
-                                                """
-                                                INSERT OR REPLACE INTO chronicle_biographies(
-                                                    umo, member_id, member_name, tier, points, event_count,
-                                                    span_days, style, content, privacy_revision, updated_at
-                                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                                                """,
-                                                (
-                                                    umo,
-                                                    mid,
-                                                    str(bio.get("sender_name") or bio.get("member_name") or mid),
-                                                    str(bio.get("tier") or "小传"),
-                                                    int(bio.get("points") or 10),
-                                                    int(bio.get("event_count") or 1),
-                                                    float(bio.get("span_days") or 0.0),
-                                                    str(bio.get("style") or "official"),
-                                                    text,
-                                                    ts,
-                                                ),
-                                            )
-                                            stats["chronicle_biographies"] += 1
-                                    else:
-                                        dst.execute(
-                                            """
-                                            INSERT INTO chronicle_volumes(
-                                                umo, volume_no, title, period_start, period_end, style, content, created_at
-                                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                                            """,
-                                            (
-                                                umo,
-                                                int(entry.get("volume_no") or idx) if isinstance(entry, dict) else idx,
-                                                str(entry.get("title") or d.get("cache_key") or f"Volume {idx}") if isinstance(entry, dict) else f"Volume {idx}",
-                                                _to_epoch(entry.get("period_start"), ts) if isinstance(entry, dict) else ts,
-                                                _to_epoch(entry.get("period_end"), ts) if isinstance(entry, dict) else ts,
-                                                str(entry.get("style") or "official") if isinstance(entry, dict) else "official",
-                                                str(entry.get("content") or d.get("entry") or "") if isinstance(entry, dict) else str(d.get("entry") or ""),
-                                                ts,
-                                            ),
-                                        )
-                                        stats["chronicle_volumes"] += 1
-                if "hides" in tbls:
-                    cur_src = src.execute("SELECT * FROM hides")
-                    if dry_run:
-                        for batch in _iter_batches(cur_src):
-                            for row in batch:
-                                d = dict(row)
-                                target_type = "event" if d.get("event_id") else "member"
-                                target_id = str(d.get("event_id") or d.get("uid") or "")
-                                if not target_id:
-                                    continue
-                                hkey = (str(d.get("umo") or "default"), target_type, target_id)
-                                if hkey in dry_hides:
-                                    stats["skipped_duplicates"] += 1
-                                else:
-                                    dry_hides.add(hkey)
-                                    stats["privacy_hides"] += 1
-                    else:
-                        assert store is not None
-                        for batch in _iter_batches(cur_src):
-                            with store.transaction() as dst:
-                                for row in batch:
-                                    d = dict(row)
-                                    target_type = "event" if d.get("event_id") else "member"
-                                    target_id = str(d.get("event_id") or d.get("uid") or "")
-                                    if not target_id:
-                                        continue
-                                    cur = dst.execute(
-                                        "INSERT OR IGNORE INTO privacy_hides(umo, target_type, target_id, created_at) VALUES (?, ?, ?, ?)",
-                                        (str(d.get("umo") or "default"), target_type, target_id, time.time()),
-                                    )
-                                    stats["privacy_hides" if cur.rowcount > 0 else "skipped_duplicates"] += 1
 
         if chron_json:
             ch_data = _loads(chron_json.read_text(encoding="utf-8-sig"), {})
@@ -1147,24 +719,8 @@ def _migrate_memory(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                             )
                             stats["chronicle_volumes"] += 1
 
-        chron_cfg = _find_first(v1_root, ("config/astrbot_plugin_group_chronicle_config.json", "group_chronicle/config.json"))
-        mem_cfg = _find_first(v1_root, ("config/astrbot_plugin_dynamics_memory_config.json", "dynamics_memory/config.json"))
-        merged_cfg: dict[str, Any] = {}
-        if chron_cfg:
-            c = _loads(chron_cfg.read_text(encoding="utf-8-sig"), {})
-            if "chronicle_style" in c:
-                merged_cfg["chronicle_style"] = c["chronicle_style"]
-        if mem_cfg:
-            m = _loads(mem_cfg.read_text(encoding="utf-8-sig"), {})
-            recall = m.get("recall_engine") if isinstance(m.get("recall_engine"), dict) else {}
-            if "top_k" in recall:
-                merged_cfg["recall_top_k"] = _safe_int(recall["top_k"], 6)
-            ps = m.get("provider_settings") if isinstance(m.get("provider_settings"), dict) else {}
-            if ps.get("embedding_provider_id"):
-                merged_cfg["embedding_provider_id"] = str(ps["embedding_provider_id"])
-        if merged_cfg:
-            stats["config_migrated"] = True
-            _write_non_clobbering_json(_target_config_path(v2_root, "memory", astrbot_layout), merged_cfg, dry_run=dry_run)
+        if cfg_report["matched_keys"] and merged_cfg != read_config(cfg_file):
+            _write_json(cfg_file, merged_cfg, dry_run=dry_run)
     finally:
         if store is not None:
             store.close()
@@ -1194,157 +750,6 @@ def _resolve_v1_worldbook_json(v1_root: Path) -> Path | None:
     if gen_dir is not None and (gen_dir / "worldbook_store.json").exists():
         return gen_dir / "worldbook_store.json"
     return _find_first(v1_root, ("plugin_data/astrbot_plugin_dynamics_world/worldbook_store.json", "dynamics_world/worldbook_store.json", "worldbook_store.json"))
-
-
-def _extract_world_works_and_notes(scene_state: dict[str, Any], persona_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Resolve v1 `world_scene_state.state` projects + carrier notes/documents into rich v2 records."""
-    items_map = scene_state.get("items") if isinstance(scene_state.get("items"), dict) else {}
-    note_lookup: dict[tuple[str, str], dict[str, Any]] = {}
-    note_by_id: dict[str, dict[str, Any]] = {}
-    all_notes: list[dict[str, Any]] = []
-
-    for item_id, item in items_map.items():
-        if not isinstance(item, dict):
-            continue
-        carrier_name = str(item.get("name") or item.get("kind") or item_id)
-        for bucket in ("notes", "documents"):
-            for entry in item.get(bucket) or ():
-                if not isinstance(entry, dict):
-                    continue
-                nid = str(entry.get("id") or entry.get("record_id") or "")
-                text = str(entry.get("text") or entry.get("content") or "").strip()
-                if not nid and not text:
-                    continue
-                rec = {
-                    "id": nid or hashlib.sha256(f"{item_id}:{text}".encode()).hexdigest()[:16],
-                    "carrier_id": str(item_id),
-                    "carrier": carrier_name,
-                    "title": str(entry.get("title") or "未命名记录"),
-                    "text": text,
-                    "created_at": _to_epoch(entry.get("created_at")),
-                    "linked_project_id": "",
-                }
-                note_lookup[(str(item_id), rec["id"])] = rec
-                note_by_id[rec["id"]] = rec
-                all_notes.append(rec)
-
-    def _resolve_ref(ref: Any) -> dict[str, Any] | None:
-        if not isinstance(ref, dict):
-            return None
-        iid = str(ref.get("item_id") or "")
-        rid = str(ref.get("record_id") or ref.get("note_id") or "")
-        return note_lookup.get((iid, rid)) or note_by_id.get(rid)
-
-    projects_raw = scene_state.get("projects")
-    proj_entries: list[tuple[str, dict[str, Any]]] = []
-    if isinstance(projects_raw, dict):
-        proj_entries = [(str(k), v) for k, v in projects_raw.items() if isinstance(v, dict)]
-    elif isinstance(projects_raw, list):
-        proj_entries = [(str(v.get("id") or f"proj_{i}"), v) for i, v in enumerate(projects_raw) if isinstance(v, dict)]
-
-    resolved_projects: list[dict[str, Any]] = []
-    for pid_key, p in proj_entries:
-        proj_id = str(p.get("id") or pid_key)
-        title = str(p.get("title") or proj_id)
-        chapters: list[dict[str, Any]] = []
-        used_note_ids: set[str] = set()
-        carrier_name = ""
-
-        # 1. Outline / concept
-        outline_text = ""
-        outline_ref = p.get("outline")
-        if isinstance(outline_ref, str):
-            outline_text = outline_ref.strip()
-        elif (onote := _resolve_ref(outline_ref)) is not None:
-            outline_text = onote["text"]
-            onote["linked_project_id"] = proj_id
-            used_note_ids.add(onote["id"])
-            carrier_name = carrier_name or onote["carrier"]
-            chapters.append({
-                "index": 0, "section": 0, "title": "构思与大纲", "stage": "concept",
-                "carrier_name": onote["carrier"], "note_id": onote["id"],
-                "text": outline_text, "created_at": onote["created_at"],
-            })
-
-        # 2. Structured parts (draft + revision)
-        parts_out: list[dict[str, Any]] = []
-        for part in p.get("parts") or ():
-            if not isinstance(part, dict):
-                continue
-            sec = int(part.get("number") or part.get("section") or (len(parts_out) + 1))
-            dnote = _resolve_ref(part.get("draft"))
-            rnote = _resolve_ref(part.get("revision"))
-            draft_text = dnote["text"] if dnote else ""
-            rev_text = rnote["text"] if rnote else ""
-            part_carrier = (rnote["carrier"] if rnote else "") or (dnote["carrier"] if dnote else "") or carrier_name
-            carrier_name = carrier_name or part_carrier
-            if dnote:
-                dnote["linked_project_id"] = proj_id
-                used_note_ids.add(dnote["id"])
-                chapters.append({
-                    "index": len(chapters), "section": sec, "title": f"第 {sec} 段（初稿）", "stage": "draft",
-                    "carrier_name": dnote["carrier"], "note_id": dnote["id"],
-                    "text": draft_text, "created_at": dnote["created_at"],
-                })
-            if rnote:
-                rnote["linked_project_id"] = proj_id
-                used_note_ids.add(rnote["id"])
-                chapters.append({
-                    "index": len(chapters), "section": sec, "title": f"第 {sec} 段（修订稿）", "stage": "revision",
-                    "carrier_name": rnote["carrier"], "note_id": rnote["id"],
-                    "text": rev_text, "created_at": rnote["created_at"],
-                })
-            parts_out.append({
-                "section": sec,
-                "title": str(part.get("title") or f"第 {sec} 段"),
-                "draft": draft_text,
-                "revision": rev_text,
-                "text": rev_text or draft_text,
-                "draft_note_id": dnote["id"] if dnote else "",
-                "revision_note_id": rnote["id"] if rnote else "",
-                "carrier_name": part_carrier,
-                "created_at": dnote["created_at"] if dnote else _to_epoch(p.get("created_at")),
-                "revised_at": rnote["created_at"] if rnote else 0.0,
-            })
-
-        # 3. Any extra records linked to this project not already covered
-        for rec_ref in p.get("records") or ():
-            rnote = _resolve_ref(rec_ref)
-            if rnote and rnote["id"] not in used_note_ids:
-                rnote["linked_project_id"] = proj_id
-                used_note_ids.add(rnote["id"])
-                carrier_name = carrier_name or rnote["carrier"]
-                chapters.append({
-                    "index": len(chapters), "section": int(rec_ref.get("section") or 0),
-                    "title": rnote["title"], "stage": "note",
-                    "carrier_name": rnote["carrier"], "note_id": rnote["id"],
-                    "text": rnote["text"], "created_at": rnote["created_at"],
-                })
-
-        if not carrier_name and p.get("last_item_id") in items_map:
-            carrier_name = str(items_map[p["last_item_id"]].get("name") or "")
-        total_chars = sum(len(ch["text"]) for ch in chapters)
-        created_ts = _to_epoch(p.get("created_at"))
-        updated_ts = _to_epoch(p.get("updated_at") or p.get("finished_at"), created_ts)
-        resolved_projects.append({
-            "project_id": proj_id,
-            "persona_id": persona_id,
-            "kind": "story",
-            "title": title,
-            "outline": outline_text,
-            "status": str(p.get("status") or "active"),
-            "stage": str(p.get("stage") or "draft"),
-            "target_parts": int(p.get("target_parts") or max(1, len(parts_out))),
-            "carrier_name": carrier_name or "随身素描本",
-            "total_chars": total_chars,
-            "parts": parts_out,
-            "chapters": chapters,
-            "revision": int(p.get("revision") or 1),
-            "created_at": created_ts,
-            "updated_at": updated_ts,
-        })
-
-    return resolved_projects, all_notes
 
 
 def _collect_world_schedule_bundle(src: sqlite3.Connection, tbls: set[str]) -> dict[str, dict[str, Any]]:
@@ -1557,35 +962,31 @@ def _supplement_world_v4(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_la
                     ))
 
     target_db = _target_db_path(v2_root, "world", astrbot_layout)
+    stats["skipped_duplicates"] = 0
+    specs = (
+        ("residents", "world_residents", ("resident_id",), residents_rows, 0),
+        ("invitations", "world_invitations", ("invitation_id",), invite_rows, 0),
+        ("visitor_policies", "world_visitor_policy", ("persona_id",), policy_rows, 0),
+        ("ecology", "world_ecology", ("persona_id",), ecology_rows, 0),
+        ("keepsakes", "world_keepsakes", ("persona_id",), keepsake_rows, 0),
+        ("activity_feed", "world_activity_feed", ("entry_id",), activity_rows, 0),
+        ("avatar_models", "world_avatar_models", ("model_id",), avatar_model_rows, 0),
+        ("avatar_selections", "world_avatar_selection", ("persona_id",), avatar_sel_rows, 0),
+    )
+    for stat_key, tbl, pk_cols, rows_list, pk_idx in specs:
+        if not rows_list:
+            continue
+        existing_pks = _existing_key_set(target_db, tbl, pk_cols)
+        seen_batch: set[tuple[Any, ...]] = set()
+        for r in rows_list:
+            key = (r[pk_idx],)
+            if key in existing_pks or key in seen_batch:
+                stats["skipped_duplicates"] += 1
+            else:
+                seen_batch.add(key)
+                stats[stat_key] += 1
     if dry_run:
-        stats["skipped_duplicates"] = 0
-        dry_specs = (
-            ("residents", "world_residents", ("resident_id",), residents_rows, 0),
-            ("invitations", "world_invitations", ("invitation_id",), invite_rows, 0),
-            ("visitor_policies", "world_visitor_policy", ("persona_id",), policy_rows, 0),
-            ("ecology", "world_ecology", ("persona_id",), ecology_rows, 0),
-            ("keepsakes", "world_keepsakes", ("persona_id",), keepsake_rows, 0),
-            ("activity_feed", "world_activity_feed", ("entry_id",), activity_rows, 0),
-            ("avatar_models", "world_avatar_models", ("model_id",), avatar_model_rows, 0),
-            ("avatar_selections", "world_avatar_selection", ("persona_id",), avatar_sel_rows, 0),
-        )
-        for stat_key, tbl, pk_cols, rows_list, pk_idx in dry_specs:
-            existing_pks = _existing_key_set(target_db, tbl, pk_cols)
-            seen_batch: set[tuple[Any, ...]] = set()
-            for r in rows_list:
-                key = (r[pk_idx],)
-                if key in existing_pks or key in seen_batch:
-                    stats["skipped_duplicates"] += 1
-                else:
-                    seen_batch.add(key)
-                    stats[stat_key] += 1
         return stats
-
-    stats.update({
-        "residents": len(residents_rows), "invitations": len(invite_rows), "visitor_policies": len(policy_rows),
-        "ecology": len(ecology_rows), "activity_feed": len(activity_rows), "keepsakes": len(keepsake_rows),
-        "avatar_models": len(avatar_model_rows), "avatar_selections": len(avatar_sel_rows),
-    })
 
     store = WorldSQLiteStore(target_db)
     try:
@@ -1745,7 +1146,7 @@ def _supplement_memory_relations(v1_root: Path, v2_root: Path, dry_run: bool, as
 
 def _supplement_visual_governance(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: bool) -> dict[str, Any]:
     """Ensure Visual GovernanceStore tables exist and seed curated templates / v1 quota rules."""
-    from visual_media.store.governance_store import GovernanceStore
+    from visual_media.store.governance_store import BUILTIN_TEMPLATES, GovernanceStore
     from visual_media.store.visual_store import VisualStore
 
     stats = {"templates_seeded": 0, "quota_rules_migrated": 0}
@@ -1756,6 +1157,8 @@ def _supplement_visual_governance(v1_root: Path, v2_root: Path, dry_run: bool, a
         media = vc.get("media") if isinstance(vc.get("media"), dict) else {}
         daily_limit = _safe_int(media.get("make_meme_daily_limit"), 0)
     target_db = _target_db_path(v2_root, "visual", astrbot_layout)
+    templates = _existing_key_set(target_db, "prompt_templates", ("template_id",))
+    stats["templates_seeded"] = sum((t["template_id"],) not in templates for t in BUILTIN_TEMPLATES)
     if dry_run:
         if daily_limit > 0:
             existing_rules = _existing_key_set(target_db, "quota_rules", ("rule_id",))
@@ -1767,7 +1170,6 @@ def _supplement_visual_governance(v1_root: Path, v2_root: Path, dry_run: bool, a
     try:
         gov = GovernanceStore(store)
         gov.ensure_tables()
-        stats["templates_seeded"] = len(gov.list_templates())
         if daily_limit > 0:
             existing = store.fetchone("SELECT rule_id FROM quota_rules WHERE rule_id = 'v1_global_daily'")
             if existing is None:
@@ -1831,7 +1233,7 @@ def _migrate_world_supplement(v1_root: Path, v2_root: Path, dry_run: bool, astrb
     from dynamics_world.store.world_store import WorldSQLiteStore
 
     stats = {
-        "written_stories": 0, "commitments_tagged": 0, "carrier_notes": 0,
+        "written_stories": 0, "commitments_tagged": 0, "carrier_notes": 0, "repaired_project_links": 0,
         "clocks_enriched": 0, "daily_plan_items": 0, "agenda_items": 0, "timeline_keyframes": 0,
         "skipped_duplicates": 0,
     }
@@ -1849,11 +1251,12 @@ def _migrate_world_supplement(v1_root: Path, v2_root: Path, dry_run: bool, astrb
                 pid = _normalize_persona_id(row["identity"])
                 st = _loads(row["state"], {})
                 if isinstance(st, dict):
-                    projs, notes = _extract_world_works_and_notes(st, pid)
+                    projs, notes = _extract_world_works_and_notes(st, pid, source_identity=str(row["identity"]))
                     stories_by_pid.setdefault(pid, []).extend(projs)
                     notes_by_pid.setdefault(pid, []).extend(notes)
 
         target_db = _target_db_path(v2_root, "world", astrbot_layout)
+        legacy_owners = reuse_positional_stories(target_db, stories_by_pid, notes_by_pid)
         if dry_run:
             existing_projs = _existing_key_set(target_db, "creative_projects", ("project_id",))
             seen_projs: set[str] = set()
@@ -1890,7 +1293,8 @@ def _migrate_world_supplement(v1_root: Path, v2_root: Path, dry_run: bool, astrb
                 if not notes:
                     continue
                 sdoc = existing_scenes.get(pid, {})
-                _, added_n, skipped_n = _merge_carrier_notes_v2_wins(sdoc.get("carrier_notes"), notes)
+                merged_notes, added_n, skipped_n = _merge_carrier_notes_v2_wins(sdoc.get("carrier_notes"), notes)
+                stats["repaired_project_links"] += repair_positional_links(merged_notes, notes, pid, legacy_owners)
                 stats["carrier_notes"] += added_n
                 stats["skipped_duplicates"] += skipped_n
 
@@ -1953,9 +1357,11 @@ def _migrate_world_supplement(v1_root: Path, v2_root: Path, dry_run: bool, astrb
                         sdoc = _loads(srow["scene_json"], {})
                         if isinstance(sdoc, dict):
                             merged_notes, added_n, skipped_n = _merge_carrier_notes_v2_wins(sdoc.get("carrier_notes"), notes)
+                            repaired = repair_positional_links(merged_notes, notes, pid, legacy_owners)
+                            stats["repaired_project_links"] += repaired
                             stats["carrier_notes"] += added_n
                             stats["skipped_duplicates"] += skipped_n
-                            if added_n > 0 or not isinstance(sdoc.get("carrier_notes"), list):
+                            if added_n > 0 or repaired or not isinstance(sdoc.get("carrier_notes"), list):
                                 sdoc["carrier_notes"] = merged_notes
                                 dst.execute(
                                     "UPDATE room_scenes SET scene_json = ?, updated_at = ? WHERE persona_id = ?",
@@ -2002,81 +1408,53 @@ def _migrate_world_supplement(v1_root: Path, v2_root: Path, dry_run: bool, astrb
     return stats
 
 
-def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: bool) -> dict[str, Any]:
-    from dynamics_world.models import CharacterCard, PersonaClockState, WorldBook
+def _prepare_worldbooks(v1_root: Path) -> tuple[list[tuple], list[tuple]]:
+    path = _resolve_v1_worldbook_json(v1_root)
+    return worldbook_rows(path) if path else ([], [])
+
+
+def _migrate_world(
+    v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: bool, *,
+    prepared_books: tuple[list[tuple], list[tuple]] | None = None,
+) -> dict[str, Any]:
+    from dynamics_world.models import PersonaClockState
     from dynamics_world.store.world_store import WorldSQLiteStore
 
     stats = {
         "persona_clocks": 0, "life_events": 0, "diary_events": 0, "outreach_intents": 0, "creative_projects": 0,
         "worldbooks": 0, "character_cards": 0, "world_maps": 0, "weather_cache": 0, "room_scenes": 0,
+        "unmatched_weather_snapshots": 0,
         "horizon_sources": 0, "horizon_books": 0, "horizon_candidates": 0,
         "reading_notes": 0, "staged_interests": 0, "discussion_topics": 0,
         "skipped_duplicates": 0, "config_migrated": False,
     }
     world_db = _resolve_v1_world_db(v1_root)
-    wb_json = _resolve_v1_worldbook_json(v1_root)
     hz_db = _find_first(v1_root, ("plugin_data/astrbot_plugin_dynamics_horizons/horizons.sqlite3", "dynamics_horizons/horizons.sqlite3", "horizons.sqlite3"))
 
     target_db = _target_db_path(v2_root, "world", astrbot_layout)
+    books, cards = _prepare_worldbooks(v1_root) if prepared_books is None else prepared_books
     store: WorldSQLiteStore | None = None
     if not dry_run:
         store = WorldSQLiteStore(target_db)
 
-    primary_persona = "default"
     try:
-        # 1. Worldbooks & Character Cards from worldbook_store.json
-        if wb_json:
-            wb_data = _loads(wb_json.read_text(encoding="utf-8-sig"), {})
-            if isinstance(wb_data, dict):
-                books = wb_data.get("books") if isinstance(wb_data.get("books"), dict) else {}
-                cards = wb_data.get("cards") if isinstance(wb_data.get("cards"), dict) else {}
-                if dry_run:
-                    existing_wb = _existing_key_set(target_db, "worldbooks", ("book_id",))
-                    existing_cards = _existing_key_set(target_db, "character_cards", ("card_id",))
-                    for bid, bdict in books.items():
-                        if not isinstance(bdict, dict):
-                            continue
-                        b_id = str(bdict.get("id") or bid)
-                        if (b_id,) in existing_wb:
-                            stats["skipped_duplicates"] += 1
-                        else:
-                            existing_wb.add((b_id,))
-                            stats["worldbooks"] += 1
-                    for cid, cdict in cards.items():
-                        if not isinstance(cdict, dict):
-                            continue
-                        c_id = str(cdict.get("id") or cid)
-                        if (c_id,) in existing_cards:
-                            stats["skipped_duplicates"] += 1
-                        else:
-                            existing_cards.add((c_id,))
-                            stats["character_cards"] += 1
-                else:
-                    assert store is not None
-                    for bid, bdict in books.items():
-                        if not isinstance(bdict, dict):
-                            continue
-                        bcopy = dict(bdict)
-                        bcopy.setdefault("id", str(bid))
-                        book = WorldBook.from_dict(bcopy)
-                        with store.transaction() as dst:
-                            cur = dst.execute(
-                                "INSERT OR IGNORE INTO worldbooks(book_id, name, enabled, book_json, updated_at) VALUES (?, ?, ?, ?, ?)",
-                                (book.id, book.name, int(book.enabled), _dumps(book.to_dict()), _to_epoch(bdict.get("updated_at"))),
-                            )
-                            stats["worldbooks" if cur.rowcount > 0 else "skipped_duplicates"] += 1
-                    for cid, cdict in cards.items():
-                        if not isinstance(cdict, dict):
-                            continue
-                        ccopy = dict(cdict)
-                        ccopy.setdefault("id", str(cid))
-                        card = CharacterCard.from_dict(ccopy)
-                        with store.transaction() as dst:
-                            cur = dst.execute(
-                                "INSERT OR IGNORE INTO character_cards(card_id, persona_id, name, card_json, updated_at) VALUES (?, ?, ?, ?, ?)",
-                                (card.id, card.persona_id, card.name, _dumps(card.to_dict()), _to_epoch(cdict.get("updated_at"))),
-                            )
-                            stats["character_cards" if cur.rowcount > 0 else "skipped_duplicates"] += 1
+        # Both modes validate the same rows and use the resolved model IDs.
+        for table, columns, rows in (
+            ("worldbooks", "book_id, name, enabled, book_json, updated_at", books),
+            ("character_cards", "card_id, persona_id, name, card_json, updated_at", cards),
+        ):
+            if not rows:
+                continue
+            keys = _existing_key_set(target_db, table, (columns.split(",")[0],))
+            with store.transaction() if store is not None else nullcontext() as dst:
+                for values in rows:
+                    if (values[0],) in keys:
+                        stats["skipped_duplicates"] += 1
+                        continue
+                    if dst is not None:
+                        dst.execute(f"INSERT INTO {table}({columns}) VALUES (?, ?, ?, ?, ?)", values)
+                    keys.add((values[0],))
+                    stats[table] += 1
 
         # 2. Narrative SQLite (lives, events, diary, intents, maps, weather, scenes/keepsakes)
         if world_db:
@@ -2089,8 +1467,6 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                         for batch in _iter_batches(cur_src):
                             for row in batch:
                                 pid = _normalize_persona_id(dict(row).get("identity"))
-                                if primary_persona == "default" and pid != "default":
-                                    primary_persona = pid
                                 if (pid,) in existing_clocks:
                                     stats["skipped_duplicates"] += 1
                                 else:
@@ -2103,8 +1479,6 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                                 for row in batch:
                                     d = dict(row)
                                     pid = _normalize_persona_id(d.get("identity"))
-                                    if primary_persona == "default" and pid != "default":
-                                        primary_persona = pid
                                     raw_st = _loads(d.get("state"), {})
                                     avail = str(raw_st.get("availability") or "")
                                     state_val = str(raw_st.get("state") or ("sleep" if "sleep" in avail else ("busy" if avail == "busy" else "awake")))
@@ -2306,41 +1680,21 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                                 )
                                 stats["world_maps" if cur.rowcount > 0 else "skipped_duplicates"] += 1
                 if "world_weather_cache" in tbls or "world_environment" in tbls:
-                    w_rows = src.execute("SELECT * FROM world_weather_cache").fetchall() if "world_weather_cache" in tbls else []
-                    env_settings: dict[str, Any] = {}
-                    env_pid = primary_persona
-                    if "world_environment" in tbls:
-                        erow = src.execute("SELECT identity, settings FROM world_environment LIMIT 1").fetchone()
-                        if erow:
-                            env_pid = _normalize_persona_id(erow["identity"], primary_persona)
-                            env_settings = _loads(erow["settings"], {})
-                    if dry_run:
-                        existing_weather = _existing_key_set(target_db, "weather_cache", ("persona_id",))
-                        if w_rows or env_settings:
-                            if (env_pid,) in existing_weather:
-                                stats["skipped_duplicates"] += max(len(w_rows), 1)
-                            else:
-                                stats["weather_cache"] += 1
-                                stats["skipped_duplicates"] += max(0, len(w_rows) - 1)
-                    else:
-                        assert store is not None
-                        with store.transaction() as dst:
-                            if w_rows:
-                                for row in w_rows:
-                                    d = dict(row)
-                                    payload = _loads(d.get("payload"), {})
-                                    settings = {**env_settings, "mode": env_settings.get("mode", "open_meteo"), "cache_key": d.get("cache_key", "")}
-                                    cur = dst.execute(
-                                        "INSERT OR IGNORE INTO weather_cache(persona_id, settings_json, snapshot_json, updated_at) VALUES (?, ?, ?, ?)",
-                                        (env_pid, _dumps(settings), _dumps(payload), _to_epoch(d.get("updated"))),
-                                    )
-                                    stats["weather_cache" if cur.rowcount > 0 else "skipped_duplicates"] += 1
-                            elif env_settings:
-                                cur = dst.execute(
-                                    "INSERT OR IGNORE INTO weather_cache(persona_id, settings_json, snapshot_json, updated_at) VALUES (?, ?, '{}', ?)",
-                                    (env_pid, _dumps(env_settings), time.time()),
+                    from tools.v1_weather import weather_rows
+
+                    records = weather_rows(src, tbls, stats)
+                    existing_weather = _existing_key_set(target_db, "weather_cache", ("persona_id",))
+                    with store.transaction() if store is not None else nullcontext() as dst:
+                        for record in records:
+                            if (record[0],) in existing_weather:
+                                stats["skipped_duplicates"] += 1
+                                continue
+                            if dst is not None:
+                                dst.execute(
+                                    "INSERT INTO weather_cache(persona_id,settings_json,snapshot_json,updated_at) VALUES (?,?,?,?)",
+                                    record,
                                 )
-                                stats["weather_cache" if cur.rowcount > 0 else "skipped_duplicates"] += 1
+                            stats["weather_cache"] += 1
                 if "world_scene_state" in tbls or "world_keepsakes" in tbls:
                     scene_rows = src.execute("SELECT * FROM world_scene_state").fetchall() if "world_scene_state" in tbls else []
                     cabin_style = "cottage"
@@ -2376,8 +1730,9 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                         assert store is not None
                         with store.transaction() as dst:
                             for spid in sorted(pids):
-                                raw_scene = next((_loads(r["state"], {}) for r in scene_rows if _normalize_persona_id(r["identity"]) == spid), {})
-                                rev = next((int(r["revision"] or 1) for r in scene_rows if _normalize_persona_id(r["identity"]) == spid), 1)
+                                scene = next((dict(r) for r in scene_rows if _normalize_persona_id(r["identity"]) == spid), {})
+                                raw_scene = _loads(scene.get("state"), {})
+                                rev = _safe_int(scene.get("revision") or 1, 1)
                                 scene_doc = {
                                     "persona_id": spid,
                                     "revision": rev,
@@ -2682,9 +2037,13 @@ def _migrate_world(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
 
 
 def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: bool) -> dict[str, Any]:
+    from tools.v1_stickers import StickerImport
     from visual_media.store.visual_store import VisualStore
 
-    stats = {"stickers": 0, "characters": 0, "preferences": 0, "jobs": 0, "skipped_duplicates": 0, "config_migrated": False}
+    stats = {
+        "stickers": 0, "sticker_files_copied": 0, "sticker_files_missing": 0, "sticker_paths_repaired": 0,
+        "characters": 0, "preferences": 0, "jobs": 0, "skipped_duplicates": 0, "config_migrated": False,
+    }
     emoji_db = _find_first(
         v1_root,
         (
@@ -2718,6 +2077,7 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
 
     try:
         if emoji_db:
+            stickers = StickerImport(v1_root, emoji_db, target_db, stats)
             with _open_ro(emoji_db) as src:
                 tbls = _tables(src)
                 tags_by_path: dict[str, list[str]] = {}
@@ -2731,56 +2091,11 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                         for r in batch:
                             scenes_by_path.setdefault(r["path"], []).append(r["scene"])
                 if "emoji" in tbls:
-                    cur_src = src.execute("SELECT * FROM emoji")
-                    if dry_run:
-                        existing_sids = _existing_key_set(target_db, "stickers", ("sticker_id",))
-                        existing_shas = _existing_key_set(target_db, "stickers", ("sha256",))
-                        for batch in _iter_batches(cur_src):
+                    for batch in _iter_batches(src.execute("SELECT * FROM emoji")):
+                        with stickers.batch(store) as dst:
                             for row in batch:
-                                d = dict(row)
-                                sha = str(d.get("hash") or hashlib.sha256(str(d.get("path")).encode("utf-8")).hexdigest())
-                                sid = sha[:16]
-                                if (sid,) in existing_sids or (sha,) in existing_shas:
-                                    stats["skipped_duplicates"] += 1
-                                else:
-                                    existing_sids.add((sid,))
-                                    existing_shas.add((sha,))
-                                    stats["stickers"] += 1
-                    else:
-                        assert store is not None
-                        for batch in _iter_batches(cur_src):
-                            with store.transaction() as dst:
-                                for row in batch:
-                                    d = dict(row)
-                                    sha = str(d.get("hash") or hashlib.sha256(str(d.get("path")).encode("utf-8")).hexdigest())
-                                    now = time.time()
-                                    cur = dst.execute(
-                                        """
-                                        INSERT OR IGNORE INTO stickers(
-                                            sticker_id, sha256, phash, file_path, category, description, overlay_text,
-                                            tags_json, scenes_json, emotions_json, character, scope_mode, origin_scope,
-                                            width, height, img_format, byte_size, is_favorite, use_count, last_used_at,
-                                            created_at, updated_at
-                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                        """,
-                                        (
-                                            sha[:16], sha, str(d.get("phash") or ""), str(d.get("path") or ""),
-                                            str(d.get("category") or "general"), str(d.get("desc") or ""),
-                                            str(d.get("overlay_text") or ""),
-                                            _dumps(tags_by_path.get(d.get("path"), [])),
-                                            _dumps(scenes_by_path.get(d.get("path"), [])),
-                                            str(d.get("emotions_json") or "[]"),
-                                            str(d.get("character") or ""),
-                                            str(d.get("scope_mode") or "public"),
-                                            str(d.get("origin_target") or ""),
-                                            int(d.get("width") or 0), int(d.get("height") or 0),
-                                            str(d.get("format") or ""), int(d.get("bytes") or 0),
-                                            int(d.get("is_favorite") or 0), int(d.get("use_count") or 0),
-                                            _to_epoch(d.get("last_used_at"), 0.0),
-                                            _to_epoch(d.get("created_at"), now), now,
-                                        ),
-                                    )
-                                    stats["stickers" if cur.rowcount > 0 else "skipped_duplicates"] += 1
+                                path = row["path"]
+                                stickers.import_row(dst, dict(row), tags_by_path.get(path, []), scenes_by_path.get(path, []))
 
         dry_chars = _existing_key_set(target_db, "character_profiles", ("key",)) if dry_run else set()
         if lib_db:
@@ -3056,7 +2371,9 @@ def _open_v1_steam_db(v1_root: Path) -> Iterator[Path | None]:
             yield out_path
 
 
-def _migrate_steam(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: bool) -> dict[str, Any]:
+def _migrate_steam(
+    v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: bool, *, config_stats: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Idempotently migrate v1 dynamics_games/steam_monitor.db & steam_monitor config into astrbot_plugin_steam_monitor."""
     from steam_monitor.store import SteamStore
 
@@ -3208,20 +2525,20 @@ def _migrate_steam(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
             ),
         )
         schema_path = ROOT / "packages" / "steam_monitor" / "config_schema.json"
-        if cfg_src is not None and schema_path.exists():
+        if config_stats is not None:
+            # --supplement-all already planned this merge against the original target.
+            stats.update(config_stats)
+        elif cfg_src is not None and schema_path.exists():
             raw = _loads(cfg_src.read_text(encoding="utf-8-sig"), {})
             if isinstance(raw, dict):
                 v1_steam = raw.get("steam_monitor") if isinstance(raw.get("steam_monitor"), dict) else raw
                 if isinstance(v1_steam, dict) and v1_steam:
                     mgr = ConfigSchemaManager.from_file(schema_path)
                     cfg_file = _target_config_path(v2_root, "steam", astrbot_layout)
-                    runtime_cfg_file = db_path.parent / "steam_config.json"
-                    existing: dict[str, Any] = {}
-                    if cfg_file.exists():
-                        existing.update(_loads(cfg_file.read_text(encoding="utf-8-sig"), {}))
-                    if runtime_cfg_file.exists():
-                        existing.update(_loads(runtime_cfg_file.read_text(encoding="utf-8-sig"), {}))
-                    merged, filled = _merge_non_clobbering_config(mgr, existing, v1_steam)
+                    overrides = _read_v2_runtime_config_ro("steam", db_path)
+                    merged, filled = _merge_non_clobbering_config(
+                        mgr, read_config(cfg_file), v1_steam, overrides=overrides, mirror_steam=True,
+                    )
                     stats["config_migrated"] = True
                     stats["config_filled_non_default"] = filled
                     stats["secrets_preserved"] = sorted(
@@ -3229,7 +2546,7 @@ def _migrate_steam(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: 
                     )
                     if not dry_run:
                         _write_json(cfg_file, merged, dry_run=False)
-                        _write_json(runtime_cfg_file, {"_diff_version": 2}, dry_run=False)
+                        save_file_overrides(db_path, "steam", overrides, mgr)
     finally:
         if store is not None:
             store.close()
@@ -3302,6 +2619,8 @@ def migrate_all(
         if unknown:
             raise ValueError(f"Unknown domain(s) {unknown}. Choose from {ALL_DOMAINS}.")
 
+    # A malformed worldbook must fail before any earlier domain or backup is written.
+    prepared_books = _prepare_worldbooks(v1_root) if not supplement_modes and "world" in clean_domains else None
     if dry_run:
         backup_path = None
     elif steam_supplement_only:
@@ -3323,12 +2642,15 @@ def migrate_all(
         "domains": {},
     }
     if supplement_all:
-        report["domains"]["configs"] = _supplement_all_configs(v1_root, v2_root, dry_run, astrbot_layout)
+        steam_stats: dict[str, Any] = {}
+        report["domains"]["configs"] = _supplement_all_configs(
+            v1_root, v2_root, dry_run, astrbot_layout, steam_stats=steam_stats,
+        )
         report["domains"]["world_works_schedule"] = _migrate_world_supplement(v1_root, v2_root, dry_run, astrbot_layout)
         report["domains"]["world_v4"] = _supplement_world_v4(v1_root, v2_root, dry_run, astrbot_layout)
         report["domains"]["memory_relations"] = _supplement_memory_relations(v1_root, v2_root, dry_run, astrbot_layout)
         report["domains"]["visual_governance"] = _supplement_visual_governance(v1_root, v2_root, dry_run, astrbot_layout)
-        report["domains"]["steam"] = _migrate_steam(v1_root, v2_root, dry_run, astrbot_layout)
+        report["domains"]["steam"] = _migrate_steam(v1_root, v2_root, dry_run, astrbot_layout, config_stats=steam_stats)
         return report
 
     if steam_supplement_only:
@@ -3342,7 +2664,7 @@ def migrate_all(
     handlers = {
         "core": _migrate_core,
         "memory": _migrate_memory,
-        "world": _migrate_world,
+        "world": partial(_migrate_world, prepared_books=prepared_books),
         "visual": _migrate_visual,
         "steam": _migrate_steam,
     }

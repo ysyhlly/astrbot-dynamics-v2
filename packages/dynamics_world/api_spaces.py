@@ -144,8 +144,9 @@ class WorldSpacesAPIHandlers:
                 max_entries=lim_entries,
                 max_constant_entries=lim_const,
                 max_chars=lim_chars,
+                template_overrides=draft,
             )
-            preview = self.worldbook.format_injection(res)
+            preview = self.worldbook.format_injection(res, include_tag=True)
             used_chars = len(preview)
             const_count = sum(1 for m in res.matched if m.entry.constant)
             kw_count = len(res.matched) - const_count
@@ -154,6 +155,7 @@ class WorldSpacesAPIHandlers:
                 "data": {
                     "auto_scenario": res.auto_scenario,
                     "matched_uids": [m.entry.uid for m in res.matched],
+                    "skipped_for_budget": res.skipped_for_budget,
                     "preview": preview,
                     "used_chars": used_chars,
                     "max_chars": lim_chars,

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onUnmounted, ref, watch } from "vue";
 import AppIcon from "@/components/AppIcon.vue";
+import { switchingMode } from "@/api/client";
 import { createOverlayId, popOverlay, pushOverlay } from "@/composables/useOverlay";
 
 const props = defineProps<{
@@ -37,6 +38,7 @@ onUnmounted(() => popOverlay(overlayId));
     <div
       v-if="open"
       class="overlay-backdrop overlay-drawer"
+      :inert="switchingMode || undefined"
       role="dialog"
       aria-modal="true"
       :aria-labelledby="titleId"

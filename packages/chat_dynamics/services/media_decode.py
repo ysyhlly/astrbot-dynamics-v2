@@ -52,8 +52,8 @@ def _read_owned(part, owned, limit, root):
     return b""
 
 
-def payload(part, owned, kind):
-    limit = LIMIT[kind]
+def payload(part, owned, kind, *, max_bytes=None):
+    limit = LIMIT[kind] if max_bytes is None else max_bytes
     for key in ("data", "file_", "file", "bytes"):
         raw = part.get(key)
         if isinstance(raw, bytes):

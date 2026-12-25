@@ -6,6 +6,7 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -89,18 +90,66 @@ def load_full_core_config(scheduler: CoreDialogueScheduler) -> dict[str, Any]:
     return mgr.normalize(center.effective(merged) if center else merged, existing=base, allow_empty_secrets=True)
 
 
-def save_full_core_config(scheduler: CoreDialogueScheduler, patch: dict[str, Any]) -> dict[str, Any]:
-    """Merge partial config patch across all keys, persist diff-only override vs base_config, and sync runtime."""
+def commit_core_settings(
+    scheduler: CoreDialogueScheduler, *, patch: dict[str, Any] | None = None,
+    reset_group: str | None = None, profiles: dict | None = None,
+    selections: dict[str, str | list[str]] | None = None, audit: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    """Commit all three settings domains together, including an optional audit entry.
+
+    No awaits between validation, saving and activation. SQLite savepoints alone
+    do not make the writes atomic unless there is an explicit outer transaction.
+    """
     mgr = get_config_schema_manager()
-    base = _core_base_config(scheduler)
-    current = load_full_core_config(scheduler)
-    updated = mgr.merge_patch(current, patch)
     center = getattr(scheduler, "model_center", None)
-    diff = mgr.diff_from_base(center.persisted(updated) if center else updated, base)
-    scheduler.store.set_kv("full_config", {**diff, "_diff_version": 2})
-    scheduler.apply_config(CoreConfig.from_mapping(updated), persist=True)
-    _sync_runtime_tuning(scheduler, updated)
+    previous = scheduler.config
+    tuning = scheduler.runtime_tuning.copy()
+    slots = scheduler.hub.slots
+    try:
+        with slots.selection_change() if selections else nullcontext(), scheduler.store.transaction() as db:
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+            current = load_full_core_config(scheduler)
+            updated = current
+            if reset_group is not None:
+                updated = mgr.reset_group(current, reset_group or None)
+            elif patch is not None:
+                updated = mgr.merge_patch(current, patch)
+            if patch is not None or reset_group is not None:
+                native = center.persisted(updated) if center else updated
+                diff = mgr.diff_from_base(native, _core_base_config(scheduler))
+                scheduler.store.set_kv("full_config", {**diff, "_diff_version": 2})
+            if profiles is not None:
+                scheduler.store.set_kv("group_profiles", profiles)
+            for sid, active in (selections or {}).items():
+                scheduler.store.save_slot_selection(sid, active)
+            if audit:
+                audit()
+            for sid, active in (selections or {}).items():
+                slots.set_desired_active(sid, active)
+            if patch is not None or reset_group is not None:
+                scheduler.apply_config(CoreConfig.from_mapping(updated), persist=True)
+                _sync_runtime_tuning(scheduler, updated)
+    except Exception:
+        if profiles is not None:
+            scheduler.invalidate_group_profiles()
+        if scheduler.config is not previous:
+            # An activation or SQLite COMMIT failure may come after the live
+            # objects were updated. Never restore from the failed write.
+            scheduler.apply_config(previous, persist=False)
+            _sync_runtime_tuning(scheduler, current)
+            scheduler.runtime_tuning.clear()
+            scheduler.runtime_tuning.update(tuning)
+        raise
+    if profiles is not None:
+        scheduler.invalidate_group_profiles()
     return updated
+
+
+def save_full_core_config(
+    scheduler: CoreDialogueScheduler, patch: dict[str, Any], *, audit: Callable[[], Any] | None = None,
+) -> dict[str, Any]:
+    return commit_core_settings(scheduler, patch=patch, audit=audit)
 
 
 def reset_full_core_config(
@@ -108,22 +157,15 @@ def reset_full_core_config(
     *,
     group_id: str | None = None,
     include_profiles: bool = False,
+    audit: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Reset one config group (by `group_id`) or all groups back to schema defaults."""
     mgr = get_config_schema_manager()
-    base = _core_base_config(scheduler)
-    current = load_full_core_config(scheduler)
     if center := getattr(scheduler, "model_center", None):
         center.protect({}, resets=(i["key"] for g in mgr.groups if not group_id or g["id"] == group_id for i in g["items"]))
-    updated = mgr.reset_group(current, group_id or None)
-    center = getattr(scheduler, "model_center", None)
-    diff = mgr.diff_from_base(center.persisted(updated) if center else updated, base)
-    scheduler.store.set_kv("full_config", {**diff, "_diff_version": 2})
-    scheduler.apply_config(CoreConfig.from_mapping(updated), persist=True)
-    _sync_runtime_tuning(scheduler, updated)
-    if include_profiles and not group_id:
-        scheduler.store.set_kv("group_profiles", {})
-        scheduler.invalidate_group_profiles()
+    updated = commit_core_settings(
+        scheduler, reset_group=group_id or "", profiles={} if include_profiles and not group_id else None, audit=audit,
+    )
     return {
         "ok": True,
         "group_id": group_id or "",
@@ -197,14 +239,15 @@ def build_group_matrix(scheduler: CoreDialogueScheduler) -> dict[str, Any]:
         )
 
     items.sort(key=lambda r: (not r["live"], not r["takeover_enabled"], -r["turns"], r["group_id"]))
+    groups = [r for r in items if not r["is_private"]]
     return {
         "items": items,
         "total": len(items),
         "summary": {
-            "total_groups": len(items),
-            "enabled_groups": sum(1 for r in items if r["takeover_enabled"]),
+            "total_groups": len(groups),
+            "enabled_groups": sum(1 for r in groups if r["takeover_enabled"]),
             "active_sessions": sum(1 for r in items if r["live"]),
-            "cooling_groups": sum(1 for r in items if r["cooldown_remaining_s"] > 0),
+            "cooling_groups": sum(1 for r in groups if r["cooldown_remaining_s"] > 0),
         },
     }
 
@@ -402,24 +445,30 @@ async def dispatch_proactive_outreach(
     platform_ids: list[str] = []
     first_sent: list[float] = []
     if scheduler._segment_sender is None and (
-        extra_meta.get("autonomy") or reason.startswith("steam") or scheduler.runtime_tuning.get("proactive_quota_enabled", True)
+        reason == "group_affairs" or extra_meta.get("autonomy") or reason.startswith("steam")
+        or scheduler.runtime_tuning.get("proactive_quota_enabled", True)
     ):
         return {"sent": False, "reason": "sender_unavailable"}
 
     reservation = OutreachReservation(scheduler, umo)
     interrupted = False
+    dispatch_started = False
 
     def _confirmed(timestamp: float) -> None:
         first_sent.append(timestamp)
         reservation.finish(timestamp)
 
     async def _admitted() -> bool:
-        nonlocal interrupted
+        nonlocal interrupted, dispatch_started
         with reservation.rechecking():
             interrupted = before_segment is not None and not await before_segment()
         interrupted = (interrupted or not autonomy_allowed() or scheduler._sessions.get(umo) is not sess or sess.cooldown_until > time.time()
                        or not scheduler.config.is_scope_enabled(gid, is_private=is_private, umo=umo)
                        or scheduler.is_shadow_mode_for(gid, umo=umo))
+        # Once any segment passes this gate, a missing receipt cannot prove
+        # the message never reached the platform.
+        if not interrupted:
+            dispatch_started = True
         return not interrupted
 
     async def _deliver() -> None:
@@ -454,17 +503,26 @@ async def dispatch_proactive_outreach(
     finally:
         reservation.finish()
     if not first_sent or not (sent_segments or sent_attachments):
-        return {"sent": False, "reason": "delivery_interrupted" if interrupted else "no_delivery"}
+        result = {"sent": False, "reason": "delivery_interrupted" if interrupted else "no_delivery"}
+        if reason == "group_affairs":
+            result["dispatch_started"] = dispatch_started
+        return result
     sent_at = first_sent[0]
     actual = "\n".join(seg for seg in sent_segments if seg)
     bot_mid = platform_ids[0] if platform_ids else f"b_{uuid.uuid4().hex[:12]}"
     if base_meta.get("autonomy") and actual:
         async with sess.lock:
+            # Only verified autonomous openers, never replies to an earlier promise or postscript.
+            own_topic = bool(platform_ids and reason in {"autonomy:musing", "autonomy:discussion"}
+                             and not (base_meta.get("postscript") or base_meta.get("followup_cue_id")))
             # Each QQ bubble can be quoted independently. Preserve the original source ID.
             for idx, mid in enumerate(platform_ids or [bot_mid]):
                 segment = sent_segments[idx] if len(platform_ids) == len(sent_segments) else actual
                 sess.dag.add_message(msg_id=mid, user_id=sess.bot_id, sender_name=sess.bot_id,
-                                     text=segment, timestamp=sent_at, is_bot=True, metadata={"autonomy": True})
+                                     text=segment, timestamp=sent_at, is_bot=True, metadata={
+                                         "autonomy": True, "own_topic": own_topic,
+                                         "opener_persona": draft.persona_id,
+                                     })
             sess.last_reply_at = max(sess.last_reply_at, sent_at)
             sess.last_activity = max(sess.last_activity, sent_at)
             scheduler._persist_session_locked(sess, mode)

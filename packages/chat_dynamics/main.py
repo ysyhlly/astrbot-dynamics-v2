@@ -13,7 +13,7 @@ from .api import ASTRBOT_PLUGIN_NAME, CoreWebHost
 from .defaults import DEFAULT_IDLE_TICK_INTERVAL
 from .models import CoreConfig, ParticipationDecision
 from .sdk import ReplyContext, register_extension
-from .services import CoreDialogueScheduler, ingress, model_commands, threadlm_route, turn_input
+from .services import CoreDialogueScheduler, ingress, model_commands, reply_route, threadlm_route, turn_input
 from .services import host_adapter as ha
 from .services.command_guard import stop_command_event
 from .services.commands import handle_dynamics_admin, handle_dynamics_stop, handle_qunjian_command, handle_qunjian_help
@@ -144,15 +144,7 @@ class ChatDynamicsPlugin(Star):
                 astr_logger.warning("Idle tick failed: %s", exc)
 
     async def _generate_host_reply(self, ctx: ReplyContext, _decision: ParticipationDecision) -> str:
-        eff_pid = self.scheduler.resolve_reply_provider_id(is_private=bool(ctx.extra.get("is_private")) or not ctx.group_id)
-        cfg = self.scheduler.config
-        return await ha.generate_host_reply(
-            self.context, self.handle.llm, ctx, configured_provider_id=eff_pid,
-            timeout=float(self.scheduler.runtime_tuning.get("reply_timeout", 60.0)),
-            history_messages=int(getattr(cfg, "reply_history_messages", 30)),
-            quote_max_chars=int(getattr(cfg, "quote_max_chars", 800)),
-            host_history_messages=int(getattr(cfg, "host_history_messages", 20)),
-        )
+        return await reply_route.dispatch(self, ctx, ha.generate_host_reply)
 
     async def _send_host_segment(self, umo: str, _group_id: str, text: str, meta: dict[str, Any]) -> list[str]:
         d = meta if isinstance(meta, dict) else {}
@@ -207,9 +199,9 @@ class ChatDynamicsPlugin(Star):
     @filter.command("dynamics_stop")
     async def cmd_dynamics_stop(self, event: AstrMessageEvent) -> Any:
         """停止当前成员尚未发送的待发队列。"""
-        yield await self._reply_plain(event, await handle_dynamics_stop(self.scheduler, event))
+        if result := await handle_dynamics_stop(self.scheduler, event):
+            yield await self._reply_plain(event, result)
         stop_command_event(event)
-
     @filter.command("dynamics")
     async def cmd_dynamics(self, event: AstrMessageEvent, action: str = "status", param: str = "") -> Any:
         """管理员指令：/dynamics status|why|on|off|presence|shadow|cool|uncool|reset。"""

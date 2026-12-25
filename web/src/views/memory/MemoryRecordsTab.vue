@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from "vue";
-import { apiGet, apiPost, resolveClampedPageOffset } from "@/api/client";
+import { onMounted, onScopeDispose, reactive, ref, watch } from "vue";
+import { apiPost, resolveClampedPageOffset } from "@/api/client";
+import { useLatestRequest } from "@/composables/useLatestRequest";
+import { useRecordPage } from "./useRecordPage";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
 import { logAudit } from "@/composables/useSafety";
@@ -8,6 +10,10 @@ import AppIcon from "@/components/AppIcon.vue";
 import BaseModal from "@/components/BaseModal.vue";
 
 export interface MemoryRecord {
+  source_kind?: string;
+  review_revision?: number;
+  held?: number;
+  history?: number;
   id: number;
   umo: string;
   persona_id?: string;
@@ -70,6 +76,7 @@ const ATOM_TYPE_LABELS: Record<string, string> = {
 
 const MEMORY_STATUS_LABELS: Record<string, string> = {
   active: "生效中",
+  needs_review: "来源待核验",
   dormant: "已归档",
   expired: "已过期",
   superseded: "已被替代",
@@ -77,14 +84,91 @@ const MEMORY_STATUS_LABELS: Record<string, string> = {
 };
 
 const PAGE_SIZE = 50;
+const pagination = {
+  limit: PAGE_SIZE,
+  clamp: (offset: number, length: number, total: number) => resolveClampedPageOffset(offset, length, total, PAGE_SIZE),
+};
+let scope = new AbortController();
+onScopeDispose(() => { scope.abort(); closeSources(); });
 const innerSection = ref<"memories" | "evidence" | "recall">("memories");
 
 // Memories state
-const memoriesLoading = ref(false);
-const memories = ref<MemoryRecord[]>([]);
-const memoriesTotal = ref(0);
-const memoriesOffset = ref(0);
-const memoryFilters = reactive({ status: "active", atom_type: "", q: "" });
+const sourceNames: Record<string, string> = { linked: "可追溯", legacy: "旧版迁入", manual: "手工录入", unknown: "证据待核" };
+const memoryFilters = reactive({ status: "active", atom_type: "", q: "", source: "" });
+const memoryPage = useRecordPage<MemoryRecord>(props, "memories", pagination, () => ({
+  status: memoryFilters.status || "all",
+  source_kind: memoryFilters.source || undefined,
+  atom_type: memoryFilters.atom_type || undefined,
+  q: memoryFilters.q.trim() || undefined,
+}));
+const { rows: memories, loading: memoriesLoading, total: memoriesTotal, offset: memoriesOffset,
+  page: pageMemories, load: loadMemories } = memoryPage;
+
+const { sourceCounts } = memoryPage;
+const sourceRow = ref<MemoryRecord | null>(null);
+type Details = {
+  sources: { id: number; text: string; timestamp: number }[];
+  versions: { revision: number; content: string; recorded_at: number }[];
+  source_digest: string;
+  revision: number;
+};
+const details = ref<Details | null>(null);
+const conclusion = ref("");
+const checking = ref(false);
+let sourceRequest = 0;
+
+function closeSources() {
+  ++sourceRequest;
+  checking.value = false;
+  sourceRow.value = null;
+  details.value = null;
+  conclusion.value = "";
+}
+function expected(row: MemoryRecord) {
+  return { memory_id: row.id, expected_umo: row.umo, expected_persona: row.persona_id ?? "", expected_revision: row.review_revision };
+}
+async function openSources(row: MemoryRecord) {
+  if (!memoryPage.contains(row)) return;
+  closeSources();
+  const current = sourceRequest;
+  sourceRow.value = row;
+  conclusion.value = row.content;
+  try {
+    const data = await apiPost<Details>(props.apiPrefix + "/memories/sources", expected(row));
+    if (current !== sourceRequest || !memoryPage.contains(row)) return;
+    if (data.revision !== row.review_revision) throw new Error();
+    details.value = data;
+  } catch {
+    if (current !== sourceRequest) return;
+    closeSources();
+    pushToast("来源不可见或已变更，请刷新后重新核对。", "error");
+  }
+}
+async function confirmSources() {
+  const row = sourceRow.value, data = details.value, current = sourceRequest;
+  const content = conclusion.value.trim();
+  if (!row || !row.held || !data?.source_digest || !content || checking.value || !memoryPage.contains(row)) return;
+  const { signal } = scope;
+  checking.value = true;
+  try {
+    const confirmed = await confirmAction({
+      title: "确认核验后的记忆", target: row.umo + " · #" + row.id,
+      message: row.status === "dormant" ? "保存结论并保持归档状态。" : "已核对全部证据，允许该结论重新参与召回。",
+      confirmLabel: "确认结论", danger: false,
+    }, signal);
+    if (!confirmed || current !== sourceRequest || !memoryPage.contains(row) || conclusion.value.trim() !== content) return;
+    await apiPost(props.apiPrefix + "/memories/revalidate", {
+      ...expected(row), content, source_digest: data.source_digest, confirmed: true,
+    });
+    if (current !== sourceRequest) return;
+    closeSources();
+    pushToast("来源已核验，检索索引已更新。", "success");
+    await loadMemories();
+    if (!signal.aborted) emit("changed");
+  } catch (err) {
+    if (current === sourceRequest) pushToast(err instanceof Error ? err.message : "核验未完成，请刷新后重试", "error");
+  } finally { if (current === sourceRequest) checking.value = false; }
+}
 
 const memoryModalOpen = ref(false);
 const editingMemoryId = ref<number | null>(null);
@@ -100,11 +184,14 @@ const memoryForm = reactive({
 });
 
 // Evidence state
-const evidenceLoading = ref(false);
-const evidence = ref<EvidenceTurn[]>([]);
-const evidenceTotal = ref(0);
-const evidenceOffset = ref(0);
 const evidenceFilters = reactive({ q: "", sender_id: "", include_hidden: false });
+const evidencePage = useRecordPage<EvidenceTurn>(props, "evidence", pagination, () => ({
+  q: evidenceFilters.q.trim() || undefined,
+  sender_id: evidenceFilters.sender_id.trim() || undefined,
+  include_hidden: evidenceFilters.include_hidden ? "true" : "false",
+}));
+const { rows: evidence, loading: evidenceLoading, total: evidenceTotal, offset: evidenceOffset,
+  page: pageEvidence, load: loadEvidence } = evidencePage;
 const extracting = ref(false);
 const extractBatchSize = ref(12);
 const extractMinTurns = ref(4);
@@ -116,6 +203,7 @@ const evidenceEditHidden = ref(false);
 const evidenceSaving = ref(false);
 
 // Recall state
+const beginRecall = useLatestRequest();
 const recallQuery = ref("");
 const recallTopK = ref(8);
 const recallBm25Weight = ref(0.5);
@@ -155,44 +243,8 @@ function clampPct(v?: number | null): number {
   return Math.max(0, Math.min(100, Math.round(v * 100)));
 }
 
-async function loadMemories(resetOffset = false, allowClampRetry = true) {
-  if (resetOffset) memoriesOffset.value = 0;
-  memoriesLoading.value = true;
-  try {
-    const res = await apiGet<{ items?: MemoryRecord[]; total?: number }>(`${props.apiPrefix}/memories`, {
-      umo: props.umo || undefined,
-      status: memoryFilters.status || "all",
-      atom_type: memoryFilters.atom_type || undefined,
-      q: memoryFilters.q.trim() || undefined,
-      limit: PAGE_SIZE,
-      offset: memoriesOffset.value,
-    });
-    const items = res?.items ?? [];
-    const total = res?.total ?? items.length;
-    memories.value = items;
-    memoriesTotal.value = total;
-    const clamped = resolveClampedPageOffset(memoriesOffset.value, items.length, total, PAGE_SIZE);
-    if (clamped.nextOffset !== memoriesOffset.value) {
-      memoriesOffset.value = clamped.nextOffset;
-      if (clamped.shouldReload && allowClampRetry) {
-        await loadMemories(false, false);
-      }
-    }
-  } catch (err) {
-    pushToast(`加载记忆条目失败：${err instanceof Error ? err.message : String(err)}`, "error");
-  } finally {
-    memoriesLoading.value = false;
-  }
-}
-
-function pageMemories(delta: number) {
-  const next = Math.max(0, memoriesOffset.value + delta * PAGE_SIZE);
-  if (next >= memoriesTotal.value && delta > 0) return;
-  memoriesOffset.value = next;
-  void loadMemories(false);
-}
-
 function openCreateMemory() {
+  if (memorySaving.value) return;
   editingMemoryId.value = null;
   memoryForm.umo = defaultUmo();
   memoryForm.content = "";
@@ -205,6 +257,7 @@ function openCreateMemory() {
 }
 
 function openEditMemory(m: MemoryRecord) {
+  if (memorySaving.value || !memoryPage.contains(m)) return;
   editingMemoryId.value = m.id;
   memoryForm.umo = m.umo;
   memoryForm.content = m.content;
@@ -217,126 +270,85 @@ function openEditMemory(m: MemoryRecord) {
 }
 
 async function saveMemory() {
-  if (!memoryForm.content.trim()) {
-    pushToast("请填写记忆内容", "error");
+  const { signal } = scope;
+  const id = editingMemoryId.value;
+  const umo = memoryForm.umo.trim();
+  if (!memoryModalOpen.value || memorySaving.value || signal.aborted) return;
+  if ((id != null && !memoryPage.contains({ id, umo })) || (props.umo.trim() && props.umo.trim() !== umo)) {
+    pushToast("记忆所属会话或列表已变化，请重新选择条目", "error");
     return;
   }
-  const entities = memoryForm.entitiesText
-    .split(/[,，\s]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  if (!umo || !memoryForm.content.trim()) {
+    pushToast(umo ? "请填写记忆内容" : "请填写所属会话 UMO", "error");
+    return;
+  }
   memorySaving.value = true;
   try {
-    if (editingMemoryId.value == null) {
-      if (!memoryForm.umo.trim()) {
-        pushToast("请填写所属会话 UMO", "error");
-        return;
-      }
-      await apiPost(`${props.apiPrefix}/memories/create`, {
-        umo: memoryForm.umo.trim(),
-        content: memoryForm.content.trim(),
-        atom_type: memoryForm.atom_type,
-        entities,
-        importance: Number(memoryForm.importance),
-        confidence: Number(memoryForm.confidence),
-      });
-      pushToast("已新建记忆条目并写入 FTS5 索引", "success");
+    const fields = {
+      content: memoryForm.content.trim(),
+      atom_type: memoryForm.atom_type,
+      entities: memoryForm.entitiesText.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean),
+      importance: Number(memoryForm.importance),
+      confidence: Number(memoryForm.confidence),
+    };
+    if (id == null) {
+      await apiPost(`${props.apiPrefix}/memories/create`, { umo, ...fields });
     } else {
-      await apiPost(`${props.apiPrefix}/memories/update`, {
-        memory_id: editingMemoryId.value,
-        content: memoryForm.content.trim(),
-        atom_type: memoryForm.atom_type,
-        entities,
-        importance: Number(memoryForm.importance),
-        confidence: Number(memoryForm.confidence),
-        status: memoryForm.status,
-      });
-      pushToast(`已更新记忆 #${editingMemoryId.value}`, "success");
+      await apiPost(`${props.apiPrefix}/memories/update`, { memory_id: id, ...fields, status: memoryForm.status });
     }
+    if (signal.aborted) return;
+    pushToast(id == null ? "已新建记忆条目并写入 FTS5 索引" : `已更新记忆 #${id}`, "success");
     memoryModalOpen.value = false;
     await loadMemories();
-    emit("changed");
+    if (!signal.aborted) emit("changed");
   } catch (err) {
-    pushToast(`保存记忆失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) pushToast(`保存记忆失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    memorySaving.value = false;
+    if (!signal.aborted) memorySaving.value = false;
   }
 }
 
 async function toggleMemoryArchive(m: MemoryRecord) {
+  const { signal } = scope;
+  if (signal.aborted || !memoryPage.contains(m)) return;
   const nextStatus = m.status === "active" ? "dormant" : "active";
   try {
-    await apiPost(`${props.apiPrefix}/memories/update`, {
-      memory_id: m.id,
-      status: nextStatus,
-    });
+    await apiPost(`${props.apiPrefix}/memories/update`, { memory_id: m.id, status: nextStatus });
+    if (signal.aborted) return;
     pushToast(nextStatus === "dormant" ? `记忆 #${m.id} 已归档休眠` : `记忆 #${m.id} 已恢复生效`, "success");
     await loadMemories();
-    emit("changed");
+    if (!signal.aborted) emit("changed");
   } catch (err) {
-    pushToast(`切换记忆状态失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) pushToast(`切换记忆状态失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 async function deleteMemory(m: MemoryRecord) {
+  const { signal } = scope;
+  if (!memoryPage.contains(m)) return;
   const ok = await confirmAction({
     title: "永久删除记忆条目",
-    target: `记忆 #${m.id}`,
+    target: `${m.umo} · 记忆 #${m.id}`,
     message: `确定永久删除这条记忆吗？「${m.content.slice(0, 60)}${m.content.length > 60 ? "…" : ""}」`,
     warning: "删除后会同步从 FTS5 索引中移除，且不可恢复。",
     confirmLabel: "确认删除",
     danger: true,
-  });
-  if (!ok) return;
+  }, signal);
+  if (!ok || signal.aborted || !memoryPage.contains(m)) return;
   try {
     await apiPost(`${props.apiPrefix}/memories/delete`, { memory_id: m.id });
+    if (signal.aborted) return;
     void logAudit("memory", "delete_memory", { memory_id: m.id, umo: m.umo });
     pushToast(`已删除记忆 #${m.id}`, "success");
     await loadMemories();
-    emit("changed");
+    if (!signal.aborted) emit("changed");
   } catch (err) {
-    pushToast(`删除记忆失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) pushToast(`删除记忆失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
-}
-
-async function loadEvidence(resetOffset = false, allowClampRetry = true) {
-  if (resetOffset) evidenceOffset.value = 0;
-  evidenceLoading.value = true;
-  try {
-    const res = await apiGet<{ items?: EvidenceTurn[]; total?: number }>(`${props.apiPrefix}/evidence`, {
-      umo: props.umo || undefined,
-      q: evidenceFilters.q.trim() || undefined,
-      sender_id: evidenceFilters.sender_id.trim() || undefined,
-      include_hidden: evidenceFilters.include_hidden ? "true" : "false",
-      limit: PAGE_SIZE,
-      offset: evidenceOffset.value,
-    });
-    const items = res?.items ?? [];
-    const total = res?.total ?? items.length;
-    evidence.value = items;
-    evidenceTotal.value = total;
-    const clamped = resolveClampedPageOffset(evidenceOffset.value, items.length, total, PAGE_SIZE);
-    if (clamped.nextOffset !== evidenceOffset.value) {
-      evidenceOffset.value = clamped.nextOffset;
-      if (clamped.shouldReload && allowClampRetry) {
-        await loadEvidence(false, false);
-      }
-    }
-  } catch (err) {
-    pushToast(`加载对话证据失败：${err instanceof Error ? err.message : String(err)}`, "error");
-  } finally {
-    evidenceLoading.value = false;
-  }
-}
-
-function pageEvidence(delta: number) {
-  const next = Math.max(0, evidenceOffset.value + delta * PAGE_SIZE);
-  if (next >= evidenceTotal.value && delta > 0) return;
-  evidenceOffset.value = next;
-  void loadEvidence(false);
 }
 
 function openEditEvidence(ev: EvidenceTurn) {
+  if (evidenceSaving.value || !evidencePage.contains(ev)) return;
   editingEvidence.value = ev;
   evidenceEditText.value = ev.text;
   evidenceEditHidden.value = !!ev.hidden;
@@ -344,60 +356,71 @@ function openEditEvidence(ev: EvidenceTurn) {
 }
 
 async function saveEvidenceEdit() {
-  if (!editingEvidence.value) return;
+  const { signal } = scope;
+  const ev = editingEvidence.value;
+  if (!evidenceModalOpen.value || evidenceSaving.value || !ev || signal.aborted) return;
+  if (!evidencePage.contains(ev)) {
+    pushToast("证据所属会话或列表已变化，请重新选择条目", "error");
+    return;
+  }
   evidenceSaving.value = true;
   try {
     await apiPost(`${props.apiPrefix}/evidence/update`, {
-      evidence_id: editingEvidence.value.id,
+      evidence_id: ev.id,
       text: evidenceEditText.value,
       hidden: evidenceEditHidden.value,
     });
-    pushToast(`已更新证据 #${editingEvidence.value.id}`, "success");
+    if (signal.aborted) return;
+    pushToast(`已更新证据 #${ev.id}`, "success");
     evidenceModalOpen.value = false;
-    await loadEvidence();
-    emit("changed");
+    await Promise.all([loadEvidence(), loadMemories()]);
+    if (!signal.aborted) emit("changed");
   } catch (err) {
-    pushToast(`更新证据失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) pushToast(`更新证据失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    evidenceSaving.value = false;
+    if (!signal.aborted) evidenceSaving.value = false;
   }
 }
 
 async function toggleEvidenceHidden(ev: EvidenceTurn) {
+  const { signal } = scope;
+  if (signal.aborted || !evidencePage.contains(ev)) return;
   try {
-    await apiPost(`${props.apiPrefix}/evidence/update`, {
-      evidence_id: ev.id,
-      hidden: !ev.hidden,
-    });
+    await apiPost(`${props.apiPrefix}/evidence/update`, { evidence_id: ev.id, hidden: !ev.hidden });
+    if (signal.aborted) return;
     pushToast(!ev.hidden ? `已隐藏证据 #${ev.id}` : `已恢复显示证据 #${ev.id}`, "success");
     await loadEvidence();
-    emit("changed");
+    if (!signal.aborted) emit("changed");
   } catch (err) {
-    pushToast(`切换隐藏状态失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) pushToast(`切换隐藏状态失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 async function deleteEvidence(ev: EvidenceTurn) {
+  const { signal } = scope;
+  if (!evidencePage.contains(ev)) return;
   const ok = await confirmAction({
     title: "永久删除原始对话证据",
-    target: `证据 #${ev.id}`,
+    target: `${ev.umo} · 证据 #${ev.id}`,
     message: `确定永久删除原始对话证据 #${ev.id} 吗？如仅需屏蔽召回，建议改用「隐私隐藏」。`,
     confirmLabel: "确认删除",
     danger: true,
-  });
-  if (!ok) return;
+  }, signal);
+  if (!ok || signal.aborted || !evidencePage.contains(ev)) return;
   try {
     await apiPost(`${props.apiPrefix}/evidence/delete`, { evidence_id: ev.id });
+    if (signal.aborted) return;
     void logAudit("memory", "delete_evidence", { evidence_id: ev.id, umo: ev.umo });
     pushToast(`已删除证据 #${ev.id}`, "success");
     await loadEvidence();
-    emit("changed");
+    if (!signal.aborted) emit("changed");
   } catch (err) {
-    pushToast(`删除证据失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) pushToast(`删除证据失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 async function triggerExtract() {
+  const { signal } = scope;
   const umo = defaultUmo();
   if (!umo) {
     pushToast("请先在上方选择一个具体会话 UMO", "error");
@@ -418,6 +441,7 @@ async function triggerExtract() {
       batch_size: Number(extractBatchSize.value),
       min_turns: Number(extractMinTurns.value),
     });
+    if (signal.aborted) return;
     if (res?.error) {
       pushToast(`提取任务失败：${res.error}`, "error");
     } else if (res?.skipped) {
@@ -433,11 +457,11 @@ async function triggerExtract() {
       pushToast(`已触发统一认知提取（${umo}${suffix}）`, "success");
     }
     await Promise.all([loadMemories(), loadEvidence()]);
-    emit("changed");
+    if (!signal.aborted) emit("changed");
   } catch (err) {
-    pushToast(`提取任务失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted) pushToast(`提取任务失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    extracting.value = false;
+    if (!signal.aborted) extracting.value = false;
   }
 }
 
@@ -447,6 +471,8 @@ async function runRecall() {
     pushToast("请先选择具体会话 UMO 并填写查询词", "error");
     return;
   }
+  const latest = beginRecall();
+  const { signal } = scope;
   recallLoading.value = true;
   try {
     const res = await apiPost<{
@@ -462,15 +488,16 @@ async function runRecall() {
       use_vector: recallUseVector.value,
       use_rerank: recallUseRerank.value,
     });
+    if (signal.aborted || !latest() || umo !== defaultUmo()) return;
     recallMeta.value = {
       retriever: res.active_retriever,
       reranker: res.active_reranker,
     };
     recallHits.value = res.hits ?? [];
   } catch (err) {
-    pushToast(`混合召回失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (!signal.aborted && latest()) pushToast(`混合召回失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    recallLoading.value = false;
+    if (!signal.aborted && latest()) recallLoading.value = false;
   }
 }
 
@@ -480,11 +507,26 @@ async function refreshCurrent() {
 }
 
 watch(
-  () => props.umo,
+  [() => props.umo, () => props.apiPrefix],
   () => {
-    void loadMemories(true);
-    void loadEvidence(true);
-  }
+    closeSources();
+    scope.abort();
+    scope = new AbortController();
+    memoryModalOpen.value = evidenceModalOpen.value = false;
+    memorySaving.value = evidenceSaving.value = extracting.value = false;
+    editingMemoryId.value = editingEvidence.value = null;
+    memoryForm.umo = memoryForm.content = memoryForm.entitiesText = "";
+    evidenceEditText.value = "";
+    evidenceEditHidden.value = false;
+    recallHits.value = [];
+    recallMeta.value = {};
+    recallQuery.value = "";
+    recallLoading.value = false;
+    for (const index of Object.keys(expandedHits)) delete expandedHits[Number(index)];
+    memoryPage.changeScope();
+    evidencePage.changeScope();
+  },
+  { flush: "sync" },
 );
 
 onMounted(() => {
@@ -546,6 +588,7 @@ defineExpose({ refresh: refreshCurrent });
           <option value="expired">已过期</option>
           <option value="superseded">已被替代</option>
           <option value="forgotten">已遗忘</option>
+          <option value="needs_review">来源待核验</option>
           <option value="all">全部状态</option>
         </select>
         <select v-model="memoryFilters.atom_type" class="select" style="width: 135px" @change="loadMemories(true)">
@@ -558,6 +601,14 @@ defineExpose({ refresh: refreshCurrent });
         </button>
       </form>
 
+      <div class="row" aria-label="依据当前状态、类型和关键词统计来源" style="flex-wrap:wrap; gap:6px">
+        <button v-for="(label, kind) in sourceNames" :key="kind" type="button" class="btn btn-sm"
+          :aria-pressed="memoryFilters.source === kind" :class="{ 'btn-primary': memoryFilters.source === kind }"
+          @click="memoryFilters.source = memoryFilters.source === kind ? '' : String(kind); loadMemories(true)">
+          {{ label }} · {{ sourceCounts[kind] ?? 0 }}
+        </button>
+        <span class="muted" style="font-size:12px">按当前筛选统计，重复点击取消。无引文不代表事实有误。</span>
+      </div>
       <div v-if="memoriesLoading && !memories.length" class="stack">
         <div v-for="n in 4" :key="n" class="skeleton" style="height: 82px" />
       </div>
@@ -587,8 +638,8 @@ defineExpose({ refresh: refreshCurrent });
               </span>
             </div>
             <div class="row" style="flex-shrink: 0">
-              <button class="btn btn-sm" @click="openEditMemory(m)">编辑</button>
-              <button class="btn btn-sm" @click="toggleMemoryArchive(m)">
+              <button v-if="!m.held" class="btn btn-sm" @click="openEditMemory(m)">编辑</button>
+              <button v-if="!m.held" class="btn btn-sm" @click="toggleMemoryArchive(m)">
                 {{ m.status === "active" ? "归档" : "恢复" }}
               </button>
               <button class="btn btn-sm btn-danger" title="永久删除" @click="deleteMemory(m)">
@@ -602,6 +653,9 @@ defineExpose({ refresh: refreshCurrent });
           <div class="row-between" style="font-size: 12px">
             <div class="row" style="flex-wrap: wrap">
               <span v-for="ent in m.entities || []" :key="ent" class="badge">{{ ent }}</span>
+              <span class="badge">{{ sourceNames[m.source_kind || "unknown"] }}</span>
+              <button v-if="(m.evidence_ids?.length || m.history) && !['hidden','forgotten'].includes(m.status)"
+                class="btn btn-sm" @click="openSources(m)">{{ m.held ? "核验来源" : "查看来源与版本" }}</button>
               <span v-for="eid in m.evidence_ids || []" :key="eid" class="badge mono muted">证据 #{{ eid }}</span>
             </div>
             <span class="muted mono">
@@ -858,6 +912,31 @@ defineExpose({ refresh: refreshCurrent });
       </div>
     </section>
 
+    <BaseModal :open="!!sourceRow" :title="'记忆来源 #' + (sourceRow?.id ?? '')"
+      :subtitle="(sourceRow?.umo || '') + ' · ' + (sourceRow?.persona_id || '通用角色')" @close="closeSources">
+      <div v-if="details && sourceRow" class="stack">
+        <div v-for="src in details.sources" :key="src.id" class="card-subtle" style="overflow-wrap:anywhere">
+          <strong>证据 #{{ src.id }} · {{ formatTs(src.timestamp) }}</strong><p>{{ src.text }}</p>
+        </div>
+        <p v-if="!details.sources.length" class="muted">暂无可验证的引文。</p>
+        <label v-if="sourceRow.held && ['needs_review','dormant'].includes(sourceRow.status)" class="field">
+          <span>请逐条核对来源，确认或修正结论。无法判断时可关闭窗口，继续暂停使用。</span>
+          <textarea v-model="conclusion" class="textarea" rows="4" maxlength="2000" :disabled="checking" />
+        </label>
+        <p v-else>当前结论 · {{ sourceRow.content }}</p>
+        <details v-if="details.versions.length">
+          <summary>最近核验前的版本（{{ details.versions.length }}）</summary>
+          <p v-for="v in details.versions" :key="v.revision">修订 {{ v.revision }} · {{ formatTs(v.recorded_at) }} · {{ v.content }}</p>
+        </details>
+      </div>
+      <p v-else class="muted">正在核对证据…</p>
+      <template #footer>
+        <button class="btn" @click="closeSources">关闭</button>
+        <button v-if="sourceRow?.held && details?.source_digest && ['needs_review','dormant'].includes(sourceRow.status)"
+          class="btn btn-primary" :disabled="checking || !conclusion.trim()" @click="confirmSources">我已核对全部来源</button>
+      </template>
+    </BaseModal>
+
     <!-- Memory Create / Edit Modal -->
     <BaseModal
       :open="memoryModalOpen"
@@ -868,7 +947,7 @@ defineExpose({ refresh: refreshCurrent });
       <div class="stack" style="gap: 12px">
         <div v-if="editingMemoryId == null" class="field">
           <label class="field-label">所属会话 (UMO)</label>
-          <input v-model="memoryForm.umo" list="memory-umo-list" type="text" class="input mono" placeholder="如 default:GroupMessage:123456" />
+          <input v-model="memoryForm.umo" :readonly="!!umo" list="memory-umo-list" type="text" class="input mono" placeholder="如 default:GroupMessage:123456" />
           <datalist id="memory-umo-list">
             <option v-for="u in availableUmos" :key="u" :value="u" />
           </datalist>
@@ -928,6 +1007,7 @@ defineExpose({ refresh: refreshCurrent });
       <div class="stack" style="gap: 12px">
         <div class="field">
           <label class="field-label">对话原文</label>
+          <span class="muted">更改原文将暂停相关记忆的召回。请在结构化记忆库选择“来源待核验”逐条核对。</span>
           <textarea v-model="evidenceEditText" class="textarea" rows="5" />
         </div>
         <label class="row" style="font-size: 13px; cursor: pointer">

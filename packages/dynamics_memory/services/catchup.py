@@ -45,6 +45,9 @@ class Request:
     mode: str = "摘要"
     keyword: str = ""
     topic: str = ""
+    trigger_id: str = ""
+    anchor_id: str = ""
+    recent_choices: bool = False
 
 
 def parse_command(raw: str, *, timeline: bool = False) -> Request:
@@ -80,7 +83,8 @@ def natural_request(text: str, topic: str = "") -> Request | None:
         return Request(DAY)
     if re.fullmatch(r"(?:我离开|我不在)?(?:这几天|最近|这两天)?(?:群里|群内|本群)?(?:有什么|有哪些|有没有)新?决定", text):
         return Request((2 if "两天" in text else 3)*DAY, "决定")
-    if re.fullmatch(r"(?:刚才|刚刚|刚才那场|刚才的)?讨论(?:最后|最终)?(?:怎么决定的|怎么定的|决定了什么|定了什么|有结论了)", text):
+    if re.fullmatch(r"(?:(?:刚才|刚刚)(?:那场|的)?讨论|讨论|刚才|刚刚)(?:最后|最终)?"
+                    r"(?:怎么决定的|怎么定的|决定了什么|定了什么|有结论了)", text):
         return Request(3600, "决定", topic=topic)
     if re.fullmatch(r"(?:最近|这几天|刚才)?(?:群里)?(?:有没有人|有人|谁)(?:找我|提到我|叫我|@我|艾特我)(?:了|过)?", text):
         return Request(3600 if "刚才" in text else 3*DAY, "提到我")
@@ -173,10 +177,10 @@ def summarize(runtime: Any, request: Request, *, umo: str, gid: str, pid: str, s
     if not allowed(sender):
         return DENIED
     rows = _rows(runtime.store, umo, gid, pid, now-request.seconds, now)
-    groups, parents = {}, {}
+    entries = []
     for row in reversed(rows[:LIMIT]):
         uid, mid = row["sender_id"], row["message_id"]
-        if not uid.strip() or not allowed(uid):
+        if (request.trigger_id and uid == sender and mid == request.trigger_id) or not uid.strip() or not allowed(uid):
             continue
         try:
             meta = json.loads(row["metadata_json"])
@@ -189,18 +193,73 @@ def summarize(runtime: Any, request: Request, *, umo: str, gid: str, pid: str, s
         if node.get("user_id") != uid or abs(node.get("timestamp", 0)-row["timestamp"]) > 2:
             node = {}
         topic = node.get("topic_id") or meta.get("topic_id") or meta.get("discussion_id") or meta.get("thread_id")
-        parent = str(meta.get("reply_to_id") or "")
-        key = ("topic", str(topic)) if topic else parents.get(parent, ("source", row["id"]))
-        if mid:
-            parents[mid] = key
+        parent = str(meta.get("reply_to_id") or meta.get("reply_to_msg_id") or node.get("reply_to_id") or "")
+        author = str(meta.get("reply_to_sender_id") or meta.get("reply_sender_id") or meta.get("quoted_author_id") or "")
         mentioned = sender != uid and (sender in _clean_mentioned_ids(meta.get("mentioned_ids"))
-                                       or sender == str(meta.get("reply_to_sender_id") or meta.get("reply_sender_id") or ""))
-        if request.mode == "事件线" and key[0] == "source" and request.keyword.casefold() in body.casefold():
-            key = ("keyword", request.keyword)
-            if mid:
-                parents[mid] = key
-        groups.setdefault(key, []).append((row, body, classify(body), mentioned))
-    return _render(groups, request, len(rows) > LIMIT)
+                                       or sender == author)
+        entries.append(_Entry(row, body, classify(body), mentioned, str(topic or ""), parent, author))
+    return _render(_group_visible(entries), request, len(rows) > LIMIT)
+
+
+@dataclass
+class _Entry:
+    row: Any
+    body: str
+    label: str
+    mentioned: bool
+    topic: str
+    parent: str
+    author: str
+    parent_id: int | None = None
+
+
+def _group_visible(entries):
+    # Only earlier, visible evidence can supply a parent. Message ids are
+    # sender-scoped on some platforms, so disambiguate collisions by author.
+    by_mid, roots, topics = {}, {}, {}
+    for entry in entries:
+        row = entry.row
+        candidates = by_mid.get(entry.parent, {})
+        parent_id = candidates.get(entry.author)
+        if not parent_id and len(candidates) == 1:
+            parent_id = next(iter(candidates.values()))
+        entry.parent_id = parent_id
+        root = roots[row["id"]] = roots.get(parent_id, row["id"])
+        if row["message_id"]:
+            by_mid.setdefault(row["message_id"], {})[row["sender_id"]] = row["id"]
+        # A child still in the graph can supply the missing topic for its
+        # whole chain, but cannot change an earlier explicit topic.
+        if entry.topic:
+            topics.setdefault(root, entry.topic)
+
+    groups = {}
+    for entry in entries:
+        root = roots[entry.row["id"]]
+        if root in topics:
+            key = ("topic", topics[root])
+        else:
+            key = ("source", root)
+        groups.setdefault(key, []).append(entry)
+    return groups
+
+
+def _focus(groups, request):
+    if request.topic:
+        # A routed reply to the bot may use a platform receipt id that also
+        # occurs as a user's message id. Preserve the resolved discussion.
+        key = ("topic", request.topic)
+        if key in groups:
+            return {key: groups[key]}, False
+        # The graph uses the root message id as the topic. Its node may
+        # already be gone even though the original evidence is still visible.
+        roots = {k: rows for k, rows in groups.items()
+                 if k[0] == "source" and rows[0].row["message_id"] == request.topic}
+        if roots or not request.recent_choices:
+            return (roots if len(roots) == 1 else {}), False
+    if request.anchor_id:
+        exact = [k for k, rows in groups.items() for e in rows if e.row["message_id"] == request.anchor_id]
+        return ({exact[0]: groups[exact[0]]} if len(exact) == 1 else {}), False
+    return groups, request.recent_choices
 
 
 def _render(groups, request, limited):
@@ -210,17 +269,15 @@ def _render(groups, request, limited):
     if limited:
         lines.append(f"仅检索最近{LIMIT}条候选。")
     keyword = request.keyword.casefold()
-    focus = ("topic", request.topic)
+    groups, choices = _focus(groups, request)
     selected = []
     for key, entries in groups.items():
-        if request.topic and key != focus:
-            continue
-        anchors = [e for e in entries if keyword in e[1].casefold()]
+        anchors = [e for e in entries if keyword in e.body.casefold()]
         if not anchors:
             continue
         matches = []
         for entry in entries:
-            row, body, label, mentioned = entry
+            body, label, mentioned = entry.body, entry.label, entry.mentioned
             if request.mode == "提到我" and not mentioned:
                 continue
             if request.mode == "决定" and label not in _DECISIONS:
@@ -231,29 +288,41 @@ def _render(groups, request, limited):
                 continue
             matches.append(entry)
         if matches:
-            title = (anchors if keyword else matches)[0][1]
+            title = (anchors if keyword else matches)[0].body
             if keyword and anchors[0] not in matches:
                 title = "匹配话题"
-            if key[0] == "keyword":
+            if key[0] == "source" and len(entries) == 1 and request.mode == "事件线":
                 title = "关键词命中，归属未确认"
-            selected.append((matches[-1][0]["timestamp"], title, matches))
+            selected.append((matches[-1].row["timestamp"], title, matches))
     if not selected:
         return "\n".join([*lines, EMPTY])
+    selected.sort(key=lambda x: (x[0], x[2][-1].row["id"]), reverse=True)
+    if choices:
+        selected = selected[:3]
+        lines.append("未定位到原讨论，列出最近的相关讨论。可用 /补课 1h 决定 关键词 选择话题。")
     remaining = 12
-    for _, title, matches in sorted(selected, key=lambda x: x[0], reverse=True):
+    sections = []
+    for _, title, matches in selected:
         if not remaining:
             break
         count = min(remaining, 12 if len(selected) == 1 else 5)
         shown = matches[-count:]
         heading = title[:20] + ("…" if len(title) > 20 else "")
-        lines.append(f"▸ {heading}" + ("（节选）" if len(matches) > count else ""))
-        for row, body, label, mentioned in shown:
+        section = [f"▸ {heading}" + ("（节选）" if len(matches) > count else "")]
+        for entry in shown:
+            row, body, label, mentioned = entry.row, entry.body, entry.label, entry.mentioned
             stamp = datetime.fromtimestamp(row["timestamp"]).strftime("%m-%d %H:%M")
             mid = row["message_id"]
             ref = f"消息{mid} " if re.fullmatch(r"[\w.-]{1,64}", mid) else ""
             tag = "提到我·" if mentioned else ""
-            lines.append(f"{stamp} [{tag}{label}] {body} 〔{ref}ev:{row['id']}〕")
+            change = f"（后续{label}，引用证据 #{entry.parent_id}）" if entry.parent_id and label in ("改期", "取消") else ""
+            section.append(f"{stamp} [{tag}{label}] {body}{change} 〔{ref}ev:{row['id']}〕")
             remaining -= 1
+        sections.append(section)
+    if request.mode == "事件线":
+        sections.reverse()
+    for section in sections:
+        lines.extend(section)
     if sum(len(x[2]) for x in selected) > 12:
         lines.append("仅展示部分记录，可缩短时长或指定话题。")
     return "\n".join(lines)

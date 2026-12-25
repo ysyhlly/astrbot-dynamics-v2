@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from bs4 import BeautifulSoup, NavigableString, Tag
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from .duckov import prepare_duckov_html
 
@@ -56,7 +56,7 @@ def _norm_inline(text: str) -> str:
 def _cell_text(cell: Tag) -> str:
     parts: list[str] = []
     for elem in cell.descendants:
-        if isinstance(elem, NavigableString):
+        if isinstance(elem, NavigableString) and not isinstance(elem, Comment):
             txt = str(elem)
             if txt.strip():
                 parts.append(txt.strip())
@@ -66,39 +66,70 @@ def _cell_text(cell: Tag) -> str:
     return joined.replace("|", "\\|").replace(" / / ", " / ").strip(" /")
 
 
-def _table_to_markdown(table: Tag, *, max_rows: int = 40, max_cols: int = 12) -> str:
+def _span(cell: Tag, name: str) -> int:
+    try:
+        span = int(str(cell.get(name, 1)))
+    except ValueError:
+        return 1
+    # rowspan=0 lasts until the end of the current row group.
+    return span if span > 0 or (span == 0 and name == "rowspan") else 1
+
+
+def _table_to_markdown(table: Tag, *, max_rows: int = 40, max_cols: int = 12) -> tuple[str, bool]:
     rows_md: list[list[str]] = []
+    pending: dict[int, tuple[str, int]] = {}
+    group = None
+    clipped = False
+    banner = False
     for tr in table.find_all("tr"):
-        # Skip nested sub-table rows directly owned by inner tables
         if tr.find_parent("table") is not table:
             continue
-        cells = [c for c in tr.find_all(["th", "td"], recursive=False)]
-        if not cells:
+        if tr.parent is not group:
+            pending.clear()
+            group = tr.parent
+        cells = tr.find_all(["th", "td"], recursive=False)
+        columns = {col: value for col, (value, _) in pending.items()}
+        pending = {col: (value, left - 1) for col, (value, left) in pending.items() if left != 1}
+        col = 0
+        for cell in cells:
+            width = _span(cell, "colspan")
+            height = _span(cell, "rowspan")
+            value = _cell_text(cell)
+            while col in columns:
+                col += 1
+            # Never expand more than the configured width, even for large spans.
+            if col + width > max_cols:
+                clipped = True
+            for pos in range(col, min(col + width, max_cols)):
+                if pos in columns:
+                    continue
+                columns[pos] = value
+                if height != 1:
+                    pending[pos] = (value, height - 1)
+            col += width
+        if not any(columns.values()):
             continue
-        row = [_cell_text(c) for c in cells[:max_cols]]
-        if not any(row):
-            continue
-        rows_md.append(row)
-        if len(rows_md) >= max_rows:
+        if len(rows_md) == max_rows:
+            clipped = True
             break
+        if not rows_md:
+            banner = len(cells) == 1 and _span(cells[0], "rowspan") == 1
+        rows_md.append([columns.get(i, "") for i in range(max(columns) + 1)])
 
     if not rows_md:
-        return ""
+        return "", clipped
 
-    # Normalize column count (ignore single-cell banner rows at top if followed by wider rows)
     title_banner = ""
-    if len(rows_md) >= 2 and len(rows_md[0]) == 1 and max(len(r) for r in rows_md[1:]) >= 2:
-        title_banner = f"**{rows_md[0][0]}**\n"
-        rows_md = rows_md[1:]
+    if banner and any(len(row) > 1 for row in rows_md[1:]):
+        title_banner = f"**{rows_md.pop(0)[0]}**\n"
 
-    col_count = max(len(r) for r in rows_md)
-    col_count = max(1, min(col_count, max_cols))
-    padded = [r[:col_count] + [""] * max(0, col_count - len(r)) for r in rows_md]
+    col_count = max(len(row) for row in rows_md)
+    padded = [row + [""] * (col_count - len(row)) for row in rows_md]
 
     # Single-column table -> simple bullet list
     if col_count == 1:
         lines = [f"- {r[0]}" for r in padded if r[0]]
-        return (title_banner + "\n".join(lines)).strip()
+        return (title_banner + "\n".join(lines)).strip(), clipped
 
     header = padded[0]
     body = padded[1:] if len(padded) > 1 else []
@@ -114,10 +145,10 @@ def _table_to_markdown(table: Tag, *, max_rows: int = 40, max_cols: int = 12) ->
     ]
     for r in body:
         lines.append("| " + " | ".join(r) + " |")
-    return (title_banner + "\n".join(lines)).strip()
+    return (title_banner + "\n".join(lines)).strip(), clipped
 
 
-def _portable_infobox_to_markdown(aside: Tag) -> str:
+def _portable_infobox_to_markdown(aside: Tag) -> tuple[str, bool]:
     lines: list[str] = []
     title_el = aside.find(class_=re.compile(r"pi-title"))
     if title_el:
@@ -139,7 +170,7 @@ def _portable_infobox_to_markdown(aside: Tag) -> str:
         lines.append("| --- | --- |")
         for k, v in rows[:30]:
             lines.append(f"| {k.replace('|', '/')} | {v} |")
-    return "\n".join(lines).strip()
+    return "\n".join(lines).strip(), len(rows) > 30
 
 
 def _list_to_markdown(lst: Tag, depth: int = 0) -> str:
@@ -165,17 +196,43 @@ def _list_to_markdown(lst: Tag, depth: int = 0) -> str:
     return "\n".join(lines)
 
 
-def _walk_blocks(container: Tag, out: list[str], seen_tables: set[int]) -> None:
+_INLINE_TAGS = {
+    "a", "abbr", "b", "bdi", "bdo", "cite", "code", "del", "em", "i", "ins", "kbd", "label",
+    "mark", "q", "ruby", "s", "samp", "small", "span", "strong", "sub", "sup", "time", "u", "var",
+}
+
+
+def _walk_blocks(container: Tag, out: list[str]) -> bool:
+    """Emit each leaf once in document order, returning any internal truncation."""
+    inline: list[str] = []
+    clipped = False
+
+    def flush() -> None:
+        if inline:
+            text = _norm_inline(" ".join(inline))
+            if text:
+                out.append(text)
+            inline.clear()
+
     for child in container.children:
+        if isinstance(child, Comment):
+            continue
         if isinstance(child, NavigableString):
+            if child.strip():
+                inline.append(child.strip())
             continue
         if not isinstance(child, Tag):
             continue
         name = child.name.lower()
         classes = " ".join(child.get("class") or []).lower()
+        if name in _INLINE_TAGS and not child.find(["div", "p", "ul", "ol", "table", "pre", "aside"]):
+            inline.append(child.get_text(" ", strip=True))
+            continue
 
+        flush()
         if name == "aside" and "portable-infobox" in classes:
-            md = _portable_infobox_to_markdown(child)
+            md, trimmed = _portable_infobox_to_markdown(child)
+            clipped |= trimmed
             if md:
                 out.append(md)
             continue
@@ -211,11 +268,8 @@ def _walk_blocks(container: Tag, out: list[str], seen_tables: set[int]) -> None:
             continue
 
         if name == "table":
-            tid = id(child)
-            if tid in seen_tables:
-                continue
-            seen_tables.add(tid)
-            md = _table_to_markdown(child)
+            md, trimmed = _table_to_markdown(child)
+            clipped |= trimmed
             if md:
                 out.append(md)
             continue
@@ -228,21 +282,15 @@ def _walk_blocks(container: Tag, out: list[str], seen_tables: set[int]) -> None:
 
         if name == "pre":
             code = child.get_text("\n", strip=True)
+            clipped |= len(code) > 1000
             if code:
                 out.append(f"```\n{code[:1000]}\n```")
             continue
 
-        # Recurse into wrapper divs/sections/articles
-        if name in ("div", "section", "article", "main", "figure", "span"):
-            if "mw-heading" in classes:
-                h_tag = child.find(["h1", "h2", "h3", "h4", "h5", "h6"])
-                if h_tag:
-                    level = min(6, max(2, int(h_tag.name[1])))
-                    heading = _norm_inline(h_tag.get_text(" ", strip=True))
-                    if heading:
-                        out.append(f"{'#' * level} {heading}")
-                    continue
-            _walk_blocks(child, out, seen_tables)
+        if name in ("div", "section", "article", "main", "figure", "figcaption", "aside") or name in _INLINE_TAGS:
+            clipped |= _walk_blocks(child, out)
+    flush()
+    return clipped
 
 
 def html_to_markdown(raw_html: str, *, max_chars: int = 6000, source_id: str = "") -> tuple[str, bool]:
@@ -265,23 +313,26 @@ def html_to_markdown(raw_html: str, *, max_chars: int = 6000, source_id: str = "
 
     root = soup.select_one(".mw-parser-output") or soup.body or soup
     blocks: list[str] = []
-    _walk_blocks(root, blocks, set())
+    clipped = _walk_blocks(root, blocks)
 
     text = _MULTI_NL_RE.sub("\n\n", "\n\n".join(b for b in blocks if b.strip())).strip()
     if not text:
         fallback = _norm_inline(root.get_text("\n", strip=True))
         text = fallback
 
-    cap = max(500, int(max_chars or 6000))
+    cap = max(1, int(max_chars or 6000))
     if len(text) <= cap:
-        return text, False
+        return text, clipped
 
-    cut = text[:cap]
+    suffix = "\n\n…（页面较长已截断，请查看 toc 目录并用 section 参数精读指定章节）"
+    if cap <= len(suffix):
+        return text[:cap - 1].rstrip() + "…", True
+    cut = text[:cap - len(suffix)]
     # Prefer cutting at paragraph or line boundary
     split_pos = max(cut.rfind("\n\n"), cut.rfind("\n"))
     if split_pos > int(cap * 0.65):
         cut = cut[:split_pos]
-    cut = cut.rstrip() + "\n\n…（页面较长已截断，请查看 toc 目录并用 section 参数精读指定章节）"
+    cut = cut.rstrip() + suffix
     return cut, True
 
 

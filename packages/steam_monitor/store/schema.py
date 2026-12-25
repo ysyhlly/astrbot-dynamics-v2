@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS group_settings (
     achievement_enabled INTEGER NOT NULL DEFAULT 1,
     rank_push_enabled INTEGER NOT NULL DEFAULT 0,
     rank_push_global INTEGER NOT NULL DEFAULT 0,
-    updated_at REAL NOT NULL DEFAULT 0
+    updated_at REAL NOT NULL DEFAULT 0,
+    monitor_epoch INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS group_players (
@@ -46,7 +47,8 @@ CREATE TABLE IF NOT EXISTS player_bindings (
     nickname TEXT NOT NULL DEFAULT '',
     last_persona_name TEXT NOT NULL DEFAULT '',
     last_avatar_url TEXT NOT NULL DEFAULT '',
-    updated_at REAL NOT NULL DEFAULT 0
+    updated_at REAL NOT NULL DEFAULT 0,
+    profile_synced_at REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_player_bindings_qq ON player_bindings(qq_id);
 
@@ -96,6 +98,19 @@ CREATE TABLE IF NOT EXISTS game_cache (
     updated_at REAL NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS achievement_tracking (
+    steam_id TEXT NOT NULL,
+    game_id TEXT NOT NULL,
+    started_at REAL NOT NULL,
+    game_name TEXT NOT NULL,
+    player_name TEXT NOT NULL,
+    baseline TEXT NOT NULL,
+    checked_at REAL NOT NULL,
+    ended_at REAL,
+    retry_at REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (steam_id, game_id, started_at)
+);
+
 CREATE TABLE IF NOT EXISTS achievement_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     steam_id TEXT NOT NULL,
@@ -108,11 +123,22 @@ CREATE TABLE IF NOT EXISTS achievement_events (
     icon_url TEXT NOT NULL DEFAULT '',
     global_percent REAL,
     unlocked_at REAL NOT NULL,
+    time_source TEXT NOT NULL DEFAULT 'legacy',
     UNIQUE(steam_id, game_id, apiname)
 );
 CREATE INDEX IF NOT EXISTS idx_achievement_events_time ON achievement_events(unlocked_at DESC);
 CREATE INDEX IF NOT EXISTS idx_achievement_events_sid ON achievement_events(steam_id, unlocked_at DESC);
 """
+
+
+def upgrade_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(STEAM_SCHEMA_SQL)
+    if "monitor_epoch" not in {row[1] for row in conn.execute("PRAGMA table_info(group_settings)")}:
+        conn.execute("ALTER TABLE group_settings ADD COLUMN monitor_epoch INTEGER NOT NULL DEFAULT 0")
+    if "profile_synced_at" not in {row[1] for row in conn.execute("PRAGMA table_info(player_bindings)")}:
+        conn.execute("ALTER TABLE player_bindings ADD COLUMN profile_synced_at REAL NOT NULL DEFAULT 0")
+    if "time_source" not in {row[1] for row in conn.execute("PRAGMA table_info(achievement_events)")}:
+        conn.execute("ALTER TABLE achievement_events ADD COLUMN time_source TEXT NOT NULL DEFAULT 'legacy'")
 
 
 def row_to_group(row: dict[str, Any] | sqlite3.Row | None, gid: str) -> GroupSettings:
@@ -125,6 +151,7 @@ def row_to_group(row: dict[str, Any] | sqlite3.Row | None, gid: str) -> GroupSet
         achievement_enabled=bool(row["achievement_enabled"]),
         rank_push_enabled=bool(row["rank_push_enabled"]),
         rank_push_global=bool(row["rank_push_global"]),
+        monitor_epoch=int(row["monitor_epoch"]) if "monitor_epoch" in row.keys() else 0,
         updated_at=float(row["updated_at"] or 0.0),
     )
 
@@ -136,6 +163,7 @@ def row_to_binding(row: dict[str, Any] | sqlite3.Row) -> PlayerBinding:
         nickname=str(row["nickname"] or ""),
         last_persona_name=str(row["last_persona_name"] or ""),
         last_avatar_url=str(row["last_avatar_url"] or ""),
+        profile_synced_at=float(row["profile_synced_at"] or 0) if "profile_synced_at" in row.keys() else 0.0,
         updated_at=float(row["updated_at"] or 0.0),
     )
 
@@ -166,4 +194,5 @@ def row_to_achievement(row: dict[str, Any] | sqlite3.Row) -> AchievementEvent:
         icon_url=str(row["icon_url"] or ""),
         global_percent=float(row["global_percent"]) if row["global_percent"] is not None else None,
         unlocked_at=float(row["unlocked_at"]),
+        time_source=str(row["time_source"] or "legacy"),
     )

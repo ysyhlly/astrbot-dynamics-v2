@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import time
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from copy import copy, deepcopy
+from dataclasses import dataclass, fields
 from typing import Any, TypeVar
+
+from .callbacks import call_with_timeout, is_async_callback
+from .types import ReplyContext, ReplyDraft
 
 logger = logging.getLogger("chat_dynamics.sdk.bus")
 EVENT_NAMES = ("on_turn_ingested", "after_reply_sent", "on_idle_tick", "on_persona_changed")
@@ -101,15 +104,91 @@ class _Hook:
     handler: Callable[..., Any]
     priority: int
     seq: int
+    active: bool = True
 
 
-async def _call(handler: Callable[..., Any], arg: Any, timeout: float) -> Any:
-    res = handler(arg)
-    return await asyncio.wait_for(res, timeout=timeout) if inspect.isawaitable(res) else res
+class _MiddlewareInput:
+    """Stage prompt blocks and isolate mutable outputs handed to synchronous workers."""
+
+    def __init__(self, value: Any, handler: Callable[..., Any], *, concurrent: bool) -> None:
+        self.original = value
+        self.local = value
+        self.initial: dict[str, Any] = {}
+        self.blocks: tuple[str, ...] = ()
+        sync = not is_async_callback(handler)
+        if sync and isinstance(value, (ReplyContext, ReplyDraft)):
+            names = [f.name for f in fields(value)]
+        elif (concurrent or sync) and isinstance(getattr(value, "context_blocks", None), dict):
+            names = ["context_blocks", "extra"]
+        else:
+            names = []
+        if names:
+            self.local = copy(value)
+            for name in names:
+                if not hasattr(value, name):
+                    continue
+                current = getattr(value, name)
+                if isinstance(current, (dict, list)):
+                    current = current.copy()
+                    # The attachment records themselves are mutable and contain
+                    # delivery paths. Do not deep-copy host objects in extra.
+                    staged = deepcopy(current) if name == "attachments" else current.copy()
+                    setattr(self.local, name, staged)
+                self.initial[name] = current
+        self.arg = self.local
+        if concurrent and isinstance(getattr(value, "system_blocks", None), list):
+            self.arg = _ContextBlockProxy(self.local)
+            self.initial.pop("system_blocks", None)
+
+    def commit(self) -> None:
+        for name, before in self.initial.items():
+            after = getattr(self.local, name)
+            target = getattr(self.original, name)
+            if isinstance(before, dict) and isinstance(after, dict) and isinstance(target, dict):
+                for key in before.keys() - after.keys():
+                    target.pop(key, None)
+                target.update((k, v) for k, v in after.items() if k not in before or before[k] is not v)
+            elif isinstance(before, list) and isinstance(after, list) and isinstance(target, list):
+                if len(after) != len(before) or any(a is not b for a, b in zip(after, before, strict=True)):
+                    target[:] = after
+            elif after is not before:
+                setattr(self.original, name, after)
+        if self.blocks:
+            self.original.system_blocks.extend(self.blocks)
+
+    async def invoke(self, hook: _Hook, limit: float) -> Any:
+        result = await _call(hook, self.arg, limit)
+        if isinstance(self.arg, _ContextBlockProxy):
+            # Freeze before waiting for slower siblings or detached children.
+            self.blocks = tuple(self.arg._captured)
+        return self.original if result is self.arg else result
+
+
+async def _call(hook: _Hook, arg: Any, timeout: float) -> Any:
+    """A dispatch snapshot preserves order. Only already started callbacks outlive disposal."""
+    if not hook.active:
+        return None
+
+    async def run_async() -> Any:
+        if hook.active:
+            return await hook.handler(arg)
+
+    def run_sync() -> Any:
+        # Check again in the worker. An extension can unload while the pool is busy.
+        if hook.active:
+            return hook.handler(arg)
+
+    callback = run_async if is_async_callback(hook.handler) else run_sync
+    return await call_with_timeout(callback, (), {}, timeout)
 
 
 class EventBus:
-    """Ordered, fail-open lifecycle event bus and reply pipeline middleware."""
+    """Ordered, fail-open lifecycle events and reply middleware.
+
+    Synchronous extensions run in bounded workers. Use async callbacks for
+    event-loop operations. Concurrent reply hooks stage system blocks, leaving
+    async hooks' shared extra metadata available for privacy and fallback gates.
+    """
 
     def __init__(self, default_timeout: float = 12.0) -> None:
         self._timeout = default_timeout
@@ -125,13 +204,22 @@ class EventBus:
         bucket = buckets[name]
         bucket.append(hook)
         bucket.sort(key=lambda h: (h.priority, h.seq))
-        return lambda: bucket.remove(hook) if hook in bucket else None
+
+        def unsubscribe() -> None:
+            hook.active = False
+            if hook in bucket:
+                bucket.remove(hook)
+
+        return unsubscribe
 
     def subscribe(self, event_name: str, plugin_id: str, handler: Callable[..., Any], *, priority: int = 100) -> Callable[[], None]:
         return self._add(self._events, event_name, plugin_id, handler, priority)
 
     def use(self, stage: str, plugin_id: str, handler: Callable[..., Any], *, priority: int = 100) -> Callable[[], None]:
         return self._add(self._mw, stage, plugin_id, handler, priority)
+
+    def has_sync_listener(self, event_name: str) -> bool:
+        return any(h.active and not is_async_callback(h.handler) for h in self._events[event_name])
 
     async def emit(
         self,
@@ -148,7 +236,7 @@ class EventBus:
         if concurrent and len(hooks) > 1:
             async def _run_one(hook: _Hook) -> tuple[str, str] | None:
                 try:
-                    await _call(hook.handler, payload, limit)
+                    await _call(hook, payload, limit)
                     return None
                 except Exception as exc:
                     msg = f"{type(exc).__name__}: {exc}"
@@ -161,7 +249,7 @@ class EventBus:
         errors: list[tuple[str, str]] = []
         for hook in hooks:
             try:
-                await _call(hook.handler, payload, limit)
+                await _call(hook, payload, limit)
             except Exception as exc:
                 msg = f"{type(exc).__name__}: {exc}"
                 logger.warning("Event '%s' from '%s' failed: %s", event_name, hook.plugin_id, msg)
@@ -192,29 +280,25 @@ class EventBus:
                 if plugin_id not in timed_out_plugins:
                     timed_out_plugins.append(plugin_id)
 
-        if concurrent and len(hooks) > 1:
-            use_proxy = hasattr(value, "system_blocks") and isinstance(getattr(value, "system_blocks", None), list)
-
-            async def _run_one(hook: _Hook) -> tuple[Any, _ContextBlockProxy | None]:
-                proxy = _ContextBlockProxy(value) if use_proxy else None
-                arg = proxy if proxy is not None else value
+        if concurrent and hooks:
+            async def _run_one(hook: _Hook) -> tuple[Any, _MiddlewareInput | None]:
                 t0 = time.perf_counter()
                 try:
-                    updated = await _call(hook.handler, arg, limit)
+                    staged = _MiddlewareInput(value, hook.handler, concurrent=True)
+                    return await staged.invoke(hook, limit), staged
                 except Exception as exc:
                     _record_timeout(hook.plugin_id, exc)
                     logger.warning("Middleware '%s' from '%s' failed: %s", stage, hook.plugin_id, exc)
-                    updated = None
+                    return None, None
                 finally:
                     _record_timing(hook.plugin_id, (time.perf_counter() - t0) * 1000.0)
-                return updated, proxy
 
             results = await asyncio.gather(*(_run_one(h) for h in hooks))
             current: Any = value
-            for updated, proxy in results:
-                if proxy is not None and proxy._captured:
-                    value.system_blocks.extend(proxy._captured)  # type: ignore[attr-defined]
-                if updated is not None and updated is not value and updated is not proxy:
+            for updated, staged in results:
+                if staged is not None:
+                    staged.commit()
+                if updated is not None and updated is not value:
                     current = updated
             return current
 
@@ -222,7 +306,10 @@ class EventBus:
         for hook in hooks:
             t0 = time.perf_counter()
             try:
-                if (updated := await _call(hook.handler, current, limit)) is not None:
+                staged = _MiddlewareInput(current, hook.handler, concurrent=False)
+                updated = await staged.invoke(hook, limit)
+                staged.commit()
+                if updated is not None:
                     current = updated
             except Exception as exc:
                 _record_timeout(hook.plugin_id, exc)
@@ -233,4 +320,7 @@ class EventBus:
 
     def remove_plugin(self, plugin_id: str) -> None:
         for bucket in (*self._events.values(), *self._mw.values()):
-            bucket[:] = [h for h in bucket if h.plugin_id != plugin_id]
+            for hook in bucket:
+                if hook.plugin_id == plugin_id:
+                    hook.active = False
+            bucket[:] = [h for h in bucket if h.active]

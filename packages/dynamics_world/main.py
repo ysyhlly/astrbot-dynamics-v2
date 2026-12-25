@@ -180,10 +180,10 @@ class DynamicsWorldPlugin(Star):
 
     @filter.llm_tool(name="take_life_snapshot")
     async def take_life_snapshot_tool(self, event: AstrMessageEvent, shot_hint: str = "") -> str:
-        """联动视觉工坊拍摄一张当前生活随手拍（未安装视觉工坊时返回自然文字实况）。
+        """拍摄一张角色日常照片，成功时随本轮群间回复发送。仅在对方想看照片时使用一次。
 
         Args:
-            shot_hint(string): 可选的镜头重点或画面内容提示，如 窗外雨景、咖啡杯、书桌一角。
+            shot_hint(string): 镜头重点，如日常穿搭、窗外雨景、书桌一角。只描述画面，不含聊天记录或群友信息。
         """
         m = await self._meta(event)
         return await self.runtime.commands.tool_take_life_snapshot(shot_hint=shot_hint, persona_id=m[5], umo=m[0], sender_id=m[2])

@@ -33,6 +33,8 @@ _TIRED = re.compile(r"困死|累死|好困|睡觉|晚安|躺平|不想上班|不
 _FOOD = re.compile(r"好吃|好香|夜宵|宵夜|奶茶|火锅|想吃|馋死|蛋糕|干饭|吃饭")
 _AFFECTION = re.compile(r"贴贴|抱抱|摸摸|想你|爱你|喜欢你|亲亲|可爱捏|好可爱")
 _TEASE = (
+    (r"(?:你|安安).{0,5}(?:脸红|害羞|不好意思)|^脸红了", "脸红 害羞 捂脸 羞涩", "得意 平静 面无表情"),
+    (r"你.{0,6}(?:摸鱼|偷懒|划水)|又在摸鱼", "无辜 探头 心虚 躺平", "冒汗 慌张 躲藏"),
     (r"你.{0,5}(?:又输|输啦|输了|嘴硬|翻车|又寄|掉段)|说好.{0,5}(?:赢|带飞)", "得意 嘴硬 自信 装傻", "委屈 大哭 瘫倒 破防"),
     (r"你.{0,3}(?:急了|生气|破防|炸毛)|别急呀", "淡定 平静 无语 装傻", "脸红 气鼓鼓 炸毛 生气"),
     (r"你.{0,6}(?:想我|喜欢我|偷偷|害羞)|夸你|你好可爱|你真可爱|你也太可爱", "得意 开心 傲娇 喜欢", "捂脸 害羞 脸红 心虚"),
@@ -95,7 +97,10 @@ def intent_for(ctx: ReplyContext, policy: MediaPreference, cap: int) -> Intent:
     exchange = bool(extra.get("room_sticker_count", 0) >= 2 or "斗图" in text)
     explicit = bool(_REQUEST.search(text))
     lead, contrast = "", ""
-    if not explicit:
+    if extra.get("_outfit_request"):
+        # A playful reaction to being asked for a look, not another person's photo.
+        lead, contrast = "害羞 捂脸 脸红 傲娇", "得意 装傻"
+    elif not explicit:
         for pattern, normal, opposite in _TEASE_RULES:
             if pattern.search(text):
                 lead, contrast = normal, opposite
@@ -103,12 +108,20 @@ def intent_for(ctx: ReplyContext, policy: MediaPreference, cap: int) -> Intent:
     if not lead:
         if _GREAT.search(text):
             lead = "开心 庆祝 欢呼 激动 好耶 开心激动"
+        elif re.search(r"晚安|先睡|去睡|睡啦", text):
+            lead = "晚安 被窝 睡觉 打哈欠 困倦"
         elif _TIRED.search(text):
             lead = "困倦 打哈欠 疲惫 躺平 睡觉 瘫倒"
+        elif re.search(r"抱抱|贴贴|抱一下|抱住", text):
+            lead = "拥抱 贴贴 搂抱 相拥 抱抱 害羞"
+        elif re.search(r"摸摸|摸头|揉头", text):
+            lead = "摸头 害羞 脸红"
         elif _AFFECTION.search(text):
             lead = "害羞 开心 可爱 脸红 贴贴"
         elif _FOOD.search(text):
             lead = "馋了 好吃 流口水 吃饭 美食"
+        elif re.search(r"哈哈|笑死|笑喷|憋不住|绷不住|乐死", text):
+            lead = "大笑 捂嘴 憋笑 轻笑 偷笑 笑哭"
         elif _SURPRISE.search(text):
             lead = "震惊 惊讶 疑惑 无语"
         elif play or (exchange and (extra.get("trigger_is_sticker") or "斗图" in text)):

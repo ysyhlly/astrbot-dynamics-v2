@@ -176,7 +176,7 @@ def test_mem04_mem05_mem13_mem14_review_culture_and_redline_fixes(tmp_path: Path
         # MEM-14: custom redline added after propose_trait blocks apply_review
         prop = rt.learning_service.propose_trait(
             umo=umo, persona_id="", category="slang", trait_key="禁忌梗",
-            value={"text": "包含绝对禁忌词"}, evidence_ids=[t1.id], auto_approve=False,
+            value={"text": "包含绝对禁忌词"}, evidence_ids=[t1.id], auto_approve=False, reason="明确纠正",
         )
         rt.learning_service.update_redlines(custom_phrases=["绝对禁忌词"])
         with pytest.raises(ValueError):

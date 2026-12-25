@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 from chat_dynamics.sdk.games import BY_ID, appid, game_fields
 
 PLUGIN_ID = "game_wiki"
-PLUGIN_VERSION = "2.5.0"
+PLUGIN_VERSION = "2.5.2+local.20261226.1"
 API_PREFIX = "/api/dynamics/wiki"
 CONFIG_ALIAS_PREFIX = "/api/dynamics/game_wiki"
 TAB_ID = "game_wiki"
@@ -47,6 +47,7 @@ class WikiSourceSpec:
     is_esports: bool = False
     min_interval_sec: float = 0.25
     parse_interval_sec: float = 0.25
+    game_id: str = ""  # Custom sources can reuse even a built-in source ID.
 
 
 @dataclass(frozen=True, slots=True)
@@ -581,6 +582,7 @@ def parse_custom_games(raw_json: str) -> list[GameWikiSpec]:
                     page_base=page_base,
                     kind=str(s.get("kind") or "mediawiki").strip().lower(),
                     is_esports=bool(s.get("is_esports", False)),
+                    game_id=gid,
                 )
             )
         if srcs:

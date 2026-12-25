@@ -194,7 +194,7 @@ class SnapshotService:
             setting_phrase = f"在家里的{room_name}"
 
         activity = str(clock.get("summary") or clock.get("activity_label") or "放松休息").strip()
-        outfit = str(clock.get("outfit") or "日常便服").strip()
+        outfit = "穿着" + str(clock.get("outfit") or "日常便服").strip()
         mood = str(clock.get("mood") or "平静").strip()
         wx_label = str(cur_w.get("label") or "").strip()
         wx_temp = cur_w.get("temperature")
@@ -207,10 +207,13 @@ class SnapshotService:
         if extra_highlight:
             props.append(extra_highlight)
         hint_clean = str(shot_hint or "").strip()[:120]
+        if hint_clean and any(word in hint_clean for word in ("穿搭", "卫衣", "阔腿裤", "上衣", "外套", "穿着", "身穿")):
+            # A requested outfit should not conflict with a different clock wardrobe.
+            outfit = "服装以镜头重点描述的日常穿搭为准"
 
         prompt_parts = [
             f"生活随手拍风格，真实手机抓拍质感，自然构图与{lighting}",
-            f"角色：{char_name}，穿着{outfit}，神情{mood}",
+            f"角色：{char_name}，{outfit}，神情{mood}",
             f"场景：{loc_phrase}，正在{activity}",
         ]
         if wx_str:
@@ -343,6 +346,7 @@ class SnapshotService:
                     "prompt": prompt,
                     "mode": "generate",
                     "character_key": resolved_key,
+                    "persona_id": persona_id,
                     "requester_scope": requester_scope,
                     "requester_user": requester_user,
                     "background": False,
@@ -357,10 +361,12 @@ class SnapshotService:
         job = res.get("job") if isinstance(res.get("job"), dict) else res
         status = str(job.get("status") or "").strip().lower()
         output_paths = job.get("output_paths") if isinstance(job.get("output_paths"), list) else []
-        if status in {"failed", "error", "denied", "rejected", "cancelled"} or not output_paths:
+        if status not in {"completed", "succeeded", "success", "ok"} or not output_paths:
             return fallback
 
         file_path = str(output_paths[0] or "").strip()
+        if not file_path:
+            return fallback
         job_id = str(job.get("job_id") or "").strip()
         if include_preview:
             mime, data_b64 = await self._load_preview(job_id=job_id, file_path=file_path)

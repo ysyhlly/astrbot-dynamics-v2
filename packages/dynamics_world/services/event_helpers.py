@@ -10,6 +10,15 @@ from typing import Any
 from chat_dynamics.sdk import IdleTickEvent
 
 
+def derive_group_id(umo: str, metadata: dict[str, Any] | None = None) -> str:
+    if isinstance(metadata, dict) and str(metadata.get("group_id") or "").strip():
+        return str(metadata["group_id"]).strip()
+    parts = str(umo or "").strip().split(":", 2)
+    if len(parts) == 3 and parts[1].lower() in {"groupmessage", "group_message", "guildmessage"}:
+        return parts[2].strip()
+    return ""
+
+
 class PersonaHeartbeats:
     """Collect one Core heartbeat. Keep the most recently active session per resolved persona."""
 

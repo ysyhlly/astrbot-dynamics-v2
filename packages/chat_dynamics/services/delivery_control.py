@@ -7,7 +7,6 @@ import contextlib
 import inspect
 import logging
 import time
-import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -15,55 +14,20 @@ from typing import TYPE_CHECKING, Any
 from ..defaults import DEFAULT_INTER_BURST_INTERVAL, DEFAULT_PRIVATE_DELAY_SCALE
 from ..sdk import ReplySentEvent
 from .debounce import ROOM_SLOT_KEY
-from .graph_identity import bind_delivery
+from .delivery_finalize import DispatchTimes, finalize_sent_reply
+from .delivery_overlap import DeliveryOverlap, record_overlap
+from .delivery_quote import lost_quote_prefix
+from .delivery_quote import resolve_auto_quote_msg_id as resolve_auto_quote_msg_id
+from .delivery_receipts import _extend_unique_ids, _pop_platform_msg_ids, _stash_platform_msg_ids
 from .platform_send import DeliveryUncertain, extract_receipt_msg_ids
-from .reply_metadata import _build_reply_sent_metadata
 from .turn_input import explicit_stop
+from .turn_lifecycle import SessionStamp, current_turn
 
 if TYPE_CHECKING:
     from ..models import GroupChatMode, PacedPlan, RoutingResult
     from .scheduler import CoreDialogueScheduler, UMOSession
 
 logger = logging.getLogger("chat_dynamics.delivery")
-_FALLBACK_PLATFORM_MSG_IDS: dict[tuple[int, str, str], list[str]] = {}
-_MAX_STASH_ENTRIES = 64
-
-
-def _extend_unique_ids(target: list[str], *sources: Any) -> None:
-    seen = set(target)
-    for src in sources:
-        for mid in extract_receipt_msg_ids(src):
-            if mid not in seen:
-                seen.add(mid)
-                target.append(mid)
-
-
-def _stash_platform_msg_ids(scheduler: Any, umo: str, trigger_msg_id: str, ids: list[str]) -> None:
-    if not ids:
-        return
-    try:
-        stash = getattr(scheduler, "_delivery_platform_msg_ids", None)
-        if not isinstance(stash, dict):
-            stash = {}
-            scheduler._delivery_platform_msg_ids = stash
-        key = (umo, trigger_msg_id)
-        stash.pop(key, None)
-        stash[key] = list(ids)
-        while len(stash) > _MAX_STASH_ENTRIES:
-            stash.pop(next(iter(stash)), None)
-    except Exception:
-        fkey = (id(scheduler), umo, trigger_msg_id)
-        _FALLBACK_PLATFORM_MSG_IDS.pop(fkey, None)
-        _FALLBACK_PLATFORM_MSG_IDS[fkey] = list(ids)
-        while len(_FALLBACK_PLATFORM_MSG_IDS) > _MAX_STASH_ENTRIES:
-            _FALLBACK_PLATFORM_MSG_IDS.pop(next(iter(_FALLBACK_PLATFORM_MSG_IDS)), None)
-
-
-def _pop_platform_msg_ids(scheduler: Any, umo: str, trigger_msg_id: str) -> list[str]:
-    stash = getattr(scheduler, "_delivery_platform_msg_ids", None)
-    if isinstance(stash, dict):
-        return list(stash.pop((umo, trigger_msg_id), ()))
-    return list(_FALLBACK_PLATFORM_MSG_IDS.pop((id(scheduler), umo, trigger_msg_id), ()))
 
 
 @dataclass(slots=True, eq=False)
@@ -79,6 +43,8 @@ class ActiveDelivery:
     sent_any: bool = False
     first_sent_ts: float = 0.0
     dispatch_started: bool = False
+    initial_dag: Any = None
+    turn: Any = None
 
 
 def register_active_delivery(
@@ -95,6 +61,7 @@ def register_active_delivery(
         dkeys.add((umo, ROOM_SLOT_KEY))
     delivery = ActiveDelivery(
         cancel_ev=asyncio.Event(),
+        initial_dag=getattr(getattr(scheduler, "_sessions", {}).get(umo), "dag", None),
         umo=umo,
         target_speakers=set(target_speakers),
         is_private=is_private,
@@ -141,6 +108,7 @@ def trigger_user_barge_in(
     replied_out: list[bool] | None = None,
     incoming_text: str = "",
     bot_names=(),
+    claimed_turn: Any = None,
 ) -> bool:
     """Coalesce new input before dispatch. An active reply needs an explicit stop from its recipient."""
     stop = explicit_stop(incoming_text, bot_names)
@@ -159,13 +127,15 @@ def trigger_user_barge_in(
             if isinstance(d, ActiveDelivery):
                 if d.target_speakers and user_id not in d.target_speakers:
                     continue
+                if not stop and (claimed_turn is None or (d.turn is not None and d.turn is not claimed_turn)):
+                    continue
                 committed = d.dispatch_started or d.sent_any
                 if (stop or (not committed and d.can_barge_in_pre_send)) and not d.cancel_ev.is_set():
                     d.cancel_ev.set()
                     triggered = True
                     if replied_out is not None and (d.decided_to_reply or d.sent_any):
                         replied_out.append(True)
-            elif not d.is_set():
+            elif (stop or claimed_turn is not None) and not d.is_set():
                 d.set()
                 triggered = True
     return triggered
@@ -204,25 +174,6 @@ async def await_cancellable(coro: Any, cancel_ev: asyncio.Event | None) -> tuple
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await asyncio.gather(work, wait, return_exceptions=True)
         raise
-
-
-def resolve_auto_quote_msg_id(
-    sess: Any, *, msg_id: str, target_msg_ids: set[str], split_multi_direct: bool
-) -> str:
-    """Return `msg_id` to quote on first bubble in group chat when interleaved or multi-@ split."""
-    mid = (msg_id or "").strip()
-    if getattr(sess, "is_private", False) or not mid or mid.startswith(("m_", "t_", "b_")):
-        return ""
-    if split_multi_direct:
-        return mid
-    recent = sess.dag.get_recent_nodes(24)
-    primary_idx = next((i for i, n in enumerate(recent) if n.msg_id == mid), -1)
-    if primary_idx < 0:
-        return ""
-    for node in recent[primary_idx + 1 :]:
-        if node.msg_id not in target_msg_ids:
-            return mid
-    return ""
 
 
 async def _sleep_interruptible(
@@ -272,10 +223,13 @@ async def deliver_paced_segments(
     on_first_send: Callable[[float], None] | None = None,
     on_dispatch_cancelled: Callable[[], None] | None = None,
     resolve_quote_msg_id: Callable[[], str] | None = None,
+    quote_fallback: Callable[[], str] | None = None,
     sent_attachments_out: list[dict[str, Any]] | None = None,
     platform_msg_ids_out: list[str] | None = None,
     timing_out: dict[str, float] | None = None,
+    overlap: DeliveryOverlap | None = None,
     before_segment: Callable[[], Awaitable[bool]] | None = None,
+    dispatch: DispatchTimes | None = None,
 ) -> tuple[list[str], bool]:
     """Deliver text segments and sticker/image attachments as separate chat bubbles."""
     trigger_msg_id = str(base_meta.get("trigger_msg_id") or "")
@@ -308,17 +262,32 @@ async def deliver_paced_segments(
         t_sleep0 = time.monotonic()
         if await _sleep_interruptible(scheduler, seg.delay_seconds, cancel_ev):
             break
+        if not sent_any and overlap and await overlap.wait_cancelled(cancel_ev, await_cancellable):
+            clean_atts.clear()
+            break
         if before_segment is not None and not await before_segment():
+            clean_atts.clear()
             break
         if timing_out is not None and not sent_any:
             timing_out["opening_sleep_ms"] = (time.monotonic() - t_sleep0) * 1000.0
         meta = {**base_meta, "segment_index": idx, "segment_total": total, "attachments": [], "_platform_msg_ids": []}
         _attach_quote_if_first(meta)
+        prefix = quote_fallback() if not sent_any and "reply_to_msg_id" not in meta and quote_fallback else ""
+        text = prefix + seg.text
         res: Any = None
-        t_send0 = time.monotonic()
+        t_send0, started = time.monotonic(), time.time()
         try:
             if scheduler._segment_sender is not None:
-                res = await scheduler._segment_sender(umo, group_id, seg.text, meta)
+                if overlap:
+                    overlap.begin(text)
+                try:
+                    res = await scheduler._segment_sender(umo, group_id, text, meta)
+                except BaseException:
+                    if overlap:
+                        overlap.finish(False, ())
+                    raise
+                if overlap:
+                    overlap.finish(res, meta.get("_platform_msg_ids"))
                 if res is False:
                     clean_atts.clear()
                     break
@@ -341,9 +310,12 @@ async def deliver_paced_segments(
             done_mono = time.monotonic()
             timing_out["first_send_ms"] = (done_mono - t_send0) * 1000.0
             timing_out["first_send_mono"] = done_mono
-        _extend_unique_ids(platform_msg_ids, meta.get("_platform_msg_ids"), res)
+        receipts = extract_receipt_msg_ids([meta.get("_platform_msg_ids"), res])
+        if dispatch:
+            dispatch.confirmed(started, receipts)
+        _extend_unique_ids(platform_msg_ids, receipts)
         _mark_first_sent()
-        sent_texts.append(seg.text)
+        sent_texts.append(text)
 
     if clean_atts and (cancel_ev is None or not cancel_ev.is_set()):
         raw_interval = float(getattr(scheduler.pacer, "inter_burst_interval", DEFAULT_INTER_BURST_INTERVAL))
@@ -378,7 +350,7 @@ async def deliver_paced_segments(
             }
             _attach_quote_if_first(meta)
             res = None
-            t_send0 = time.monotonic()
+            t_send0, started = time.monotonic(), time.time()
             try:
                 if scheduler._segment_sender is not None:
                     res = await scheduler._segment_sender(umo, group_id, "", meta)
@@ -401,6 +373,8 @@ async def deliver_paced_segments(
                 timing_out["first_send_mono"] = done_mono
             receipts = [mid for mid in extract_receipt_msg_ids([meta.get("_platform_msg_ids"), res])
                         if mid not in platform_msg_ids]
+            if dispatch:
+                dispatch.confirmed(started, receipts)
             _extend_unique_ids(platform_msg_ids, receipts)
             _mark_first_sent()
             sent_attachments = True
@@ -418,54 +392,6 @@ async def deliver_paced_segments(
     if not sent_texts and sent_attachments:
         return [""], True
     return sent_texts, sent_attachments
-
-
-async def finalize_sent_reply(
-    scheduler: CoreDialogueScheduler,
-    *,
-    sess: UMOSession, umo: str, group_id: str, msg_id: str, persona_id: str,
-    vibe_mode: GroupChatMode, routing: RoutingResult, is_direct: bool, is_ongoing: bool,
-    draft_text: str,
-    sent_segments: list[str],
-    sent_att_records: list[dict[str, Any]],
-    first_sent_ts: float,
-    reply_ctx: Any = None,
-    platform_msg_ids: list[str] | None = None,
-    defer_emit: bool = False,
-) -> ReplySentEvent:
-    """Record delivered reply into DAG, session store, room budget, and (unless deferred) `after_reply_sent` bus."""
-    reply_ts = first_sent_ts or time.time()
-    collected_ids = _pop_platform_msg_ids(scheduler, umo, msg_id)
-    extra = getattr(reply_ctx, "extra", None)
-    _extend_unique_ids(collected_ids, platform_msg_ids, extra.get("_platform_msg_ids") if isinstance(extra, dict) else None)
-    bot_msg_id = f"b_{uuid.uuid4().hex[:12]}"
-    if isinstance(extra, dict) and extra.get("_local_catchup"):
-        draft_text, sent_segments = "〔本群记录查询〕", ["〔本群记录查询〕"]
-    sent_joined = "\n".join(s for s in sent_segments if s)
-    scheduler.room_budget.record_bot_reply(umo, now=reply_ts, is_ambient=(not is_direct and not is_ongoing))
-    async with sess.lock:
-        sess.reply_count += 1
-        sess.last_reply_at = sess.last_activity = max(sess.last_activity, reply_ts)
-        bot_node = sess.dag.add_message(
-            msg_id=bot_msg_id, user_id=sess.bot_id, sender_name=sess.bot_id,
-            text=sent_joined, timestamp=reply_ts, reply_to_id=msg_id, is_bot=True,
-        )
-        if routing.topic_id:
-            sess.dag.assign_topic(bot_node, routing.topic_id)
-        bind_delivery(sess.dag, bot_node, collected_ids, sent_segments, sent_att_records)
-        scheduler._persist_session_locked(sess, vibe_mode)
-    metadata = _build_reply_sent_metadata(
-        sess=sess, bot_msg_id=bot_msg_id, msg_id=msg_id, vibe_mode=vibe_mode,
-        is_direct=is_direct, is_ongoing=is_ongoing, draft_text=draft_text,
-        sent_att_records=sent_att_records, reply_ctx=reply_ctx, platform_msg_ids=collected_ids,
-    )
-    sent_event = ReplySentEvent(
-        umo=umo, group_id=group_id, reply_text=sent_joined or draft_text, segments=sent_segments,
-        persona_id=persona_id, timestamp=reply_ts, metadata=metadata,
-    )
-    if not defer_emit:
-        await scheduler.hub.bus.emit("after_reply_sent", sent_event)
-    return sent_event
 
 
 def _pacing_elapsed(ctx, trace, budget_enter: float, now: float, *, is_private: bool, short_close: bool) -> float:
@@ -508,7 +434,11 @@ async def build_and_deliver_draft(
     from .reply_clock import ground_clock_claim
     from .reply_output import public_text
 
-    generation_dag = sess.dag
+    stamp = turn.metadata.get("_session_stamp") or SessionStamp.capture(scheduler, sess)
+    generation_dag, bot_id = stamp.dag, stamp.bot_id
+    if (not current_turn(scheduler, sess, turn) or delivery.cancel_ev.is_set()
+            or (delivery.initial_dag is not None and generation_dag is not delivery.initial_dag)):
+        return False
     cancel_ev = delivery.cancel_ev
     if not short_close and allow_ambient_skip and not staged_atts and ts.is_ambient_skip_reply(draft_text):
         scheduler.room_budget.record_ambient_skip(umo)
@@ -522,6 +452,9 @@ async def build_and_deliver_draft(
         draft.metadata["visual_sticker_aliases"] = ctx.extra.get("visual_sticker_aliases") or {}
     t_draft0 = time.monotonic()
     draft = await scheduler.hub.bus.run_middleware("after_reply_draft", draft)
+    if cancel_ev.is_set() or not current_turn(scheduler, sess, turn):
+        return False
+    draft.attachments = ts.unique_attachments(draft.attachments)
     trace.after_draft_ms = (time.monotonic() - t_draft0) * 1000.0
     draft.text = guard_private_image_reaction(ctx, scheduler.pacer.style_shaper.clean_media_placeholders(public_text(draft.text)))
     draft.text = ground_clock_claim(ctx, draft.text)
@@ -559,11 +492,39 @@ async def build_and_deliver_draft(
     else:
         plan = PacedPlan(segments=[PacedSegment(text="", delay_seconds=0.0)], mode=vibe_mode.value, backend="attachment_only")
 
-    target_msg_ids = {msg_id, *batch_plan.merged_msg_ids}
+    if cancel_ev.is_set() or not current_turn(scheduler, sess, turn):
+        return False
+    target_msg_ids = {msg_id, *(item.msg_id for item in batch_plan.target_items if item.msg_id)}
+    anchor = turn.metadata.get("_quote_anchor", generation_dag.nodes.get(msg_id))
+
+    def _resolve_quote() -> str:
+        if anchor is None or not stamp.current(scheduler):
+            return ""
+        return resolve_auto_quote_msg_id(
+            sess, msg_id=msg_id, target_msg_ids=target_msg_ids, split_multi_direct=batch_plan.split_multi_direct,
+            anchor=anchor, target_uid=target_uid,
+        )
+
+    overlap = None
+    if group_id and not sess.is_private and not ctx.extra.get("_local_catchup"):
+        overlap = DeliveryOverlap(
+            generation_dag, persona_id, bot_id, routing, turn, target_text, scheduler.config.bot_names,
+            "".join(seg.text for seg in plan.segments if seg.text), budget_enter,
+            ambient=(allow_ambient_skip and not (is_direct or is_ongoing or short_close or batch_plan.has_direct_anchor)
+                     and decision.action in ("reply", "acknowledge") and decision.length != "detailed"
+                     and not (ctx.extra.get("comfort_kind") or ctx.extra.get("no_learning"))
+                     and ctx.extra.get("expression_mode") not in ("answer", "listen", "banter", "recall")),
+        )
 
     async def _before_send() -> bool:
+        if (cancel_ev.is_set() or not stamp.current(scheduler) or not current_turn(scheduler, sess, turn)
+                or sess.persona_id != persona_id or sess.group_id != group_id or turn.metadata.get("observe_only")):
+            return False
         if (not scheduler.config.is_scope_enabled(group_id, is_private=sess.is_private, umo=umo)
                 or scheduler.is_shadow_mode_for(group_id, umo=umo) or sess.cooldown_until > time.time()):
+            return False
+        if overlap and not delivery.dispatch_started and overlap.redundant():
+            record_overlap(scheduler, umo, msg_id, target_uid, decision, snapshot_id)
             return False
         if not delivery.dispatch_started:
             # A platform send can already be visible before its receipt is returned.
@@ -576,25 +537,28 @@ async def build_and_deliver_draft(
 
     sent_att_records: list[dict[str, Any]] = []
     timing_out: dict[str, float] = {}
+    dispatch = DispatchTimes()
     sent_segments, sent_atts = await deliver_paced_segments(
         scheduler, umo=umo, group_id=group_id, plan=plan, attachments=draft.attachments, base_meta={"trigger_msg_id": msg_id},
         cancel_ev=cancel_ev, is_private=sess.is_private, delay_scale=decision.delay_scale, on_first_send=_on_first_send,
-        resolve_quote_msg_id=lambda: resolve_auto_quote_msg_id(sess, msg_id=msg_id, target_msg_ids=target_msg_ids, split_multi_direct=batch_plan.split_multi_direct),
-        sent_attachments_out=sent_att_records, timing_out=timing_out, before_segment=_before_send,
+        resolve_quote_msg_id=_resolve_quote,
+        quote_fallback=(lambda: lost_quote_prefix(generation_dag, anchor, target_msg_ids, target_text))
+        if group_id and is_direct and not sess.is_private and not short_close else None,
+        sent_attachments_out=sent_att_records, timing_out=timing_out, before_segment=_before_send, overlap=overlap, dispatch=dispatch,
     )
-    if sess.dag is not generation_dag:
-        _pop_platform_msg_ids(scheduler, umo, msg_id)
-        return False
     if not sent_segments and not sent_atts:
         return False
-    trace.opening_sleep_ms, trace.first_send_ms = float(timing_out.get("opening_sleep_ms", 0.0)), float(timing_out.get("first_send_ms", 0.0))
-    lt.finalize_trace_delivery(trace, first_send_mono=float(timing_out.get("first_send_mono", 0.0)), ctx_extra=ctx.extra)
-    scheduler.latency_tracker.record(trace)
     sent_ev = await finalize_sent_reply(
         scheduler, sess=sess, umo=umo, group_id=group_id, msg_id=msg_id, persona_id=persona_id, vibe_mode=vibe_mode,
         routing=routing, is_direct=is_direct, is_ongoing=is_ongoing, draft_text=draft.text, sent_segments=sent_segments,
         sent_att_records=sent_att_records, first_sent_ts=delivery.first_sent_ts, reply_ctx=ctx, defer_emit=(pending_sent is not None),
+        stamp=stamp, dispatch=dispatch,
     )
+    if sent_ev is None or not stamp.current(scheduler):
+        return False
+    trace.opening_sleep_ms, trace.first_send_ms = float(timing_out.get("opening_sleep_ms", 0.0)), float(timing_out.get("first_send_ms", 0.0))
+    lt.finalize_trace_delivery(trace, first_send_mono=float(timing_out.get("first_send_mono", 0.0)), ctx_extra=ctx.extra)
+    scheduler.latency_tracker.record(trace)
     if pending_sent is not None:
         pending_sent.append(sent_ev)
     return True

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from chat_dynamics.sdk import SQLiteStore
 
+from ..defaults import DEFAULT_QUIET_HOURS, DEFAULT_TIMEZONE
 from ..models import (
     CharacterCard,
     CreativeProject,
@@ -23,6 +26,7 @@ from ..models import (
     WorldBook,
 )
 from .horizons_store import HorizonsRepository
+from .reading_interests import backfill_interest_sources
 from .schema import (
     SCHEMA_SQL,
     SCHEMA_V2_SQL,
@@ -33,6 +37,7 @@ from .schema import (
     SCHEMA_V8_SQL,
     SCHEMA_V9_SQL,
     SCHEMA_V10_SQL,
+    SCHEMA_V12_SQL,
 )
 
 
@@ -40,7 +45,7 @@ class WorldSQLiteStore(SQLiteStore):
     """Single SQLite store backing all Dynamics World & Horizons features."""
 
     def __init__(self, db_path: str | Path) -> None:
-        super().__init__(db_path, schema_version=10)
+        super().__init__(db_path, schema_version=12)
         self.init()
         self._horizons = HorizonsRepository(self)
 
@@ -57,7 +62,9 @@ class WorldSQLiteStore(SQLiteStore):
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(postcards)").fetchall()}
             if "meta_json" not in cols:
                 conn.execute("ALTER TABLE postcards ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'")
-        if current_version < 6:
+        # Some v10 exports have the original v1 intent table. Repair its
+        # columns before restoring the reading source and audience below.
+        if current_version < 12:
             conn.executescript(SCHEMA_V6_SQL)
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(outreach_intents)").fetchall()}
             for col, ddl in (
@@ -92,6 +99,35 @@ class WorldSQLiteStore(SQLiteStore):
             conn.executescript(SCHEMA_V9_SQL)
         if current_version < 10:
             conn.executescript(SCHEMA_V10_SQL)
+        if current_version < 12:
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(outreach_intents)")}
+            if "claimed_umo" not in cols:
+                conn.execute("ALTER TABLE outreach_intents ADD COLUMN claimed_umo TEXT NOT NULL DEFAULT ''")
+            # The v6 ALTERs left v5 rows with all the new source/audience defaults.
+            # Repair those rows even on v6-v10 databases. A lease can have changed
+            # updated_at in the meantime, so identify them by the missing bindings.
+            conn.execute(
+                "UPDATE outreach_intents SET "
+                "source=CASE WHEN source_event_id<>'' THEN 'reading' ELSE 'manual' END, "
+                "source_ref=source_event_id, "
+                "target_umos_json=CASE WHEN trim(target_umo)<>'' THEN json_array(target_umo) ELSE '[]' END, "
+                "audience_scope=CASE WHEN instr(target_umo, ':')>0 THEN 'umo:'||target_umo "
+                "WHEN trim(target_umo)<>'' THEN 'group:'||target_umo ELSE '' END, "
+                "status=CASE WHEN trim(target_umo)='' THEN 'cancelled' ELSE status END, "
+                "drop_reason=CASE WHEN trim(target_umo)='' THEN 'missing_legacy_target' ELSE drop_reason END, "
+                "claimed_by=CASE WHEN trim(target_umo)='' THEN '' ELSE claimed_by END, "
+                "claimed_at=CASE WHEN trim(target_umo)='' THEN 0 ELSE claimed_at END "
+                "WHERE status IN ('pending','deferred','claimed') AND (expires_at=0 OR expires_at>?) "
+                "AND kind='discussion' AND source='manual' AND source_ref='' "
+                "AND audience_scope='' AND target_umos_json='[]' AND dedupe_key=''",
+                (time.time(),),
+            )
+            cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(horizon_sources)")}
+            if "revision" not in cols:
+                conn.execute("ALTER TABLE horizon_sources ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+            conn.executescript(SCHEMA_V12_SQL)
+            if current_version:
+                backfill_interest_sources(conn)
 
     def get_config_overrides(self) -> dict[str, Any]:
         rows = self.fetchall("SELECT key, value_json FROM world_config WHERE key NOT LIKE '\\_%' ESCAPE '\\'")
@@ -135,17 +171,21 @@ class WorldSQLiteStore(SQLiteStore):
 
     # ---- Persona Clock & Narrative ----
 
-    def get_clock(self, persona_id: str) -> PersonaClockState:
+    def get_clock(
+        self, persona_id: str, *, default_tz: str = DEFAULT_TIMEZONE, default_quiet_hours: str = DEFAULT_QUIET_HOURS
+    ) -> PersonaClockState:
         row = self.fetchone("SELECT state_json FROM persona_clock WHERE persona_id = ?", (persona_id,))
-        if not row:
-            return PersonaClockState(persona_id=persona_id)
-        return PersonaClockState.from_dict(self.loads_json(row["state_json"], {"persona_id": persona_id}))
+        data = self.loads_json(row["state_json"], {}) if row else {}
+        data.setdefault("persona_id", persona_id)
+        data["timezone"] = data.get("timezone") or default_tz
+        data["quiet_hours"] = data.get("quiet_hours") or default_quiet_hours
+        return PersonaClockState.from_dict(data)
 
     def save_clock(self, clock: PersonaClockState) -> PersonaClockState:
         clock.updated_at = time.time()
         self.execute(
             "INSERT OR REPLACE INTO persona_clock(persona_id, state_json, updated_at) VALUES (?, ?, ?)",
-            (clock.persona_id, self.dumps_json(clock.to_dict()), clock.updated_at),
+            (clock.persona_id, self.dumps_json(clock.to_dict(include_plan_versions=True)), clock.updated_at),
         )
         return clock
 
@@ -262,6 +302,14 @@ class WorldSQLiteStore(SQLiteStore):
             f"INSERT OR REPLACE INTO outreach_intents ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})", vals
         )
         return intent
+
+    def count_recent_outreach(self, persona_id: str, target_umo: str, *, now: float) -> int:
+        row = self.fetchone(
+            "SELECT COUNT(*) AS cnt FROM outreach_intents WHERE persona_id = ? AND target_umo = ? "
+            "AND created_at > ? AND created_at <= ?",
+            (persona_id, target_umo, now - 3600.0, now),
+        )
+        return int(row["cnt"]) if row else 0
 
     def list_outreach(self, persona_id: str, *, status: str = "") -> list[dict[str, Any]]:
         eff = "" if str(status or "").strip().lower() == "all" else str(status or "").strip()
@@ -393,8 +441,33 @@ class WorldSQLiteStore(SQLiteStore):
 
     # ---- Horizons (Per-Persona Isolated, delegated to HorizonsRepository) ----
 
+    @contextmanager
+    def reading_transaction(self) -> Iterator[None]:
+        # The SDK opens nested SAVEPOINTs lazily. Start the enclosing write
+        # before any nested repository calls so RELEASE cannot commit early.
+        with self.transaction() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            yield
+
+    def update_reading_proposal(self, note_id: str, value: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Store a pending proposal or consume it in the note's transaction."""
+        saved = self.get_internal_state("pending_proposals", {})
+        pending = saved if isinstance(saved, dict) else {}
+        previous = pending.pop(note_id, None)
+        if value is not None:
+            pending[note_id] = value
+            while len(pending) > 100:
+                pending.pop(next(iter(pending)))
+        if previous is not None or value is not None:
+            self.set_internal_state("pending_proposals", pending)
+        return previous if isinstance(previous, dict) else {}
+
     def save_horizon_source(self, src: HorizonSource) -> HorizonSource:
         return self._horizons.save_horizon_source(src)
+
+    def edit_horizon_source(self, src: HorizonSource) -> HorizonSource | None:
+        return self._horizons.edit_horizon_source(src)
 
     def list_horizon_sources(self, persona_id: str) -> list[HorizonSource]:
         return self._horizons.list_horizon_sources(persona_id)
@@ -404,6 +477,12 @@ class WorldSQLiteStore(SQLiteStore):
 
     def delete_horizon_source(self, source_id: str) -> bool:
         return self._horizons.delete_horizon_source(source_id)
+
+    def poll_snapshot(self, persona_id: str, source_id: str) -> tuple[HorizonSource, int] | None:
+        return self._horizons.poll_snapshot(persona_id, source_id)
+
+    def commit_horizon_poll(self, src: HorizonSource, revision: int, candidates: list[HorizonCandidate]) -> bool:
+        return self._horizons.commit_horizon_poll(src, revision, candidates)
 
     def upsert_candidate(self, cand: HorizonCandidate) -> HorizonCandidate:
         return self._horizons.upsert_candidate(cand)
@@ -427,7 +506,11 @@ class WorldSQLiteStore(SQLiteStore):
         return self._horizons.delete_book(book_id)
 
     def delete_note(self, note_id: str) -> bool:
-        return self._horizons.delete_note(note_id)
+        with self.reading_transaction():
+            if not self._horizons.delete_note(note_id):
+                return False
+            self.update_reading_proposal(note_id)
+            return True
 
     def boost_interest(self, interest_id: str, *, delta: float = 0.8) -> dict[str, Any] | None:
         return self._horizons.boost_interest(interest_id, delta=delta)
@@ -455,6 +538,12 @@ class WorldSQLiteStore(SQLiteStore):
 
     def update_book_progress(self, book_id: str, *, chapter_index: int, status: str, continuity: dict[str, Any]) -> None:
         self._horizons.update_book_progress(book_id, chapter_index=chapter_index, status=status, continuity=continuity)
+
+    def advance_book(self, book: dict[str, Any], *, note_id: str = "", continuity: dict[str, Any] | None = None) -> bool:
+        return self._horizons.books.advance(book, note_id=note_id, continuity=continuity)
+
+    def verified_continuity(self, persona_id: str, book_id: str) -> dict[str, str]:
+        return self._horizons.books.verified(persona_id, book_id)
 
     def get_note(self, persona_id: str, note_id: str) -> ReadingNote | None:
         return self._horizons.get_note(persona_id, note_id)
@@ -488,8 +577,14 @@ class WorldSQLiteStore(SQLiteStore):
     def count_notes_since(self, persona_id: str, since_ts: float) -> int:
         return self._horizons.count_notes_since(persona_id, since_ts)
 
-    def upsert_interest(self, interest: StagedInterest) -> StagedInterest:
-        return self._horizons.upsert_interest(interest)
+    def record_read(self, persona_id: str, read_id: str, completed_at: float) -> None:
+        self._horizons.record_read(persona_id, read_id, completed_at)
+
+    def count_reads_since(self, persona_id: str, since_ts: float) -> int:
+        return self._horizons.count_reads_since(persona_id, since_ts)
+
+    def upsert_interest(self, interest: StagedInterest, *, note_id: str = "") -> StagedInterest:
+        return self._horizons.upsert_interest(interest, note_id=note_id)
 
     def list_interests(self, persona_id: str) -> list[StagedInterest]:
         return self._horizons.list_interests(persona_id)

@@ -59,7 +59,7 @@
   },
   "character_check_enabled": {
     "description": "启用角色参考形象一致性核对",
-    "hint": "开启后将在带角色参考图的生图任务完成后，调用多模态模型核对发色、瞳色与标志服饰。",
+    "hint": "仅使用宿主允许的本地视觉模型核对角色参考图和输出图。Astra 的核心回复授权不适用于角色核对。",
     "type": "bool",
     "default": false
   }

@@ -10,6 +10,7 @@ from typing import Any
 from chat_dynamics.sdk.games import DEFAULT_CATALOG
 
 from ..defaults import STEAM_ID64_OFFSET
+from ..group_scope import derive_scoped_group_id as derive_scoped_group_id
 from ..models import PlayerStatus, SessionEvent
 from .state_machine import end_game_tip, format_duration
 
@@ -33,13 +34,6 @@ STEAM_STORE_COOKIES: dict[str, str] = {
 
 # Retain the importable built-in alias map for callers without an active Wiki runtime.
 KNOWN_APP_ALIASES = {name: game.steam_appid for name, game in DEFAULT_CATALOG.by_name.items() if game.steam_appid}
-
-_PRIVATE_MSG_TYPES = frozenset(
-    {"friendmessage", "privatemessage", "directmessage", "private", "friend", "dm", "c2c", "usermessage"}
-)
-_GROUP_MSG_TYPES = frozenset(
-    {"groupmessage", "channelmessage", "guildmessage", "roommessage", "supergroupmessage", "group", "guild", "channel"}
-)
 
 
 def decode_steam_invite_code(code: str) -> str | None:
@@ -171,31 +165,6 @@ def resolve_notify_dest(notify_session: str, group_id: str) -> str:
         if adapter.strip() and bare.strip():
             return f"{adapter.strip()}:GroupMessage:{bare.strip()}"
     return gid
-
-
-def derive_scoped_group_id(umo: str, group_id: str = "") -> str:
-    """Derive adapter-scoped group key (e.g. ``adapter:123456``) matching live v1 DB.
-
-    Returns ``""`` for private/direct message UMOs such as ``bot1:FriendMessage:100555``.
-    """
-    raw_umo = str(umo or "").strip()
-    raw_gid = str(group_id or "").strip()
-    if raw_umo:
-        parts = raw_umo.split(":", 2)
-        if len(parts) == 3:
-            adapter = parts[0].strip()
-            msg_type = parts[1].strip().lower()
-            sess_id = parts[2].strip()
-            if msg_type in _PRIVATE_MSG_TYPES:
-                return ""
-            if msg_type in _GROUP_MSG_TYPES or "group" in msg_type or "guild" in msg_type or "channel" in msg_type:
-                if adapter and sess_id:
-                    return f"{adapter}:{sess_id}"
-                return raw_gid
-            if raw_gid:
-                return f"{adapter}:{raw_gid}" if adapter and ":" not in raw_gid else raw_gid
-            return ""
-    return raw_gid
 
 
 def format_session_event_text(ev: SessionEvent, player_name: str) -> str:

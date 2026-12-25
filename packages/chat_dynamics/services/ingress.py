@@ -116,7 +116,7 @@ async def direct_input(plugin, event, text, fields, user, bot, umo, private):
     if not user or not umo or fields["reply_to_id"] or not text or len(text) > 400:
         return False
     mentions = set(fields["mentioned_users"])
-    if mentions - {bot}:
+    if mentions - {bot} or (fields.get("at_all") and bot not in mentions):
         return False
     voice = match_bot_call(text, plugin.scheduler.config.bot_names) if not private else ""
     if not private and not (bot in mentions or voice):
@@ -183,6 +183,7 @@ async def ingest(self: Any, event: Any) -> None:
     fields = ha.extract_event_fields(event, bot_id=bot_id, is_private=is_private)
     text = turn_input.sender_words(resolve_display_text(event), fields["reply_to_id"])
     shadow = self.scheduler.is_shadow_mode_for(group_id, umo=umo)
+    generation = self.scheduler.debounce.generation(umo)
     try:
         self.web_host.usage_policy.note_message(umo, fields["msg_id"])
     except Exception:
@@ -196,18 +197,19 @@ async def ingest(self: Any, event: Any) -> None:
         text = "[图片]"
     if not text and not fields["image_attachments"]:
         return
-    if not self.scheduler.is_shadow_mode_for(group_id, umo=umo):
+    shadow = shadow or self.scheduler.is_shadow_mode_for(group_id, umo=umo)
+    if not shadow:
         ha.suppress_native_llm(event, allow_stop_fallback=is_private or bool(bot_id and bot_id in fields["mentioned_users"]))
     raw_name = event.get_sender_name() if callable(getattr(event, "get_sender_name", None)) else ""
     sender_name = str(raw_name or user_id).strip()
     persona_id, persona_prompt = await ha.resolve_persona(self.context, umo)
     meta: dict[str, Any] = {"mentioned_ids": list(fields["mentioned_users"])}
-    for rkey in ("image_attachments", "reply_image_attachments", "reply_sender_id", "reply_sender_name", "reply_text", "reply_to_sender_id", "reply_to_sender_name", "reply_to_text"):
+    for rkey in ("at_all", "image_attachments", "reply_image_attachments", "reply_sender_id", "reply_sender_name", "reply_text", "reply_to_sender_id", "reply_to_sender_name", "reply_to_text"):
         if fields.get(rkey):
             meta[rkey] = fields[rkey]
     await self.scheduler.ingest_message(
         umo=umo, group_id=group_id, user_id=user_id, sender_name=sender_name, text=text,
         msg_id=fields["msg_id"], reply_to_id=fields["reply_to_id"], mentioned_users=fields["mentioned_users"],
         persona_id=persona_id, persona_prompt=persona_prompt, bot_id=bot_id, is_private=is_private, event=event,
-        dispatch_async=True, metadata=meta or None,
+        dispatch_async=True, metadata=meta or None, observe_only=shadow, session_generation=generation,
     )

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, onMounted, onScopeDispose, reactive, ref, watch } from "vue";
 import { apiGet, apiPost } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
-import { logAudit } from "@/composables/useSafety";
+import { useLatestRequest } from "@/composables/useLatestRequest";
+import { registerDirtyGuard, unregisterDirtyGuard } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import BaseDrawer from "@/components/BaseDrawer.vue";
 import BaseModal from "@/components/BaseModal.vue";
@@ -103,6 +104,7 @@ const busyKey = ref("");
 const viewMode = ref<"matrix" | "cards">("matrix");
 const matrixRows = ref<MatrixRow[]>([]);
 const matrixLoading = ref(false);
+const beginMatrix = useLatestRequest();
 const filterText = ref("");
 const statusFilter = ref("all");
 const page = ref(1);
@@ -141,6 +143,9 @@ const profileForm = reactive({
   debounce_seconds: "" as string | number,
   shadow_mode: "inherit" as "inherit" | "true" | "false",
 });
+type ProfileForm = typeof profileForm;
+let profileBaseline = { ...profileForm };
+const profileDrafts = reactive(new Map<string, { form: ProfileForm; baseline: ProfileForm }>());
 
 // Copy Group Profile Modal
 const copyModalOpen = ref(false);
@@ -149,16 +154,20 @@ const copyTargets = ref<string[]>([]);
 const copyBusy = ref(false);
 
 async function loadMatrix() {
+  const latest = beginMatrix();
+  const prefix = props.apiPrefix;
   matrixLoading.value = true;
   matrixError.value = false;
   try {
-    const res = await apiGet<{ items?: MatrixRow[] }>(`${props.apiPrefix}/matrix`);
+    const res = await apiGet<{ items?: MatrixRow[] }>(`${prefix}/matrix`);
+    if (!latest() || props.apiPrefix !== prefix) return;
     matrixRows.value = res?.items ?? [];
   } catch (err) {
+    if (!latest() || props.apiPrefix !== prefix) return;
     matrixError.value = true;
     pushToast(`加载多群状态矩阵失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    matrixLoading.value = false;
+    if (latest()) matrixLoading.value = false;
   }
 }
 
@@ -216,36 +225,46 @@ function sparklineGeom(series?: number[]): { line: string; area: string; lastX: 
   return { line, area, lastX: last.x, lastY: last.y, peak };
 }
 
+const pendingToggles = reactive(new Set<string>());
+
+function onToggleChange(s: SessionItem, event: Event) {
+  const input = event.target as HTMLInputElement;
+  const enabled = input.checked;
+  // Native checkboxes toggle before change. Keep the last confirmed state while awaiting the host.
+  input.checked = s.takeover_enabled !== false;
+  return toggleSession(s, enabled);
+}
+
 async function toggleSession(s: SessionItem, enabled: boolean) {
   const gid = s.scope_key || s.umo;
-  if (!enabled || !gid.includes(":")) {
-    const ok = await confirmAction({
-      title: enabled ? "开启跨实例接管" : "暂停群聊接管",
-      target: gid,
-      message: !gid.includes(":") ? "裸群号规则会影响所有实例的同号群，确认修改吗？" : `确认暂停群聊 ${gid} 的群间动态接管吗？暂停期间 Bot 将不再主动参与该群节奏调度。`,
-      confirmLabel: enabled ? "确认开启" : "确认暂停",
-      danger: true,
-    });
-    if (!ok) {
-      await loadMatrix();
-      emit("refresh");
-      return;
-    }
-  }
-  busyKey.value = `toggle:${s.umo}`;
+  if (s.is_private || !gid || pendingToggles.has(gid)) return;
+  pendingToggles.add(gid);
   try {
-    const result = await apiPost<{enabled: boolean}>(`${props.apiPrefix}/session/toggle`, { group_id: gid, enabled });
+    if (!enabled || !gid.includes(":")) {
+      const ok = await confirmAction({
+        title: enabled ? "开启跨实例接管" : "暂停群聊接管",
+        target: gid,
+        message: !gid.includes(":") ? "裸群号规则会影响所有实例的同号群，确认修改吗？" : `确认暂停群聊 ${gid} 的群间动态接管吗？暂停期间 Bot 将不再主动参与该群节奏调度。`,
+        confirmLabel: enabled ? "确认开启" : "确认暂停",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    const result = await apiPost<{ enabled: boolean }>(`${props.apiPrefix}/session/toggle`, { group_id: gid, enabled });
+    // Invalidate every pre-write read immediately, even if the parent refresh fails.
+    const row = matrixRows.value.find(item => (item.scope_key || item.umo) === gid);
+    if (row && typeof result?.enabled === "boolean") row.takeover_enabled = result.enabled;
+    void loadMatrix();
     if (enabled && result?.enabled === false) {
       pushToast("仍受全局开关或上级黑名单限制", "error");
-      emit("refresh");
-      return;
+    } else {
+      pushToast(enabled ? `已启用群聊 ${gid}` : `已暂停接管群聊 ${gid}`, "success");
     }
-    pushToast(enabled ? `已启用群聊 ${gid}` : `已暂停接管群聊 ${gid}`, "success");
     emit("refresh");
   } catch (err) {
     pushToast(`切换失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    busyKey.value = "";
+    pendingToggles.delete(gid);
   }
 }
 
@@ -320,7 +339,8 @@ async function goLiveFromShadow() {
 }
 
 function openGroupProfile(s: SessionItem) {
-  if (s.is_private || savingProfile.value) return;
+  if (s.is_private || savingProfile.value || profileDrawerOpen.value) return;
+  profileDrafts.clear();
   editingGroupId.value = s.scope_key || s.umo;
   profileScopes.value = s.scope_chain || [editingGroupId.value];
   setProfileForm(s.profile_override);
@@ -329,14 +349,27 @@ function openGroupProfile(s: SessionItem) {
 
 const profileScopes = ref<string[]>([]);
 async function selectProfileScope(event: Event) {
-  const key = (event.target as HTMLSelectElement).value;
+  const input = event.target as HTMLSelectElement;
+  const key = input.value;
+  input.value = editingGroupId.value;
+  if (savingProfile.value || !profileScopes.value.includes(key) || key === editingGroupId.value) return;
   savingProfile.value = true;
   try {
-    const data = await apiGet<{profiles: Record<string, SessionItem["profile_override"]>}>(`${props.apiPrefix}/group_profiles`);
+    const cached = profileDrafts.get(key);
+    const data = cached ? null : await apiGet<{profiles: Record<string, SessionItem["profile_override"]>}>(`${props.apiPrefix}/group_profiles`);
+    if (!cached && !data?.profiles) throw Error("未收到群策略");
+    if (JSON.stringify(profileForm) !== JSON.stringify(profileBaseline)) {
+      profileDrafts.set(editingGroupId.value, { form: { ...profileForm }, baseline: profileBaseline });
+    }
     editingGroupId.value = key;
-    setProfileForm(data.profiles[key]);
+    if (cached) {
+      Object.assign(profileForm, cached.form);
+      profileBaseline = cached.baseline;
+      profileDrafts.delete(key);
+    } else {
+      setProfileForm(data?.profiles[key]);
+    }
   } catch {
-    (event.target as HTMLSelectElement).value = editingGroupId.value;
     pushToast("无法读取该范围的策略", "error");
   } finally {
     savingProfile.value = false;
@@ -348,63 +381,70 @@ function setProfileForm(ov: SessionItem["profile_override"]) {
   profileForm.debounce_seconds = ov?.debounce_seconds ?? "";
   profileForm.shadow_mode =
     ov?.shadow_mode === true ? "true" : ov?.shadow_mode === false ? "false" : "inherit";
+  profileBaseline = { ...profileForm };
+}
+
+async function closeProfile(copy = false) {
+  if (savingProfile.value) return;
+  if (copy) {
+    openCopyProfileModal(editingGroupId.value, true);
+    return;
+  }
+  if (hasProfileChanges() && !await confirmAction({
+    title: "放弃未保存的群策略？", target: [editingGroupId.value, ...profileDrafts.keys()].join("、"),
+    message: "关闭后将丢弃这些草稿，取消可返回编辑器继续修改。", confirmLabel: "放弃并关闭",
+  })) return;
+  profileDrawerOpen.value = false;
+  profileDrafts.clear();
+
 }
 
 async function saveGroupProfile(clear = false) {
-  if (!editingGroupId.value) return;
-  if (!clear && (profileScopes.value.indexOf(editingGroupId.value) > 0 || !editingGroupId.value.includes(":")) &&
-      !await confirmAction({ title: "修改共享策略", target: editingGroupId.value,
-        message: "所有继承该范围的会话都会受到影响。裸群号会跨实例生效。", confirmLabel: "保存共享策略", danger: true })) return;
-  if (clear) {
-    const ok = await confirmAction({
-      title: "清除单群独立覆盖",
-      target: editingGroupId.value,
-      message: "清除后所有继承该范围的会话将回到上级设置。",
-      confirmLabel: "确认清除",
-      danger: true,
-    });
-    if (!ok) return;
-  }
+  const gid = editingGroupId.value;
+  if (!gid || savingProfile.value || !profileDrawerOpen.value) return;
+  const form = { ...profileForm };
   savingProfile.value = true;
   try {
     if (clear) {
-      await apiPost(`${props.apiPrefix}/group_profile`, {
-        group_id: editingGroupId.value,
-        clear: true,
+      const ok = await confirmAction({
+        title: "清除单群独立覆盖",
+        target: gid,
+        message: "清除后所有继承该范围的会话将回到上级设置。",
+        confirmLabel: "确认清除",
+        danger: true,
       });
-      pushToast(`已清除群聊 ${editingGroupId.value} 的独立覆盖`, "success");
-    } else {
-      const payload: Record<string, unknown> = { group_id: editingGroupId.value };
-      const clearKeys: string[] = [];
-      if (profileForm.presence_knob) {
-        payload.presence_knob = profileForm.presence_knob;
-      } else {
-        clearKeys.push("presence_knob");
-      }
-      if (profileForm.debounce_seconds !== "" && Number.isFinite(Number(profileForm.debounce_seconds))) {
-        payload.debounce_seconds = Number(profileForm.debounce_seconds);
-      } else {
-        clearKeys.push("debounce_seconds");
-      }
-      if (profileForm.shadow_mode !== "inherit") {
-        payload.shadow_mode = profileForm.shadow_mode === "true";
-      } else {
-        clearKeys.push("shadow_mode");
-      }
-      if (clearKeys.length === 3) {
-        payload.clear = true;
-      } else if (clearKeys.length > 0) {
-        payload.clear_keys = clearKeys;
-      }
-      await apiPost(`${props.apiPrefix}/group_profile`, payload);
-      pushToast(
-        clearKeys.length === 3
-          ? `已清除群聊 ${editingGroupId.value} 的独立覆盖`
-          : `已保存群聊 ${editingGroupId.value} 独立策略`,
-        "success",
-      );
+      if (!ok) return;
+    } else if (profileScopes.value.indexOf(gid) > 0 || !gid.includes(":")) {
+      const ok = await confirmAction({
+        title: "修改共享策略",
+        target: gid,
+        message: "所有继承该范围的会话都会受到影响。裸群号会跨实例生效。",
+        confirmLabel: "保存共享策略",
+        danger: true,
+      });
+      if (!ok) return;
     }
-    profileDrawerOpen.value = false;
+    if (editingGroupId.value !== gid || !profileDrawerOpen.value) return;
+    const payload: Record<string, unknown> = { group_id: gid };
+    if (clear) {
+      payload.clear = true;
+    } else {
+      const clearKeys: string[] = [];
+      if (form.presence_knob) payload.presence_knob = form.presence_knob;
+      else clearKeys.push("presence_knob");
+      if (form.debounce_seconds !== "" && Number.isFinite(Number(form.debounce_seconds))) {
+        payload.debounce_seconds = Number(form.debounce_seconds);
+      } else clearKeys.push("debounce_seconds");
+      if (form.shadow_mode !== "inherit") payload.shadow_mode = form.shadow_mode === "true";
+      else clearKeys.push("shadow_mode");
+      if (clearKeys.length === 3) payload.clear = true;
+      else if (clearKeys.length) payload.clear_keys = clearKeys;
+    }
+    await apiPost(`${props.apiPrefix}/group_profile`, payload);
+    pushToast(payload.clear ? `已清除群聊 ${gid} 的独立覆盖` : `已保存群聊 ${gid} 独立策略`, "success");
+    if (clear) setProfileForm(null);
+    else profileBaseline = form;
+    profileDrawerOpen.value = profileDrafts.size > 0;
     emit("refresh");
   } catch (err) {
     pushToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, "error");
@@ -413,48 +453,96 @@ async function saveGroupProfile(clear = false) {
   }
 }
 
-function openCopyProfileModal(groupId: string) {
+interface Effective { shadow_mode: boolean; enabled: boolean; presence_knob: string; debounce_seconds: number }
+interface CopyPreview { expected: string; draft: boolean; stored_at: number | null;
+  rows: { key: string; before: Effective; after: Effective; go_live: boolean }[] }
+const preview = ref<CopyPreview | null>(null);
+const saveSource = ref(false);
+const allowLive = ref(false);
+const hasLive = computed(() => preview.value?.rows.some(r => r.go_live));
+const hasProfileChanges = () => profileDrawerOpen.value &&
+  (profileDrafts.size > 0 || JSON.stringify(profileForm) !== JSON.stringify(profileBaseline));
+const stopCopy = new AbortController();
+registerDirtyGuard("core-profile", hasProfileChanges, () => "群策略 " + editingGroupId.value);
+onScopeDispose(() => { stopCopy.abort(); unregisterDirtyGuard("core-profile"); });
+
+function describeMode(row: Effective) {
+  const name: Record<string, string> = {ghost:"潜水", sensible:"适中", lively:"活跃"};
+  return (row.enabled ? "" : "未接管 · ") + (row.shadow_mode ? "仅观察" : "正式发言") +
+    " · " + (name[row.presence_knob] ?? row.presence_knob) + " · " + row.debounce_seconds + " 秒";
+}
+function copyForm(form: ProfileForm) {
+  return { shadow_mode: form.shadow_mode === "inherit" ? null : form.shadow_mode === "true",
+    presence_knob: form.presence_knob || null,
+    debounce_seconds: form.debounce_seconds === "" ? null : Number(form.debounce_seconds) };
+}
+function resetPreview() {
+  preview.value = null;
+  allowLive.value = false;
+}
+function openCopyProfileModal(groupId: string, editor = false) {
+  if (copyBusy.value) return;
   copySourceGroupId.value = groupId;
   copyTargets.value = [];
+  saveSource.value = editor;
+  resetPreview();
   copyModalOpen.value = true;
 }
-
 function toggleCopyTarget(gid: string) {
-  if (copyTargets.value.includes(gid)) {
-    copyTargets.value = copyTargets.value.filter((g) => g !== gid);
-  } else {
-    copyTargets.value = [...copyTargets.value, gid];
-  }
+  if (copyBusy.value) return;
+  copyTargets.value = copyTargets.value.includes(gid)
+    ? copyTargets.value.filter(g => g !== gid) : [...copyTargets.value, gid];
+  resetPreview();
 }
-
+function cancelCopy() {
+  if (copyBusy.value) return;
+  copyModalOpen.value = false;
+  resetPreview();
+}
 async function submitCopyProfile() {
-  if (!copySourceGroupId.value || !copyTargets.value.length) return;
-  const ok = await confirmAction({
-    title: "复制单群策略到其他群聊",
-    target: `${copySourceGroupId.value} → ${copyTargets.value.length} 个目标群`,
-    message: `确定将群 ${copySourceGroupId.value} 的独立覆盖策略复制到 ${copyTargets.value.join(", ")} 吗？目标群原有覆盖将被替换。`,
-    confirmLabel: "确认复制",
-    danger: false,
-  });
-  if (!ok) return;
+  if (!copySourceGroupId.value || !copyTargets.value.length || copyBusy.value) return;
+  const source = copySourceGroupId.value, targets = [...copyTargets.value];
+  const prefix = props.apiPrefix, {signal} = stopCopy;
+  const version = preview.value, save = saveSource.value;
+  const payload = { source_group_id: source, target_group_ids: targets,
+    ...(save ? {source_draft: copyForm(profileForm), source_baseline: copyForm(profileBaseline)} : {}) };
+  const valid = () => !signal.aborted && prefix === props.apiPrefix && copyModalOpen.value &&
+    source === copySourceGroupId.value && targets.every(gid => allGroupIds.value.includes(gid)) &&
+    save === saveSource.value && (!save || (profileDrawerOpen.value && source === editingGroupId.value &&
+      JSON.stringify(copyForm(profileForm)) === JSON.stringify(payload.source_draft)));
   copyBusy.value = true;
   try {
-    await apiPost(`${props.apiPrefix}/group_profile/copy`, {
-      source_group_id: copySourceGroupId.value,
-      target_group_ids: copyTargets.value,
-    });
-    void logAudit("core", "copy_group_profile", {
-      source: copySourceGroupId.value,
-      targets: copyTargets.value,
-    });
-    pushToast(`已成功复制策略到 ${copyTargets.value.length} 个群聊`, "success");
+    if (!version) {
+      const data = await apiPost<CopyPreview>(prefix + "/group_profile/copy/preview", payload);
+      if (!valid()) return;
+      if (!data?.expected || !Array.isArray(data.rows) || !targets.every(gid => data.rows.some(row => row.key === gid))) {
+        throw Error("没有收到有效的目标预览，已停止复制。");
+      }
+      preview.value = data;
+      return;
+    }
+    if (hasLive.value && !allowLive.value) return;
+    const ok = await confirmAction({
+      title: save ? "保存当前策略并复制" : "仅复制已保存版本",
+      target: source + " → " + targets.join("、"),
+      message: "将按预览替换目标覆盖。" + (save ? "本次同时保存来源，其他范围的草稿仍保留。" : "不修改未保存的草稿。"),
+      warning: hasLive.value ? "包含从仅观察切换到正式发言的会话。" : undefined,
+      confirmLabel: "确认复制", danger: true,
+    }, signal);
+    if (!ok || !valid() || version.expected !== preview.value?.expected) return;
+    const result = await apiPost<{ copied_to: string[]; saved_source: boolean }>(prefix + "/group_profile/copy/apply",
+      {...payload, expected: version.expected, allow_live: allowLive.value});
+    if (!valid()) return;
+    if (result?.saved_source !== save || JSON.stringify(result?.copied_to) !== JSON.stringify(targets)) throw Error("请刷新核对实际处理结果。");
+    if (save) profileBaseline = {...profileForm};
     copyModalOpen.value = false;
+    resetPreview();
+    pushToast("已复制策略到 " + targets.length + " 个会话", "success");
     emit("refresh");
   } catch (err) {
-    pushToast(`复制策略失败：${err instanceof Error ? err.message : String(err)}`, "error");
-  } finally {
-    copyBusy.value = false;
-  }
+    resetPreview();
+    if (!signal.aborted) pushToast("策略未确认：" + (err instanceof Error ? err.message : String(err)), "error");
+  } finally { copyBusy.value = false; }
 }
 </script>
 
@@ -530,8 +618,8 @@ async function submitCopyProfile() {
                       type="checkbox"
                       :aria-label="'接管群 ' + m.umo"
                       :checked="m.takeover_enabled"
-                      :disabled="busyKey === `toggle:${m.umo}`"
-                      @change="toggleSession(m, ($event.target as HTMLInputElement).checked)"
+                      :disabled="pendingToggles.has(m.scope_key || m.umo)"
+                      @change="onToggleChange(m, $event)"
                     />
                     <span class="switch-track"><span class="switch-thumb" /></span>
                   </label>
@@ -660,8 +748,8 @@ async function submitCopyProfile() {
                     type="checkbox"
                     :aria-label="'接管群 ' + s.umo"
                     :checked="s.takeover_enabled !== false"
-                    :disabled="busyKey === `toggle:${s.umo}`"
-                    @change="toggleSession(s, ($event.target as HTMLInputElement).checked)"
+                    :disabled="pendingToggles.has(s.scope_key || s.umo)"
+                    @change="onToggleChange(s, $event)"
                   />
                   <span class="switch-track"><span class="switch-thumb" /></span>
                 </label>
@@ -794,7 +882,7 @@ async function submitCopyProfile() {
       :open="profileDrawerOpen"
       title="调度策略覆盖"
       :subtitle="`目标群聊：${editingGroupId}`"
-      @close="profileDrawerOpen = false"
+      @close="closeProfile()"
     >
       <div class="stack">
         <label class="field">
@@ -805,7 +893,7 @@ async function submitCopyProfile() {
         </label>
         <label class="field">
           <span class="field-label">存在感档位覆盖</span>
-          <select v-model="profileForm.presence_knob" class="select">
+          <select v-model="profileForm.presence_knob" :disabled="savingProfile" class="select">
             <option value="">继承上级</option>
             <option value="ghost">安静（ghost）</option>
             <option value="sensible">懂事（sensible）</option>
@@ -817,6 +905,7 @@ async function submitCopyProfile() {
           <span class="field-label">碎发防抖窗口覆盖（秒，留空继承上级）</span>
           <input
             v-model="profileForm.debounce_seconds"
+            :disabled="savingProfile"
             type="number"
             step="any"
             min="0.2"
@@ -828,12 +917,15 @@ async function submitCopyProfile() {
 
         <label class="field">
           <span class="field-label">影子模式覆盖</span>
-          <select v-model="profileForm.shadow_mode" class="select">
+          <select v-model="profileForm.shadow_mode" :disabled="savingProfile" class="select">
             <option value="inherit">继承上级</option>
             <option value="true">强制影子模式（仅决策不发）</option>
             <option value="false">强制正式发言</option>
           </select>
         </label>
+        <div v-if="profileDrafts.size" class="alert alert-warn">
+          仅保存当前范围。另有未保存的草稿，请切回对应范围保存（{{ [...profileDrafts.keys()].join("、") }}）。
+        </div>
       </div>
 
       <template #footer>
@@ -844,14 +936,11 @@ async function submitCopyProfile() {
           v-if="allGroupIds.length > 1"
           class="btn"
           :disabled="savingProfile"
-          @click="
-            profileDrawerOpen = false;
-            openCopyProfileModal(editingGroupId);
-          "
+          @click="closeProfile(true)"
         >
           <AppIcon name="copy" :size="13" /> 复制到他群
         </button>
-        <button class="btn" @click="profileDrawerOpen = false">取消</button>
+        <button class="btn" :disabled="savingProfile" @click="closeProfile()">取消</button>
         <button class="btn btn-primary" :disabled="savingProfile" @click="saveGroupProfile(false)">
           {{ savingProfile ? "保存中..." : "保存覆盖" }}
         </button>
@@ -863,9 +952,13 @@ async function submitCopyProfile() {
       :open="copyModalOpen"
       title="跨群复制独立策略"
       :subtitle="`源群聊：${copySourceGroupId}`"
-      @close="copyModalOpen = false"
+      @close="cancelCopy"
     >
-      <p class="card-desc" style="margin: 0">选择要接收此独立策略的目标群聊（可多选）：</p>
+      <div v-if="profileDrawerOpen" class="stack" style="gap:6px">
+        <label><input type="radio" v-model="saveSource" :value="true" :disabled="copyBusy" @change="resetPreview" /> 保存当前草稿并复制</label>
+        <label><input type="radio" v-model="saveSource" :value="false" :disabled="copyBusy" @change="resetPreview" /> 仅复制已保存版本，保留草稿</label>
+      </div>
+      <p class="card-desc">选择目标会话后预览。确认前不会保存或覆盖任何群策略。</p>
       <div class="stack" style="gap: 8px">
         <label
           v-for="gid in allGroupIds.filter((g) => g !== copySourceGroupId)"
@@ -875,16 +968,26 @@ async function submitCopyProfile() {
           <span class="mono" style="font-weight: 600">{{ gid }}</span>
           <input
             type="checkbox"
-            :checked="copyTargets.includes(gid)"
+            :checked="copyTargets.includes(gid)" :disabled="copyBusy"
             style="width: 17px; height: 17px; accent-color: var(--ds-accent)"
             @change="toggleCopyTarget(gid)"
           />
         </label>
       </div>
+      <div v-if="preview" class="stack" style="gap:8px; margin-top:12px">
+        <span>{{ preview.draft ? "按当前草稿" : "按已保存版本" }} · {{ preview.stored_at ? new Date(preview.stored_at * 1000).toLocaleString() : "新策略" }}</span>
+        <div v-for="r in preview.rows" :key="r.key" class="card-subtle" style="overflow-wrap:anywhere">
+          <strong>{{ r.key }} {{ r.key === copySourceGroupId ? "（来源）" : "" }}</strong>
+          <div>当前 · {{ describeMode(r.before) }}</div>
+          <div :class="{ 'alert alert-warn': r.go_live }">复制后 · {{ describeMode(r.after) }}</div>
+        </div>
+        <label v-if="hasLive" class="alert alert-warn"><input v-model="allowLive" type="checkbox" :disabled="copyBusy" />
+          我已核对并允许标出的群从仅观察切换至正式发言</label>
+      </div>
       <template #footer>
-        <button class="btn" @click="copyModalOpen = false">取消</button>
-        <button class="btn btn-primary" :disabled="copyBusy || !copyTargets.length" @click="submitCopyProfile">
-          {{ copyBusy ? "复制中..." : `复制到已选 ${copyTargets.length} 个群` }}
+        <button class="btn" :disabled="copyBusy" @click="cancelCopy">取消</button>
+        <button class="btn btn-primary" :disabled="copyBusy || !copyTargets.length || (hasLive && !allowLive)" @click="submitCopyProfile">
+          {{ copyBusy ? "处理中…" : preview ? (saveSource ? "保存并复制" : "复制已保存版本") : "预览实际变化" }}
         </button>
       </template>
     </BaseModal>

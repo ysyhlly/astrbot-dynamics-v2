@@ -1,4 +1,5 @@
 import type { CapabilitiesPayload, SlotsPayload, SlotSnapshot } from "@/types/sdk";
+import type { CoreBackup, SlotSelections } from "../views/core/coreBackup";
 import { mockOperations } from "./mockOperations.ts";
 
 const mockSlotsState: SlotSnapshot[] = [
@@ -190,7 +191,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
   plugins: [
     {
       plugin_id: "chat_dynamics",
-      version: "2.5.0",
+      version: "2.5.2+local.20261226.1",
       title: "群间核心 · Chat Dynamics",
       description: "群聊对话调度、碎发聚合、SDK v2 枢纽与统一管理面板",
       official: true,
@@ -200,7 +201,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "dynamics_memory",
-      version: "2.5.0",
+      version: "2.5.2+local.20261226.1",
       title: "群间记忆 · Dynamics Memory",
       description: "统一证据库、混合召回、社交学习审核与群聊纪事",
       official: true,
@@ -210,7 +211,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "dynamics_world",
-      version: "2.5.0",
+      version: "2.5.2+local.20261226.1",
       title: "群间世界 · Dynamics World",
       description: "统一角色时钟与叙事、现实地理/POI、世界书、生活随手拍及视野深读",
       official: true,
@@ -225,7 +226,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "visual_media",
-      version: "2.5.0",
+      version: "2.5.2+local.20261226.1",
       title: "视觉工坊 · Visual Media",
       description: "表情包库、统一智能切图、角色参考图与多模态生图编辑",
       official: true,
@@ -235,7 +236,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "steam_monitor",
-      version: "2.1.0",
+      version: "2.5.2+local.20261226.1",
       title: "Steam 监控 · Steam Monitor",
       description: "群友 Steam 在线游玩监控、防抖播报、成就动态、时长排行与卡片渲染",
       official: true,
@@ -245,7 +246,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "game_wiki",
-      version: "2.5.0",
+      version: "2.5.2+local.20261226.1",
       title: "游戏百科 · Game Wiki",
       description: "统一查询 11 款内置游戏 Wiki（BWIKI / PRTS / wiki.gg / Liquipedia / Spire Codex）与本地 SQLite 缓存",
       official: true,
@@ -490,6 +491,15 @@ const mockCoreConfig: Record<string, unknown> = {
   debounce_seconds: 2.5,
   max_concurrent_agents: 2,
 };
+let mockProfiles: Record<string, unknown> = {};
+const mockSelections: SlotSelections = {};
+
+function mockCoreBackup() {
+  return structuredClone({
+    version: "2.0", exported_at: Date.now() / 1000,
+    config: mockCoreConfig, group_profiles: mockProfiles, slot_selections: mockSelections,
+  });
+}
 
 const mockDecisionNow = Math.floor(Date.now() / 1000);
 const mockDecisionSnapshots: Array<Record<string, unknown>> = [
@@ -897,6 +907,7 @@ export function handleMockRequest(method: string, path: string, body?: unknown):
     const slot = mockSlotsState.find((s) => s.slot_id === req.slot_id);
     if (!slot) throw new Error(`未知策略槽位：${req.slot_id}`);
     slot.active = req.active as string | string[];
+    mockSelections[slot.slot_id] = structuredClone(slot.active);
     for (const c of slot.candidates) {
       const sel = Array.isArray(slot.active) ? slot.active.includes(c.provider_id) : slot.active === c.provider_id;
       if (sel) {
@@ -1104,6 +1115,27 @@ export function handleMockRequest(method: string, path: string, body?: unknown):
       },
       changed: baseShouldReply !== Boolean(draftShouldReply) || baseAction !== draftAction,
     };
+  }
+  if (cleanPath === "/api/dynamics/core/config/export" && m === "GET") return mockCoreBackup();
+  if (cleanPath === "/api/dynamics/core/config/import" && m === "POST") {
+    const backup = body as CoreBackup;
+    const updates = Object.entries(backup.slot_selections ?? {}).map(([id, desired]) => {
+      const slot = mockSlotsState.find(item => item.slot_id === id);
+      if (!slot || slot.mode !== (Array.isArray(desired) ? "multi" : "single")) throw Error("无效的策略选择");
+      return { slot, desired };
+    });
+    for (const { slot, desired } of updates) {
+      const available = (id: string) => slot.candidates.some(item => item.provider_id === id);
+      mockSelections[slot.slot_id] = structuredClone(desired);
+      if (Array.isArray(desired)) slot.active = desired.filter(available);
+      else if (desired === "builtin" || available(desired)) slot.active = desired;
+    }
+    if (backup.config) Object.assign(mockCoreConfig, structuredClone(backup.config));
+    if (backup.group_profiles) mockProfiles = structuredClone(backup.group_profiles);
+    return { ok: true, ...mockCoreBackup() };
+  }
+  if (cleanPath === "/api/dynamics/core/group_profiles" && m === "GET") {
+    return { profiles: structuredClone(mockProfiles) };
   }
   if (cleanPath === "/api/dynamics/core/config") {
     if (m === "POST") {

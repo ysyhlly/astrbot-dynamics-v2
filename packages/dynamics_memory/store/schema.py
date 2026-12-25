@@ -343,6 +343,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         confidence REAL NOT NULL DEFAULT 0.7,
         revision INTEGER NOT NULL DEFAULT 1,
         status TEXT NOT NULL DEFAULT 'active',
+        outcome_archived INTEGER NOT NULL DEFAULT 0,
         hit_count INTEGER NOT NULL DEFAULT 0,
         outcome_pos INTEGER NOT NULL DEFAULT 0,
         outcome_neu INTEGER NOT NULL DEFAULT 0,
@@ -363,6 +364,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         revision INTEGER NOT NULL,
         scope_type TEXT NOT NULL DEFAULT 'group',
         umo TEXT NOT NULL DEFAULT '',
+        persona_id TEXT,
+        member_id TEXT,
         kind TEXT NOT NULL DEFAULT 'do',
         situation TEXT NOT NULL DEFAULT '',
         guidance TEXT NOT NULL DEFAULT '',
@@ -513,15 +516,31 @@ NEW_MEMORY_ID = "CAST(CASE WHEN json_valid(payload_json) THEN json_extract(paylo
 
 def apply_memory_extensions(conn: sqlite3.Connection) -> None:
     """Additive migration, also for existing v8 databases. Keep all historic cue IDs and keys."""
+    from . import feedback_revisions, privacy_state, source_checks
+    from .cue_sources import install_cue_sources
     from .feedback_store import install_feedback_indexes
     from .quote_links import install
 
     install(conn)
+    privacy_state.install(conn)
 
+    conn.create_function("memory_fold", 1, lambda text: str(text or "").strip().casefold(), deterministic=True)
+    feedback_revisions.install(conn)
+    if "outcome_archived" not in {r[1] for r in conn.execute("PRAGMA table_info(expression_lessons)")}:
+        conn.execute("ALTER TABLE expression_lessons ADD COLUMN outcome_archived INTEGER NOT NULL DEFAULT 0")
     install_feedback_indexes(conn)
+    # Older databases can contain duplicate deliveries. Preserve all existing
+    # evidence IDs and check under the same write lock as the new event.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_evidence_delivery ON evidence("
+                 "umo, persona_id, sender_id, message_id) WHERE role='user' AND message_id<>''")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_bot_msg ON utterance_feedback(umo, bot_msg_id, id)")
     conn.execute(f"CREATE INDEX IF NOT EXISTS idx_conflict_old ON review_queue(target_id, umo) WHERE {CONFLICT_FILTER}")
     conn.execute(f"CREATE INDEX IF NOT EXISTS idx_conflict_new ON review_queue({NEW_MEMORY_ID}, umo) WHERE {CONFLICT_FILTER}")
+    if "stored_at" not in {r[1] for r in conn.execute("PRAGMA table_info(memories)")}:
+        conn.execute("ALTER TABLE memories ADD COLUMN stored_at REAL NOT NULL DEFAULT 0")
+    if "embedding_space" not in {r[1] for r in conn.execute("PRAGMA table_info(memories)")}:
+        # NULL means the provider is unknown. Do not relabel or rebuild old vectors.
+        conn.execute("ALTER TABLE memories ADD COLUMN embedding_space TEXT")
     # Reads and reinforcement must not invalidate a pending review.
     if "review_revision" not in {r[1] for r in conn.execute("PRAGMA table_info(memories)")}:
         conn.execute("ALTER TABLE memories ADD COLUMN review_revision INTEGER NOT NULL DEFAULT 0")
@@ -533,6 +552,10 @@ def apply_memory_extensions(conn: sqlite3.Connection) -> None:
             UPDATE memories SET review_revision = OLD.review_revision + 1 WHERE id = NEW.id;
         END
     """)
+    install_cue_sources(conn)
+    source_checks.install(conn)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_review_persona_page "
+                 "ON review_queue(domain, persona_id, status, created_at DESC, id DESC)")
     # Existing tables have UNIQUE(umo, member_id, cue_key). Use a distinct physical
     # key per occurrence and a stable logical key for pending-only uniqueness.
     if "series_key" not in {r[1] for r in conn.execute("PRAGMA table_info(followup_cues)")}:

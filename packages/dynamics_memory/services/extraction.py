@@ -15,11 +15,13 @@ from chat_dynamics.sdk.model_profiles import supports as supports_local
 from ..defaults import DEFAULT_CONFIG, UNIFIED_EXTRACTION_SYSTEM_PROMPT
 from ..models import EvidenceTurn, MemoryRecord, ReviewItem, compute_ttl
 from ..store import UnifiedMemoryStore
-from ..store.memory_conflicts import source_digest, transition
+from ..store.maintenance import maintain_memories
+from ..store.memory_conflicts import expired_plan, source_digest, transition
 from .chronicle import ChronicleService
-from .extraction_commit import commit_batch, local_batch, local_profile, validate_local_payload
+from .extraction_commit import commit_batch, local_batch, local_profile, source_time, validate_local_payload
 from .extraction_policy import TAIL_NEIGHBOR_SECONDS, TAIL_SECONDS, BatchStats, local_limit
 from .learning import LearningService, PersonaRedlineError
+from .memory_attribution import attribution_mismatch, source_fields
 from .memory_relation import proposals
 from .text_utils import build_fts_query, has_substantive_signal, index_text, parse_json_object
 
@@ -161,7 +163,9 @@ class UnifiedExtractionService:
         cap = local_limit(turns, threshold, limit) if local and tail_before is None else (7 if local else limit)
         turns = turns[:min(limit, cap)]
         for i, turn in enumerate(turns[1:], 1):
-            if turn.persona_id != turns[0].persona_id or (local and turn.timestamp - turns[i-1].timestamp > 3600):
+            if (turn.persona_id != turns[0].persona_id
+                    or bool(turn.metadata.get("social_learning_disabled")) != bool(turns[0].metadata.get("social_learning_disabled"))
+                    or (local and turn.timestamp - turns[i-1].timestamp > 3600)):
                 turns = turns[:i]
                 break
         while local and len(turns) > 1 and tuple(t.id for t in turns) in self._poison_counts:
@@ -201,16 +205,24 @@ class UnifiedExtractionService:
         prompt = self._build_batch_prompt(turns, existing)
 
         prompt_suffix, options = local_profile(local)
+        learn = self.config.get("learning_enabled", True) and not any(
+            t.metadata.get("social_learning_disabled") for t in turns
+        )
+        system = UNIFIED_EXTRACTION_SYSTEM_PROMPT + prompt_suffix
+        if not learn:
+            system += '\n群间学习已关闭。只分析记忆、群史事件和文化，不分析社交学习特征，固定返回 "traits":[]。'
         try:
             raw_reply = await self.handle.llm.chat(
                 prompt,
-                system=UNIFIED_EXTRACTION_SYSTEM_PROMPT + prompt_suffix,
+                system=system,
                 **options,
                 provider_id=llm_pid,
                 timeout=_EXTRACTION_CHAT_TIMEOUT_S,
                 umo=umo,
             )
             extracted = parse_json_object(raw_reply)
+            if not learn or self.config.get("learning_enabled") is False:
+                extracted.pop("traits", None)
             if local:
                 validate_local_payload(extracted, turns)
             for key in ("memories", "traits", "events", "culture"):
@@ -277,6 +289,7 @@ class UnifiedExtractionService:
                     "role": t.role,
                     "ts": round(t.timestamp, 1),
                     "text": t.text[:400],
+                    **source_fields(t),
                 }
                 for t in turns
             ],
@@ -340,7 +353,7 @@ class UnifiedExtractionService:
             "memories_added": 0,
             "conflicts_queued": 0,
             "relations": {},
-            "traits_queued": 0,
+            "traits_queued": 0, "traits_accumulating": 0,
             "traits_rejected_redline": 0,
             "events_admitted": 0,
             "events_queued": 0,
@@ -350,6 +363,7 @@ class UnifiedExtractionService:
         }
 
         saved_memories: list[MemoryRecord] = []
+        sources = {t.id: t for t in turns}
         for idx, item in enumerate(raw_memories):
             try:
                 eids = _valid_evidence_ids(item.get("evidence_ids"), valid_ids)
@@ -357,16 +371,22 @@ class UnifiedExtractionService:
                     stats["items_skipped"] += 1
                     continue
                 atom_type = str(item.get("atom_type") or "factual").strip().lower()
+                if atom_type in {"epidodic", "epodic", "episoedic", "episodes"}:
+                    atom_type = "episodic"
                 importance = _safe_float(item.get("importance"), 0.5)
                 confidence = _safe_float(item.get("confidence"), 0.7)
                 ttl_days, decay_type = compute_ttl(atom_type, importance)
                 content = str(item["content"]).strip()[:1000]
+                if attribution_mismatch(content, [sources[i] for i in eids], turns):
+                    stats["items_skipped"] += 1
+                    continue
                 raw_entities = item.get("entities")
                 entities = (
                     [str(e).strip() for e in raw_entities if str(e or "").strip()][:12]
                     if isinstance(raw_entities, list)
                     else []
                 )
+                anchor, metadata = source_time([sources[i] for i in eids], atom_type, content)
                 record = MemoryRecord(
                     umo=umo,
                     persona_id=persona_id,
@@ -378,12 +398,14 @@ class UnifiedExtractionService:
                     confidence=confidence,
                     decay_type=decay_type.value,
                     ttl_days=ttl_days,
+                    created_at=anchor,
+                    metadata=metadata,
                 )
             except (ValueError, TypeError, OverflowError) as exc:
                 logger.debug("Skipped malformed memory candidate: %s", exc)
                 stats["items_skipped"] += 1
                 continue
-            pending = proposals(self.store, record, item.get("supersedes"), offered, stats)
+            pending = [] if expired_plan(record) else proposals(self.store, record, item.get("supersedes"), offered, stats)
             saved = self.store.add_memory(record, indexed_tokens=index_text(content, tokenizer=tokenizer), embedding=embeddings[idx])
             saved_memories.append(saved)
             stats["memories_added"] += 1
@@ -399,23 +421,27 @@ class UnifiedExtractionService:
                 stats["conflicts_queued"] += 1
 
         # 2. Social & Expression Learning Traits (strictly redline-checked -> review_queue)
-        raw_traits = extracted.get("traits")
+        raw_traits = extracted.get("traits") if self.config.get("learning_enabled", True) else []
         for item in raw_traits if isinstance(raw_traits, list) else []:
             if not isinstance(item, dict):
                 stats["items_skipped"] += 1
                 continue
-            eids = _valid_evidence_ids(item.get("evidence_ids"), valid_ids)
-            if not eids:
+            refs = item.get("evidence_ids")
+            eids = _valid_evidence_ids(refs, valid_ids)
+            if not eids or any(type(i) is not int or i not in valid_ids for i in refs):
                 stats["items_skipped"] += 1
+                continue
+            if any(sources[i].metadata.get("social_learning_disabled") for i in eids):
                 continue
             try:
                 val = item.get("value") if isinstance(item.get("value"), dict) else {"text": str(item.get("value") or "")}
-                self.learning.propose_trait(
+                proposal = self.learning.propose_trait(
                     umo=umo, persona_id=persona_id, category=str(item.get("category") or ""),
                     trait_key=str(item.get("trait_key") or ""), value=val, evidence_ids=eids,
                     member_id=str(item.get("member_id") or ""), reason=str(item.get("reason") or ""), auto_approve=False,
                 )
-                stats["traits_queued"] += 1
+                stats["traits_queued"] += proposal.get("queued", int(proposal.get("status") == "pending_review"))
+                stats["traits_accumulating"] += int(proposal.get("status") == "accumulating")
             except (PersonaRedlineError, ValueError, TypeError) as exc:
                 logger.debug("Dropped learning trait candidate: %s", exc)
                 stats["traits_rejected_redline"] += 1
@@ -499,7 +525,15 @@ class UnifiedExtractionService:
             return self.chronicle.reject_review(item, actor=actor)
         if item.kind == "memory_conflict":
             return transition(self.store, review_id, "rejected", actor)
-        self.store.set_review_status(item.id, "rejected", actor=actor)
+        if item.kind in ("learning_trait", "expression_lesson"):
+            with self.store.transaction() as conn:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                if self.store.get_review(item.id) != item:
+                    raise ValueError("学习候选状态已变化")
+                self.store.set_review_status(item.id, "rejected", actor=actor)
+        else:
+            self.store.set_review_status(item.id, "rejected", actor=actor)
         return {"review_id": item.id, "domain": item.domain, "status": "rejected"}
 
     def rollback_review(self, review_id: int, *, actor: str = "admin") -> dict[str, Any]:
@@ -531,45 +565,4 @@ class UnifiedExtractionService:
 
     def run_maintenance(self, umo: str) -> dict[str, int]:
         """Run periodic forgetting/archiving and exact-duplicate memory cleanup per runtime config."""
-        import time
-
-        archived = 0
-        deduped = 0
-        if self.config.get("forgetting_agent_auto_cleanup_enabled", True):
-            days_th = max(1.0, float(self.config.get("forgetting_agent_cleanup_days_threshold", 120) or 120))
-            raw_imp = self.config.get("forgetting_agent_cleanup_importance_threshold")
-            imp_th = max(0.0, 0.25 if raw_imp is None or raw_imp == "" else float(raw_imp))
-            target_status = "dormant" if self.config.get("forgetting_agent_auto_archived_enabled", True) else "forgotten"
-            cutoff = time.time() - days_th * 86400.0
-            cur = self.store.execute(
-                "UPDATE memories SET status = ? WHERE umo = ? AND status = 'active' AND last_accessed_at < ? AND importance < ?",
-                (target_status, umo, cutoff, imp_th),
-            )
-            archived = int(cur.rowcount or 0)
-        if self.config.get("memory_dedup_enabled", True):
-            with self.store.transaction() as conn:
-                if not conn.in_transaction:
-                    conn.execute("BEGIN IMMEDIATE")
-                rows = self.store.fetchall(
-                    "SELECT id, persona_id, atom_type, content, evidence_ids_json, metadata_json, entities_json "
-                    "FROM memories WHERE umo = ? AND status = 'active' AND superseded_by IS NULL "
-                    "ORDER BY importance DESC, id DESC LIMIT 400", (umo,),
-                )
-                seen = {}
-                for row in rows:
-                    norm = " ".join(row["content"].casefold().split())
-                    ids = self.store.loads_json(row["evidence_ids_json"], None)
-                    if not norm or not isinstance(ids, list) or any(type(i) is not int or i <= 0 for i in ids):
-                        continue
-                    key = (row["persona_id"], row["atom_type"], norm, tuple(sorted(set(ids))),
-                           row["metadata_json"], row["entities_json"])
-                    if key in seen:
-                        try:
-                            source_digest(self.store, umo, row["persona_id"], ids)
-                        except ValueError:
-                            continue
-                        self.store.update_memory_status(row["id"], "superseded", superseded_by=seen[key])
-                        deduped += 1
-                    else:
-                        seen[key] = row["id"]
-        return {"archived": archived, "deduped": deduped}
+        return maintain_memories(self.store, self.config, umo)
