@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onScopeDispose, onUnmounted, reactive, ref, watch } from "vue";
+import { position, remember, navigate } from "@/composables/consoleNavigation";
+import { catalog, commonKeys, groupTitle, matches, topic, type ModuleId } from "./console/settingsCatalog";
 import { apiGet, apiPost, toPlainCloneable, unwrapWorld } from "@/api/client";
 import { isMaskedPlaceholder } from "@/api/urls";
 import { pushToast, useDynamics } from "@/composables/useDynamics";
@@ -53,13 +55,12 @@ interface SchemaGroup {
   items: SchemaItem[];
 }
 
-type ConsolePluginId = "core" | "memory" | "world" | "visual" | "steam" | "game_wiki";
+type ConsolePluginId = ModuleId;
 
 interface PluginConsoleSpec {
   id: ConsolePluginId;
   pluginId: string;
   title: string;
-  eyebrow: string;
   icon: string;
   apiPrefix: string;
   optional?: boolean;
@@ -72,7 +73,6 @@ const PLUGIN_SPECS: PluginConsoleSpec[] = [
     id: "core",
     pluginId: "chat_dynamics",
     title: "对话调度核心",
-    eyebrow: "CHAT DYNAMICS",
     icon: "activity",
     apiPrefix: "/api/dynamics/core",
     resetEndpointSuffix: "/config/reset",
@@ -82,7 +82,6 @@ const PLUGIN_SPECS: PluginConsoleSpec[] = [
     id: "memory",
     pluginId: "dynamics_memory",
     title: "记忆学习与群史",
-    eyebrow: "MEMORY & CHRONICLE",
     icon: "brain",
     apiPrefix: "/api/dynamics/memory",
     optional: true,
@@ -92,7 +91,6 @@ const PLUGIN_SPECS: PluginConsoleSpec[] = [
     id: "world",
     pluginId: "dynamics_world",
     title: "世界书与视野",
-    eyebrow: "WORLD & HORIZONS",
     icon: "globe",
     apiPrefix: "/api/dynamics/world",
     optional: true,
@@ -102,7 +100,6 @@ const PLUGIN_SPECS: PluginConsoleSpec[] = [
     id: "visual",
     pluginId: "visual_media",
     title: "视觉工坊与表情",
-    eyebrow: "VISUAL MEDIA",
     icon: "image",
     apiPrefix: "/api/dynamics/visual",
     optional: true,
@@ -112,7 +109,6 @@ const PLUGIN_SPECS: PluginConsoleSpec[] = [
     id: "steam",
     pluginId: "steam_monitor",
     title: "Steam 状态监控",
-    eyebrow: "STEAM MONITOR",
     icon: "gamepad",
     apiPrefix: "/api/dynamics/steam",
     optional: true,
@@ -122,7 +118,6 @@ const PLUGIN_SPECS: PluginConsoleSpec[] = [
     id: "game_wiki",
     pluginId: "game_wiki",
     title: "游戏百科 Wiki",
-    eyebrow: "GAME WIKI",
     icon: "book",
     apiPrefix: "/api/dynamics/wiki",
     optional: true,
@@ -201,11 +196,15 @@ const { slotReport, slotVerified, importBackup, checkImportedSlots, reloadSlotRe
 onScopeDispose(() => lifetime.abort());
 const CONSOLE_DIRTY_GUARD_ID = "config-console";
 
-const activePluginId = ref<ConsolePluginId>("core");
-const activeGroupId = ref<string>("__all__");
+const requested = position.value.tab === "__config_console__" ? position.value.sub : "";
+const activePluginId = ref<ConsolePluginId>(visiblePluginSpecs.value.find(p => p.id === requested)?.id ?? "core");
+const activeGroupId = ref("common");
 const searchQuery = ref("");
-const filterMode = ref<"basic" | "all" | "modified">("basic");
-const showPlanned = ref(false);
+const showKeys = ref(false);
+const selectedTopic = ref("");
+watch([activeGroupId, activePluginId], () => { selectedTopic.value = ""; });
+const showPreview = ref(false);
+const showTools = ref(false);
 
 const importModalOpen = ref(false);
 const importJsonText = ref("");
@@ -266,21 +265,6 @@ const invalidJsonCount = computed(() => {
   const prefix = `${activePluginId.value}:`;
   return Object.entries(jsonErrors).filter(([k, v]) => k.startsWith(prefix) && Boolean(v)).length;
 });
-
-const plannedCount = computed(() =>
-  activeState.value.groups.reduce(
-    (acc, g) => acc + g.items.filter((item) => Boolean(item.planned)).length,
-    0,
-  ),
-);
-
-const totalSchemaCount = computed(() =>
-  PLUGIN_SPECS.reduce((acc, p) => acc + (states[p.id]?.totalKeys || 0), 0),
-);
-
-const totalModifiedCount = computed(() =>
-  PLUGIN_SPECS.reduce((acc, p) => acc + (states[p.id]?.modifiedKeys.length || 0), 0),
-);
 
 function cloneObj<T>(v: T): T {
   return JSON.parse(JSON.stringify(v ?? {})) as T;
@@ -457,55 +441,56 @@ async function refreshActivePlugin() {
   await loadPluginConfig(spec.id);
 }
 
-function itemMatches(item: SchemaItem): boolean {
-  if (item.planned && !showPlanned.value) {
-    return false;
-  }
-  const q = searchQuery.value.trim().toLowerCase();
-  if (q) {
-    const hay = `${item.key} ${item.label} ${item.hint || ""}`.toLowerCase();
-    if (!hay.includes(q)) return false;
-  }
-  if (filterMode.value === "basic") {
-    return (item.tier || "basic") === "basic";
-  }
-  if (filterMode.value === "modified") {
-    const inSavedMod = activeState.value.modifiedKeys.includes(item.key);
-    const inDraftMod = diffs.value.some((d) => d.key === item.key || d.key === `${item.key}__clear`);
-    return inSavedMod || inDraftMod;
-  }
-  return true;
-}
+const query = computed(() => searchQuery.value.trim());
+const common = computed(() => commonKeys(activePluginId.value, activeState.value.groups));
+const changed = computed(() => new Set([
+  ...activeState.value.modifiedKeys, ...diffs.value.map(d => d.key.replace(/__clear$/, "")),
+]));
+const modules = computed(() => visiblePluginSpecs.value.map(spec => {
+  const st = states[spec.id];
+  const hits = st.groups.reduce((n,g) => n + g.items.filter(i => matches(spec.id,g,i,query.value)).length, 0);
+  return { ...spec, hits, title: catalog[spec.id].title, loading: st.loading, loaded: st.loaded };
+}));
+const sidebarGroups = computed(() => activeState.value.groups.map(g => ({
+  ...g, count: g.items.filter(i => !i.planned).length,
+})).filter(g => g.count));
+const modifiedCount = computed(() => sidebarGroups.value.reduce((n,g) =>
+  n + g.items.filter(i => !i.planned && changed.value.has(i.key)).length, 0));
 
 const visibleGroups = computed(() => {
-  const base =
-    activeGroupId.value === "__all__"
-      ? activeState.value.groups
-      : activeState.value.groups.filter((g) => g.id === activeGroupId.value);
-  return base
-    .map((g) => ({
-      ...g,
-      visibleItems: g.items.filter(itemMatches),
-    }))
-    .filter((g) => g.visibleItems.length > 0);
+  const mode = activeGroupId.value;
+  return sidebarGroups.value.flatMap(g => {
+    const visibleItems = g.items.filter(i => {
+      if (i.planned) return false;
+      if (query.value) return matches(activePluginId.value, g, i, query.value);
+      if (mode === "common") return common.value.has(i.key);
+      if (mode === "modified") return changed.value.has(i.key);
+      return mode === g.id;
+    });
+    if (!visibleItems.length) return [];
+    // Subsections only affect rendering. Keep the complete server group for reset.
+    const blocks = new Map<string, SchemaItem[]>();
+    for (const item of visibleItems) {
+      const title = topic(g.id, item.key);
+      if (!blocks.has(title)) blocks.set(title, []);
+      blocks.get(title)!.push(item);
+    }
+    const topics = Array.from(blocks, ([title, items]) => ({title, items}));
+    const split = !query.value && mode === g.id && topics.length > 1;
+    const current = selectedTopic.value || topics[0]?.title;
+    return [{ ...g, topics: split ? topics : [], current,
+      blocks: split && current !== "*" ? topics.filter(t => t.title === current) : topics }];
+
+  });
 });
 
-const sidebarGroups = computed(() =>
-  activeState.value.groups
-    .map((g) => ({
-      ...g,
-      effectiveCount: g.items.filter((i) => showPlanned.value || !i.planned).length,
-    }))
-    .filter((g) => g.effectiveCount > 0),
-);
-
-function groupChangedCount(g: SchemaGroup): number {
-  const diffKeys = new Set(diffs.value.map((d) => d.key));
-  return g.items.filter(
-    (i) =>
-      (showPlanned.value || !i.planned) &&
-      (diffKeys.has(i.key) || diffKeys.has(`${i.key}__clear`) || activeState.value.modifiedKeys.includes(i.key)),
-  ).length;
+function chooseGroup(id: string) {
+  searchQuery.value = "";
+  activeGroupId.value = id;
+}
+function clearSearch() {
+  searchQuery.value = "";
+  activeGroupId.value = "common";
 }
 
 function optionLabel(item: SchemaItem, opt: string, idx: number): string {
@@ -584,7 +569,7 @@ function setListFromText(key: string, text: string) {
 
 function normalizeListOnBlur(key: string) {
   const bk = bufferKey(key);
-  listBuffers[bk] = formatListText(activeState.value.draft[key]);
+  delete listBuffers[bk];
 }
 
 function onSelectChanged(key: string) {
@@ -684,7 +669,7 @@ async function resetGroup(group?: SchemaGroup) {
     title: group ? `重置参数组：${group.title}` : `重置模块全部参数：${spec.title}`,
     target: targetName,
     message: group
-      ? `确定将「${group.title}」分组下的 ${keys.length} 项配置恢复为默认值吗？其他组的草稿会保留。`
+      ? `确定将「${group.title}」分组下的 ${keys.length} 项配置恢复为默认值吗？包含本组的进阶项和未显示的预留项。其他组的草稿会保留。`
       : `确定将「${spec.title}」的全部配置恢复为出厂默认值吗？`,
     warning: "重置会立即生效，所选范围内的现有草稿会被替换。",
     confirmLabel: "确认重置",
@@ -820,17 +805,13 @@ async function switchPlugin(id: PluginConsoleSpec["id"]) {
     st.unlocked = false;
   }
   activePluginId.value = id;
-  activeGroupId.value = "__all__";
+  activeGroupId.value = "common";
+  showTools.value = false;
+  if (position.value.tab === "__config_console__") remember({ sub: id }, true);
   if (!states[id].loaded && !states[id].loading) {
     await loadPluginConfig(id);
   }
 }
-
-watch(filterMode, () => {
-  if (filterMode.value === "modified" && activeGroupId.value !== "__all__") {
-    activeGroupId.value = "__all__";
-  }
-});
 
 watch(visiblePluginSpecs, (specs) => {
   for (const p of specs) {
@@ -841,6 +822,10 @@ watch(visiblePluginSpecs, (specs) => {
 });
 
 onMounted(async () => {
+  if (requested && requested !== activePluginId.value) {
+    remember({sub: activePluginId.value});
+    pushToast("该模块未安装，已返回群聊核心。", "info");
+  }
   registerDirtyGuard(CONSOLE_DIRTY_GUARD_ID, () => PLUGIN_SPECS.some(p => states[p.id].unlocked && hasEdits(p.id)));
   void loadProviders(true);
   await Promise.all(visiblePluginSpecs.value.map((p) => loadPluginConfig(p.id)));
@@ -853,195 +838,66 @@ onUnmounted(() => {
 
 <template>
   <div class="stack">
-    <!-- Top Unified Hairline KPI Observation Bar -->
-    <div class="kpi-strip">
-      <div class="kpi-cell">
-        <div class="kpi-cell-label">
-          <span>全域 Schema 配置项</span>
-          <AppIcon name="settings" :size="14" />
-        </div>
-        <div class="kpi-cell-value">{{ totalSchemaCount }}</div>
-        <div class="kpi-cell-sub">{{ visiblePluginSpecs.length }} 大模块统一数据驱动</div>
-      </div>
-      <div class="kpi-cell">
-        <div class="kpi-cell-label">
-          <span>当前聚焦模块</span>
-          <AppIcon :name="activeSpec.icon" :size="14" />
-        </div>
-        <div class="kpi-cell-value" style="font-size: 18px">{{ activeSpec.title }}</div>
-        <div class="kpi-cell-sub">{{ activeState.groups.length }} 个分组 · {{ activeState.totalKeys }} 项参数</div>
-      </div>
-      <div class="kpi-cell">
-        <div class="kpi-cell-label">
-          <span>已偏离默认项</span>
-          <AppIcon name="sliders" :size="14" />
-        </div>
-        <div class="kpi-cell-value">{{ totalModifiedCount }}</div>
-        <div class="kpi-cell-sub">当前模块自定义 {{ activeState.modifiedKeys.length }} 项</div>
-      </div>
-      <div class="kpi-cell">
-        <div class="kpi-cell-label">
-          <span>防误触保护状态</span>
-          <AppIcon :name="unlocked ? 'unlock' : 'lock'" :size="14" />
-        </div>
-        <div class="kpi-cell-value" style="font-size: 18px">
-          {{ unlocked ? "编辑已解锁" : "只读已锁定" }}
-        </div>
-        <div class="kpi-cell-sub">待保存草稿 {{ diffs.length }} 项</div>
+    <div class="settings-top">
+      <label class="settings-search">
+        <AppIcon name="search" :size="17" />
+        <input v-model="searchQuery" type="search" aria-label="搜索所有模块" placeholder="搜索所有模块，例如白名单、主动、模型或参数名" />
+      </label>
+      <div class="row settings-tools">
+        <button type="button" class="btn btn-sm" :aria-pressed="showKeys" @click="showKeys = !showKeys">{{ showKeys ? '隐藏参数名' : '显示参数名' }}</button>
+        <button type="button" class="btn btn-sm" :aria-expanded="showPreview" @click="showPreview = !showPreview">{{ showPreview ? '收起预览' : '效果预览' }}</button>
       </div>
     </div>
-
-    <!-- 3-Pane Professional Config Console -->
-    <div class="console-3pane">
-      <!-- LEFT PANE: 4 Plugins + Search + Tier Filter + Grouped Schema Tree -->
-      <aside class="card console-pane-sticky stack" style="gap: 12px; padding: 14px">
-        <div>
-          <div class="eyebrow">CONFIG NAVIGATOR</div>
-          <div class="row-between" style="margin-top: 3px">
-            <strong style="font-size: 14px">控制台配置树</strong>
-            <span class="badge mono">{{ activeState.totalKeys }}</span>
-          </div>
-        </div>
-
-        <!-- Plugin Switcher -->
-        <div class="stack" style="gap: 4px">
-          <button
-            v-for="p in visiblePluginSpecs"
-            :key="p.id"
-            type="button"
-            class="tree-group-btn"
-            :class="{ active: activePluginId === p.id }"
-            @click="switchPlugin(p.id)"
-          >
-            <span class="row" style="gap: 7px; min-width: 0">
-              <AppIcon :name="p.icon" :size="14" style="flex: none" />
-              <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ p.title }}</span>
-              <small v-if="states[p.id].saving">提交中</small>
-              <small v-else-if="states[p.id].pending.length">待核实</small>
-              <small v-else-if="states[p.id].unlocked && hasEdits(p.id)">未保存</small>
-            </span>
-            <span
-              class="badge mono"
-              :class="states[p.id].modifiedKeys.length > 0 ? 'badge-terracotta' : ''"
-              style="font-size: 10.5px"
-            >
-              {{ states[p.id].totalKeys }}
-            </span>
+    <nav class="module-switch" aria-label="设置模块">
+      <button v-for="p in modules" :key="p.id" type="button" :aria-pressed="p.id === activePluginId"
+        :class="{active: p.id === activePluginId}" @click="switchPlugin(p.id)">
+        <AppIcon :name="p.icon" :size="15" />{{ p.title }}
+        <span v-if="query">{{ p.loading ? '…' : p.loaded ? p.hits : '未加载' }}</span>
+      </button>
+    </nav>
+    <div class="settings-body" :class="{'with-preview':showPreview}">
+      <aside class="settings-nav console-pane-sticky" aria-label="设置分类">
+        <template v-if="!query">
+          <select class="select mobile-categories" aria-label="选择设置分类" v-model="activeGroupId">
+            <option value="common">常用设置（{{common.size}}）</option>
+            <option value="modified">已自定义（{{modifiedCount}}）</option>
+            <option v-for="g in sidebarGroups" :key="g.id" :value="g.id">{{groupTitle(g)}}（{{g.count}}）</option>
+          </select>
+          <button type="button" class="tree-group-btn" :class="{active:activeGroupId==='common'}" @click="chooseGroup('common')">常用设置 <span>{{common.size}}</span></button>
+          <button type="button" class="tree-group-btn" :class="{active:activeGroupId==='modified'}" @click="chooseGroup('modified')">已自定义 <span>{{modifiedCount}}</span></button>
+          <div class="settings-divider"></div>
+          <button v-for="g in sidebarGroups" :key="g.id" type="button" class="tree-group-btn"
+            :class="{active:activeGroupId===g.id}" @click="chooseGroup(g.id)">
+            {{groupTitle(g)}} <span>{{g.count}}</span>
           </button>
-        </div>
-
-        <div class="rail-divider" style="margin: 0" />
-
-        <!-- Instant Fuzzy Search -->
-        <input
-          v-model="searchQuery"
-          type="text"
-          class="input"
-          style="padding: 7px 10px; font-size: 12.5px"
-          placeholder="搜索参数名、中文标题或说明..."
-        />
-
-        <!-- Filter Pills -->
-        <div class="chip-bar" style="gap: 4px">
-          <button
-            type="button"
-            class="chip"
-            style="padding: 3px 8px; font-size: 11px"
-            :class="{ active: filterMode === 'basic' }"
-            @click="filterMode = 'basic'"
-          >
-            仅看常用
-          </button>
-          <button
-            type="button"
-            class="chip"
-            style="padding: 3px 8px; font-size: 11px"
-            :class="{ active: filterMode === 'all' }"
-            @click="filterMode = 'all'"
-          >
-            全部含进阶
-          </button>
-          <button
-            type="button"
-            class="chip"
-            style="padding: 3px 8px; font-size: 11px"
-            :class="{ active: filterMode === 'modified' }"
-            @click="filterMode = 'modified'"
-          >
-            仅看已修改
-          </button>
-          <button
-            v-if="plannedCount > 0"
-            type="button"
-            class="chip"
-            style="padding: 3px 8px; font-size: 11px"
-            :class="{ active: showPlanned }"
-            title="规划中参数当前暂未在后端生效，仅支持只读查看"
-            @click="showPlanned = !showPlanned"
-          >
-            {{ showPlanned ? `隐藏规划中 (${plannedCount})` : `显示规划中 (${plannedCount})` }}
-          </button>
-        </div>
-
-        <!-- Grouped Schema Tree -->
-        <div class="stack" style="gap: 3px">
-          <button
-            type="button"
-            class="tree-group-btn"
-            :class="{ active: activeGroupId === '__all__' }"
-            @click="activeGroupId = '__all__'"
-          >
-            <span>全部分组</span>
-            <span class="muted mono" style="font-size: 11px">{{ sidebarGroups.length }} 组</span>
-          </button>
-          <button
-            v-for="g in sidebarGroups"
-            :key="g.id"
-            type="button"
-            class="tree-group-btn"
-            :class="{ active: activeGroupId === g.id }"
-            @click="activeGroupId = g.id"
-          >
-            <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ g.title }}</span>
-            <span class="row" style="gap: 4px; flex: none">
-              <span v-if="groupChangedCount(g) > 0" class="badge badge-warn mono" style="font-size: 10px">
-                {{ groupChangedCount(g) }}
-              </span>
-              <span class="muted mono" style="font-size: 10.5px">{{ g.effectiveCount }}</span>
-            </span>
-          </button>
-        </div>
+        </template>
+        <template v-else>
+          <strong>跨模块搜索</strong>
+          <p class="card-desc">已包含进阶设置。上方数字是各模块的匹配数，选择模块查看结果。</p>
+          <button type="button" class="btn btn-sm" @click="clearSearch">清空搜索</button>
+        </template>
       </aside>
-
-      <!-- CENTER PANE: SafetyLockBar + Grouped Parameter Controls -->
-      <section class="card stack" style="gap: 14px">
-        <div class="row-between" style="flex-wrap: wrap; gap: 10px">
-          <div>
-            <div class="eyebrow">{{ activeSpec.eyebrow }}</div>
-            <h2 class="section-heading" style="font-size: 20px; margin-top: 2px">{{ activeSpec.title }} · 参数控制台</h2>
-          </div>
-          <div class="row" style="flex-wrap: wrap">
-            <button type="button" class="btn btn-sm" @click="exportPluginJson">
-              <AppIcon name="download" :size="13" /> 导出 JSON
-            </button>
-            <button type="button" class="btn btn-sm" :disabled="blocked" @click="importModalOpen = true">
-              <AppIcon name="upload" :size="13" /> 导入
-            </button>
-            <button type="button" class="btn btn-sm btn-danger" :disabled="!unlocked || blocked" @click="resetGroup()">
-              <AppIcon name="undo" :size="13" /> 重置全模块
-            </button>
-            <button
-              type="button"
-              class="btn btn-sm"
-              :disabled="activeState.loading || saving"
-              aria-label="重新读取模块配置"
-              @click="refreshActivePlugin"
-            >
+      <section class="card stack settings-panel" :class="{'show-keys':showKeys || !!query}">
+        <div class="row-between settings-heading">
+          <h2 class="section-heading">{{catalog[activePluginId].title}}</h2>
+          <div class="row">
+            <button type="button" class="btn btn-sm" :aria-expanded="showTools" @click="showTools = !showTools">备份与重置</button>
+            <button type="button" class="btn btn-sm" :disabled="activeState.loading || saving" aria-label="重新读取模块配置" @click="refreshActivePlugin">
               <AppIcon name="refresh" :size="13" />
             </button>
           </div>
         </div>
-
+        <p class="card-desc">{{catalog[activePluginId].help}}</p>
+        <div v-if="showTools" class="card-subtle stack">
+          <p class="card-desc">导出当前模块已保存的参数，自动排除密钥。重置整个模块会影响所有分类。</p>
+          <div class="row" style="flex-wrap: wrap">
+            <button type="button" class="btn btn-sm" :disabled="blocked" @click="exportPluginJson">导出参数</button>
+            <button type="button" class="btn btn-sm" :disabled="blocked" @click="importModalOpen = true">导入 JSON</button>
+            <button v-if="activePluginId === 'core'" type="button" class="btn btn-sm" @click="navigate({tab:'core',sub:'backup'})">预设与完整备份 ↗</button>
+            <button type="button" class="btn btn-sm btn-danger" :disabled="!unlocked || blocked" @click="resetGroup()">重置整个模块</button>
+          </div>
+        </div>
+        <p class="alert" v-if="/主人|制造者|creator_accounts/i.test(query)">主人账号在 AstrBot「插件管理 → 群间 · Chat Dynamics → 配置」中维护，保存后重载核心生效。</p>
         <div v-if="activeState.notice" role="alert" class="alert alert-warn">{{ activeState.notice }}</div>
         <div v-if="activePluginId === 'core' && slotReport.length" class="stack" role="status" style="gap: 4px; overflow-wrap: anywhere">
           <strong>策略槽位导入核对</strong>
@@ -1049,6 +905,7 @@ onUnmounted(() => {
           <span v-if="!slotVerified">请重新读取，核对已保存的选择和当前生效项。</span>
         </div>
         <SafetyLockBar
+          locked-hint="解锁后可修改。保存前可核对所有分类的变更。"
           :unlocked="unlocked"
           :diffs="diffs"
           :saving="saving"
@@ -1062,26 +919,35 @@ onUnmounted(() => {
           <div v-for="n in 6" :key="n" class="skeleton" style="height: 62px" />
         </div>
 
-        <fieldset v-else-if="visibleGroups.length" :disabled="!unlocked || activeState.loading" class="safety-fieldset">
+        <div v-else-if="!activeState.loaded" class="empty-state">未能读取模块设置，请重新读取。</div>
+        <div v-else-if="visibleGroups.length">
           <div class="stack" style="gap: 18px">
-            <div v-for="grp in visibleGroups" :key="grp.id" class="card-subtle stack" style="gap: 12px">
+            <div v-for="grp in visibleGroups" :key="grp.id" class="settings-section stack" style="gap: 12px">
               <div class="row-between">
                 <div>
-                  <h4 class="card-title" style="font-size: 14.5px">{{ grp.title }}</h4>
-                  <p v-if="grp.description" class="card-desc" style="margin-top: 2px">{{ grp.description }}</p>
+                  <h4 class="card-title" style="font-size: 14.5px">{{ groupTitle(grp) }}</h4>
+                  <p v-if="grp.description && !query && activeGroupId === grp.id" class="card-desc" style="margin-top: 2px">{{ grp.description }}</p>
                 </div>
                 <button
                   type="button"
                   class="btn btn-sm btn-ghost"
                   :disabled="!unlocked || blocked"
+                  v-if="!query && activeGroupId === grp.id && (!grp.topics.length || grp.current === '*')"
                   @click="resetGroup(grp)"
                 >
-                  <AppIcon name="undo" :size="12" /> 重置本组
+                  <AppIcon name="undo" :size="12" /> 重置整组
                 </button>
               </div>
 
-              <div class="grid-2" style="gap: 12px">
-                <template v-for="item in grp.visibleItems" :key="item.key">
+              <div class="topic-picker" v-if="grp.topics.length" aria-label="选择子分类">
+                <button type="button" v-for="t in grp.topics" :key="t.title" class="btn btn-sm"
+                  :aria-pressed="grp.current === t.title" @click="selectedTopic = t.title">{{t.title}} · {{t.items.length}}</button>
+                <button type="button" class="btn btn-sm" :aria-pressed="grp.current === '*'" @click="selectedTopic = '*'">整组 · {{grp.count}}</button>
+              </div>
+              <fieldset v-for="block in grp.blocks" :key="block.title" :disabled="!unlocked || blocked" class="safety-fieldset">
+              <h5 v-if="block.title && (!grp.topics.length || grp.current === '*')" class="topic-heading">{{ block.title }}</h5>
+              <div class="grid-2 settings-grid">
+                <template v-for="item in block.items" :key="item.key">
                   <!-- Bool -->
                   <label
                     v-if="resolveControlKind(item) === 'bool'"
@@ -1109,8 +975,8 @@ onUnmounted(() => {
                         </span>
                       </div>
                       <div class="field-hint">
-                        <span class="mono">{{ item.key }}</span>
-                        <template v-if="item.hint"> · {{ item.hint }}</template>
+                        <span class="mono setting-key">{{ item.key }}</span>
+                        <template v-if="item.hint">{{ item.hint }}</template>
                       </div>
                     </div>
                     <span class="switch-control">
@@ -1134,8 +1000,8 @@ onUnmounted(() => {
                       </option>
                     </select>
                     <span class="field-hint">
-                      <span class="mono">{{ item.key }}</span>
-                      <template v-if="item.hint"> · {{ item.hint }}</template>
+                      <span class="mono setting-key">{{ item.key }}</span>
+                      <template v-if="item.hint">{{ item.hint }}</template>
                     </span>
                   </div>
 
@@ -1162,8 +1028,8 @@ onUnmounted(() => {
                       @update:model-value="(v) => (activeState.draft[item.key] = v)"
                     />
                     <span class="field-hint">
-                      <span class="mono">{{ item.key }}</span>
-                      <template v-if="item.hint"> · {{ item.hint }}</template>
+                      <span class="mono setting-key">{{ item.key }}</span>
+                      <template v-if="item.hint">{{ item.hint }}</template>
                     </span>
                   </div>
 
@@ -1186,8 +1052,8 @@ onUnmounted(() => {
                       class="input"
                     />
                     <span class="field-hint">
-                      <span class="mono">{{ item.key }}</span>
-                      <template v-if="item.hint"> · {{ item.hint }}</template>
+                      <span class="mono setting-key">{{ item.key }}</span>
+                      <template v-if="item.hint">{{ item.hint }}</template>
                     </span>
                   </div>
 
@@ -1210,8 +1076,8 @@ onUnmounted(() => {
                       class="input"
                     />
                     <span class="field-hint">
-                      <span class="mono">{{ item.key }}</span>
-                      <template v-if="item.hint"> · {{ item.hint }}</template>
+                      <span class="mono setting-key">{{ item.key }}</span>
+                      <template v-if="item.hint">{{ item.hint }}</template>
                     </span>
                   </div>
 
@@ -1224,18 +1090,18 @@ onUnmounted(() => {
                         <span v-if="item.tier === 'advanced'" class="badge" style="font-size: 10px">进阶</span>
                       </div>
                     </div>
-                    <input
+                    <textarea
                       :value="listAsText(item.key)"
-                      type="text"
-                      class="input"
+                      rows="2"
+                      class="textarea"
                       :disabled="Boolean(item.planned)"
-                      placeholder="多项用逗号分隔..."
-                      @input="setListFromText(item.key, ($event.target as HTMLInputElement).value)"
+                      placeholder="每行一项，也可用逗号分隔"
+                      @input="setListFromText(item.key, ($event.target as HTMLTextAreaElement).value)"
                       @blur="normalizeListOnBlur(item.key)"
                     />
                     <span class="field-hint">
-                      <span class="mono">{{ item.key }}</span>
-                      <template v-if="item.hint"> · {{ item.hint }}</template>
+                      <span class="mono setting-key">{{ item.key }}</span>
+                      <template v-if="item.hint">{{ item.hint }}</template>
                     </span>
                   </div>
 
@@ -1290,8 +1156,8 @@ onUnmounted(() => {
                       @input="onSecretInput(item.key, ($event.target as HTMLInputElement).value)"
                     />
                     <span class="field-hint">
-                      <span class="mono">{{ item.key }}</span>
-                      <template v-if="item.hint"> · {{ item.hint }}</template>
+                      <span class="mono setting-key">{{ item.key }}</span>
+                      <template v-if="item.hint">{{ item.hint }}</template>
                     </span>
                   </div>
 
@@ -1316,8 +1182,8 @@ onUnmounted(() => {
                       {{ jsonErrors[bufferKey(item.key)] }}
                     </span>
                     <span class="field-hint">
-                      <span class="mono">{{ item.key }}</span>
-                      <template v-if="item.hint"> · {{ item.hint }}</template>
+                      <span class="mono setting-key">{{ item.key }}</span>
+                      <template v-if="item.hint">{{ item.hint }}</template>
                     </span>
                   </div>
 
@@ -1332,8 +1198,8 @@ onUnmounted(() => {
                     </div>
                     <textarea v-model="(activeState.draft[item.key] as string)" class="textarea" :disabled="Boolean(item.planned)" rows="3" />
                     <span class="field-hint">
-                      <span class="mono">{{ item.key }}</span>
-                      <template v-if="item.hint"> · {{ item.hint }}</template>
+                      <span class="mono setting-key">{{ item.key }}</span>
+                      <template v-if="item.hint">{{ item.hint }}</template>
                     </span>
                   </div>
 
@@ -1354,24 +1220,31 @@ onUnmounted(() => {
                       :placeholder="imageFieldPlaceholder(item.key, activeState.draft.image_provider)"
                     />
                     <span class="field-hint">
-                      <span class="mono">{{ item.key }}</span>
-                      <template v-if="item.hint"> · {{ item.hint }}</template>
+                      <span class="mono setting-key">{{ item.key }}</span>
+                      <template v-if="item.hint">{{ item.hint }}</template>
                     </span>
                   </div>
                 </template>
               </div>
+              </fieldset>
             </div>
           </div>
-        </fieldset>
+        </div>
 
         <div v-else class="empty-state">
           <AppIcon name="search" :size="24" />
-          <span>当前筛选模式下没有匹配的配置项，可切换「全部含进阶」或清空搜索词。</span>
+          <template v-if="query">
+            <span>当前模块没有匹配项。可切换到有结果的模块，或缩短关键词。</span>
+            <button v-for="p in modules.filter(m => m.hits > 0)" :key="p.id" type="button" class="btn btn-sm" @click="switchPlugin(p.id)">{{p.title}} · {{p.hits}} 项</button>
+
+          </template>
+          <span v-else>当前没有自定义项。</span>
+          <button type="button" class="btn btn-sm" @click="clearSearch">返回常用设置</button>
         </div>
       </section>
 
       <!-- RIGHT PANE: Real-Time Effect Preview Before Saving -->
-      <LivePreviewPane
+      <LivePreviewPane v-if="showPreview"
         :active-plugin="activePluginId"
         :api-prefix="resolveSpecApiPrefix(activeSpec)"
         :draft-config="activeState.draft"
@@ -1398,4 +1271,78 @@ onUnmounted(() => {
   </div>
 </template>
 
-
+<style scoped>
+.mobile-categories { display: none; }
+.topic-picker { display: flex; flex-wrap: wrap; gap: 6px; }
+.topic-picker [aria-pressed=true] { background: var(--ds-accent); color: var(--ds-accent-fg); }
+.settings-top, .settings-search, .module-switch, .module-switch button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.settings-top, .settings-heading { justify-content: space-between; flex-wrap: wrap; }
+.settings-search {
+  flex: 1 1 320px;
+  background: var(--ds-surface);
+  border: 1px solid var(--ds-strong);
+  border-radius: var(--ds-radius-md);
+  padding: 0 14px;
+  color: var(--ds-muted);
+  min-width: 0;
+}
+.settings-search:focus-within { border-color: var(--ds-accent); box-shadow: 0 0 0 2px var(--ds-accent-soft); }
+.settings-search input {
+  flex: 1; min-width: 0; height: 42px; font: inherit; font-size: 14px;
+  color: var(--ds-text); background: transparent; border: none; outline: none;
+}
+.module-switch {
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--ds-border);
+  gap: 0 12px;
+}
+.module-switch button {
+  padding: 9px 12px 12px;
+  background: transparent;
+  color: var(--ds-muted);
+  border: 0; border-bottom: 3px solid transparent; font: inherit;
+  font-weight: 550; font-size: 14px; cursor: pointer; gap: 7px;
+}
+.module-switch button:hover, .settings-tools [aria-pressed=true] { background: var(--ds-accent-soft); }
+.module-switch button.active { border-color: var(--ds-accent); color: var(--ds-accent); font-weight: 700; }
+.module-switch button span, .settings-nav button span { font-size: 12px; font-variant-numeric: tabular-nums; }
+.settings-body { display: grid; grid-template-columns: 205px minmax(0, 1fr); gap: 20px; align-items: start; }
+.settings-body.with-preview { grid-template-columns: 205px minmax(0, 1fr) minmax(280px, 26%); }
+.settings-body > *, .settings-grid > * { min-width: 0; overflow-wrap: anywhere; }
+.settings-panel { container-type: inline-size; gap: 14px; }
+.settings-nav { display: grid; gap: 4px; }
+.settings-nav .tree-group-btn { font-size: 13.5px; padding: 10px; }
+.settings-divider, .settings-section + .settings-section { border-top: 1px solid var(--ds-border); }
+.settings-divider { margin: 6px 10px; }
+.settings-section + .settings-section { padding-top: 18px; }
+.settings-section > .row-between { gap: 8px; flex-wrap: wrap; }
+.settings-section .card-title { color: var(--ds-accent); }
+.settings-grid { gap: 14px 20px; }
+.topic-heading { font-size: 13px; margin: 4px 0 10px; color: var(--ds-text-secondary); }
+.settings-grid .setting-key { display: none; }
+.show-keys .setting-key { display: block; font-size: 11px; color: var(--ds-accent); margin-bottom: 3px; }
+.settings-panel .safety-fieldset:disabled { opacity: 1; }
+@container (max-width: 610px) { .settings-grid { grid-template-columns: minmax(0,1fr); } }
+@media (max-width: 1180px) {
+  .settings-body.with-preview { grid-template-columns: 190px minmax(0,1fr); }
+  .settings-body.with-preview > :last-child { grid-column: 2; max-height: none; position: static; }
+}
+@media (max-width: 800px) {
+  .settings-body, .settings-body.with-preview { display: flex; flex-direction: column; gap: 12px; align-items: stretch; }
+  .settings-nav { position: static; display: flex; flex-wrap: wrap; gap: 4px; max-height: none; }
+  .settings-nav .tree-group-btn { display: none; }
+  .mobile-categories { display: block; }
+  .settings-panel :deep(.safety-lock-icon) { display: none; }
+  .settings-panel :deep(.safety-lock-bar .row) { flex-wrap: wrap; }
+  .settings-divider { display: none; }
+  .module-switch { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 0; }
+  .module-switch button { justify-content: center; font-size: 13px; padding: 9px 0; gap: 3px; }
+  .module-switch button svg { display: none; }
+  .settings-top { gap: 6px; }
+  .settings-search input { font-size: 13px; }
+}
+</style>

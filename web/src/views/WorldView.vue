@@ -2,10 +2,9 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { apiGet, apiPost, unwrapWorld } from "@/api/client";
 import { pushToast, useDynamics } from "@/composables/useDynamics";
-import { navigate } from "@/composables/consoleNavigation";
+import { navigate, position, openSettings } from "@/composables/consoleNavigation";
 import { confirmDiscardDirty } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
-import SchemaConfigEditor from "@/components/SchemaConfigEditor.vue";
 import WorldStageHero from "@/views/world/WorldStageHero.vue";
 import WorldScheduleTab from "@/views/world/WorldScheduleTab.vue";
 import WorldWorksTab from "@/views/world/WorldWorksTab.vue";
@@ -103,7 +102,7 @@ interface WorldOverviewData {
   horizons?: { sources_count?: number; books_count?: number; notes_count?: number };
 }
 
-type WorldSubtab = "schedule" | "works" | "community" | "life" | "lore" | "horizons" | "config";
+type WorldSubtab = "schedule" | "works" | "community" | "life" | "lore" | "horizons";
 
 const props = defineProps<{ tab: TabSpec }>();
 const { requestedWorldSubtab } = useDynamics();
@@ -111,7 +110,7 @@ const { requestedWorldSubtab } = useDynamics();
 const personaId = ref("");
 const availablePersonas = ref<string[]>([]);
 const autoSelectedPersona = ref(false);
-const subtab = ref<WorldSubtab>("schedule");
+const subtab = ref<WorldSubtab>(position?.value.tab === "world" ? position.value.sub as WorldSubtab : "schedule");
 const loading = ref(false);
 const overview = ref<WorldOverviewData>({});
 
@@ -164,7 +163,7 @@ async function selectSubtab(next: WorldSubtab) {
 
 async function consumeRequestedWorldSubtab(skipDirtyCheck = false) {
   const req = requestedWorldSubtab.value;
-  if (req && ["schedule", "works", "community", "life", "lore", "horizons", "config"].includes(req)) {
+  if (req && ["schedule", "works", "community", "life", "lore", "horizons"].includes(req)) {
     const target = req as WorldSubtab;
     requestedWorldSubtab.value = "";
     if (skipDirtyCheck) {
@@ -236,13 +235,13 @@ onMounted(() => {
         <span>见闻订阅、书架与笔记</span>
         <span v-if="overview.horizons?.notes_count" class="subtab-count">{{ overview.horizons.notes_count }}</span>
       </button>
-      <button class="subtab" :class="{ active: subtab === 'config' }" @click="selectSubtab('config')">
+      <button type="button" class="subtab" @click="openSettings('world')">
         <AppIcon name="sliders" :size="14" />
-        <span>世界参数设置</span>
+        <span>前往插件设置 ↗</span>
       </button>
     </div>
 
-    <div v-if="!personaId && subtab !== 'config'" class="card stack">
+    <div v-if="!personaId" class="card stack">
       <div class="skeleton" style="height: 24px; width: 180px" />
       <div class="skeleton" style="height: 120px" />
     </div>
@@ -284,15 +283,6 @@ onMounted(() => {
       v-else-if="subtab === 'horizons'"
       :api-prefix="tab.api_prefix || '/api/dynamics/world'"
       :persona-id="personaId"
-    />
-    <SchemaConfigEditor
-      v-else
-      :api-prefix="tab.api_prefix || '/api/dynamics/world'"
-      domain="world"
-      title="世界与视野系统设置"
-      subtitle="实时配置角色时钟节奏、现实地理/POI 引擎、天气、生活随手拍与 Horizons 轮询参数（默认防误触锁定）。"
-      :reset-body="{ action: 'reset' }"
-      @saved="loadOverview"
     />
   </div>
 </template>

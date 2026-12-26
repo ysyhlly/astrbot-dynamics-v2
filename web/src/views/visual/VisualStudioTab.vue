@@ -11,7 +11,7 @@ import {
 } from "@/composables/visualProtocols";
 import AppIcon from "@/components/AppIcon.vue";
 import ImageLightbox from "@/components/ImageLightbox.vue";
-import SchemaConfigEditor from "@/components/SchemaConfigEditor.vue";
+import { openSettings } from "@/composables/consoleNavigation";
 import { checkLabel, type CharacterCheck, type CheckCapability } from "./characterCheck";
 
 interface CharacterProfile {
@@ -606,7 +606,7 @@ onMounted(() => {
           <div v-if="selectedGenPreset" class="muted" style="font-size: 11.5px; margin-top: -4px">
             {{ selectedGenPreset.hint }}
             <template v-if="selectedGenPreset.defaultBase"> · 默认端点 <span class="mono">{{ selectedGenPreset.defaultBase }}</span></template>
-            · 注意：单次协议覆盖仍复用全局配置的 API Key 与 Base URL，切换不同厂商请先确认下方凭据匹配。
+            · 注意：单次协议覆盖仍复用全局配置的 API Key 与 Base URL，切换厂商前请在插件设置中核对凭据。
           </div>
           <label class="field">
             <span class="field-label">提示词 / 编辑说明</span>
@@ -724,14 +724,11 @@ onMounted(() => {
         </form>
       </section>
 
-      <SchemaConfigEditor
-        :api-prefix="apiPrefix"
-        domain="visual"
-        title="视觉工坊全局参数"
-        subtitle="支持视觉与生图配置实时热重载与一键恢复默认（默认防误触锁定）。"
-        :reset-body="{ reset: true }"
-        @saved="loadStudioData"
-      />
+      <section class="card stack">
+        <h3 class="card-title">视觉默认值</h3>
+        <p class="card-desc">在插件设置中管理生图接口、表情收集和发送限制。这里的媒体偏好只针对指定会话或人设。</p>
+        <button class="btn" @click="openSettings('visual')">前往插件设置 ↗</button>
+      </section>
     </div>
 
     <ImageLightbox :open="lightbox.open" :src="lightbox.src" :title="lightbox.title" @close="lightbox.open = false" />

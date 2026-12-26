@@ -5,7 +5,7 @@ import { pushToast } from "@/composables/useDynamics";
 import { confirmDiscardDirty } from "@/composables/useSafety";
 import { useLatestRequest } from "@/composables/useLatestRequest";
 import AppIcon from "@/components/AppIcon.vue";
-import SchemaConfigEditor from "@/components/SchemaConfigEditor.vue";
+import { position, remember, openSettings } from "@/composables/consoleNavigation";
 import MemoryRecordsTab from "@/views/memory/MemoryRecordsTab.vue";
 import MemoryLearningTab from "@/views/memory/MemoryLearningTab.vue";
 import MemoryChronicleTab from "@/views/memory/MemoryChronicleTab.vue";
@@ -30,7 +30,8 @@ interface MemoryStats {
 
 const props = defineProps<{ apiPrefix: string }>();
 
-const subtab = ref<"records" | "learning" | "chronicle" | "config">("records");
+type MemorySubtab = "records" | "learning" | "chronicle";
+const subtab = ref<MemorySubtab>(position?.value.tab === "memory" ? position.value.sub as MemorySubtab : "records");
 const loading = ref(false);
 const stats = ref<MemoryStats>({});
 const umoFilter = ref("");
@@ -117,11 +118,12 @@ async function refreshActive() {
   }
 }
 
-async function selectSubtab(next: "records" | "learning" | "chronicle" | "config") {
+async function selectSubtab(next: "records" | "learning" | "chronicle") {
   if (subtab.value === next) return;
   const ok = await confirmDiscardDirty("切换子标签页");
   if (!ok) return;
   subtab.value = next;
+  if (position?.value.tab === "memory") remember({ sub: next }, true);
 }
 
 async function handleJumpBiography(memberId: string, memberName?: string) {
@@ -276,9 +278,9 @@ onMounted(() => {
         <span>群聊纪事与隐私盾</span>
         <span v-if="stats.volumes_total" class="subtab-count">{{ stats.volumes_total }}</span>
       </button>
-      <button class="subtab" :class="{ active: subtab === 'config' }" @click="selectSubtab('config')">
+      <button type="button" class="subtab" @click="openSettings('memory')">
         <AppIcon name="sliders" :size="14" />
-        <span>记忆参数设置</span>
+        <span>前往插件设置 ↗</span>
       </button>
     </div>
 
@@ -306,15 +308,6 @@ onMounted(() => {
       :umo="umoFilter"
       :available-umos="availableUmos"
       @changed="loadStats"
-    />
-    <SchemaConfigEditor
-      v-else
-      :api-prefix="apiPrefix"
-      domain="memory"
-      title="记忆、提取与召回参数设置"
-      subtitle="实时持久化修改 BM25 权重、提取批次、文风及向量/重排开关（默认防误触锁定）。"
-      :reset-body="{ reset: true }"
-      @saved="loadStats"
     />
   </div>
 </template>

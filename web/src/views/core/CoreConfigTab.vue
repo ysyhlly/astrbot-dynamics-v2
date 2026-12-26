@@ -18,8 +18,7 @@ import {
 import AppIcon from "@/components/AppIcon.vue";
 import BaseModal from "@/components/BaseModal.vue";
 import SafetyLockBar from "@/components/SafetyLockBar.vue";
-import ProviderSelectInput from "@/components/ProviderSelectInput.vue";
-import { loadProviders } from "@/composables/useProviders";
+import { openSettings } from "@/composables/consoleNavigation";
 
 interface PresetItem {
   preset_id: string;
@@ -90,7 +89,6 @@ const defaultState = (): Record<string, unknown> => ({
 
 const baseline = ref<Record<string, unknown>>(defaultState());
 const config = reactive<Record<string, unknown>>(defaultState());
-const chipInputs = reactive({ takeover: "", exclude: "", botName: "" });
 
 // Import JSON modal
 const importModalOpen = ref(false);
@@ -99,29 +97,11 @@ const importing = ref(false);
 const busy = computed(() => saving.value || loading.value || importing.value);
 const blocked = computed(() => busy.value || readFailed.value || verificationPending.value);
 
-const PRESENCE_OPTIONS = [
-  { value: "ghost", title: "安静", icon: "moon", desc: "少插话，仅点名时回应" },
-  { value: "sensible", title: "懂事", icon: "sparkles", desc: "看场合自然融入（推荐）" },
-  { value: "lively", title: "健谈", icon: "flame", desc: "积极参与讨论活跃气氛" },
-] as const;
 
 const diffs = computed(() => computeConfigDiff(baseline.value, config, FIELD_LABELS));
 
 function asStrArray(val: unknown): string[] {
   return Array.isArray(val) ? val.map((x) => String(x)).filter(Boolean) : [];
-}
-
-function addChip(field: "takeover_groups" | "exclude_groups" | "bot_names", value: string) {
-  const clean = value.trim();
-  if (!clean) return;
-  const arr = asStrArray(config[field]);
-  if (!arr.includes(clean)) {
-    config[field] = [...arr, clean];
-  }
-}
-
-function removeChip(field: "takeover_groups" | "exclude_groups" | "bot_names", value: string) {
-  config[field] = asStrArray(config[field]).filter((item) => item !== value);
 }
 
 const CORE_CONFIG_GUARD_ID = "core-config-tab";
@@ -147,7 +127,6 @@ async function load(skipConfirm = true, readback = false): Promise<boolean> {
     const [cfgRes, presetRes] = await Promise.all([
       apiGet<ConfigResponse>(`${props.apiPrefix}/config`),
       apiGet<{ items?: PresetItem[] }>(`${props.apiPrefix}/presets`).catch(() => ({ items: [] })),
-      loadProviders(true),
     ]);
     if (signal.aborted) return false;
     if (!isRecord(cfgRes?.config)) throw Error("未收到有效的核心配置");
@@ -283,34 +262,6 @@ async function submitImportJson() {
   }
 }
 
-async function resetDefaults() {
-  if (blocked.value || !unlocked.value) return;
-  saving.value = true;
-  try {
-    const ok = await confirmCoreChange({
-      prefix: props.apiPrefix, before: baseline.value, patch: defaultState(), trackedGroups: props.trackedGroups, signal,
-      action: {
-        title: "恢复全部核心默认配置",
-        target: "全部核心配置",
-        message: "确定将全部核心配置恢复为出厂默认值吗？自定义白名单、排除群、防抖窗口、提示词与模型绑定将被重置，单群覆盖策略保留。",
-        warning: "此操作不可撤销，请确保已导出备份。",
-        confirmLabel: "确认恢复默认",
-        danger: true,
-        highDanger: true,
-      },
-    });
-    if (!ok || signal.aborted) return;
-    const result = await apiPost<ConfigResponse>(`${props.apiPrefix}/config/reset`, { include_profiles: false });
-    if (signal.aborted) return;
-    void logAudit("core", "reset_config", { include_profiles: false });
-    await finishWrite(result, "已恢复核心默认配置");
-  } catch (err) {
-    pushToast(`重置失败：${err instanceof Error ? err.message : String(err)}`, "error");
-  } finally {
-    saving.value = false;
-  }
-}
-
 onMounted(() => {
   registerDirtyGuard(CORE_CONFIG_GUARD_ID, () => unlocked.value && diffs.value.length > 0);
   void load(true);
@@ -353,13 +304,13 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- Full 15-Key Config Form with Anti-Misclick Safety Lock -->
+
     <section class="card stack">
       <div class="card-header" style="margin-bottom: 0; flex-wrap: wrap; gap: 8px">
         <div>
-          <h3 class="card-title">核心调度常用配置（15 项核心参数）</h3>
+          <h3 class="card-title">完整备份</h3>
           <p class="card-desc">
-            已启用防误触编辑锁；如需调整全部 142+ 项进阶参数请前往左侧「控制台配置」。注意：「恢复默认」将重置全部核心参数。
+            包含核心参数、单群覆盖和策略槽位。只调整白名单或回复节奏，请前往插件设置。
           </p>
         </div>
         <div class="row" style="flex-wrap: wrap">
@@ -369,9 +320,7 @@ onUnmounted(() => {
           <button type="button" class="btn btn-sm" :disabled="blocked" @click="importModalOpen = true">
             <AppIcon name="upload" :size="13" /> 导入备份
           </button>
-          <button type="button" class="btn btn-sm btn-danger" :disabled="!unlocked || blocked" @click="resetDefaults">
-            <AppIcon name="undo" :size="13" /> 恢复默认
-          </button>
+          <button type="button" class="btn btn-sm" @click="openSettings('core')">前往插件设置 ↗</button>
           <button type="button" class="btn btn-sm" :disabled="busy" @click="load(false)">
             <AppIcon name="refresh" :size="13" /> 重新读取
           </button>
@@ -386,7 +335,7 @@ onUnmounted(() => {
         <span v-for="line in slotReport" :key="line">{{ line }}</span>
         <span v-if="!slotVerified">请重新读取，核对已保存的选择和当前生效项。</span>
       </div>
-      <SafetyLockBar
+      <SafetyLockBar v-if="diffs.length"
         :unlocked="unlocked"
         :diffs="diffs"
         :saving="busy"
@@ -397,266 +346,7 @@ onUnmounted(() => {
         @save="saveConfig"
       />
 
-      <fieldset :disabled="!unlocked || blocked" class="safety-fieldset">
-        <form class="stack" @submit.prevent="saveConfig">
-          <div class="field">
-            <span class="field-label">存在感档位</span>
-            <div class="seg-grid-3">
-              <button
-                v-for="opt in PRESENCE_OPTIONS"
-                :key="opt.value"
-                type="button"
-                class="seg-card"
-                :class="{ active: config.presence_knob === opt.value }"
-                @click="config.presence_knob = opt.value"
-              >
-                <div class="row-between">
-                  <strong>{{ opt.title }}</strong>
-                  <AppIcon :name="opt.icon" :size="15" />
-                </div>
-                <span class="muted" style="font-size: 11.5px">{{ opt.desc }}</span>
-              </button>
-            </div>
-          </div>
 
-          <div class="grid-4">
-            <label class="field">
-              <span class="field-label">参与决策后端</span>
-              <select v-model="config.participation_backend" class="select">
-                <option value="jev">Jev 原生抉择</option>
-                <option value="llm">LLM 智能仲裁</option>
-              </select>
-            </label>
-            <label class="field">
-              <span class="field-label">对话归属后端</span>
-              <select v-model="config.routing_backend" class="select">
-                <option value="rerank">Rerank 重排模型</option>
-                <option value="llm">LLM 归属判断</option>
-              </select>
-            </label>
-            <label class="field">
-              <span class="field-label">碎发防抖窗口（秒）</span>
-              <input
-                v-model.number="config.debounce_seconds"
-                type="number"
-                step="any"
-                min="0.1"
-                max="15"
-                class="input"
-              />
-            </label>
-            <label class="field">
-              <span class="field-label">最大并发 Agent 数</span>
-              <input
-                v-model.number="config.max_concurrent_agents"
-                type="number"
-                step="1"
-                min="1"
-                max="16"
-                class="input"
-              />
-            </label>
-          </div>
-
-          <div class="grid-3">
-            <div class="field">
-              <label class="field-label">主回复模型 Provider ID</label>
-              <ProviderSelectInput
-                :model-value="config.reply_provider"
-                pool="chat"
-                placeholder="留空跟随 AstrBot 默认"
-                @update:model-value="(v) => (config.reply_provider = v)"
-              />
-            </div>
-            <div class="field">
-              <label class="field-label">决策模型 Provider ID</label>
-              <ProviderSelectInput
-                :model-value="config.decision_provider"
-                pool="decision"
-                placeholder="留空复用默认模型"
-                @update:model-value="(v) => (config.decision_provider = v)"
-              />
-            </div>
-            <div class="field">
-              <label class="field-label">Rerank 模型 Provider ID</label>
-              <ProviderSelectInput
-                :model-value="config.rerank_provider"
-                pool="rerank"
-                placeholder="留空使用默认重排"
-                @update:model-value="(v) => (config.rerank_provider = v)"
-              />
-            </div>
-          </div>
-
-          <p class="ds-meta">用 A:GroupMessage:* 设置实例范围，用 A:GroupMessage:123 指定群，完整会话 UMO 可细分到群内个人。裸群号适用于所有实例。任一黑名单命中均优先。</p>
-          <div class="grid-3">
-            <div class="card-subtle stack" style="gap: 8px">
-              <span class="field-label">接管群白名单（{{ asStrArray(config.takeover_groups).length }}）</span>
-              <div class="row" style="flex-wrap: wrap; gap: 5px">
-                <span v-for="g in asStrArray(config.takeover_groups)" :key="g" class="badge badge-accent mono">
-                  {{ g }}
-                  <button type="button" class="tag-chip-remove" @click="removeChip('takeover_groups', g)">×</button>
-                </span>
-                <span v-if="!asStrArray(config.takeover_groups).length" class="muted" style="font-size: 11.5px">未添加</span>
-              </div>
-              <div class="row">
-                <input
-                  v-model="chipInputs.takeover"
-                  class="input mono"
-                  placeholder="输入 UMO 或群号"
-                  @keydown.enter.prevent="
-                    addChip('takeover_groups', chipInputs.takeover);
-                    chipInputs.takeover = '';
-                  "
-                />
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  @click="
-                    addChip('takeover_groups', chipInputs.takeover);
-                    chipInputs.takeover = '';
-                  "
-                >
-                  添加
-                </button>
-              </div>
-              <div v-if="trackedGroups?.length" class="row" style="flex-wrap: wrap; gap: 4px">
-                <span class="muted" style="font-size: 11px">快捷加入：</span>
-                <button
-                  v-for="tg in trackedGroups.filter((x) => !asStrArray(config.takeover_groups).includes(x)).slice(0, 4)"
-                  :key="tg"
-                  type="button"
-                  class="chip mono"
-                  style="padding: 2px 7px; font-size: 11px"
-                  @click="addChip('takeover_groups', tg)"
-                >
-                  + {{ tg }}
-                </button>
-              </div>
-            </div>
-
-            <div class="card-subtle stack" style="gap: 8px">
-              <span class="field-label">排除群黑名单（{{ asStrArray(config.exclude_groups).length }}）</span>
-              <div class="row" style="flex-wrap: wrap; gap: 5px">
-                <span v-for="g in asStrArray(config.exclude_groups)" :key="g" class="badge badge-danger mono">
-                  {{ g }}
-                  <button type="button" class="tag-chip-remove" @click="removeChip('exclude_groups', g)">×</button>
-                </span>
-                <span v-if="!asStrArray(config.exclude_groups).length" class="muted" style="font-size: 11.5px">未添加</span>
-              </div>
-              <div class="row">
-                <input
-                  v-model="chipInputs.exclude"
-                  class="input mono"
-                  placeholder="输入 UMO 或群号"
-                  @keydown.enter.prevent="
-                    addChip('exclude_groups', chipInputs.exclude);
-                    chipInputs.exclude = '';
-                  "
-                />
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  @click="
-                    addChip('exclude_groups', chipInputs.exclude);
-                    chipInputs.exclude = '';
-                  "
-                >
-                  添加
-                </button>
-              </div>
-              <div v-if="trackedGroups?.length" class="row" style="flex-wrap: wrap; gap: 4px">
-                <span class="muted" style="font-size: 11px">快捷排除：</span>
-                <button
-                  v-for="tg in trackedGroups.filter((x) => !asStrArray(config.exclude_groups).includes(x)).slice(0, 4)"
-                  :key="tg"
-                  type="button"
-                  class="chip mono"
-                  style="padding: 2px 7px; font-size: 11px"
-                  @click="addChip('exclude_groups', tg)"
-                >
-                  + {{ tg }}
-                </button>
-              </div>
-            </div>
-
-            <div class="card-subtle stack" style="gap: 8px">
-              <span class="field-label">机器人昵称别名（{{ asStrArray(config.bot_names).length }}）</span>
-              <div class="row" style="flex-wrap: wrap; gap: 5px">
-                <span v-for="n in asStrArray(config.bot_names)" :key="n" class="badge badge-info">
-                  {{ n }}
-                  <button type="button" class="tag-chip-remove" @click="removeChip('bot_names', n)">×</button>
-                </span>
-                <span v-if="!asStrArray(config.bot_names).length" class="muted" style="font-size: 11.5px">未设置别名</span>
-              </div>
-              <div class="row">
-                <input
-                  v-model="chipInputs.botName"
-                  class="input"
-                  placeholder="如 安安、夏目安安"
-                  @keydown.enter.prevent="
-                    addChip('bot_names', chipInputs.botName);
-                    chipInputs.botName = '';
-                  "
-                />
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  @click="
-                    addChip('bot_names', chipInputs.botName);
-                    chipInputs.botName = '';
-                  "
-                >
-                  添加
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div class="grid-2" style="gap: 10px">
-            <label class="switch-row">
-              <div>
-                <div style="font-weight: 600; font-size: 13px">启用群间调度</div>
-                <div class="muted" style="font-size: 11px">核心总开关（关闭需二次高危确认）</div>
-              </div>
-              <span class="switch-control">
-                <input v-model="config.enable" type="checkbox" />
-                <span class="switch-track"><span class="switch-thumb" /></span>
-              </span>
-            </label>
-            <label class="switch-row">
-              <div>
-                <div style="font-weight: 600; font-size: 13px">影子模式</div>
-                <div class="muted" style="font-size: 11px">仅决策与记录日志，不实际发送消息</div>
-              </div>
-              <span class="switch-control">
-                <input v-model="config.shadow_mode" type="checkbox" />
-                <span class="switch-track"><span class="switch-thumb" /></span>
-              </span>
-            </label>
-            <label class="switch-row">
-              <div>
-                <div style="font-weight: 600; font-size: 13px">接管全部群聊</div>
-                <div class="muted" style="font-size: 11px">对未在黑名单的所有群聊自动生效</div>
-              </div>
-              <span class="switch-control">
-                <input v-model="config.takeover_all" type="checkbox" />
-                <span class="switch-track"><span class="switch-thumb" /></span>
-              </span>
-            </label>
-            <label class="switch-row">
-              <div>
-                <div style="font-weight: 600; font-size: 13px">启用私聊调度</div>
-                <div class="muted" style="font-size: 11px">私聊同样启用碎发聚合与自然节奏</div>
-              </div>
-              <span class="switch-control">
-                <input v-model="config.private_chat_enabled" type="checkbox" />
-                <span class="switch-track"><span class="switch-thumb" /></span>
-              </span>
-            </label>
-          </div>
-        </form>
-      </fieldset>
     </section>
 
     <!-- Import JSON Modal -->

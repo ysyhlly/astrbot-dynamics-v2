@@ -2,11 +2,11 @@ import { ref, shallowRef } from "vue";
 import { confirmDiscardDirty } from "./useSafety";
 
 export const sections = {
-  core: ["sessions", "models", "decisions", "xray", "tokens", "group-work", "launch", "config"],
-  memory: ["records", "learning", "chronicle", "config"],
-  world: ["schedule", "works", "community", "life", "lore", "horizons", "config"],
+  core: ["sessions", "models", "decisions", "xray", "tokens", "group-work", "launch", "backup"],
+  memory: ["records", "learning", "chronicle"],
+  world: ["schedule", "works", "community", "life", "lore", "horizons"],
   visual: ["stickers", "splitter", "characters", "studio", "governance"],
-  steam: ["bindings", "sessions", "achievements", "config"],
+  steam: ["bindings", "sessions", "achievements"],
   autonomy: ["overview", "growth", "records", "rooms", "reading"],
   game_wiki: [""], __extensions__: [""],
   __config_console__: ["core", "memory", "world", "visual", "steam", "game_wiki"],
@@ -39,6 +39,11 @@ function subpages(tab: string) {
 
 // Only these fields may survive a reload. Never serialize a component, form or API response.
 function normalize(tab: string, p: Partial<Position> = {}): Position {
+  // Keep old bookmarks and restored history entries pointing to the one settings editor.
+  if (p.sub === "config" && ["core", "memory", "world", "steam"].includes(tab)) {
+    p = { ...p, sub: tab };
+    tab = "__config_console__";
+  }
   const review = p.review, list = p.list;
   return {
     tab, sub: pick(subpages(tab), p.sub), section: pick(learningSections, p.section),
@@ -72,6 +77,10 @@ let navigating = false;
 let restoring = "";
 let serial = 0;
 
+export function openSettings(module: typeof sections.__config_console__[number]) {
+  return navigate({ tab: "__config_console__", sub: module });
+}
+
 export function routeHash(p: Destination) {
   if (!Object.prototype.hasOwnProperty.call(sections, p.tab)) return "";
   const sub = pick(subpages(p.tab), p.sub);
@@ -91,7 +100,7 @@ function lookup(id: string) {
 }
 function write(next: Position, push: boolean) {
   position.value = normalize(next.tab, next);
-  activeTabId.value = next.tab;
+  activeTabId.value = position.value.tab;
   if (!host) return;
   const index = (current?.index ?? 0) + Number(push);
   const id = !push && current ? current.id : Date.now().toString(36) + "-" + (++serial);
@@ -102,7 +111,7 @@ function write(next: Position, push: boolean) {
   try {
     const { history, location } = host;
     const state = { ...history.state, dynamicsId: id, dynamicsIndex: index };
-    const path = location.pathname + (mock ? "?mock=1" : "") + routeHash(next);
+    const path = location.pathname + (mock ? "?mock=1" : "") + routeHash(position.value);
     if (push) history.pushState(state, "", path);
     else history.replaceState(state, "", path);
   } catch { /* Some embedded hosts prohibit changing history. */ }

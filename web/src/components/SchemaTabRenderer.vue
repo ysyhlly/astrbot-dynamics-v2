@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref, watch } from "vue";
+import { openSettings } from "@/composables/consoleNavigation";
 import { apiGet, apiRequest, unwrapWorld } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
@@ -21,7 +22,14 @@ const formModels = reactive<Record<string, Record<string, unknown>>>({});
 const busyIds = reactive<Record<string, boolean>>({});
 
 function getSchema(): SchemaTabDocument {
-  return props.tab.schema ?? { title: props.tab.title, sections: [] };
+  const schema = props.tab.schema ?? { title: props.tab.title, sections: [] };
+  if (!isWiki()) return schema;
+  return { ...schema, sections: schema.sections.filter(s =>
+    !(s.type === "form" && s.endpoint === "/api/dynamics/wiki/config")) };
+}
+
+function isWiki() {
+  return props.isOfficial && props.tab.plugin_id === "game_wiki" && props.tab.tab_id === "game_wiki";
 }
 
 function validateSchemaEndpoint(endpoint: string): string {
@@ -230,6 +238,7 @@ onMounted(loadAllSections);
       </button>
     </div>
 
+    <button v-if="isWiki()" type="button" class="btn" @click="openSettings('game_wiki')">前往插件设置调整检索与缓存 ↗</button>
     <div v-if="!getSchema().sections.length" class="empty-state">
       <AppIcon name="puzzle" :size="24" />
       <span>该扩展注册了声明式标签页，但尚未定义任何展示区块。</span>

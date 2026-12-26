@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import { apiGet } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
-import { navigate } from "@/composables/consoleNavigation";
+import { navigate, position } from "@/composables/consoleNavigation";
 import { confirmDiscardDirty } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import VisualGalleryTab from "@/views/visual/VisualGalleryTab.vue";
@@ -20,7 +20,7 @@ interface VisualOverview {
 const props = defineProps<{ apiPrefix: string }>();
 
 type VisualSubtab = "stickers" | "splitter" | "characters" | "studio" | "governance";
-const subtab = ref<VisualSubtab>("stickers");
+const subtab = ref<VisualSubtab>(position?.value.tab === "visual" ? position.value.sub as VisualSubtab : "stickers");
 
 async function selectSubtab(next: VisualSubtab) {
   if (next === subtab.value) return;
@@ -110,7 +110,7 @@ onMounted(loadOverview);
       </button>
       <button class="subtab" :class="{ active: subtab === 'studio' }" @click="selectSubtab('studio')">
         <AppIcon name="wand" :size="14" />
-        <span>生图、策略与配置</span>
+        <span>生图与群偏好</span>
       </button>
       <button class="subtab" :class="{ active: subtab === 'governance' }" @click="selectSubtab('governance')">
         <AppIcon name="shield" :size="14" />

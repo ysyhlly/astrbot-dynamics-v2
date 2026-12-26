@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { navigate } from "@/composables/consoleNavigation";
+import { navigate, position, openSettings } from "@/composables/consoleNavigation";
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { apiGet, apiPost, resolveClampedPageOffset } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
@@ -8,7 +8,6 @@ import { useLatestRequest } from "@/composables/useLatestRequest";
 import { confirmDiscardDirty, copyText as copyToClipboard, logAudit } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import BaseDrawer from "@/components/BaseDrawer.vue";
-import SchemaConfigEditor from "@/components/SchemaConfigEditor.vue";
 
 interface SteamActivePlayer {
   steam_id: string;
@@ -133,8 +132,8 @@ const PERIOD_OPTIONS = [
   { id: "all", label: "全部" },
 ] as const;
 
-type SteamSubtab = "bindings" | "sessions" | "achievements" | "config";
-const subtab = ref<SteamSubtab>("bindings");
+type SteamSubtab = "bindings" | "sessions" | "achievements";
+const subtab = ref<SteamSubtab>(position?.value.tab === "steam" ? position.value.sub as SteamSubtab : "bindings");
 
 async function selectSubtab(next: SteamSubtab) {
   if (next === subtab.value) return;
@@ -542,7 +541,7 @@ onMounted(() => {
         <AppIcon name="alert" :size="16" style="flex: none" />
         <span>尚未配置 <strong>Steam Web API Key</strong>，后台轮询暂无法拉取线上状态。</span>
       </div>
-      <button class="btn btn-sm" @click="selectSubtab('config')">前往配置</button>
+      <button class="btn btn-sm" @click="openSettings('steam')">前往配置</button>
     </div>
     <div v-else-if="overview.last_error" class="alert alert-danger row">
       <AppIcon name="alert" :size="16" style="flex: none" />
@@ -714,9 +713,9 @@ onMounted(() => {
         <span>成就动态</span>
         <span v-if="achievementsTotal" class="subtab-count">{{ achievementsTotal }}</span>
       </button>
-      <button class="subtab" :class="{ active: subtab === 'config' }" @click="selectSubtab('config')">
+      <button type="button" class="subtab" @click="openSettings('steam')">
         <AppIcon name="sliders" :size="14" />
-        <span>监控参数设置</span>
+        <span>前往插件设置 ↗</span>
       </button>
     </div>
 
@@ -1068,16 +1067,6 @@ onMounted(() => {
       </div>
     </section>
 
-    <!-- 4. Steam Monitor Config (Protected by SafetyLockBar + Masked Secrets) -->
-    <SchemaConfigEditor
-      v-else
-      :api-prefix="apiPrefix"
-      domain="steam"
-      title="Steam 监控参数与密钥配置"
-      subtitle="配置 Steam / SGDB / ITAD 密钥（默认脱敏隐藏）、轮询间隔、防抖窗口及播报开关（默认防误触锁定）。"
-      :reset-body="{ reset: true }"
-      @saved="loadOverview"
-    />
 
     <!-- Add Binding Drawer -->
     <BaseDrawer

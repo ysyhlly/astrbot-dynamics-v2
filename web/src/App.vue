@@ -125,7 +125,7 @@ const navigationGroup = computed(() => {
 });
 
 const currentTitle = computed(() => {
-  if (activeTabId.value === "__config_console__") return "全局参数控制台";
+  if (activeTabId.value === "__config_console__") return "插件设置";
   if (activeTabId.value === "__extensions__") return "扩展与策略槽位";
   return activeTab.value ? navName(activeTab.value.tab_id, activeTab.value.title) : "群间";
 });
@@ -146,7 +146,7 @@ const paletteCommands = computed<PaletteCommand[]>(() => {
     "回放 为什么没回 为什么接错人 为什么插话 漏回 忽略 引用 归属", "按会话查看参与判断和回复对象", "activity");
   task("delivery", {tab:"core",sub:"sessions"}, "投递与版本", "群间核心 / 群聊与会话",
     "投递 回执 延迟 没发出 发送失败 为什么没回 运行版本", "查看本次加载后的发送结果和文件校验", "zap");
-  task("whitelist", {tab:"core",sub:"config"}, "白名单与群接管范围", "群间核心 / 快捷配置",
+  task("whitelist", {tab:"__config_console__",sub:"core"}, "白名单与群接管范围", "插件设置 / 群聊接管",
     "白名单 黑名单 排除群 接管群", "全局范围，修改前核对实例与群号", "users");
   task("feedback", {tab:"memory",sub:"learning",section:"feedback"}, "反馈与表达策略", "群间记忆 / 学习审核",
     "反馈 奖励 私聊 策略 提炼 来源 隔离", "核对当前会话的反馈与来源", "message");
@@ -172,9 +172,9 @@ const paletteCommands = computed<PaletteCommand[]>(() => {
     "视觉工坊 影像 表情 相似图 待审 收藏 精选", "按角色与可见范围管理图片", "image");
   task("steam", {tab:"steam",sub:"bindings"}, "Steam 绑定与通知", "Steam 监控 / 绑定",
     "游戏 监控 steam 绑定", "检查群会话与玩家绑定", "gamepad");
-  task("wiki", {tab:"game_wiki"}, "游戏百科与来源", "游戏百科 / 配置",
+  task("wiki", {tab:"game_wiki"}, "游戏百科与来源", "游戏百科 / 数据源",
     "wiki 游戏 来源 缓存", "按游戏检查资料和缓存", "book");
-  task("config-console", {tab:"__config_console__"}, "打开全局参数控制台", "专业配置",
+  task("config-console", {tab:"__config_console__"}, "打开插件设置", "全局参数",
     "config console settings 配置 控制台 预览 搜索参数", "搜索已安装模块的参数，查看修改差异");
   for (const tab of officialTabs.value) {
     const extraKeywords =
@@ -348,12 +348,12 @@ onUnmounted(() => {
         <button
           class="nav-item"
           :class="{ active: activeTabId === '__config_console__' }"
-          title="控制台配置（全部参数 + 实时预览）"
-          aria-label="控制台配置"
+          title="插件设置"
+          aria-label="插件设置"
           @click="selectTab('__config_console__')"
         >
           <AppIcon name="settings" :size="17" style="flex: none" />
-          <span v-if="showSidebarLabels" class="nav-item-label">控制台配置</span>
+          <span v-if="showSidebarLabels" class="nav-item-label">插件设置</span>
         </button>
         <button
           class="nav-item"

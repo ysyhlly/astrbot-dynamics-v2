@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { apiGet } from "@/api/client";
 import { pushToast, useDynamics } from "@/composables/useDynamics";
-import { navigate } from "@/composables/consoleNavigation";
+import { navigate, position } from "@/composables/consoleNavigation";
 import { confirmDiscardDirty } from "@/composables/useSafety";
 import { useLatestRequest } from "@/composables/useLatestRequest";
 import AppIcon from "@/components/AppIcon.vue";
@@ -41,14 +41,14 @@ interface CoreOverview extends RuntimeMetrics {
 const props = defineProps<{ apiPrefix: string }>();
 const { requestedCoreSubtab } = useDynamics();
 
-type CoreSubtab = "sessions" | "decisions" | "xray" | "tokens" | "config" | "launch" | "models" | "group-work";
-const subtab = ref<CoreSubtab>("sessions");
+type CoreSubtab = "sessions" | "decisions" | "xray" | "tokens" | "backup" | "launch" | "models" | "group-work";
+const subtab = ref<CoreSubtab>(position?.value.tab === "core" ? position.value.sub as CoreSubtab : "sessions");
 const coreTabs = [
   {id:"sessions",label:"群聊与会话",icon:"users"}, {id:"models",label:"模型中心",icon:"cpu"},
   {id:"decisions",label:"图谱与回放",icon:"activity"},
   {id:"xray",label:"上下文",icon:"eye"}, {id:"tokens",label:"用量统计",icon:"zap"},
   {id:"group-work",label:"群资料与事务",icon:"book"}, {id:"launch",label:"接入向导",icon:"settings"},
-  {id:"config",label:"快捷配置",icon:"sliders"},
+  {id:"backup",label:"预设与备份",icon:"sliders"},
 ] as const;
 const loadError = ref("");
 
