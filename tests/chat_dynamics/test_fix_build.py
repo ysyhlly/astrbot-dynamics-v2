@@ -3,6 +3,9 @@
 import json
 import zipfile
 
+import yaml
+from PIL import Image
+
 from chat_dynamics.services import release_info
 
 
@@ -19,6 +22,13 @@ def test_d01_d08_fresh_upgrade_and_revert(tmp_path):
             assert z.testzip() is None
             z.extractall(tmp_path / "plugins")
         folder = tmp_path / "plugins" / name
+        metadata = yaml.safe_load((folder / "metadata.yaml").read_text(encoding="utf-8"))
+        assert metadata["logo"] == "logo.png"
+        assert metadata["repo"] == f"https://github.com/ysyhlly/{name}"
+        assert {"cover.png", "logo.png"} <= receipt["modules"][name]["files"].keys()
+        with Image.open(folder / "logo.png") as logo:
+            assert logo.format == "PNG" and logo.size == (256, 256)
+            logo.verify()
         meta = release_info._release(folder)
         assert meta["verified"] and meta["version"] == receipt["modules"][name]["version"]
         assert meta["build_id"] == result["build_id"] and meta["image_host"] == "4.30.3"

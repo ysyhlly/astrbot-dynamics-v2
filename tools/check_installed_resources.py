@@ -8,6 +8,8 @@ from importlib import import_module
 from importlib.metadata import distribution
 from pathlib import Path
 
+from PIL import Image
+
 from chat_dynamics.sdk import ConfigSchemaManager
 from chat_dynamics.services.console_ops import get_config_schema_manager
 from chat_dynamics.services.release_info import SERIES
@@ -30,6 +32,10 @@ def main() -> None:
             raise RuntimeError(f"Plugin was not imported from the installed distribution: {module}")
         for filename in ("metadata.yaml", "requirements.txt"):
             installed(f"{module}/{filename}")
+        with Image.open(installed(f"{module}/logo.png")) as logo:
+            if logo.format != "PNG" or logo.width != logo.height:
+                raise RuntimeError(f"Invalid AstrBot icon: {module}")
+            logo.verify()
         json.loads(installed(f"{module}/_conf_schema.json").read_text(encoding="utf-8-sig"))
         manager = ConfigSchemaManager.from_file(installed(f"{module}/config_schema.json"))
         if not manager.total_keys:

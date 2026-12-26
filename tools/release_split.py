@@ -135,6 +135,9 @@ def validate_packaged_plugin(plugin_dir: Path, pkg_name: str, release_name: str,
                         errors.append(f"{release_name}: metadata.yaml missing '{key}'.")
                 if not (meta.get("desc") or meta.get("short_desc")):
                     errors.append(f"{release_name}: metadata.yaml missing 'desc' or 'short_desc'.")
+                # AstrBot discovers logo.png by filename, independently of the cover in the README.
+                if "logo" in meta and (meta["logo"] != "logo.png" or not (plugin_dir / "logo.png").is_file()):
+                    errors.append(f"{release_name}: declared plugin icon must be a root-level logo.png.")
         except Exception as exc:
             errors.append(f"{release_name}: invalid metadata.yaml: {exc}")
 

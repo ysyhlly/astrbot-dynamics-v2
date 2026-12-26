@@ -3,7 +3,7 @@ display_name: 游戏百科 · Game Wiki
 desc: 群间游戏百科，可用游戏名、别名或 Steam AppID 查询 Wiki，支持自定义游戏、章节精读、缓存和独立 MCP 入口。
 version: 2.5.2+local.20261226.1
 author: ysyhlly
-repo: https://github.com/ysyhlly/astrbot-dynamics-v2
+repo: https://github.com/ysyhlly/astrbot_plugin_game_wiki
 astrbot_version: ">=4.29.4,<5"
 tags:
   - chat-dynamics
@@ -18,4 +18,4 @@ support_platforms:
   - discord
   - telegram
   - weixin_oc
-logo: cover.png
+logo: logo.png

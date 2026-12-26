@@ -3,7 +3,7 @@ display_name: Steam 监控 · Steam Monitor
 desc: 群间 v2 可选 Steam 状态监控扩展：实时游戏状态轮询、防抖上下线提醒、成就追踪、游玩时长统计、Pillow 状态卡与群聊上下文感知。
 version: 2.5.2+local.20261226.1
 author: ysyhlly
-repo: https://github.com/ysyhlly/astrbot-dynamics-v2
+repo: https://github.com/ysyhlly/astrbot_plugin_steam_monitor
 astrbot_version: ">=4.29.4,<5"
 support_platforms:
   - aiocqhttp
@@ -12,4 +12,4 @@ support_platforms:
   - discord
   - telegram
   - weixin_oc
-logo: cover.png
+logo: logo.png

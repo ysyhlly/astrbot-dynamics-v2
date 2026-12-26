@@ -31,7 +31,7 @@ where = ["packages"]
 namespaces = false
 
 [tool.setuptools.package-data]
-"*" = ["config_schema.json", "_conf_schema.json", "metadata.yaml", "requirements.txt"]
+"*" = ["config_schema.json", "_conf_schema.json", "metadata.yaml", "requirements.txt", "logo.png"]
 chat_dynamics = ["web_dist/index.html", "web_dist/assets/*.css", "web_dist/assets/*.js"]
 "chat_dynamics._threadlm_rc4" = ["*.json", "concepts.txt"]
 steam_monitor = ["templates/*.html"]
