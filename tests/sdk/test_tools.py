@@ -92,6 +92,41 @@ def test_release_split_packages_and_validates_mock_plugins(tmp_path: Path) -> No
                 assert not any(n.startswith(f"{release_name}/static_assets/") for n in names)
 
 
+def test_release_manifest_matches_git_bytes_on_windows_and_linux(tmp_path: Path) -> None:
+    split = _load_tool("release_split")
+    name = split.RELEASE_PLUGINS["chat_dynamics"]
+    src = tmp_path / "packages" / "chat_dynamics"
+    (src / "sdk").mkdir(parents=True)
+    (src / "web_dist").mkdir()
+    content = {
+        "metadata.yaml": f"name: {name}\nversion: 2.5.3\nauthor: test\ndesc: sample\n",
+        "main.py": "# sample\n",
+        "sdk/__init__.py": "# sdk\n",
+        "_conf_schema.json": "{}\n",
+        "requirements.txt": "# no requirements\n",
+        "web_dist/index.html": "<html>SPA</html>\n",
+        "LICENSE": "Example\n",
+    }
+    binary = b"\x89PNG\r\n\x1a\n\x00\r\n"
+    (src / "logo.png").write_bytes(binary)
+    builds = []
+    for platform, eol in [("windows", b"\r\n"), ("linux", b"\n")]:
+        for rel, text in content.items():
+            (src / rel).write_bytes(text.encode().replace(b"\n", eol))
+        result = split.package_release(
+            packages_dir=src.parent, out_dir=tmp_path / platform, skip_web_build=True,
+            require_web_dist=True, plugins=["chat_dynamics"],
+        )
+        assert not result["errors"]
+        assert (src / "main.py").read_bytes() == b"# sample" + eol
+        with zipfile.ZipFile(result["packages"][name]["zip"]) as archive:
+            files = {p.removeprefix(name + "/"): archive.read(p) for p in archive.namelist()}
+        assert files["logo.png"] == binary
+        assert all(b"\r\n" not in data for path, data in files.items() if path != "logo.png")
+        builds.append(files)
+    assert builds[0] == builds[1]
+
+
 def test_release_split_catches_cross_plugin_import(tmp_path: Path) -> None:
     split = _load_tool("release_split")
     fake_pkgs = tmp_path / "packages"

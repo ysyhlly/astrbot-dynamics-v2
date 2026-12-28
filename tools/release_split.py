@@ -30,6 +30,7 @@ RELEASE_PLUGINS: dict[str, str] = {
 }
 
 REQUIRED_FILES = ("metadata.yaml", "_conf_schema.json", "requirements.txt", "main.py")
+TEXT_SUFFIXES = {".css", ".html", ".js", ".json", ".md", ".py", ".txt", ".yaml", ".yml"}
 IGNORE_DIRS = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "node_modules", ".git"}
 IGNORE_SUFFIXES = {
     ".pyc",
@@ -92,7 +93,14 @@ def _copy_plugin_tree(src_dir: Path, dst_dir: Path, *, exclude_top_dirs: tuple[s
             target.mkdir(parents=True, exist_ok=True)
         else:
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, target)
+            # Hash and zip the same LF text that the standalone Git repositories ship.
+            # A Windows checkout may mix CRLF sources and LF web assets.
+            if item.suffix.lower() in TEXT_SUFFIXES or item.name.endswith("LICENSE"):
+                data = item.read_bytes()
+                target.write_bytes(data if b"\0" in data else data.replace(b"\r\n", b"\n"))
+                shutil.copystat(item, target)
+            else:
+                shutil.copy2(item, target)
             copied += 1
     return copied
 
@@ -109,7 +117,9 @@ def _emit_astrbot_plugin_pages(src_dir: Path, dst_dir: Path, pkg_name: str) -> i
                 "title": "群间 · 控制面板",
                 "description": "群间系列 v2 统一控制面板",
             }
-            (page_dir / "_page.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            (page_dir / "_page.json").write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
+            )
             emitted += 1
     return emitted
 
@@ -233,7 +243,7 @@ def _stamp_packages(summary: dict[str, Any], out_dir: Path, image_host: str, tes
         folder = Path(info["dir"])
         stamp = {**manifest, "build_id": batch, "image_host": image_host, "tested_hosts": payload["tested_hosts"]}
         path = folder / "_build.json"
-        path.write_text(json.dumps(stamp, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        path.write_text(json.dumps(stamp, sort_keys=True, indent=2) + "\n", encoding="utf-8", newline="\n")
         info["files"] = len(manifest["files"]) + 1
         archive = Path(info["zip"])
         _zip_directory(folder, archive)
@@ -245,7 +255,7 @@ def _stamp_packages(summary: dict[str, Any], out_dir: Path, image_host: str, tes
                 raise ValueError(f"Packaged bytes differ from staging: {key}")
         manifest.update(stamp_sha256=_sha(path), zip_sha256=_sha(archive))
     dest = out_dir / "release-manifest.json"
-    dest.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    dest.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8", newline="\n")
     summary["manifest"] = str(dest)
 
 
