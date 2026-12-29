@@ -107,7 +107,7 @@ class DynamicsWorldPlugin(Star):
 
     @filter.command("书架", alias=["bookshelf", "小屋书架"])
     async def cabin_bookshelf_command(self, event: AstrMessageEvent):
-        async for res in self._yield_plain(event, lambda m: self.runtime.commands.cmd_cabin_bookshelf(persona_id=m[5])):
+        async for res in self._yield_plain(event, lambda m: self.runtime.commands.cmd_cabin_bookshelf(persona_id=m[5], umo=m[0], group_id=m[1], sender_id=m[2])):
             yield res
 
     @filter.command("群间世界", alias=["dworld"])
@@ -118,7 +118,7 @@ class DynamicsWorldPlugin(Star):
 
     @filter.command("安利", alias=["anli", "推荐"])
     async def cmd_anli(self, event: AstrMessageEvent):
-        async for res in self._yield_plain(event, lambda m: self.runtime.commands.cmd_anli(text=strip_cmd_prefix(event), sender_id=m[2], sender_name=m[3], group_id=m[1], persona_id=m[5])):
+        async for res in self._yield_plain(event, lambda m: self.runtime.commands.cmd_anli(text=strip_cmd_prefix(event), umo=m[0], sender_id=m[2], sender_name=m[3], group_id=m[1], persona_id=m[5])):
             yield res
 
     @filter.command("见闻退订")
@@ -145,7 +145,7 @@ class DynamicsWorldPlugin(Star):
 
     @filter.command("投递")
     async def cabin_deliver_command(self, event: AstrMessageEvent):
-        async for res in self._yield_plain(event, lambda m: self.runtime.commands.cmd_cabin_deliver(text=strip_cmd_prefix(event), sender_name=m[3], sender_id=m[2], persona_id=m[5], is_group=m[4], is_admin=m[6]), legacy=True):
+        async for res in self._yield_plain(event, lambda m: self.runtime.commands.cmd_cabin_deliver(text=strip_cmd_prefix(event), umo=m[0], sender_name=m[3], sender_id=m[2], persona_id=m[5], is_group=m[4], is_admin=m[6]), legacy=True):
             yield res
 
     @filter.command("浇水", alias=["water", "花园浇水"])
@@ -163,7 +163,8 @@ class DynamicsWorldPlugin(Star):
     @filter.llm_tool(name="get_dynamics_world_state")
     async def world_state_tool(self, event: AstrMessageEvent) -> str:
         """获取角色当前位置（居家房间或真实城市地点）、天气、路况、今日日程、随身物件与近况。"""
-        return self.runtime.commands.tool_get_world_state(persona_id=(await self._meta(event))[5])
+        m = await self._meta(event)
+        return self.runtime.commands.tool_get_world_state(persona_id=m[5], umo=m[0], sender_id=m[2])
 
     @filter.llm_tool(name="receive_gift_or_item")
     async def receive_gift_or_item_tool(self, event: AstrMessageEvent, title: str, message: str = "") -> str:
@@ -174,7 +175,7 @@ class DynamicsWorldPlugin(Star):
             message(string): 可选的附言或说明。
         """
         m = await self._meta(event)
-        return self.runtime.commands.tool_receive_gift_or_item(title=title, message=message, sender_name=m[3], sender_id=m[2], persona_id=m[5])
+        return self.runtime.commands.tool_receive_gift_or_item(umo=m[0], title=title, message=message, sender_name=m[3], sender_id=m[2], persona_id=m[5])
 
     deliver_cabin_mailbox_tool = receive_gift_or_item_tool
 
@@ -222,7 +223,7 @@ class DynamicsWorldPlugin(Star):
             query(string): 可选的关键词过滤。
         """
         m = await self._meta(event)
-        return self.runtime.commands.tool_query_horizons_topics(persona_id=m[5], group_id=m[1], query=query)
+        return self.runtime.commands.tool_query_horizons_topics(umo=m[0], sender_id=m[2], persona_id=m[5], group_id=m[1], query=query)
 
     @filter.llm_tool(name="recommend_horizon_content")
     async def recommend_horizon_content_tool(self, event: AstrMessageEvent, content: str) -> str:
@@ -232,7 +233,7 @@ class DynamicsWorldPlugin(Star):
             content(string): 链接、书名或想安利的主题说明。
         """
         m = await self._meta(event)
-        return self.runtime.commands.tool_recommend_horizon(content=content, sender_name=m[3], sender_id=m[2], group_id=m[1], persona_id=m[5])
+        return self.runtime.commands.tool_recommend_horizon(umo=m[0], content=content, sender_name=m[3], sender_id=m[2], group_id=m[1], persona_id=m[5])
 
 
 __all__ = ["DynamicsWorldPlugin", "DynamicsWorldRuntime"]

@@ -15,7 +15,7 @@ from chat_dynamics.services.host_adapter import build_reply_inputs
 from chat_dynamics.services.reply_tools import _reply_tools, _subset
 from dynamics_world.services.world_tools import run_tool_take_life_snapshot
 
-U = "夏目安安:GroupMessage:123"
+U = "test-bot:GroupMessage:123"
 PID = "wb_natsuume_anan"
 QUESTION = "安安平常穿什么"
 ANSWER = "吾辈在家基本就穿睡衣，出门喜欢宽宽松松的卫衣配阔腿裤"
@@ -208,6 +208,24 @@ def test_genuine_author_and_reply_edge_required(event):
     assert not prepare((ctx, dag, batch)).extra.get("_outfit_request")
 
 
+@pytest.mark.parametrize(
+    "session, platform, expected",
+    [("u_123", "test-bot", True), ("other_123", "test-bot", False), ("123", "other-bot", False)],
+)
+def test_outfit_requires_the_current_platform_and_sender_session(session, platform, expected):
+    ctx, dag, batch = case()
+    ctx.umo = dag.umo = f"test-bot:GroupMessage:{session}"
+    ctx.extra["event"] = NS(
+        unified_msg_origin=ctx.umo,
+        get_platform_id=lambda: platform,
+        get_group_id=lambda: "123",
+        get_sender_id=lambda: "u",
+    )
+    prepare((ctx, dag, batch))
+    assert bool(ctx.extra.get("_outfit_request")) is expected
+    assert bool(ctx.extra["image_attachments"]) is not expected
+
+
 @pytest.mark.parametrize("prefetch", [True, False])
 def test_real_scheduler_replays_burst_and_stages_one_image(tmp_path, prefetch):
     async def run():
@@ -242,7 +260,7 @@ def test_real_scheduler_replays_burst_and_stages_one_image(tmp_path, prefetch):
         sched.runtime_tuning.update(
             speculative_prefetch_enabled=prefetch,
             natural_dialogue_personas=[PID],
-            vision_provider="openai-responses/localhost-2/gpt-6.3-astra",
+            vision_provider="demo-reader/gpt-6.3-astra",
             media_privacy_strict=False,
             media_understand_reply_enabled=True,
             astra_vision_scope="groups",

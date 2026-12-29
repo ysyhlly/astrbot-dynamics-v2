@@ -29,6 +29,34 @@ class HorizonsRepository:
         self.interests = ReadingInterests(store)
         reading_sources.ensure_bindings(store)
 
+    def prune(self, persona_id: str, max_events: int, max_candidates: int, max_discussions: int) -> None:
+        with self.store.transaction() as conn:
+            conn.execute(
+                """DELETE FROM life_events WHERE persona_id = ? AND event_id NOT IN (
+                   SELECT event_id FROM life_events WHERE persona_id = ? ORDER BY occurred_at DESC LIMIT ?)""",
+                (persona_id, persona_id, max_events),
+            )
+            self._prune_sources(persona_id, max_candidates, max_discussions)
+
+    def _prune_sources(self, persona_id: str, max_candidates: int, max_discussions: int) -> None:
+        self.store.execute(
+            """DELETE FROM horizon_candidates AS c WHERE c.persona_id=? AND status!='new'
+               AND candidate_id NOT IN (SELECT candidate_id FROM horizon_candidates
+                    WHERE persona_id=? ORDER BY published_at DESC LIMIT ?)
+               AND NOT EXISTS (SELECT 1 FROM reading_notes n WHERE n.persona_id=c.persona_id
+                    AND n.candidate_id=c.candidate_id AND n.review_state IN ('approved','pending_review','held'))""",
+            (persona_id, persona_id, max_candidates),
+        )
+        self.store.execute(
+            """DELETE FROM discussion_topics AS d WHERE d.persona_id=? AND topic_id NOT IN (
+                SELECT topic_id FROM discussion_topics WHERE persona_id=? ORDER BY created_at DESC LIMIT ?)
+                AND NOT EXISTS (SELECT 1 FROM outreach_intents i WHERE i.persona_id=d.persona_id
+                    AND i.source='reading' AND i.status IN ('pending','deferred','claimed')
+                    AND coalesce(nullif(i.source_ref,''),i.source_event_id)=d.note_id)""",
+            (persona_id, persona_id, max_discussions),
+        )
+        self.store.execute("DELETE FROM discussion_rooms WHERE topic_id NOT IN (SELECT topic_id FROM discussion_topics)")
+
     def _row_to_source(self, r: dict[str, Any]) -> HorizonSource:
         return HorizonSource(
             source_id=r["source_id"], persona_id=r["persona_id"], provider_id=r["provider_id"],
@@ -97,7 +125,7 @@ class HorizonsRepository:
         )
         return (self._row_to_source(row), int(row["revision"])) if row else None
 
-    def commit_horizon_poll(self, src: HorizonSource, revision: int, candidates: list[HorizonCandidate]) -> bool:
+    def commit_horizon_poll(self, src: HorizonSource, revision: int, candidates: list[HorizonCandidate]) -> dict | None:
         # The cursor and its batch are one write. A stale worker cannot recreate
         # a source or import items after a toggle, edit or competing poll.
         with self.store.transaction() as conn:
@@ -109,10 +137,21 @@ class HorizonsRepository:
                  src.persona_id, src.source_id, revision, src.created_at),
             )
             if not updated.rowcount:
-                return False
+                return None
+            counts = {"inserted": 0, "updated": 0, "duplicate": 0}
             for candidate in candidates:
-                self.upsert_candidate(candidate)
-            return True
+                previous = conn.execute(
+                    "SELECT revision FROM horizon_candidates WHERE persona_id=? AND source_id=? AND external_id=?",
+                    (candidate.persona_id, candidate.source_id, candidate.external_id),
+                ).fetchone()
+                result = self.upsert_candidate(candidate)
+                if previous is None:
+                    counts["inserted"] += 1
+                elif previous["revision"] != result.revision:
+                    counts["updated"] += 1
+                else:
+                    counts["duplicate"] += 1
+            return counts
 
     def upsert_candidate(self, cand: HorizonCandidate) -> HorizonCandidate:
         self.store.execute(
@@ -169,7 +208,9 @@ class HorizonsRepository:
             "WHERE c.candidate_id=? AND n.review_state IN ('approved','pending_review','held')", (candidate_id,),
         )
         for row in rows:
-            note = ReadingNote(**row)
+            note = self.get_note(row["persona_id"], row["note_id"])
+            if note is None:
+                continue
             note.review_state, note.review_reason = "revoked", "候选已撤销"
             self.save_note(note)
 
@@ -209,7 +250,9 @@ class HorizonsRepository:
             (book_id, cursor),
         )
         for row in rows:
-            note = ReadingNote(**row)
+            note = self.get_note(row["persona_id"], row["note_id"])
+            if note is None:
+                continue
             note.review_state, note.review_reason = "revoked", "书籍已移除或进度已回退"
             self.save_note(note)
 
@@ -220,6 +263,8 @@ class HorizonsRepository:
                 return False
             conn.execute("DELETE FROM reading_notes WHERE note_id=?", (note_id,))
             self._withdraw_note(row["persona_id"], note_id, deleted=True)
+            self.store.execute("DELETE FROM reading_visibility WHERE note_id=?", (note_id,))
+            self.store.update_reading_proposal(note_id)
             if row["source_kind"] == "ebook":
                 self.books.note_changed(row["persona_id"], row["candidate_id"], note_id, deleted=True)
             return True
@@ -328,12 +373,19 @@ class HorizonsRepository:
             if previous and (status == "dropped" or chapter_index < previous["chapter_index"]):
                 self._withdraw_chapters(book_id, 0 if status == "dropped" else chapter_index)
 
+    @staticmethod
+    def _note(row: dict) -> ReadingNote:
+        return ReadingNote(**{k: v for k, v in row.items() if v is not None})
+
     def get_note(self, persona_id: str, note_id: str) -> ReadingNote | None:
         row = self.store.fetchone(
             "SELECT * FROM reading_notes WHERE persona_id = ? AND note_id = ?",
             (persona_id, note_id),
         )
-        return ReadingNote(**row) if row else None
+        if not row:
+            return None
+        scope = self.store.fetchone("SELECT * FROM reading_visibility WHERE note_id=? AND persona_id=?", (note_id, persona_id))
+        return self._note({**row, **(scope or {})})
 
     def save_note(self, note: ReadingNote) -> ReadingNote:
         with self.store.transaction() as conn:
@@ -350,6 +402,10 @@ class HorizonsRepository:
                     note.fact_kind, note.created_at, note.candidate_revision, note.chapter_number, note.chapter_total,
                 ),
             )
+            conn.execute(
+                "INSERT OR REPLACE INTO reading_visibility VALUES (?,?,?,?,?)",
+                (note.note_id, note.persona_id, note.visibility, note.origin_umo, note.origin_sender),
+            )
             if previous and previous.review_state == "approved" and note.review_state != "approved":
                 self._withdraw_note(note.persona_id, note.note_id)
             elif previous and (previous.title, previous.digest, previous.reflection) != (note.title, note.digest, note.reflection):
@@ -364,14 +420,14 @@ class HorizonsRepository:
         return note
 
     def list_notes(self, persona_id: str, *, review_state: str = "", limit: int = 40) -> list[ReadingNote]:
-        sql = "SELECT * FROM reading_notes WHERE persona_id = ?"
+        sql = "SELECT n.*,v.visibility,v.origin_umo,v.origin_sender FROM reading_notes n LEFT JOIN reading_visibility v USING(note_id,persona_id) WHERE n.persona_id = ?"
         params: list[Any] = [persona_id]
         if review_state:
             sql += " AND review_state = ?"
             params.append(review_state)
         sql += " ORDER BY created_at DESC LIMIT ?"
         params.append(max(1, min(limit, 200)))
-        return [ReadingNote(**r) for r in self.store.fetchall(sql, params)]
+        return [self._note(r) for r in self.store.fetchall(sql, params)]
 
     def count_notes_since(self, persona_id: str, since_ts: float) -> int:
         row = self.store.fetchone(
@@ -402,7 +458,8 @@ class HorizonsRepository:
             """SELECT i.* FROM staged_interests i WHERE i.persona_id=? AND NOT EXISTS (
                    SELECT 1 FROM horizon_interest_sources s WHERE s.interest_id=i.interest_id
                      AND s.note_id IS NOT NULL AND NOT EXISTS (
-                         SELECT 1 FROM reading_notes n WHERE n.persona_id=i.persona_id
+                         SELECT 1 FROM reading_notes n LEFT JOIN reading_visibility v USING(note_id,persona_id)
+                          WHERE coalesce(v.visibility,'public')='public' AND n.persona_id=i.persona_id
                            AND n.note_id=s.note_id AND n.review_state='approved'
                      )
                ) ORDER BY i.last_reinforced_at DESC LIMIT 30""",
@@ -415,6 +472,7 @@ class HorizonsRepository:
             old = self.store.fetchone("SELECT * FROM discussion_topics WHERE topic_id=?", (disc.topic_id,))
             if old:
                 reading_sources.cancel_topic(self.store, old)
+            self.store.execute("INSERT OR REPLACE INTO discussion_rooms VALUES (?,?)", (disc.topic_id, disc.target_umo))
             disc.revision = new_uid("rev_")
             self.store.execute(
                 "INSERT OR REPLACE INTO discussion_topics(topic_id,persona_id,group_id,note_id,topic,question,"
@@ -425,7 +483,7 @@ class HorizonsRepository:
         return disc
 
     def list_discussions(self, persona_id: str, *, group_id: str = "", status: str = "open") -> list[DiscussionTopic]:
-        sql = """SELECT d.* FROM discussion_topics d WHERE d.persona_id = ? AND
+        sql = """SELECT d.*,coalesce(r.umo,'') AS target_umo FROM discussion_topics d LEFT JOIN discussion_rooms r USING(topic_id) WHERE d.persona_id = ? AND
                  (d.note_id='' OR EXISTS (SELECT 1 FROM reading_notes n WHERE n.note_id=d.note_id
                   AND n.persona_id=d.persona_id AND n.review_state='approved'))"""
         params: list[Any] = [persona_id]

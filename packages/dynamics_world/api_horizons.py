@@ -8,11 +8,14 @@ from collections.abc import Callable
 from typing import Any
 
 from chat_dynamics.sdk import ExtensionHandle
+from chat_dynamics.sdk.growth import group_id as room_id
+from chat_dynamics.sdk.growth import group_scope
 
 from .defaults import API_PREFIX, BOOK_STATUSES, HORIZON_SLOT_ID
 from .models import DiscussionTopic, StagedInterest
 from .services import HORIZON_SOURCE_TEMPLATES, HorizonsService
 from .services.autonomy_reading import read_for_autonomy
+from .services.visibility import publish
 
 
 def _merge(params: dict[str, Any] | None, body: dict[str, Any] | None, kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -112,7 +115,7 @@ class HorizonsAPIHandlers:
                 raise KeyError("Horizon source not found")
             return {"ok": True, "data": updated}
         if action == "poll":
-            return {"ok": True, "data": await self.horizons.poll_persona_sources(pid, force=True)}
+            return {"ok": True, "data": await self.horizons.poll_persona_sources(pid, force=True, source_id=str(b.get("source_id") or ""))}
         src = self.horizons.add_source(
             pid,
             source_kind=str(b.get("source_kind") or "rss"),
@@ -134,9 +137,18 @@ class HorizonsAPIHandlers:
         q, b = _merge(params, body, kwargs)
         return {"ok": True, "data": {"items": self.horizons.store.list_books(self._resolve_pid(q, b))}}
 
+    def _check_book_owner(self, q: dict, b: dict, book_id: str) -> None:
+        if "persona_id" in q or "persona_id" in b:
+            owner = self.horizons.store.fetchone(
+                "SELECT persona_id FROM horizon_books WHERE book_id=?", (book_id,)
+            )
+            if not owner or owner["persona_id"] != self._resolve_pid(q, b):
+                raise KeyError(f"Book not found: {book_id}")
+
     async def list_book_chapters(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
         book_id = str(q.get("book_id") or b.get("book_id") or "").strip()
+        self._check_book_owner(q, b, book_id)
         meta = self.horizons.store.get_book_chapters_meta(book_id)
         if meta is None:
             raise KeyError(f"Book not found: {book_id}")
@@ -145,6 +157,7 @@ class HorizonsAPIHandlers:
     async def get_book_chapter(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _merge(params, body, kwargs)
         book_id = str(q.get("book_id") or b.get("book_id") or "").strip()
+        self._check_book_owner(q, b, book_id)
         index = _as_int(q.get("index") if q.get("index") is not None else b.get("index"), 0)
         ch = self.horizons.store.get_book_chapter(book_id, index)
         if ch is None:
@@ -261,6 +274,10 @@ class HorizonsAPIHandlers:
         q, b = _merge(params, body, kwargs)
         pid = self._resolve_pid(q, b)
         action = str(b.get("action") or "read_now")
+        if action == "publish":
+            if b.get("confirm_public") is not True:
+                raise ValueError("请单独确认向其他会话公开此笔记")
+            return {"ok": True, "data": publish(self.horizons.store, pid, str(b.get("note_id") or ""))}
         if action == "review":
             updated = self.horizons.review_note(
                 pid, str(b.get("note_id") or ""), state=str(b.get("state") or "approved"), reason=str(b.get("reason") or "")
@@ -310,8 +327,14 @@ class HorizonsAPIHandlers:
         question = str(b.get("question") or "").strip()[:120]
         if not question:
             raise ValueError("待讨论问题不能为空")
+        gid = str(b.get("group_id") or "").strip()
+        target = str(b.get("umo") or "").strip()
+        if group_scope(gid):
+            target, gid = gid, room_id(gid)
+        if target and not group_scope(target, gid):
+            raise ValueError("请核对群号与目标会话")
         disc = self.horizons.store.save_discussion(DiscussionTopic(
-            persona_id=pid, group_id=str(b.get("group_id") or "").strip(),
+            persona_id=pid, group_id=gid or (room_id(target) if target else ""), target_umo=target,
             note_id=str(b.get("note_id") or ""), topic=str(b.get("topic") or "随想")[:40], question=question,
         ))
         return {"ok": True, "data": disc.to_dict()}

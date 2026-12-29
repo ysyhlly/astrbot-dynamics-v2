@@ -17,7 +17,7 @@ from chat_dynamics.services.host_adapter import generate_host_reply
 from chat_dynamics.services.image_context import prepare_reply_image_context
 from chat_dynamics.services.local_tasks import MODEL, QWEN
 
-ROOM = "夏目安安:GroupMessage:g"
+ROOM = "bot-test:GroupMessage:g"
 TUNING = dict(vision_provider=QWEN, media_input_mode="host", media_understand_reply_enabled=True, media_privacy_strict=False)
 DEST = "目的地北站"
 SEEN = "票面印着终点南站"

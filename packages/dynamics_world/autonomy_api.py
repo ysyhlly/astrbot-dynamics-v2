@@ -51,6 +51,9 @@ class WorldAutonomyAPI:
         self.goals = GoalBook(self.store)
         self.life = LifeBook(clock, subsystems, config_service) if subsystems and config_service else None
 
+    def _disabled(self) -> bool:
+        return self.horizons is not None and not self.horizons.world_enabled
+
     def _pid(self, q: dict[str, Any], b: dict[str, Any]) -> str:
         raw = str(b.get("persona_id") or q.get("persona_id") or "").strip()
         personas = self.store.list_personas()
@@ -101,6 +104,8 @@ class WorldAutonomyAPI:
     async def get_state(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _inputs(params, body, kwargs)
         pid = self._pid(q, b)
+        if self._disabled():
+            return {"ok": False, "reason": "world_disabled"}
         return {"ok": True, "data": self._state_payload(pid, time.time())}
 
     async def post_state(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
@@ -127,6 +132,8 @@ class WorldAutonomyAPI:
     async def list_intents(self, params: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         q, b = _inputs(params, body, kwargs)
         pid = self._pid(q, b)
+        if q.get("for_autonomy") and self._disabled():
+            return {"ok": True, "data": {"items": [], "persona_id": pid}}
         raw_status = str(q.get("status") or "").strip()
         statuses = [s.strip() for s in raw_status.split(",") if s.strip()] if raw_status else None
         limit = max(1, min(500, int(q.get("limit") or 100)))
@@ -171,6 +178,8 @@ class WorldAutonomyAPI:
         now = time.time()
         action = str(b.get("action") or "create").strip().lower()
         intent_id = str(b.get("intent_id") or "").strip()
+        if action in {"claim", "check"} and self._disabled():
+            return {"ok": False, "error": "world_disabled"}
         if action in {"expire_due", "recover_stale"}:
             delivered = ()
             if kwargs.get("receipt") is SCHEDULER_RECEIPT:

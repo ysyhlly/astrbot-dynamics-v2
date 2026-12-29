@@ -376,6 +376,31 @@ def test_persisted_images_survive_restart_and_inspect_tool_fetches_them(tmp_path
     asyncio.run(_run())
 
 
+def test_native_image_route_and_disabled_reader_do_not_share_attachments() -> None:
+    calls = []
+
+    async def chat(prompt, **kwargs):
+        calls.append(kwargs)
+        return "已收到图片"
+
+    def respond(tuning):
+        ctx = ReplyContext("自定义平台:GroupMessage:G", "G", "persona", "图里写了什么？", "user")
+        ctx.extra.update(
+            image_attachments=[{"file_path": "sample.png"}],
+            _image_context={"current_anchors": ["#1"], "attached_count": 1},
+            _vision_tuning=tuning,
+        )
+        return asyncio.run(generate_host_reply(SimpleNamespace(), SimpleNamespace(chat=chat), ctx,
+                                               configured_provider_id="standard-reader"))
+
+    assert respond({}) == "已收到图片"
+    assert calls[0]["provider_id"] == "standard-reader" and calls[0]["image_urls"] == ["sample.png"]
+    disabled = dict(vision_provider="custom-vision", astra_vision_scope="off",
+                    media_privacy_strict=False, media_understand_reply_enabled=True)
+    assert "不细看" in respond(disabled)
+    assert len(calls) == 1
+
+
 def test_multi_speaker_ambient_whitelists_only_inspect_recent_images() -> None:
     async def _run() -> None:
         captured: dict[str, Any] = {}

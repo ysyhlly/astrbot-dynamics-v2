@@ -7,11 +7,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 from chat_dynamics.sdk import model_profiles, register_extension, reset_hub
-from chat_dynamics.services.astra_vision import PROVIDER as ASTRA
 from chat_dynamics.services.host_gateway_binding import bind_host_llm_gateway
 from visual_media.models import StickerEntry
 from visual_media.runtime import VisualMediaRuntime
 
+ASTRA = "openai-responses/gpt-6.3-astra"
 LOCAL = model_profiles.DEFAULT_ID
 PREFIX = "/api/dynamics/visual"
 
@@ -99,12 +99,13 @@ def test_unsuitable_legacy_config_no_downstream_images_or_redraw(visual, force):
     asyncio.run(run())
 
 
-def test_host_default_denied_by_host_keeps_output_and_reports_unknown(visual):
+@pytest.mark.parametrize("provider_id", [ASTRA, "custom-image-id"])
+def test_host_default_denied_by_host_keeps_output_and_reports_unknown(visual, provider_id):
     rt, hub = visual
     rt.update_config({"character_check_provider": ""})
     host = SimpleNamespace(llm_generate=AsyncMock(side_effect=AssertionError("must not fall back")))
-    bind_host_llm_gateway(host, hub.llm, lambda: SimpleNamespace(reply_provider=ASTRA),
-                          get_tuning=lambda: {"vision_provider": ASTRA})
+    bind_host_llm_gateway(host, hub.llm, lambda: SimpleNamespace(reply_provider=provider_id),
+                          get_tuning=lambda: {"vision_provider": provider_id})
     job = asyncio.run(rt.generation.submit_job(prompt="portrait", character_key="hero"))
     assert job.status == "completed" and job.output_paths
     assert job.check_result["status"] == "unknown"

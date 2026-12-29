@@ -63,6 +63,13 @@ const emit = defineEmits<{
   refresh: [];
 }>();
 
+function requestPersona(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const next = select.value;
+  select.value = props.personaId;
+  emit("update:personaId", next);
+}
+
 const CLOCK_STATE_LABELS: Record<string, string> = {
   awake: "清醒活跃",
   busy: "忙碌中",
@@ -221,7 +228,7 @@ const monogram = computed(() => (props.characterName || props.personaId || "世"
     <!-- Foreground Interactive Stage Overlay -->
     <div class="cabin-stage-content stack" style="gap: 14px">
       <div class="row-between" style="align-items: flex-start; flex-wrap: wrap; gap: 12px">
-        <div class="row" style="gap: 14px; align-items: flex-start; min-width: 0; flex: 1">
+        <div class="stage-identity">
           <div class="stage-avatar">{{ monogram }}</div>
           <div style="min-width: 0; flex: 1">
             <div class="row" style="gap: 8px; flex-wrap: wrap">
@@ -241,19 +248,20 @@ const monogram = computed(() => (props.characterName || props.personaId || "世"
         </div>
 
         <!-- Persona Switcher + Clock Actions -->
-        <div class="row" style="flex-wrap: wrap; align-items: center">
+        <div class="row stage-actions">
           <select
             v-if="availablePersonas.length"
             :value="personaId"
             class="stage-select"
-            @change="emit('update:personaId', ($event.target as HTMLSelectElement).value)"
+            aria-label="切换角色"
+            @change="requestPersona"
           >
             <option v-for="pid in availablePersonas" :key="pid" :value="pid">{{ pid }}</option>
           </select>
           <button type="button" class="stage-btn is-primary" @click="emit('tick')">
             <AppIcon name="clock" :size="13" /> 推进时钟
           </button>
-          <button type="button" class="stage-btn" :disabled="loading" @click="emit('refresh')">
+          <button type="button" class="stage-btn" aria-label="刷新世界总览" :disabled="loading" @click="emit('refresh')">
             <AppIcon name="refresh" :size="13" />
           </button>
         </div>
@@ -296,6 +304,35 @@ const monogram = computed(() => (props.characterName || props.personaId || "世"
 .cabin-stage-content {
   position: relative;
   z-index: 2;
+}
+
+.stage-identity {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 14px;
+  flex: 1 1 340px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.stage-actions {
+  flex-wrap: wrap;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.stage-select, .stage-pill {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  .cabin-stage { padding: 16px; }
+  .stage-actions { width: 100%; }
+  .stage-actions .stage-select { flex: 1 1 100px; min-width: 0; }
+  .stage-actions .stage-btn, .stage-actions .stage-select { min-height: 40px; }
+  .stage-identity { gap: 10px; }
+  .stage-identity .stage-avatar { width: 40px; height: 40px; font-size: 18px; }
 }
 
 .stage-avatar {

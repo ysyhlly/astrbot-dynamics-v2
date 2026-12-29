@@ -88,11 +88,12 @@ function isInstalled(id: string) {
   return ["__extensions__", "__config_console__"].includes(id) ||
     [...officialTabs.value, ...extensionTabs.value].some(tab => tab.tab_id === id);
 }
+// Resolve a direct bookmark before mounting a default page and starting its queries.
+watch(offlineMockMode, mock => { if (stopNavigation) resetNavigation(mock); });
 watch(capabilities, cap => {
   if (!cap || stopNavigation) return;
   stopNavigation = startNavigation(window, isInstalled, offlineMockMode.value);
-}, { flush: "post" });
-watch(offlineMockMode, mock => { if (stopNavigation) resetNavigation(mock); });
+});
 watch(navigationEpoch, () => { viewRefreshKey.value++; });
 
 async function go(to: Destination) {

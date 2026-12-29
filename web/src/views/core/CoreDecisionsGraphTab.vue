@@ -1089,7 +1089,7 @@ onMounted(reloadAll);
                 结论：{{ formatDecisionAction(replayResult.current?.decision?.action, replayResult.current?.decision?.should_reply).text }}
                 （p={{ Number(replayResult.current?.decision?.join_probability ?? 0).toFixed(2) }}）
               </div>
-              <div class="muted">防抖 {{ replayResult.current?.debounce_ms ?? 0 }}ms · 总耗时 {{ replayResult.current?.total_ms ?? 0 }}ms</div>
+              <div class="muted">单条消息预估防抖 {{ replayResult.current?.debounce_ms ?? 0 }}ms · 含模拟打字 {{ replayResult.current?.total_ms ?? 0 }}ms</div>
               <div class="muted">{{ replayResult.current?.decision?.reason || "—" }}</div>
             </div>
             <div class="diff-pane is-after stack" style="gap: 6px">
@@ -1099,7 +1099,7 @@ onMounted(reloadAll);
                 结论：{{ formatDecisionAction(replayResult.draft?.decision?.action, replayResult.draft?.decision?.should_reply).text }}
                 （p={{ Number(replayResult.draft?.decision?.join_probability ?? 0).toFixed(2) }}）
               </div>
-              <div class="muted">防抖 {{ replayResult.draft?.debounce_ms ?? 0 }}ms · 总耗时 {{ replayResult.draft?.total_ms ?? 0 }}ms</div>
+              <div class="muted">单条消息预估防抖 {{ replayResult.draft?.debounce_ms ?? 0 }}ms · 含模拟打字 {{ replayResult.draft?.total_ms ?? 0 }}ms</div>
               <div class="muted">{{ replayResult.draft?.decision?.reason || "—" }}</div>
             </div>
           </div>

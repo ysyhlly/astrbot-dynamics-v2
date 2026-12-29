@@ -1,4 +1,4 @@
-import { ref } from "vue";
+import { ref, shallowRef } from "vue";
 import { apiGet, apiPost } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { useLatestRequest } from "@/composables/useLatestRequest";
@@ -70,7 +70,7 @@ function auditFailures(entries: Audit[], room: string) {
 }
 
 export function useReviewBatch(props: { umo: string; apiPrefix: string }) {
-  const failures = ref<Failure[]>([]);
+  const failures = shallowRef<Failure[]>([]);
   const resultText = ref("");
   const auditWarning = ref("");
   const beginAudit = useLatestRequest();

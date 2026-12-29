@@ -177,7 +177,7 @@ class WorldContextBuilder:
         self,
         persona_id: str,
         *,
-        sender_name: str = "",
+        sender_name: str = "", umo: str = "", sender_id: str = "",
         text: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
@@ -253,11 +253,13 @@ class WorldContextBuilder:
         if clean_sender or raw_text:
             matcher = getattr(self.subsystems, "match_relevant_keepsakes", None)
             if callable(matcher):
-                matched_ks = matcher(persona_id, sender_name=clean_sender, text=raw_text, now=ts, limit=2)
+                matched_ks = matcher(persona_id, umo=umo, sender_id=sender_id, sender_name=clean_sender, text=raw_text, now=ts, limit=2)
                 for ks in matched_ks:
                     title = str(ks.get("title") or "").strip()
                     ks_sender = str(ks.get("sender") or "").strip()
-                    sender_hit = bool(clean_sender_low and ks_sender and clean_sender_low == ks_sender.lower())
+                    sender_hit = ks.get("match_reason") == "sender" and (
+                        bool(ks.get("origin_sender")) or clean_sender_low == ks_sender.lower()
+                    )
                     text_hit = bool(raw_text and title and title.lower() in low_text)
                     if sender_hit or text_hit:
                         _add_hook(f"{ks_sender}送的{title}" if ks_sender else title)
@@ -276,7 +278,7 @@ class WorldContextBuilder:
                             _add_hook(str(ev_txt)[:28])
                             break
                 for ev in self.clock.list_events(persona_id, limit=6):
-                    if str(ev.get("kind", "")).startswith(("autonomy.life_", "clock.transition")):
+                    if str(ev.get("kind", "")).startswith(("autonomy.life_", "clock.transition", "horizons.read")):
                         continue
                     if (ts - float(ev.get("occurred_at") or 0.0)) > 86400.0:
                         continue
@@ -304,7 +306,7 @@ class WorldContextBuilder:
         self,
         persona_id: str,
         *,
-        sender_name: str = "",
+        sender_name: str = "", umo: str = "", sender_id: str = "",
         trigger_text: str = "",
         history: list[dict[str, Any]] | None = None,
         now: float | None = None,
@@ -383,7 +385,7 @@ class WorldContextBuilder:
         # 2a. Matched keepsakes (sender match, text keyword match, or newly received within 48h)
         matcher = getattr(self.subsystems, "match_relevant_keepsakes", None)
         if callable(matcher):
-            matched_ks = matcher(persona_id, sender_name=sender_name, text=scan_text, now=ts, limit=2)
+            matched_ks = matcher(persona_id, umo=umo, sender_id=sender_id, sender_name=sender_name, text=scan_text, now=ts, limit=2)
             for ks in matched_ks:
                 title = str(ks.get("title") or "").strip()
                 if not title:
@@ -425,7 +427,7 @@ class WorldContextBuilder:
                 if occurred <= 0 or (ts - occurred) > 86400.0:
                     continue
                 kind = str(ev.get("kind") or "").strip().lower()
-                if kind.startswith("autonomy.life_") or kind in {"clock.tick", "clock.transition", "persona.changed", "system"}:
+                if kind.startswith("autonomy.life_") or kind in {"clock.tick", "clock.transition", "persona.changed", "system", "horizons.read"}:
                     continue
                 title = str(ev.get("title") or "").strip()
                 if not title:

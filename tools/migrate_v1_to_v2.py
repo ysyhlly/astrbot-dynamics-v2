@@ -56,7 +56,7 @@ from tools.v1_config import (
     save_file_overrides,
 )
 from tools.v1_memories import migrate_memories
-from tools.v1_memory_config import memory_config_plan
+from tools.v1_memory_config import _flag, memory_config_plan
 from tools.v1_projects import _extract_world_works_and_notes, repair_positional_links, reuse_positional_stories
 from tools.v1_worldbook import worldbook_rows
 
@@ -239,6 +239,23 @@ def _extract_first_api_key(obj: dict[str, Any]) -> str:
     return ""
 
 
+def _legacy_switch(value: Any, key: str, report: dict, *, invalid: bool = False) -> bool:
+    parsed = _flag(value)
+    if parsed is not None:
+        return parsed
+    counts = report.setdefault("invalid_switches", {})
+    counts[key] = counts.get(key, 0) + 1
+    return invalid
+
+
+def _normalize_switches(values: dict, defaults: dict, report: dict) -> None:
+    # Match the normal World and Visual importers for malformed, explicitly supplied flags.
+    opt_in = {"enabled", "enable_idle_reading", "auto_collect_stickers", "enable_embedding_search", "character_check_enabled"}
+    for key in values.keys() & defaults.keys():
+        if isinstance(defaults[key], bool):
+            values[key] = _legacy_switch(values[key], key, report, invalid=False if key in opt_in else defaults[key])
+
+
 def _extract_v1_visual_provider_config(gen: dict[str, Any]) -> dict[str, str]:
     """Extract image provider/base/key/model from real v1 `provider_overrides` or legacy flat `provider_settings`."""
     gen_ps = gen.get("provider_settings") if isinstance(gen.get("provider_settings"), dict) else {}
@@ -251,11 +268,9 @@ def _extract_v1_visual_provider_config(gen: dict[str, Any]) -> dict[str, str]:
     if not isinstance(overrides, list):
         overrides = gen.get("provider_overrides")
     if isinstance(overrides, list):
-        dict_entries = [e for e in overrides if isinstance(e, dict)]
+        dict_entries = [e for e in overrides if isinstance(e, dict) and _flag(e.get("enabled", True))]
         chosen: dict[str, Any] | None = None
         for predicate in (
-            lambda e: bool(e.get("enabled", True)) and bool(_extract_first_api_key(e)),
-            lambda e: bool(e.get("enabled", True)) and bool(e.get("provider") or e.get("provider_id") or e.get("type") or e.get("name")),
             lambda e: bool(_extract_first_api_key(e)),
             lambda e: bool(e.get("provider") or e.get("provider_id") or e.get("type") or e.get("name")),
         ):
@@ -380,8 +395,8 @@ def _supplement_all_configs(
                 elif domain == "visual":
                     memes = raw.get("memes") if isinstance(raw.get("memes"), dict) else {}
                     gen = raw.get("generation") if isinstance(raw.get("generation"), dict) else {}
-                    if "steal_meme" in memes:
-                        v1_flat["auto_collect_stickers"] = bool(memes["steal_meme"])
+                    if "steal_meme" in memes or "auto_collect" in memes:
+                        v1_flat["auto_collect_stickers"] = memes.get("steal_meme", memes.get("auto_collect"))
                     prov_cfg = _extract_v1_visual_provider_config(gen)
                     if prov_cfg:
                         v1_flat.update(prov_cfg)
@@ -394,7 +409,7 @@ def _supplement_all_configs(
                             v1_flat[f"inject_{ik}"] = iv
                     if is_horizons:
                         if "enabled" in raw:
-                            v1_flat["enable_idle_reading"] = bool(raw["enabled"])
+                            v1_flat["enable_idle_reading"] = raw["enabled"]
                         if "sessions" in raw:
                             v1_flat["horizons_sessions"] = raw["sessions"]
                         if "model_timeout" in raw:
@@ -417,11 +432,14 @@ def _supplement_all_configs(
         db_path = _target_db_path(v2_root, domain, astrbot_layout)
         native = read_config(cfg_file)
         overrides = _read_v2_runtime_config_ro(domain, db_path)
+        switch_report = {}
+        _normalize_switches(v1_flat, mgr.defaults(), switch_report)
         merged, filled = _merge_non_clobbering_config(
             mgr, native, v1_flat, overrides=overrides, mirror_steam=domain == "steam",
         )
         matched = sum(1 for k in mgr.defaults() if k in v1_flat)
         stats[domain] = {"matched_keys": matched, "filled_non_default": filled, "total_schema_keys": mgr.total_keys}
+        stats[domain].update(switch_report)
         if domain == "steam" and steam_stats is not None:
             steam_stats.update(config_migrated=True, config_filled_non_default=filled,
                                secrets_preserved=sorted(k for k in mgr.secret_keys if merged.get(k)))
@@ -434,6 +452,17 @@ def _supplement_all_configs(
             elif domain in {"visual", "steam"}:
                 save_file_overrides(db_path, domain, overrides, mgr)
     return stats
+
+
+def _reserve_backup(path: Path, *, custom: bool) -> Path:
+    """Claim an exclusive location, keeping earlier attempts including partial copies intact."""
+    try:
+        path.mkdir(parents=True, exist_ok=False)
+        return path
+    except FileExistsError:
+        parent = path if custom else path.parent
+        prefix = "pre_migrate_" if custom else path.name + "_"
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
 
 
 def _backup_existing(v2_root: Path, backup_dir: Path | None) -> Path | None:
@@ -450,7 +479,7 @@ def _backup_existing(v2_root: Path, backup_dir: Path | None) -> Path | None:
     ]
     if not base_targets:
         return None
-    dest.mkdir(parents=True, exist_ok=True)
+    dest = _reserve_backup(dest, custom=backup_dir is not None)
     for src in base_targets:
         dst = dest / src.relative_to(v2_root)
         dst.parent.mkdir(parents=True, exist_ok=True)
@@ -485,6 +514,7 @@ def _existing_ledger_keys(db_path: Path) -> set[str]:
 
 
 def _migrate_core(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: bool) -> dict[str, Any]:
+    from chat_dynamics.models import CoreConfig
     from chat_dynamics.store.session_store import CoreSessionStore
 
     stats: dict[str, Any] = {"config_migrated": False, "config_keys": 0, "skipped_legacy_keys": 0}
@@ -505,6 +535,7 @@ def _migrate_core(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout: b
         return stats
     direct_keys = core_native_keys()
     migrated: dict[str, Any] = {k: raw[k] for k in direct_keys if k in raw}
+    _normalize_switches(migrated, CoreConfig().to_dict(), stats)
     if not migrated.get("decision_provider") and raw.get("decision_llm_provider") and migrated.get("participation_backend") == "llm":
         migrated["decision_provider"] = raw["decision_llm_provider"]
     pk = _normalize_presence_knob(migrated.get("presence_knob"), raw.get("reply_probability_threshold"))
@@ -860,7 +891,7 @@ def _supplement_world_v4(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_la
                             rstate = {k: v for k, v in rdata.items() if k not in {"id", "card_id", "name", "enabled", "profile"}}
                             residents_rows.append((
                                 str(rdata.get("id") or rid), pid, str(rdata.get("card_id") or ""),
-                                str(rdata.get("name") or rid), int(bool(rdata.get("enabled", True))),
+                                str(rdata.get("name") or rid), int(_legacy_switch(rdata.get("enabled", True), "resident", stats)),
                                 _dumps(prof), _dumps(rstate), _to_epoch(rdata.get("updated_at")),
                             ))
                     inv_map = doc.get("invitations")
@@ -1793,7 +1824,7 @@ def _migrate_world(
                                             str(d.get("name") or sk),
                                             str(d.get("config_json") or "{}"),
                                             str(d.get("cursor_json") or "{}"),
-                                            int(d.get("enabled") if d.get("enabled") is not None else 1),
+                                            int(_legacy_switch(d.get("enabled") if d.get("enabled") is not None else 1, "source", stats)),
                                             _to_epoch(d.get("cooldown_until"), 0.0),
                                             _to_epoch(d.get("last_poll_at"), 0.0),
                                             str(d.get("last_error") or ""),
@@ -1997,7 +2028,7 @@ def _migrate_world(
         if w_cfg:
             wc = _loads(w_cfg.read_text(encoding="utf-8-sig"), {})
             if "enabled" in wc:
-                merged["enabled"] = bool(wc["enabled"])
+                merged["enabled"] = _legacy_switch(wc["enabled"], "enabled", stats)
             if "max_entries" in wc:
                 merged["worldbook_max_entries"] = _safe_int(wc["max_entries"], 12)
             if "max_inject_chars" in wc:
@@ -2008,7 +2039,7 @@ def _migrate_world(
         if h_cfg:
             hc = _loads(h_cfg.read_text(encoding="utf-8-sig"), {})
             if "enabled" in hc:
-                merged["enable_idle_reading"] = bool(hc["enabled"])
+                merged["enable_idle_reading"] = _legacy_switch(hc["enabled"], "enable_idle_reading", stats)
             if "sessions" in hc:
                 merged["horizons_sessions"] = hc["sessions"]
             if "model_timeout" in hc:
@@ -2130,7 +2161,7 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                                             str(data.get("appearance") or ""),
                                             str(data.get("style") or ""),
                                             _dumps(data.get("references") or []),
-                                            int(bool(data.get("isolate_references", False))),
+                                            int(_legacy_switch(data.get("isolate_references", False), "isolate_references", stats, invalid=True)),
                                             time.time(),
                                         ),
                                     )
@@ -2170,9 +2201,9 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
                                             str(d.get("scope") or "default"),
                                             str(d.get("member") or ""),
                                             str(data.get("frequency") or "auto"),
-                                            int(bool(data.get("allow_stickers", True))),
-                                            int(bool(data.get("allow_generation", True))),
-                                            int(bool(data.get("auto_collect", False))),
+                                            int(_legacy_switch(data.get("allow_stickers", True), "allow_stickers", stats)),
+                                            int(_legacy_switch(data.get("allow_generation", True), "allow_generation", stats)),
+                                            int(_legacy_switch(data.get("auto_collect", False), "auto_collect", stats)),
                                             float(data.get("cooldown_seconds") or 120.0),
                                             str(data.get("preferred_character") or ""),
                                             _to_epoch(d.get("updated")),
@@ -2297,15 +2328,15 @@ def _migrate_visual(v1_root: Path, v2_root: Path, dry_run: bool, astrbot_layout:
             media = vc.get("media") if isinstance(vc.get("media"), dict) else {}
             prov_cfg = _extract_v1_visual_provider_config(gen)
             flat: dict[str, Any] = {
-                "auto_collect_stickers": bool(memes.get("steal_meme", memes.get("auto_collect", False))),
+                "auto_collect_stickers": _legacy_switch(memes.get("steal_meme", memes.get("auto_collect", False)), "auto_collect_stickers", stats),
                 "default_sticker_frequency": str(media.get("default_frequency", "auto")),
-                "enable_embedding_search": bool(memes.get("enable_embedding_search", True)),
+                "enable_embedding_search": _legacy_switch(memes.get("enable_embedding_search", True), "enable_embedding_search", stats),
                 "embedding_provider_id": str(memes.get("embedding_provider_id", "")),
                 "image_provider": prov_cfg.get("image_provider", "google"),
                 "image_api_base": prov_cfg.get("image_api_base", ""),
                 "image_api_key": prov_cfg.get("image_api_key", ""),
                 "image_model": prov_cfg.get("image_model", ""),
-                "character_check_enabled": bool(media.get("character_check_enabled", gen.get("character_check_enabled", True))),
+                "character_check_enabled": _legacy_switch(media.get("character_check_enabled", gen.get("character_check_enabled", True)), "character_check_enabled", stats),
             }
             stats["config_migrated"] = True
             _write_non_clobbering_json(_target_config_path(v2_root, "visual", astrbot_layout), flat, dry_run=dry_run)
@@ -2369,6 +2400,62 @@ def _open_v1_steam_db(v1_root: Path) -> Iterator[Path | None]:
                             (Path(tmp) / sib_name).write_bytes(sib_fh.read())
                         break
             yield out_path
+
+
+def _steam_aliases(staged: sqlite3.Connection, existing: set[str]) -> dict[str, str]:
+    from steam_monitor.store.group_keys import group_aliases
+
+    groups = dict.fromkeys(existing, "")
+    for table, key in (("group_players", "group_id"), ("push_routes", "target_group_id")):
+        for (gid,) in staged.execute(f'SELECT DISTINCT {key} FROM "{table}"'):
+            groups[gid] = ""
+    groups.update(staged.execute("SELECT group_id, notify_session FROM group_settings"))
+    return group_aliases(groups.items())
+
+
+def _stage_steam_groups(
+    src: sqlite3.Connection, staged: sqlite3.Connection, existing: set[str],
+    table_specs: tuple[tuple[str, tuple[str, ...]], ...],
+) -> dict[str, int]:
+    """Fold aliases before INSERT OR IGNORE, so only the destination has priority."""
+    from steam_monitor.store.group_keys import merge_member_groups
+    from steam_monitor.store.schema import STEAM_SCHEMA_SQL
+
+    staged.row_factory = sqlite3.Row
+    staged.executescript(STEAM_SCHEMA_SQL)
+    counts = {}
+    for table, fields in table_specs:
+        if table not in {"group_settings", "group_players", "push_routes", "kv_meta"}:
+            continue
+        available = {row[1] for row in src.execute(f'PRAGMA table_info("{table}")')}
+        columns = [name for name in fields if name in available]
+        if not columns:
+            continue
+        names = ", ".join(columns)
+        placeholders = ", ".join("?" for _ in columns)
+        counts[table] = 0
+        for batch in _iter_batches(src.execute(f'SELECT {names} FROM "{table}"')):
+            staged.executemany(f'INSERT OR IGNORE INTO "{table}"({names}) VALUES ({placeholders})', batch)
+            counts[table] += len(batch)
+    merge_member_groups(staged, aliases=_steam_aliases(staged, existing))
+    return {table: n - staged.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0] for table, n in counts.items()}
+
+
+def _steam_existing_groups(db_path: Path, table_specs, pk_columns) -> tuple[set[str], dict[str, set[tuple]]]:
+    """Preview startup consolidation without opening the actual target for writes."""
+    groups: set[str] = set()
+    keys: dict[str, set[tuple]] = {}
+    if db_path.exists():
+        with _open_ro(db_path) as target, closing(sqlite3.connect(":memory:")) as staged:
+            tables = _stage_steam_groups(target, staged, set(), table_specs)
+            for table in tables:
+                columns = pk_columns[table]
+                projection = ", ".join(columns)
+                keys[table] = {tuple(row) for row in staged.execute(f'SELECT {projection} FROM "{table}"')}
+                if table != "kv_meta":
+                    index = columns.index("target_group_id" if table == "push_routes" else "group_id")
+                    groups.update(row[index] for row in keys[table])
+    return groups, keys
 
 
 def _migrate_steam(
@@ -2476,24 +2563,30 @@ def _migrate_steam(
         with _open_v1_steam_db(v1_root) as src_db:
             if src_db is not None and src_db.exists():
                 stats["db_found"] = True
-                with _open_ro(src_db) as src:
+                with _open_ro(src_db) as src, closing(sqlite3.connect(":memory:")) as staged:
                     existing_tables = _tables(src)
+                    groups, existing = _steam_existing_groups(db_path, table_specs, table_pk_cols)
+                    folded = _stage_steam_groups(src, staged, groups, table_specs)
+                    stats["skipped_duplicates"] += sum(folded.values())
                     for table, target_cols in table_specs:
                         if table not in existing_tables:
                             continue
-                        src_cols = {r["name"] for r in src.execute(f'PRAGMA table_info("{table}")').fetchall()}
+                        rows_db = staged if table in folded else src
+                        src_cols = {r["name"] for r in rows_db.execute(f'PRAGMA table_info("{table}")').fetchall()}
                         cols = [c for c in target_cols if c in src_cols]
                         if not cols:
                             continue
                         col_sql = ", ".join(cols)
-                        cur_src = src.execute(f'SELECT {col_sql} FROM "{table}"')
+                        cur_src = rows_db.execute(f'SELECT {col_sql} FROM "{table}"')
                         if dry_run:
                             pk_cols = table_pk_cols.get(table)
                             if pk_cols and all(c in cols for c in pk_cols):
-                                existing_pks = _existing_key_set(db_path, table, pk_cols)
+                                existing_pks = existing.get(table)
+                                if existing_pks is None:
+                                    existing_pks = _existing_key_set(db_path, table, pk_cols)
                                 for batch in _iter_batches(cur_src):
                                     for row in batch:
-                                        key = tuple(row[c] for c in pk_cols)
+                                        key = tuple(row[col] for col in pk_cols)
                                         if key in existing_pks:
                                             stats["skipped_duplicates"] += 1
                                         else:
@@ -2509,7 +2602,7 @@ def _migrate_steam(
                         for batch in _iter_batches(cur_src):
                             with store.transaction() as dst:
                                 for row in batch:
-                                    cur = dst.execute(insert_sql, tuple(row[c] for c in cols))
+                                    cur = dst.execute(insert_sql, row)
                                     if cur.rowcount > 0:
                                         stats[table] += 1
                                     else:
@@ -2536,6 +2629,7 @@ def _migrate_steam(
                     mgr = ConfigSchemaManager.from_file(schema_path)
                     cfg_file = _target_config_path(v2_root, "steam", astrbot_layout)
                     overrides = _read_v2_runtime_config_ro("steam", db_path)
+                    _normalize_switches(v1_steam, mgr.defaults(), stats)
                     merged, filled = _merge_non_clobbering_config(
                         mgr, read_config(cfg_file), v1_steam, overrides=overrides, mirror_steam=True,
                     )
@@ -2571,7 +2665,7 @@ def _backup_steam_existing(v2_root: Path, backup_dir: Path | None, astrbot_layou
     ]
     if not candidates:
         return None
-    dest.mkdir(parents=True, exist_ok=True)
+    dest = _reserve_backup(dest, custom=backup_dir is not None)
     for src in candidates:
         dst = dest / src.relative_to(v2_root)
         dst.parent.mkdir(parents=True, exist_ok=True)

@@ -4,6 +4,7 @@ import { apiGet, apiPost, unwrapWorld } from "@/api/client";
 import { pushToast, useDynamics } from "@/composables/useDynamics";
 import { navigate, position, openSettings } from "@/composables/consoleNavigation";
 import { confirmDiscardDirty } from "@/composables/useSafety";
+import { useLatestRequest } from "@/composables/useLatestRequest";
 import AppIcon from "@/components/AppIcon.vue";
 import WorldStageHero from "@/views/world/WorldStageHero.vue";
 import WorldScheduleTab from "@/views/world/WorldScheduleTab.vue";
@@ -109,7 +110,8 @@ const { requestedWorldSubtab } = useDynamics();
 
 const personaId = ref("");
 const availablePersonas = ref<string[]>([]);
-const autoSelectedPersona = ref(false);
+const beginOverview = useLatestRequest();
+const beginSwitch = useLatestRequest();
 const subtab = ref<WorldSubtab>(position?.value.tab === "world" ? position.value.sub as WorldSubtab : "schedule");
 const loading = ref(false);
 const overview = ref<WorldOverviewData>({});
@@ -119,24 +121,26 @@ const characterDisplayName = computed(
 );
 
 async function loadOverview() {
+  const current = beginOverview();
   loading.value = true;
   try {
     const query = personaId.value ? { persona_id: personaId.value } : undefined;
     const res = await apiGet(`${props.tab.api_prefix}/overview`, query);
+    if (!current()) return;
     const data = unwrapWorld<WorldOverviewData>(res);
     overview.value = data;
     if (Array.isArray(data.personas) && data.personas.length) {
       availablePersonas.value = data.personas;
     }
     if (!personaId.value) {
-      autoSelectedPersona.value = true;
       personaId.value = data.persona_id || data.personas?.[0] || "default";
     }
   } catch (err) {
+    if (!current()) return;
     if (!personaId.value) personaId.value = "default";
     pushToast(`加载世界总览失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    loading.value = false;
+    if (current()) loading.value = false;
   }
 }
 
@@ -150,10 +154,13 @@ async function triggerClockTick() {
   }
 }
 
-function handlePersonaChange(nextId: string) {
-  autoSelectedPersona.value = true;
+async function handlePersonaChange(nextId: string) {
+  if (!nextId || nextId === personaId.value) return;
+  const current = beginSwitch();
+  if (!await confirmDiscardDirty("切换角色") || !current()) return;
+  overview.value = {};
   personaId.value = nextId;
-  void loadOverview();
+  await loadOverview();
 }
 
 async function selectSubtab(next: WorldSubtab) {
@@ -281,6 +288,7 @@ onMounted(() => {
     />
     <WorldHorizonsTab
       v-else-if="subtab === 'horizons'"
+      :key="personaId"
       :api-prefix="tab.api_prefix || '/api/dynamics/world'"
       :persona-id="personaId"
     />

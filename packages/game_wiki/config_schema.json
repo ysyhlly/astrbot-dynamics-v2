@@ -57,6 +57,15 @@
           "description": "杀戮尖塔 2 结构化卡牌/遗物/怪物图鉴目录缓存 TTL。"
         },
         {
+          "key": "enable_builtin_games",
+          "label": "启用内置游戏目录",
+          "type": "bool",
+          "default": true,
+          "tier": "basic",
+          "hint": "关闭后只显示和查询你添加的游戏与 Wiki 来源。",
+          "description": "关闭后不加载预设游戏及其来源，可随时重新开启。"
+        },
+        {
           "key": "enable_english_fallback",
           "label": "自动回退英文 Wiki",
           "type": "bool",
@@ -97,12 +106,12 @@
         },
         {
           "key": "custom_wikis_json",
-          "label": "自定义扩展 Wiki (JSON)",
+          "label": "自定义 Wiki（高级 JSON）",
           "type": "text",
           "default": "[]",
           "tier": "advanced",
-          "hint": "填写游戏 ID、名称、别名及 Wiki 来源。可选 steam_appid 让 Steam 监控同步识别游戏，仅支持公网 MediaWiki。",
-          "description": "按 [{id, name, aliases, steam_appid, sources: [{source_id, label, lang, api_url, page_base}]}] 格式扩展任意 MediaWiki。"
+          "hint": "可在游戏百科页直接添加游戏和公网 MediaWiki 网址。此处可编辑完整来源配置。",
+          "description": "可在游戏百科页添加游戏。高级 JSON 支持 [{name, url}]，也可在 sources 中指定 api_url、page_base 等字段。"
         }
       ]
     }

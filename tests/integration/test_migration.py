@@ -1144,7 +1144,9 @@ def test_open_ro_uri_special_chars_closes_handles_and_backup_path_filtering(tmp_
     bak2 = migrator._backup_existing(v2_under_backups, custom_bak)
     assert bak2 == custom_bak
     bak3 = migrator._backup_existing(v2_under_backups, custom_bak)
-    assert bak3 == custom_bak
+    assert bak3 != custom_bak and bak3.parent == custom_bak
+    assert (bak3 / "config" / "chat_dynamics_config.json").is_file()
+    assert not (bak3 / "my_custom_bak").exists()
     assert not (custom_bak / "my_custom_bak").exists()
 
 

@@ -8,6 +8,9 @@ from typing import Any
 
 from chat_dynamics.sdk.growth import group_scope, plain, terms
 
+from .intent_reading import ReadingPermissions
+from .visibility import visible_note
+
 _MEDIA = re.compile(
     r"视频|纪录片|见闻|书单|读书|看书|书评|动画|漫画|小说|第[一二三四五六七八九十百零〇\d]+[章节]|"
     r"最近.{0,5}(?:看|读|刷)|刷到|[bB]站|在(?:看|读|刷)(?:什么|啥)"
@@ -91,7 +94,9 @@ def reading_cue(world: Any, pid: str, umo: str, gid: str, query: str, *, now: fl
         or any(world.commands.is_opted_out(key) for key in (umo, gid, "global"))
     ):
         return ""
-    muted = {k.casefold() for s in (umo, gid, "global") for k in world.commands.muted_topics(s) if k}
+    muted = ReadingPermissions(world.store, world.horizons).muted(umo, gid)
+    if "*" in muted:
+        return ""
     ts = time.time() if now is None else now
     asked = bool(_OPEN.search(query))
     want_book, want_video = bool(_BOOK.search(query)), bool(_VIDEO.search(query))
@@ -99,7 +104,8 @@ def reading_cue(world: Any, pid: str, umo: str, gid: str, query: str, *, now: fl
     best = (0, "")
     for note in world.store.list_notes(pid, review_state="approved", limit=32):
         if (
-            note.persona_id != pid
+            not visible_note(note, umo)
+            or note.persona_id != pid
             or note.review_state != "approved"
             or note.fact_kind != "external_media"
             or note.watch_mode not in _EXPOSURE

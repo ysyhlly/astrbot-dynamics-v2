@@ -36,6 +36,7 @@ interface SteamGroupItem {
 }
 
 interface SteamOverview {
+  supports_poll_preview?: boolean;
   enabled?: boolean;
   polling?: boolean;
   last_poll_at?: number;
@@ -144,6 +145,15 @@ const pollingBusy = ref(false);
 const groupFilter = ref("");
 
 const overview = ref<SteamOverview>({});
+const waitingForRetry = ref(false);
+watch(() => overview.value.retry_at, (retry, _previous, onCleanup) => {
+  const remaining = (retry ?? 0) * 1000 - Date.now();
+  waitingForRetry.value = remaining > 0;
+  if (remaining > 0) {
+    const timer = setTimeout(() => { waitingForRetry.value = false; }, remaining);
+    onCleanup(() => clearTimeout(timer));
+  }
+});
 const bindings = ref<SteamBindingItem[]>([]);
 const bindingsTotal = ref(0);
 const bindingSearch = ref("");
@@ -366,6 +376,7 @@ async function refreshAll() {
 }
 
 async function pollNow() {
+  if (overview.value.supports_poll_preview !== true || pollingBusy.value) return;
   pollingBusy.value = true;
   try {
     const res = await apiPost<{
@@ -373,26 +384,21 @@ async function pollNow() {
       online_count?: number;
       playing_count?: number;
       failed_count?: number;
-      achievements_unlocked?: number;
       error?: string;
-      overview?: SteamOverview;
-    }>(`${props.apiPrefix}/poll`, { notify: false });
-    if (res?.overview) overview.value = res.overview;
+    }>(`${props.apiPrefix}/poll`, { notify: false, preview: true });
     if (res?.error) {
       pushToast(`轮询失败：${res.error}`, "error");
     } else if ((res?.failed_count ?? 0) > 0 && (res?.polled ?? 0) === 0) {
       pushToast(`轮询失败：共 ${res.failed_count} 位玩家查询异常`, "error");
     } else {
       pushToast(
-        `已轮询 ${res?.polled ?? 0} 位玩家：在线 ${res?.online_count ?? 0} · 游玩中 ${res?.playing_count ?? 0}` +
-          (res?.achievements_unlocked ? ` · 新成就 ${res.achievements_unlocked}` : "") +
+        `已预览 ${res?.polled ?? 0} 位玩家：在线 ${res?.online_count ?? 0} · 游玩中 ${res?.playing_count ?? 0}` +
           (res?.failed_count ? ` · 失败 ${res.failed_count}` : ""),
         "success",
       );
     }
-    await Promise.all([loadBindings(), loadSessions(), loadAchievements()]);
   } catch (err) {
-    pushToast(`手动轮询失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    pushToast(`实时预览失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
     pollingBusy.value = false;
   }
@@ -520,13 +526,13 @@ onMounted(() => {
       <div>
         <h2 class="section-heading">Steam 状态监控 · 游玩实况与时长档案</h2>
         <p class="card-desc">
-          实时追踪群友 Steam 在线与游戏开玩状态、统计各时段游玩时长榜与成就解锁，并在群聊中自然感知队友动向。
+          {{ overview.supports_poll_preview ? "实时预览只查询当前人数，群通知和游玩记录由后台轮询更新。" : "刷新可查看最近一次后台轮询结果。" }}
         </p>
       </div>
       <div class="row">
-        <button class="btn btn-primary" :disabled="pollingBusy" @click="pollNow">
+        <button v-if="overview.supports_poll_preview" class="btn btn-primary" :disabled="pollingBusy" @click="pollNow">
           <AppIcon name="zap" :size="14" />
-          <span>{{ pollingBusy ? "轮询中..." : "立即轮询" }}</span>
+          <span>{{ pollingBusy ? "预览中..." : "预览实时状态" }}</span>
         </button>
         <button class="btn" :disabled="loading" @click="refreshAll">
           <AppIcon name="refresh" :size="14" />
@@ -583,12 +589,12 @@ onMounted(() => {
           <AppIcon name="activity" :size="14" />
         </div>
         <div class="kpi-cell-value" style="font-size: 18px">
-          {{ overview.enabled === false ? "已暂停" : overview.retry_at ? "等待重试" : overview.polling ? "轮询中" : "运行中" }}
+          {{ overview.enabled === false ? "已暂停" : waitingForRetry ? "等待重试" : overview.polling ? "轮询中" : "运行中" }}
         </div>
         <div class="kpi-cell-sub">
           最后尝试 {{ formatTs(overview.last_poll_at) }}<br />
           最近有数据 {{ formatTs(overview.last_success_at) }}
-          <template v-if="overview.retry_at"><br />预计重试 {{ formatTs(overview.retry_at) }}</template>
+          <template v-if="waitingForRetry"><br />预计重试 {{ formatTs(overview.retry_at) }}</template>
         </div>
       </div>
     </div>
@@ -659,7 +665,7 @@ onMounted(() => {
         </article>
       </div>
       <div v-else class="muted" style="font-size: 13px; padding: 6px 2px">
-        暂无已确认的游玩状态。点击右上角「立即轮询」可重新查询。
+        暂无已确认的游玩状态。点击「刷新」查看后台最近一次轮询结果。
       </div>
     </section>
 
@@ -724,7 +730,7 @@ onMounted(() => {
       <div class="card-header" style="margin-bottom: 0; flex-wrap: wrap; gap: 10px">
         <div>
           <h3 class="card-title">Steam 账号绑定名录（{{ filteredBindings.length }}）</h3>
-          <p class="card-desc">管理群成员与 SteamID64 的绑定映射，支持按群独立控制开玩与成就播报开关。</p>
+          <p class="card-desc">群监控控制本群轮询、游玩播报和对话中的游玩动态。成就和榜单推送也需要先开启群监控。</p>
         </div>
         <div class="row" style="flex-wrap: wrap">
           <input
@@ -755,7 +761,7 @@ onMounted(() => {
             :disabled="Boolean(groupToggleBusy)"
             @click="toggleGroupFlag(activeGroupObj, 'monitor_enabled')"
           >
-            游玩播报：{{ activeGroupObj.monitor_enabled !== false ? "开" : "关" }}
+            群监控：{{ activeGroupObj.monitor_enabled !== false ? "开" : "关" }}
           </button>
           <button
             type="button"

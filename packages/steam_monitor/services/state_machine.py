@@ -181,6 +181,9 @@ def apply_poll_observation(
 
     # confirming_exit
     deadline = float(session.exit_deadline) if session.exit_deadline is not None else now_f
+    if session.consecutive_failures:
+        # Only confirmed observations can advance the exit debounce.
+        deadline += max(0.0, now_f - session.last_seen_at)
     eff_end = float(session.exited_at) if session.exited_at is not None else now_f
 
     if current_gid == session.game_id:
@@ -220,6 +223,7 @@ def apply_poll_observation(
         return (
             replace(
                 session,
+                exit_deadline=deadline,
                 last_seen_at=now_f,
                 consecutive_failures=0,
                 player_name=p_name,

@@ -31,7 +31,10 @@ class ReadingPermissions:
             not self.horizons.is_proactive_allowed(target) or not self.horizons.is_session_allowed(target)
         ):
             return False
-        scopes = {target, "global"}
+        return not any(t == "*" or t in content for t in self.muted(target))
+
+    def muted(self, target: str, gid: str = "") -> set[str]:
+        scopes = {target, "global", gid} - {""}
         if group_scope(target):
             gid = group_id(target)
             scopes.update((gid, target.rsplit(":", 1)[-1]))
@@ -43,9 +46,11 @@ class ReadingPermissions:
             # A legacy bare group has no adapter binding. Never use it to
             # bypass a same-number opt-out on a concrete session.
             muted.update(self.by_group.get(target, ()))
-        return not any(t == "*" or t in content for t in muted)
+        return muted
 
     def allows(self, item: dict, note: Any, *, umo: str = "", gid: str = "", revoke: bool = False) -> bool:
+        if note and note.visibility != "public":
+            return False
         targets = item.get("target_umos") or [item.get("target_umo")]
         if not isinstance(targets, list) or not all(isinstance(t, str) and t.strip() for t in targets):
             return False

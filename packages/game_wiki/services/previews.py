@@ -32,19 +32,18 @@ def with_previews(
     query: str, exact: dict[str, Any] | None, limit: int,
 ) -> list[dict[str, Any]]:
     """Refresh matching snippets, keeping unrelated search results and their ranking."""
-    by_title = {query.casefold(): exact}
+    by_title = {query: exact}
     if exact:
-        by_title[exact["title"].casefold()] = exact
+        by_title[exact["title"]] = exact
     output = []
     for hit in hits:
         title = str(hit.get("title") or "")
-        name = title.casefold()
-        if name and name not in by_title:
-            by_title[name] = article_preview(cache, keys, source, title)
-        preview = by_title.get(name)
+        if title and title not in by_title:
+            by_title[title] = article_preview(cache, keys, source, title)
+        preview = by_title.get(title)
         if preview and preview["snippet"]:
             hit = {**hit, "snippet": preview["snippet"]}
         output.append(hit)
-    if exact and not any(str(hit.get("title")).casefold() == exact["title"].casefold() for hit in output):
+    if exact and not any(str(hit.get("title")) == exact["title"] for hit in output):
         output.insert(0, exact)
     return output[:limit]

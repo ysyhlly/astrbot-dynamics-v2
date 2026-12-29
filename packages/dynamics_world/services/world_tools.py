@@ -11,6 +11,7 @@ from typing import Any
 from ..adapters.bilibili import parse_bilibili_video_ref
 from ..adapters.ssrf import SSRFBlockedError, clean_external_text, clean_inline_field, validate_url_sync
 from ..models import HorizonCandidate, new_uid
+from .visibility import project
 
 _URL_RE = re.compile(r"https?://[^\s<>\"'\]）)》】]+", re.I)
 _TRAILING_CHAPTER_RE = re.compile(r"(?:^|\s+)(?:第\s*(\d+)\s*(?:章|话|节|回)?|(\d+)\s*(?:章|话|节|回))$")
@@ -45,14 +46,13 @@ def build_world_catalog(*, legacy_on: bool) -> dict[str, Any]:
     return {"commands": commands, "tools": tools, "commands_count": len(commands), "tools_count": len(tools)}
 
 
-def run_tool_get_world_state(cmd_svc: Any, *, persona_id: str = "") -> str:
+def run_tool_get_world_state(cmd_svc: Any, *, persona_id: str = "", umo: str = "", sender_id: str = "") -> str:
     if err := cmd_svc._check_world_enabled():
         return err
     pid = cmd_svc.resolve_persona_id(persona_id)
     journal = cmd_svc.cmd_world_journal(persona_id=pid)
     extras: list[str] = []
-    ks = cmd_svc.subsystems.get_keepsakes(pid)
-    raw_items = ks.get("items") if isinstance(ks.get("items"), list) else (ks.get("slot_list") or [])
+    raw_items = cmd_svc.subsystems.visible_keepsakes(pid, umo, sender_id)
     item_titles = [
         f"{it.get('title', '')}" + (f"({it['sender']}送)" if it.get("sender") else "")
         for it in raw_items[:4]
@@ -210,14 +210,12 @@ def run_tool_manage_home_or_hobby(
 
 
 def run_tool_query_horizons_topics(
-    cmd_svc: Any, *, persona_id: str = "", group_id: str = "", query: str = ""
+    cmd_svc: Any, *, persona_id: str = "", group_id: str = "", query: str = "", umo: str = "", sender_id: str = ""
 ) -> str:
     if err := cmd_svc._check_world_enabled():
         return err
     pid = cmd_svc.resolve_persona_id(persona_id)
-    notes = cmd_svc.horizons.store.list_notes(pid, review_state="approved", limit=6)
-    interests = cmd_svc.horizons.list_interests(pid)
-    topics = cmd_svc.horizons.store.list_discussions(pid, group_id=group_id, status="open")
+    notes, interests, topics = project(cmd_svc.horizons, pid, umo, group_id, sender_id)
     q = str(query or "").strip().lower()
     if q:
         notes = [n for n in notes if q in n.title.lower() or q in n.digest.lower() or q in n.reflection.lower()] or notes[:3]
@@ -235,6 +233,7 @@ def run_cmd_anli(
     cmd_svc: Any,
     *,
     text: str,
+    umo: str = "",
     sender_id: str = "anon",
     sender_name: str = "群友",
     group_id: str = "",
@@ -283,6 +282,7 @@ def run_cmd_anli(
     else:
         prov_id, src_kind, ready, full_txt = "builtin:clippings", "clippings", True, clean_external_text(clean, max_chars=2000)
         meta = {"recommended_by": sender_name, "group_id": group_id}
+    meta.update(origin_umo=umo, origin_sender=sender_id)
     cand = HorizonCandidate(
         persona_id=pid, source_id="anli", provider_id=prov_id, source_kind=src_kind,
         external_id=new_uid("anli_"), title=title,
@@ -294,7 +294,7 @@ def run_cmd_anli(
     cmd_svc._anli_daily[mk] = cmd_svc._anli_daily.get(mk, 0) + 1
     if group_id:
         cmd_svc._anli_daily[gk] = cmd_svc._anli_daily.get(gk, 0) + 1
-    return f"收到来自 {sender_name} 的安利「{title}」，已加入待阅读见闻队列！"
+    return f"收到来自 {sender_name} 的安利「{title}」，已加入待阅读见闻队列！审核通过后仅在原会话使用，跨会话公开需要另行确认。"
 
 
 def run_cmd_co_reading_progress(

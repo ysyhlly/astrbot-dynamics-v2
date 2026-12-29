@@ -167,7 +167,7 @@ async function deleteCharacter(key: string) {
   const ok = await confirmAction({
     title: "删除角色参考档案",
     target: key,
-    message: `确定删除角色档案「${key}」吗？绑定的参考表情将被恢复为普通状态。`,
+    message: `确定删除角色档案「${key}」吗？只有原先公开且已解除全部隔离的图片会恢复公开。无法确认原范围的图片会继续隔离。`,
     confirmLabel: "确认删除",
     danger: true,
   });
@@ -656,13 +656,17 @@ onMounted(() => {
                 </button>
                 <button
                   class="btn btn-sm"
-                  :disabled="Boolean(retryingJobId) || j.retryable === false"
+                  :disabled="Boolean(retryingJobId) || j.retryable === false || !['completed', 'failed'].includes(j.status)"
                   :title="j.retry_reason"
                   @click="retryJob(j.job_id)"
                 >
                   {{ retryingJobId === j.job_id ? "重试中..." : "重试" }}
                 </button>
-                <button class="btn btn-sm btn-danger" @click="deleteJob(j.job_id)">删除</button>
+                <button
+                  class="btn btn-sm btn-danger"
+                  :disabled="!['completed', 'failed'].includes(j.status)"
+                  @click="deleteJob(j.job_id)"
+                >删除</button>
               </div>
             </div>
             <img

@@ -24,11 +24,11 @@ from chat_dynamics.services import media_intake as intake
 from chat_dynamics.services import video_decode as vd
 from chat_dynamics.services.host_adapter import generate_host_reply
 
-ROOM = "夏目安安:GroupMessage:412"
+ROOM = "bot-test:GroupMessage:412"
 URL = "https://multimedia.nt.qq.com.cn/download?fileid=synthetic&key=not-forwarded"
-BASE = "http://host.docker.internal:3425/v1"
+BASE = "https://vision.example.invalid/gateway/v1"
 CFG = dict(astra_vision_scope="groups", astra_group_video="av", media_input_mode="host", media_video_vision=True,
-           media_understand_reply_enabled=True, media_privacy_strict=False, vision_provider=av.PROVIDER)
+           media_understand_reply_enabled=True, media_privacy_strict=False, vision_provider="custom-vision")
 
 
 def picture():
@@ -51,8 +51,9 @@ def make_event(text="", quoted=False, *, file=False, url=URL, quote_text="", mul
               get_self_id=lambda: "510", get_extra=extras.get, set_extra=extras.__setitem__), fields
 
 
-async def prepare(event, fields, cfg, *, ambient=False):
-    caption, _ = await intake.prepare(None, NS(runtime_tuning=cfg), event, fields, "",
+async def prepare(event, fields, env, *, ambient=False):
+    cfg = env.cfg
+    caption, _ = await intake.prepare(env.host, NS(runtime_tuning=cfg), event, fields, "",
                                       umo=ROOM, user_id="31", group_id="412")
     ctx = ReplyContext(ROOM, "412", "p", caption, "31", "群友")
     ctx.extra.update(event=event, _vision_tuning=cfg.copy(), _cached_persona_prompt="按实际音画回答",
@@ -67,15 +68,15 @@ async def prepare(event, fields, cfg, *, ambient=False):
 @pytest.fixture
 def env(monkeypatch):
     cfg = CFG.copy()
-    p = NS(provider_config=dict(id=av.PROVIDER, enable=True, type="openai_responses", model=av.MODEL, api_base=BASE,
-                               provider_source_id="openai-responses", modalities=["text", "image", "audio"]),
+    p = NS(provider_config=dict(id="custom-vision", enable=True, type="openai_responses", model=av.MODEL, api_base=BASE,
+                               provider_source_id="custom-source", modalities=["text", "image", "audio"]),
            client=NS(base_url=BASE), chosen_api_key="placeholder")
     calls, fetches, reads, usage = [], [], [], []
-    host = NS(get_provider_by_id=lambda pid: p if pid == av.PROVIDER else None,
+    host = NS(get_provider_by_id=lambda pid: p if pid == "custom-vision" else None,
               llm_generate=lambda **kw: pytest.fail("host fallback"), tool_loop_agent=lambda **kw: pytest.fail("tools"))
     llm = DynamicsHub().llm
     llm.set_usage_listener(usage.append)
-    gateway.bind_host_llm_gateway(host, llm, lambda: CoreConfig(reply_provider=av.PROVIDER), get_tuning=lambda: cfg)
+    gateway.bind_host_llm_gateway(host, llm, lambda: CoreConfig(reply_provider="custom-vision"), get_tuning=lambda: cfg)
 
     async def download(url):
         fetches.append(url)
@@ -98,7 +99,7 @@ def env(monkeypatch):
     monkeypatch.setattr(av.httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(post), **kw))
 
     async def reply(ctx):
-        return await generate_host_reply(host, llm, ctx, configured_provider_id=av.PROVIDER)
+        return await generate_host_reply(host, llm, ctx, configured_provider_id="custom-vision")
 
     return NS(cfg=cfg, host=host, provider=p, llm=llm, calls=calls, fetches=fetches, reads=reads, reply=reply, usage=usage)
 
@@ -107,7 +108,7 @@ def env(monkeypatch):
 def test_quoted_and_direct_video_without_fallback(env, quoted, file):
     async def run():
         e, fields = make_event("能不能看看视频里说了什么？", quoted, file=file)
-        ctx = await prepare(e, fields, env.cfg)
+        ctx = await prepare(e, fields, env)
         assert not env.fetches and not env.calls
         assert await env.reply(ctx) == "先蓝后黄。"
         assert len(env.calls) == 1 and env.fetches == [URL] and env.reads == [(b"safe test bytes", True)]
@@ -127,7 +128,7 @@ def test_quoted_and_direct_video_without_fallback(env, quoted, file):
 
 @pytest.mark.parametrize("words", ["只看画面", "请静音看这段", "别听声音", "忽略音频", "去掉原声"])
 def test_mute_never_extracts_or_sends_audio(env, words):
-    c = asyncio.run(prepare(*make_event(words), env.cfg))
+    c = asyncio.run(prepare(*make_event(words), env))
     assert asyncio.run(env.reply(c)) == "先蓝后黄。"
     assert env.reads[0][1] is False and b"input_audio" not in env.calls[0].content
     assert "没" in json.loads(env.calls[0].content)["input"][0]["content"][0]["text"]
@@ -138,17 +139,17 @@ def test_mute_never_extracts_or_sends_audio(env, words):
 @pytest.mark.parametrize("quote", [False, True])
 def test_denied_video_never_downloads_or_calls(env, words, quote):
     e, fields = make_event("请看视频" if quote else words, quote, quote_text=words if quote else "")
-    c = asyncio.run(prepare(e, fields, env.cfg))
+    c = asyncio.run(prepare(e, fields, env))
     assert "不看" in asyncio.run(env.reply(c))
     assert not env.fetches and not env.reads and not env.calls
 
 
 @pytest.mark.parametrize("setting", [dict(astra_group_video="off"), dict(media_input_mode="local"),
                                       dict(media_input_mode="off"), dict(media_video_vision=False),
-                                      dict(vision_provider="other"), dict(astra_vision_scope="off")])
-def test_local_only_and_disable_switch_do_not_attach(setting):
+                                      dict(vision_provider="other"), dict(vision_provider=""), dict(astra_vision_scope="off")])
+def test_local_only_and_disable_switch_do_not_attach(env, setting):
     event, fields = make_event(quoted=True)
-    asyncio.run(intake.prepare(None, NS(runtime_tuning=CFG | setting), event, fields, "", umo=ROOM,
+    asyncio.run(intake.prepare(env.host, NS(runtime_tuning=CFG | setting), event, fields, "", umo=ROOM,
                                group_id="412", user_id="31"))
     assert event.get_extra(gv._KEY) is None
 
@@ -157,11 +158,11 @@ def test_local_only_and_disable_switch_do_not_attach(setting):
                                      "local", "no-provider", "wrong-url"])
 def test_no_video_on_mismatch_or_shadow(env, change):
     event, fields = make_event(quoted=True, multiple=change == "multiple")
-    c = asyncio.run(prepare(event, fields, env.cfg, ambient=change == "ambient"))
+    c = asyncio.run(prepare(event, fields, env, ambient=change == "ambient"))
     if change == "sender":
         event.get_sender_id = lambda: "32"
     if change == "room":
-        event.unified_msg_origin = "夏目安安:GroupMessage:other"
+        event.unified_msg_origin = "bot-test:GroupMessage:other"
     if change == "mid":
         event.message_obj.message_id = "103"
     if change == "data":
@@ -190,7 +191,7 @@ def test_no_video_on_mismatch_or_shadow(env, change):
                                  "https://gchat.qpic.cn/path#fragment", "https://gchat.qpic.cn/a\nprivate",
                                  "https://gchat.qpic.cn//example.org/file", "ftp://localhost/file"])
 def test_unsafe_links_do_not_reach_media_or_astra(env, bad):
-    c = asyncio.run(prepare(*make_event(url=bad), env.cfg))
+    c = asyncio.run(prepare(*make_event(url=bad), env))
     assert "没读到" in asyncio.run(env.reply(c))
     assert not env.fetches and not env.calls
 
@@ -209,13 +210,28 @@ def test_same_message_refresh_only(env, mismatch):
         return data
 
     event.bot = NS(call_action=get_msg)
-    c = asyncio.run(prepare(event, fields, env.cfg))
+    c = asyncio.run(prepare(event, fields, env))
     result = asyncio.run(env.reply(c))
     assert actions == [{"action": "get_msg", "self_id": "510", "message_id": 101}]
     if mismatch:
         assert not env.fetches and not env.calls
     else:
         assert result == "先蓝后黄。" and env.fetches == [URL] and len(env.calls) == 1
+
+
+@pytest.mark.parametrize("change", ["model", "type", "endpoint", "adapter"])
+def test_invalid_video_reader_leaves_original_media_path(env, change):
+    event, fields = make_event()
+    if change == "adapter":
+        event.get_platform_name = lambda: "different"
+    elif change == "endpoint":
+        env.provider.client.base_url = "https://different.invalid/v1"
+    else:
+        env.provider.provider_config[change] = "other"
+    asyncio.run(intake.prepare(env.host, NS(runtime_tuning=env.cfg), event, fields, "", umo=ROOM,
+                               group_id="412", user_id="31"))
+    assert event.get_extra(gv._KEY) is None and event.get_extra(intake._KEY) is not None
+    assert not env.fetches and not env.reads and not env.calls
 
 
 def test_provider_revoked_while_decoding(env, monkeypatch):
@@ -226,7 +242,7 @@ def test_provider_revoked_while_decoding(env, monkeypatch):
         return old(*args, **kw)
 
     monkeypatch.setattr(vd, "decode", revoke)
-    c = asyncio.run(prepare(*make_event(), env.cfg))
+    c = asyncio.run(prepare(*make_event(), env))
     assert "没读到" in asyncio.run(env.reply(c))
     assert not env.calls
 
@@ -237,14 +253,14 @@ def test_frame_only_for_opt_out_or_missing_capability(env, setting):
         env.cfg["astra_group_video"] = "frames"
     else:
         env.provider.provider_config["modalities"] = ["text", "image"]
-    c = asyncio.run(prepare(*make_event(), env.cfg))
+    c = asyncio.run(prepare(*make_event(), env))
     assert asyncio.run(env.reply(c)) == "先蓝后黄。"
     assert b"input_audio" not in env.calls[0].content
 
 
 def test_no_arbitrary_sdk_video_call(env):
     with pytest.raises(RuntimeError):
-        asyncio.run(env.llm.chat("read", provider_id=av.PROVIDER, image_urls=[picture()], umo=ROOM,
+        asyncio.run(env.llm.chat("read", provider_id="custom-vision", image_urls=[picture()], umo=ROOM,
                                  require_vision=True, vision_task="video_reply"))
     assert not env.calls
 

@@ -116,17 +116,22 @@ def _social(sub: Any, pid: str, now: float, add: Any) -> None:
     by_id = {r["resident_id"]: r for r in residents}
     if not residents:
         return
+    invitations = repo.list_invitations(pid, limit=200)
     pending = [
         i
-        for i in repo.list_invitations(pid, limit=200)
+        for i in invitations
         if i["status"] in {"pending", "accepted"} and pid in (i["host"], i["guest"])
     ]
+    occupied = set()
     for inv in sorted(pending, key=lambda i: i["scheduled_at"]):
         peer = inv["guest"] if inv["host"] == pid else inv["host"]
         if peer not in by_id or inv.get("place_id") not in ("", "home"):
             continue
         delta = inv["scheduled_at"] - now
         target = {"invitation_id": inv["invitation_id"], "version": _key(inv, by_id[peer], policy)}
+        if now > inv["expires_at"]:
+            continue
+        occupied.add(peer)
         if inv["status"] == "accepted" and -2 * HOUR <= delta <= 0:
             add("meet", "在家赴一场已经约好且到时间的碰面", target, urgent=True)
             return
@@ -135,15 +140,21 @@ def _social(sub: Any, pid: str, now: float, add: Any) -> None:
             add("decline", "婉拒这次邀请，给自己留点时间", target)
             return
     # Proposing a visit must never simulate the invited person's consent.
-    if pending:
+    residents = [r for r in residents if r["resident_id"] not in occupied
+                 and float(r["state"].get("last_met_at") or 0) <= now - DAY]
+    if not residents:
         return
-    person = min(residents, key=lambda r: (float(r["state"].get("last_met_at") or 0), r["resident_id"]))
-    if float(person["state"].get("last_met_at") or 0) <= now - DAY:
-        add(
-            "invite",
-            "约一位许久没碰面的世界亲友稍后来家里坐坐，等待对方答复",
-            {"resident_id": person["resident_id"], "version": _key(person, policy)},
-        )
+    last_invited = {}
+    for inv in invitations:
+        if inv["host"] == pid:
+            last_invited.setdefault(inv["guest"], inv["scheduled_at"])
+    person = min(residents, key=lambda r: (last_invited.get(r["resident_id"], 0),
+                                           float(r["state"].get("last_met_at") or 0), r["resident_id"]))
+    add(
+        "invite",
+        "约一位许久没碰面的世界亲友稍后来家里坐坐，等待对方答复",
+        {"resident_id": person["resident_id"], "version": _key(person, policy)},
+    )
 
 
 def inspect_world(clock: Any, sub: Any, pid: str, now: float) -> tuple[dict, dict[str, Opportunity]]:

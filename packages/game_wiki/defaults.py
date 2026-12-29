@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from chat_dynamics.sdk.games import BY_ID, appid, game_fields
+from chat_dynamics.sdk.games import game_fields
 
 PLUGIN_ID = "game_wiki"
-PLUGIN_VERSION = "2.5.3"
+PLUGIN_VERSION = "2.6.3"
 API_PREFIX = "/api/dynamics/wiki"
 CONFIG_ALIAS_PREFIX = "/api/dynamics/game_wiki"
 TAB_ID = "game_wiki"
@@ -30,6 +31,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "codex_cache_ttl_hours": 12,
     "enable_esports_liquipedia": True,
     "enable_english_fallback": True,
+    "enable_builtin_games": True,
     "proxy_url": "",
     "custom_wikis_json": "[]",
     "max_query_variants": 3,
@@ -57,6 +59,8 @@ class GameWikiSpec:
     aliases: tuple[str, ...]
     sources: tuple[WikiSourceSpec, ...] = field(default_factory=tuple)
     steam_appid: str = ""
+    custom_index: int | None = None
+    custom_id: str = ""
 
 
 DEFAULT_GAMES: tuple[GameWikiSpec, ...] = (
@@ -470,6 +474,24 @@ def apply_wiki_config_patch(
     body = raw.get("config") if isinstance(raw.get("config"), dict) else raw
     mgr = get_config_manager()
     clean_patch = {k: v for k, v in dict(body).items() if k in mgr.items_by_key}
+    requested_builtin = clean_patch.get("enable_builtin_games", current.get("enable_builtin_games", True))
+    if _is_truthy(requested_builtin) and "custom_wikis_json" not in clean_patch and not _is_truthy(current.get("enable_builtin_games", True)):
+        # Re-enabling presets must not silently capture a custom entry that was
+        # created while the preset directory was hidden.
+        parse_custom_games(
+            current.get("custom_wikis_json", "[]"),
+            strict=True,
+            allow_builtin_identity_collisions=False,
+            include_builtin_sources=True,
+        )
+    if "custom_wikis_json" in clean_patch:
+        include_builtin = _is_truthy(requested_builtin)
+        parse_custom_games(
+            clean_patch["custom_wikis_json"],
+            strict=True,
+            allow_builtin_identity_collisions=not include_builtin,
+            include_builtin_sources=include_builtin,
+        )
     merged = mgr.merge_patch(current, clean_patch)
     return save_wiki_config(config_path, merged)
 
@@ -512,12 +534,16 @@ def validate_public_http_url(raw_url: str) -> str:
     """Validate that ``raw_url`` is a public http(s) URL (SSRF protection)."""
     url = str(raw_url or "").strip()
     parsed = urlparse(url)
+    if parsed.username is not None or parsed.port == 0 or "\\" in url or any(c.isspace() for c in parsed.netloc):
+        raise ValueError("Wiki 网址不能包含登录信息、非法端口或非法字符。")
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         raise ValueError(f"Wiki URL 仅支持公网 http/https 协议：{url or '(empty)'}")
     host = parsed.hostname.strip().lower().rstrip(".")
     if not host or host in {"localhost", "0.0.0.0"} or host.endswith((".localhost", ".local", ".internal", ".home.arpa")):
         raise ValueError(f"禁止访问本地或内网 Wiki 地址：{host}")
     ip = _parse_ip_literal(host)
+    if ip is None and ("." not in host or "%" in host or re.fullmatch(r"(?:0x[a-f0-9]+|[0-9]+)(?:\.(?:0x[a-f0-9]+|[0-9]+))*", host)):
+        raise ValueError("请使用有效的公网 Wiki 域名。")
     if ip is not None:
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
             if not ip.ipv4_mapped.is_global:
@@ -535,57 +561,17 @@ def is_safe_public_http_url(raw_url: str) -> bool:
         return False
 
 
-def parse_custom_games(raw_json: str) -> list[GameWikiSpec]:
-    try:
-        items = json.loads(raw_json or "[]")
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(items, list):
-        return []
-    out: list[GameWikiSpec] = []
-    reserved = {g.steam_appid for g in DEFAULT_GAMES if g.steam_appid}
-    for entry in items:
-        if not isinstance(entry, dict):
-            continue
-        gid = str(entry.get("id") or entry.get("game_id") or "").strip().lower()
-        name = str(entry.get("name") or gid).strip()
-        if not gid or not name:
-            continue
-        base = BY_ID.get(gid)
-        extras = entry.get("aliases")
-        extras = extras if isinstance(extras, list) else []
-        aliases = tuple(dict.fromkeys([gid, name.lower(), *((base.name, base.label, *base.aliases) if base else ()),
-                                      *(v.strip().lower() for v in extras if isinstance(v, str) and v.strip())]))
-        steam_id = appid(entry.get("steam_appid") or entry.get("appid"))
-        if steam_id in reserved:
-            steam_id = ""
-        if base and base.steam_appid:
-            steam_id = base.steam_appid
-        srcs: list[WikiSourceSpec] = []
-        sources = entry.get("sources")
-        for idx, s in enumerate(sources if isinstance(sources, list) else []):
-            if not isinstance(s, dict):
-                continue
-            api_url = str(s.get("api_url") or "").strip()
-            if not is_safe_public_http_url(api_url):
-                continue
-            raw_page_base = str(s.get("page_base") or "").strip()
-            if raw_page_base and not is_safe_public_http_url(raw_page_base):
-                continue
-            page_base = raw_page_base or (api_url.rsplit("/", 1)[0] + "/")
-            srcs.append(
-                WikiSourceSpec(
-                    source_id=str(s.get("source_id") or f"{gid}:custom_{idx}").strip(),
-                    label=str(s.get("label") or f"{name} Wiki").strip(),
-                    lang=str(s.get("lang") or "zh").strip().lower(),
-                    api_url=api_url,
-                    page_base=page_base,
-                    kind=str(s.get("kind") or "mediawiki").strip().lower(),
-                    is_esports=bool(s.get("is_esports", False)),
-                    game_id=gid,
-                )
-            )
-        if srcs:
-            reserved.add(steam_id)
-            out.append(GameWikiSpec(gid, name, aliases, tuple(srcs), steam_id))
-    return out
+def parse_custom_games(
+    raw_json: str,
+    *,
+    strict: bool = False,
+    allow_builtin_identity_collisions: bool = False,
+    include_builtin_sources: bool = True,
+    warnings: list[str] | None = None,
+) -> list[GameWikiSpec]:
+    from .custom_games import parse_registry
+
+    return parse_registry(
+        raw_json, strict=strict, allow_builtin_identity_collisions=allow_builtin_identity_collisions,
+        include_builtin_sources=include_builtin_sources, warnings=warnings,
+    )

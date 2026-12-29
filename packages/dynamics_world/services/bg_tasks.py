@@ -66,6 +66,11 @@ class ClockedSnapshotService(SnapshotService):
         # other personas keep the original camera and share the same cooldown map.
         attempt = copy(self)
         attempt.capture = capture
+
+        async def permitted() -> bool:
+            return allowed()
+
+        attempt.before_highlight = permitted
         try:
             return await SnapshotService.maybe_share_highlight(
                 attempt, persona_id, highlight_kind=highlight_kind, highlight_text=highlight_text,
@@ -211,10 +216,12 @@ class WorldBackgroundTasks:
             try:
                 if rt.handle.disposed:
                     return
-                prev_wx, _ = rt.geo_weather.get_weather_cached(persona_id, now=now)
+                prev_wx, stale = rt.geo_weather.get_weather_cached(persona_id, now=now)
+                if not rt._is_enabled() or (not stale and prev_wx.get("fallback_reason")):
+                    return
                 prev_eff = str((prev_wx.get("current") or {}).get("effect") or "")
                 new_wx = await rt.geo_weather.get_weather(persona_id, force_refresh=True, now=now)
-                if rt.handle.disposed:
+                if rt.handle.disposed or not rt._is_enabled() or new_wx.get("fallback_reason"):
                     return
                 cur = new_wx.get("current") if isinstance(new_wx, dict) else {}
                 new_eff = str((cur or {}).get("effect") or "")
@@ -339,7 +346,7 @@ class WorldBackgroundTasks:
 
                 card = rt.worldbook.store.get_card_by_persona(persona_id)
                 recent = [e["title"] for e in rt.clock.list_events(persona_id, limit=60)
-                          if e["kind"] not in {"clock.transition", "schedule.rollover"}][:5]
+                          if e["kind"] not in {"clock.transition", "schedule.rollover", "horizons.read"}][:5]
                 sched_ctx = rt._collect_schedule_context(persona_id)
                 ok = await enrich_daily_plan_with_llm(
                     rt.handle,

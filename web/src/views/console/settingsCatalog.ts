@@ -22,7 +22,7 @@ export const catalog = {
   },
   game_wiki: {
     title: "游戏百科", help: "设置检索来源、正文长度和缓存期限。查看未命中记录或清理缓存，请进入游戏百科。",
-    common: ["default_max_chars", "page_cache_ttl_hours", "search_cache_ttl_hours", "enable_english_fallback", "enable_esports_liquipedia"],
+    common: ["default_max_chars", "page_cache_ttl_hours", "search_cache_ttl_hours", "enable_builtin_games", "enable_english_fallback", "enable_esports_liquipedia"],
   },
 };
 

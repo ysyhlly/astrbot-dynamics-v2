@@ -28,15 +28,13 @@ from .notification_preferences import (
     eligible_ranking,
     notification_enabled,
     player_targets,
-    rank_members,
     rank_target_current,
 )
-from .poll_health import PollHealth, stale_gap
+from .poll_health import NETWORK_ERROR, PollHealth, stale_gap
+from .rankings import rank_snapshot
 from .state_machine import (
-    aggregate_playtime_window,
     apply_poll_observation,
     format_duration,
-    natural_day_bounds,
     should_skip_game,
 )
 from .steam_client import SteamApiClient
@@ -170,8 +168,6 @@ class SteamPollerService:
         if not groups:
             return 0
 
-        w_start, w_end = natural_day_bounds(yday_key, tz=now_local.tzinfo)
-        active = await asyncio.to_thread(self.store.list_active_sessions)
         send_img = bool(eff_cfg.get("notify_send_image", True))
         pushed = 0
         for g in groups:
@@ -181,12 +177,9 @@ class SteamPollerService:
             dest = _resolve_notify_dest(g.notify_session, g.group_id)
             if not dest:
                 continue
-            members = await asyncio.to_thread(rank_members, self.store, g)
-            sids = list(members)
-            closed = await asyncio.to_thread(self.store.list_play_sessions_in_window, w_start, w_end, steam_ids=sids)
-            legacy = await asyncio.to_thread(self.store.list_legacy_daily_in_window, yday_key, yday_key, steam_ids=sids)
-            ranked = aggregate_playtime_window(
-                closed, active, legacy, start_day=yday_key, end_day=yday_key, now_ts=now_local.timestamp(), target_sids=sids, tz=now_local.tzinfo
+            members, ranked = await asyncio.to_thread(
+                rank_snapshot, self.store, g.group_id, yday_key, yday_key, now_local.timestamp(),
+                push_group=g, tz=now_local.tzinfo,
             )
             ranked = await asyncio.to_thread(eligible_ranking, self.store, dest, ranked)
             if not ranked:
@@ -232,14 +225,35 @@ class SteamPollerService:
                 pushed += 1
         return pushed
 
+    async def preview(self) -> dict[str, Any]:
+        """Probe live summaries without advancing sessions, achievements or notifications."""
+        async with self._poll_lock:
+            cfg = self._cfg()
+            if not str(cfg.get("steam_api_key") or "").strip():
+                return {"preview": True, "error": "未配置 Steam Web API Key，无法预览。"}
+            tickets = await asyncio.to_thread(self.store.poll_subscriptions)
+            statuses, failed = await self.client.get_player_summaries(list(tickets))
+            live = await asyncio.to_thread(self.store.poll_subscriptions)
+            active = [sid for sid, links in tickets.items() if not links.isdisjoint(live.get(sid, ()))]
+            known = [statuses[sid] for sid in active if sid in statuses and sid not in failed]
+            mode, ids = str(cfg.get("game_filter_mode") or "全部游戏"), cfg.get("game_filter_ids")
+            return {
+                "preview": True, "polled": len(active), "failed_count": len(active) - len(known),
+                "online_count": sum(ps.is_online for ps in known),
+                "playing_count": sum(ps.is_playing and not should_skip_game(mode, ids, ps.game_id) for ps in known),
+                "error": "Steam 状态暂时未知，请稍后重试。" if active and not known else "",
+            }
+
     async def poll_once(self, *, notify: bool = True, now: float | None = None, manual: bool = False) -> dict[str, Any]:
         """Run one full status + optional achievement poll cycle."""
         async with self._poll_lock:
             now_ts = float(now if now is not None else time.time())
             cfg = self._cfg()
             has_key = bool(str(cfg.get("steam_api_key") or "").strip())
-            waiting = self.health.backing_off(cfg, now_ts) and not manual
-            tickets = await asyncio.to_thread(self.store.poll_subscriptions) if has_key and not waiting else {}
+            tickets = await asyncio.to_thread(self.store.poll_subscriptions) if has_key else {}
+            waiting = bool(tickets) and self.health.backing_off(cfg, now_ts) and not manual
+            if waiting:
+                tickets = {}
             sids = list(tickets)
             if not sids:
                 if not waiting:
@@ -253,7 +267,7 @@ class SteamPollerService:
                 return {
                     "polled": 0, "online_count": 0, "playing_count": 0, "failed_count": 0,
                     "events": [], "achievements_unlocked": 0, "last_poll_at": self.last_poll_at,
-                    "error": self.last_error, "retry_at": self.health.retry_at, "backoff": waiting,
+                    "error": self.last_error, "retry_at": self.health.retry_at if waiting else 0.0, "backoff": waiting,
                 }
 
             active_map = {s.steam_id: s for s in await asyncio.to_thread(self.store.list_active_sessions)}
@@ -268,9 +282,10 @@ class SteamPollerService:
             filter_ids = str(cfg.get("game_filter_ids") or "")
 
             emitted_events: list[dict[str, Any]] = []
+            self._achievements.start_cycle()
             track = bool(cfg.get("enable_achievement_poll", False))
             ach_unlocked_total = 0
-            if track and not any(code in reason for code in ("HTTP 401", "HTTP 403")):
+            if track and reason != NETWORK_ERROR and not any(code in reason for code in ("HTTP 401", "HTTP 403")):
                 reentered = {
                     (sid, ps.game_id) for sid, ps in statuses.items()
                     if sid not in failed_sids and ps.game_id and (sid not in active_map or active_map[sid].game_id != ps.game_id)
@@ -535,6 +550,8 @@ class SteamPollerService:
         now_ts = float(now if now is not None else time.time())
         active_sessions = list(self.current_sessions(now_ts).values())
         if group_id.strip():
+            if not self.store.get_group_settings(group_id).monitor_enabled:
+                return []
             allowed = set(self.store.list_group_players(group_id))
             active_sessions = [s for s in active_sessions if s.steam_id in allowed]
         out: list[dict[str, Any]] = []

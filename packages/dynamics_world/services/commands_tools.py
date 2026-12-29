@@ -26,6 +26,7 @@ from .persona_clock import PersonaClockService
 from .scenes_stream import SceneService
 from .snapshot_service import SnapshotService, strip_inline_media
 from .subsystems import WorldSubsystemsService
+from .visibility import project
 from .works_schedule import WorksScheduleService
 from .world_tools import (
     build_world_catalog,
@@ -295,6 +296,7 @@ class WorldCommandService:
         sender_id: str,
         persona_id: str,
         now: float | None = None,
+        umo: str = "",
         enforce_cooldown: bool = True,
     ) -> str:
         ts = time.time() if now is None else float(now)
@@ -306,7 +308,7 @@ class WorldCommandService:
         pid = self.resolve_persona_id(persona_id)
         clean_title = str(title or "").strip()[:40]
         clean_note = str(note or "").strip()[:180] or f"由 {sender_name} 送出的礼物。"
-        self.subsystems.place_keepsake(pid, title=clean_title, summary=clean_note, kind="gift", sender=sender_name)
+        self.subsystems.place_keepsake(pid, title=clean_title, summary=clean_note, kind="gift", sender=sender_name, umo=umo, sender_id=sender_id)
         if enforce_cooldown:
             self._mailbox_cooldowns[key] = ts
         return f"已收下 {sender_name} 送的「{clean_title}」，记在身边物件里啦！"
@@ -315,6 +317,7 @@ class WorldCommandService:
         self,
         *,
         text: str,
+        umo: str = "",
         sender_name: str = "群友",
         sender_id: str = "",
         persona_id: str = "",
@@ -333,7 +336,7 @@ class WorldCommandService:
         title = parts[0][:40]
         note = parts[1][:180] if len(parts) > 1 else f"由 {sender_name} 送出的礼物。"
         return self._record_gift_internal(
-            title=title, note=note, sender_name=sender_name, sender_id=sender_id, persona_id=persona_id, now=now,
+            title=title, note=note, umo=umo, sender_name=sender_name, sender_id=sender_id, persona_id=persona_id, now=now,
         )
 
     def cmd_cabin_water(self, *, sender_name: str = "群友", persona_id: str = "", is_group: bool = False, is_admin: bool = True) -> str:
@@ -353,13 +356,13 @@ class WorldCommandService:
             f"• 菜畦（{'/'.join(vp.get('crops') or [])}）：{vp['stage']} {round(float(vp['progress']) * 100)}%（累计采收 {vp.get('harvest_count', 0)} 次）"
         )
 
-    def cmd_cabin_bookshelf(self, *, persona_id: str = "") -> str:
+    def cmd_cabin_bookshelf(self, *, persona_id: str = "", umo: str = "", group_id: str = "", sender_id: str = "") -> str:
         if err := self._check_world_enabled():
             return err
         pid = self.resolve_persona_id(persona_id)
         books = self.horizons.store.list_books(pid)
         works = self.works_schedule.get_works(pid)["projects"]
-        notes = self.horizons.store.list_notes(pid, review_state="approved", limit=5)
+        notes, _, _ = project(self.horizons, pid, umo, group_id, sender_id)
         lines = ["【书架与手稿】"]
         if works:
             lines.append("• 写作手稿：" + "、".join(f"《{w['title']}》({w.get('chapter_count', 0)}章/{w.get('status', '')})" for w in works[:5]))
@@ -433,6 +436,7 @@ class WorldCommandService:
         self,
         *,
         text: str,
+        umo: str = "",
         sender_id: str = "anon",
         sender_name: str = "群友",
         group_id: str = "",
@@ -440,7 +444,7 @@ class WorldCommandService:
         now: float | None = None,
     ) -> str:
         return run_cmd_anli(
-            self, text=text, sender_id=sender_id, sender_name=sender_name, group_id=group_id, persona_id=persona_id, now=now,
+            self, text=text, umo=umo, sender_id=sender_id, sender_name=sender_name, group_id=group_id, persona_id=persona_id, now=now,
         )
 
     def cmd_horizons_opt_out(self, *, text: str = "", scope_key: str = "global", is_admin: bool = True) -> str:
@@ -490,14 +494,15 @@ class WorldCommandService:
 
     # ---- Natural LLM Tools (delegated to world_tools.py) ----
 
-    def tool_get_world_state(self, *, persona_id: str = "") -> str:
-        return run_tool_get_world_state(self, persona_id=persona_id)
+    def tool_get_world_state(self, *, persona_id: str = "", umo: str = "", sender_id: str = "") -> str:
+        return run_tool_get_world_state(self, persona_id=persona_id, umo=umo, sender_id=sender_id)
 
     def tool_receive_gift_or_item(
         self,
         *,
         title: str,
         message: str = "",
+        umo: str = "",
         sender_name: str = "群友",
         sender_id: str = "",
         persona_id: str = "",
@@ -509,7 +514,7 @@ class WorldCommandService:
             return "请告诉我收到的物品名称。"
         return self._record_gift_internal(
             title=title,
-            note=message,
+            note=message, umo=umo,
             sender_name=sender_name,
             sender_id=sender_id or f"tool:{sender_name}",
             persona_id=persona_id,
@@ -545,13 +550,14 @@ class WorldCommandService:
     def tool_visit_garden(self, *, action: str = "inspect", actor: str = "角色", persona_id: str = "") -> str:
         return self.tool_manage_home_or_hobby(action=action, actor=actor, persona_id=persona_id)
 
-    def tool_query_horizons_topics(self, *, persona_id: str = "", group_id: str = "", query: str = "") -> str:
-        return run_tool_query_horizons_topics(self, persona_id=persona_id, group_id=group_id, query=query)
+    def tool_query_horizons_topics(self, *, persona_id: str = "", group_id: str = "", query: str = "", umo: str = "", sender_id: str = "") -> str:
+        return run_tool_query_horizons_topics(self, persona_id=persona_id, group_id=group_id, query=query, umo=umo, sender_id=sender_id)
 
     def tool_recommend_horizon(
         self,
         *,
         content: str,
+        umo: str = "",
         sender_name: str = "群友",
         sender_id: str = "",
         group_id: str = "",
@@ -559,7 +565,7 @@ class WorldCommandService:
         now: float | None = None,
     ) -> str:
         return self.cmd_anli(
-            text=content,
+            text=content, umo=umo,
             sender_id=sender_id or f"tool:{sender_name}",
             sender_name=sender_name,
             group_id=group_id,

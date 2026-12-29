@@ -22,12 +22,13 @@ const tasks = [
 ];
 const original:ModelForm={ main:"demo-chat",background:"",vision:"",decision:"",embedding:"",rerank:"",local_text:false,
   links:Object.fromEntries(tasks.slice(1).map(t=>[t.key,"follow"])) };
-let active: {title:string;form:ModelForm}|undefined;
+let active: {title:string;form:ModelForm;preferredMain?:string}|undefined;
 let previous: typeof active;
 let serial=0;
 const presets:Record<string,ModelForm> = Object.create(null);
 function read():Snapshot {
   const form=active?.form ?? original;
+  const main = form.local_text ? active?.preferredMain || original.main : form.main;
   return structuredClone({
     revision:String(serial),title:active?.title ?? "各插件原配置",active:!!active,
     previous:previous?.title??"",form, suggested:original, presets,protected:false,
@@ -35,8 +36,8 @@ function read():Snapshot {
     pools:{chat:[model("demo-chat","示例聊天模型"),model("demo-local","示例本地模型",true)],
       decision:[model("demo-judge","Jev")],embedding:[model("demo-embed","示例向量模型")],rerank:[model("demo-rerank","示例重排")]},
     templates:[
-      {id:"quality",title:"质量优先",form:{...form,background:"",local_text:false},missing:[]},
-      {id:"economy",title:"性价比优先",form:{...form,background:"demo-local",local_text:false},missing:[]},
+      {id:"quality",title:"质量优先",form:{...form,main,background:"",local_text:false},missing:[]},
+      {id:"economy",title:"性价比优先",form:{...form,main,background:"demo-local",local_text:false},missing:[]},
       {id:"local",title:"全本地文本",form:{...form,main:"demo-local",background:"",local_text:true},missing:[]},
     ],
     warnings:[],options:{},tasks:tasks.map(t=>({...t,before:selected(t,form)})), repeated:4,participation:"jev",routing:"rerank"
@@ -54,6 +55,7 @@ export function mockModelCenter(action:string, raw:unknown) {
     return read();
   }
   const next=req.action==="release"?undefined:req.action==="undo"?previous:{
+    preferredMain: req.form.local_text ? active?.preferredMain || info.form.main : req.form.main,
     title:info.templates.find(t=>t.id===req.template)?.title ?? "自定义",form:req.form};
   const form=next?.form??original;
   const ticket="preview-"+serial;

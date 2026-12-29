@@ -172,6 +172,22 @@ def reconcile_legacy_plan(clock: PersonaClockState, tz: ZoneInfo) -> None:
     clock.revision += 1
 
 
+def rebase_appointments(clock: PersonaClockState, tz: ZoneInfo, now: float) -> None:
+    """Keep completed events on their absolute timeline and future appointments at their wall time."""
+    for row in [*clock.daily_plan, *clock.agenda]:
+        if not isinstance(row, dict) or _automatic(row) or not row.get("start") or not row.get("end"):
+            continue
+        if float(row["start"]) <= now or not (row.get("date") and row.get("start_label") and row.get("end_label")):
+            continue
+        try:
+            start, end = [datetime.strptime(f"{row['date']} {row[k]}", "%Y-%m-%d %H:%M").replace(tzinfo=tz)
+                          for k in ("start_label", "end_label")]
+        except ValueError:
+            continue
+        if start.timestamp() < end.timestamp():
+            row.update(start=start.timestamp(), end=end.timestamp())
+
+
 def install_plan(clock: PersonaClockState, date: str, generated: list[Slot], tz: ZoneInfo) -> None:
     """Replace only this day's generated items, including on a forced or LLM replan."""
     if clock.plan_date and clock.plan_date != date and clock.daily_plan:
@@ -191,6 +207,7 @@ def install_plan(clock: PersonaClockState, date: str, generated: list[Slot], tz:
     if superseded and superseded != [s for s in slots if _automatic(s)]:
         _archive(clock, date, superseded)
     clock.plan_date = date
+    clock.plan_timezone = clock.timezone
     _replace_day(clock, date, slots, tz)
     clock.revision += 1
 

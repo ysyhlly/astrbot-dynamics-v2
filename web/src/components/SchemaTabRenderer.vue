@@ -5,6 +5,7 @@ import { apiGet, apiRequest, unwrapWorld } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
 import AppIcon from "@/components/AppIcon.vue";
+import WikiGameEditor from "@/components/WikiGameEditor.vue";
 import type {
   SchemaActionButton,
   SchemaFormField,
@@ -20,6 +21,7 @@ const sectionData = reactive<Record<string, unknown>>({});
 const sectionErrors = reactive<Record<string, string>>({});
 const formModels = reactive<Record<string, Record<string, unknown>>>({});
 const busyIds = reactive<Record<string, boolean>>({});
+const wikiEditor = ref<InstanceType<typeof WikiGameEditor>["$props"] | null>(null);
 
 function getSchema(): SchemaTabDocument {
   const schema = props.tab.schema ?? { title: props.tab.title, sections: [] };
@@ -30,6 +32,24 @@ function getSchema(): SchemaTabDocument {
 
 function isWiki() {
   return props.isOfficial && props.tab.plugin_id === "game_wiki" && props.tab.tab_id === "game_wiki";
+}
+
+function wikiSupported() {
+  const payload = sectionData.games;
+  if (!payload || typeof payload !== "object") return false;
+  if ((payload as Record<string, unknown>).supports_custom_wikis !== true) return false;
+  const rows = readTableRows("games");
+  return rows.every(row => typeof row.is_builtin === "boolean" && typeof row.is_custom === "boolean");
+}
+
+function wikiWarnings(): string[] {
+  const payload = sectionData.games as { warnings?: unknown } | undefined;
+  return Array.isArray(payload?.warnings) ? payload.warnings.filter(item => typeof item === "string") : [];
+}
+
+function wikiSaved() {
+  wikiEditor.value = null;
+  void loadAllSections();
 }
 
 function validateSchemaEndpoint(endpoint: string): string {
@@ -201,6 +221,7 @@ function formatCellValue(val: unknown): string {
 }
 
 function resetTabState() {
+  wikiEditor.value = null;
   for (const k of Object.keys(sectionData)) delete sectionData[k];
   for (const k of Object.keys(sectionErrors)) delete sectionErrors[k];
   for (const k of Object.keys(formModels)) delete formModels[k];
@@ -269,20 +290,43 @@ onMounted(loadAllSections);
             <h3 class="card-title">{{ sec.title || "数据列表" }}</h3>
             <p v-if="sec.description" class="card-desc">{{ sec.description }}</p>
           </div>
-          <span class="badge">{{ readTableRows(sec.id, sec.items_key).length }} 条</span>
+          <div class="row">
+            <button v-if="isWiki() && sec.id === 'games'" type="button" class="btn btn-sm btn-primary"
+              :disabled="loading || !wikiSupported() || !!wikiEditor" @click="wikiEditor = { action: 'add' }">添加游戏</button>
+            <span class="badge">{{ readTableRows(sec.id, sec.items_key).length }} 条</span>
+          </div>
         </div>
+        <div v-if="isWiki() && sec.id === 'games' && !loading && !sectionErrors[sec.id] && wikiWarnings().length" class="alert alert-warn">
+          <div>
+            <p v-for="(warning, index) in wikiWarnings()" :key="index">{{ warning }}</p>
+            <button type="button" class="btn btn-sm" @click="openSettings('game_wiki')">前往高级设置修正 Wiki 列表</button>
+          </div>
+        </div>
+        <p v-if="isWiki() && sec.id === 'games' && !loading && !sectionErrors[sec.id] && !wikiSupported()" class="alert alert-warn">
+          请更新游戏百科插件以启用自定义 Wiki 管理。
+        </p>
         <div v-if="sectionErrors[sec.id]" class="alert alert-danger">{{ sectionErrors[sec.id] }}</div>
         <div v-else-if="readTableRows(sec.id, sec.items_key).length" class="table-wrap">
-          <table class="data-table">
+          <table class="data-table" :class="{ 'wiki-table': isWiki() && sec.id === 'games' }">
             <thead>
               <tr>
                 <th v-for="col in sec.columns" :key="col.key">{{ col.label }}</th>
+                <th v-if="isWiki() && sec.id === 'games' && wikiSupported()">操作</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="(row, idx) in readTableRows(sec.id, sec.items_key)" :key="idx">
-                <td v-for="col in sec.columns" :key="col.key">
+                <td v-for="col in sec.columns" :key="col.key" :data-label="col.label">
                   {{ formatCellValue(row[col.key]) }}
+                </td>
+                <td v-if="isWiki() && sec.id === 'games' && wikiSupported()" data-label="操作">
+                  <div v-if="row.is_custom" class="row">
+                    <button type="button" class="btn btn-sm" :disabled="loading || !!wikiEditor" @click="wikiEditor = { action: 'edit', row }">编辑</button>
+                    <button type="button" class="btn btn-sm btn-ghost" :disabled="loading || !!wikiEditor" @click="wikiEditor = { action: 'delete', row }">
+                      {{ row.is_builtin ? '恢复预设' : '删除' }}
+                    </button>
+                  </div>
+                  <button v-else type="button" class="btn btn-sm" :disabled="loading || !!wikiEditor" @click="wikiEditor = { action: 'extend', row }">添加 Wiki</button>
                 </td>
               </tr>
             </tbody>
@@ -392,4 +436,26 @@ onMounted(loadAllSections);
       </section>
     </template>
   </div>
+  <WikiGameEditor v-if="isWiki() && wikiEditor" v-bind="wikiEditor" @close="wikiEditor = null" @saved="wikiSaved" />
 </template>
+
+<style scoped>
+@media (max-width: 680px) {
+  .wiki-table, .wiki-table tbody, .wiki-table tr { display: block; }
+  .wiki-table thead { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden; }
+  .wiki-table tr { padding: 10px 0; border-bottom: 1px solid var(--ds-border); }
+  .wiki-table tr:last-child { border-bottom: 0; }
+  .wiki-table td {
+    display: grid;
+    grid-template-columns: minmax(68px, 28%) minmax(0, 1fr);
+    gap: 8px;
+    padding: 4px 0;
+    align-items: baseline;
+    justify-items: start;
+    overflow-wrap: anywhere;
+    border-bottom: 0;
+  }
+  .wiki-table td::before { content: attr(data-label); color: var(--ds-muted); }
+  .wiki-table .row { flex-wrap: wrap; }
+}
+</style>

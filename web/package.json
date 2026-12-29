@@ -1,6 +1,6 @@
 {
   "name": "astrbot-dynamics-v2-web",
-  "version": "2.5.3",
+  "version": "2.6.3",
   "private": true,
   "type": "module",
   "scripts": {

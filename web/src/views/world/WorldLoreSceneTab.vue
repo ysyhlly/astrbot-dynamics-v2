@@ -52,6 +52,8 @@ interface CharacterCardItem {
 
 interface SnapshotItem {
   postcard_id?: string;
+  business_id?: string;
+  delivery_status?: string;
   snapshot_id?: string;
   title?: string;
   caption?: string;
@@ -873,6 +875,11 @@ onMounted(loadAll);
               >
                 <AppIcon name="trash" :size="12" />
               </button>
+            </div>
+            <div v-if="pc.delivery_status === 'unconfirmed'" class="stack" style="gap: 4px">
+              <span class="badge badge-warn">投递待核对</span>
+              <small class="muted">平台回执未确认，请在会话记录中核对。</small>
+              <code>{{ pc.business_id || pc.postcard_id }}</code>
             </div>
             <p v-if="snapshotImageSrc(pc) && pc.caption" class="muted" style="margin: 0; font-size: 11.5px; line-height: 1.45">
               {{ pc.caption }}

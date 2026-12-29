@@ -88,6 +88,8 @@ def register_steam_api(
     def _build_overview() -> dict[str, Any]:
         cfg = get_config_dict()
         bindings = store.list_bindings_with_groups()
+        monitored = bool(store.list_monitored_steam_ids())
+        waiting = monitored and cfg.get("enabled", True) and poller.health.backing_off(cfg, time.time())
         active_players = poller.get_active_players_view()
         active_sids = {p["steam_id"] for p in active_players}
         online_count = sum(
@@ -100,10 +102,11 @@ def register_steam_api(
             "status": "ok",
             "enabled": bool(cfg.get("enabled", True)),
             "polling": poller.is_polling,
+            "supports_poll_preview": True,
             "last_poll_at": poller.last_poll_at,
-            "last_error": poller.last_error,
+            "last_error": poller.last_error if monitored else "",
             "last_success_at": poller.health.success,
-            "retry_at": poller.health.retry_at,
+            "retry_at": poller.health.retry_at if waiting else 0.0,
             "unknown_count": poller.unknown_count(),
             "api_key_set": bool(str(cfg.get("steam_api_key") or "").strip()),
             "total_bindings": len(bindings),
@@ -367,6 +370,8 @@ def register_steam_api(
         **kwargs: Any,
     ) -> dict[str, Any]:
         p = _merge(query, body, kwargs)
+        if _as_bool(p.get("preview")):
+            return {"status": "ok", **await poller.preview()}
         res = await poller.poll_once(notify=_as_bool(p.get("notify"), False), manual=True)
         overview = await asyncio.to_thread(_build_overview)
         return {"status": "ok", **res, "overview": overview}

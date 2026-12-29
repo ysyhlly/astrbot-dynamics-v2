@@ -21,13 +21,13 @@ def checkpoint(store: SteamStore, session: ActiveSession) -> dict[str, Any] | No
 
 def pending(store: SteamStore) -> list[dict[str, Any]]:
     return store.fetchall(
-        "SELECT * FROM achievement_tracking WHERE ended_at IS NOT NULL ORDER BY ended_at"
+        "SELECT * FROM achievement_tracking WHERE ended_at IS NOT NULL ORDER BY retry_at, ended_at"
     )
 
 
 def defer(store: SteamStore, session: ActiveSession, retry_at: float) -> None:
     store.execute(
-        f"UPDATE achievement_tracking SET retry_at = ? WHERE {_KEY} AND ended_at IS NOT NULL",
+        f"UPDATE achievement_tracking SET retry_at = ?, retry_count = retry_count + 1 WHERE {_KEY} AND ended_at IS NOT NULL",
         (retry_at, *identity(session)),
     )
 

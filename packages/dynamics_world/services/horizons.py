@@ -31,6 +31,7 @@ from ..models import (
 from ..store import WorldSQLiteStore, reading_sources
 from .autonomy_reading import reading_block
 from .horizons_helpers import (
+    AdapterChanged,
     build_horizons_context_block,
     run_deep_read,
     run_independent_review,
@@ -46,6 +47,7 @@ from .horizons_helpers import (
 )
 from .horizons_poll import poll_sources
 from .persona_clock import PersonaClockService
+from .visibility import project, submission_scope
 
 __all__ = ["HorizonsService", "_day_start_ts", "_decode_json_object", "_invoke_adapter"]
 
@@ -133,11 +135,13 @@ class HorizonsService:
                 is_builtin=True,
             )
 
+    def _registration(self, provider_id: str) -> Any | None:
+        return next((c for c in self.handle.slots.get_active_candidates(HORIZON_SLOT_ID)
+                     if c.provider_id == provider_id), None)
+
     def _adapter_for(self, provider_id: str) -> Any | None:
-        for cand in self.handle.slots.get_active_candidates(HORIZON_SLOT_ID):
-            if cand.provider_id == provider_id:
-                return cand.handler
-        return None
+        selected = self._registration(provider_id)
+        return selected.handler if selected else None
 
     # ---- Source & Bookshelf Management ----
 
@@ -231,11 +235,12 @@ class HorizonsService:
         self,
         persona_id: str,
         *,
+        source_id: str = "",
         force: bool = False,
         now: float | None = None,
     ) -> dict[str, Any]:
         ts = time.time() if now is None else float(now)
-        return await poll_sources(self, persona_id, force=force, ts=ts)
+        return await poll_sources(self, persona_id, force=force, ts=ts, source_id=source_id)
 
     # ---- Autonomous Idle Deep Reading (Background-Safe, Per-Persona Guarded) ----
 
@@ -318,7 +323,10 @@ class HorizonsService:
 
         prev_continuity: dict[str, Any] = {}
         if target_cand is not None:
-            text, watch_mode = await self._load_candidate_text(target_cand)
+            try:
+                text, watch_mode = await self._load_candidate_text(target_cand)
+            except AdapterChanged:
+                return {"status": "skipped", "reason": "provider_changed"}
             if not reading_sources.current_candidate(self.store, target_cand):
                 return {"status": "skipped", "reason": "candidate_changed"}
             title, creator, src_kind, cand_id = target_cand.title, target_cand.creator, target_cand.source_kind, target_cand.candidate_id
@@ -375,7 +383,7 @@ class HorizonsService:
             digest=strip_raw_urls(str(proposal.get("digest") or ""))[:220],
             reflection=strip_raw_urls(str(proposal.get("reflection") or ""))[:180],
             watch_mode=watch_mode, review_state=review_state, review_reason=review_reason[:200],
-            created_at=ts,
+            created_at=ts, **submission_scope(target_cand),
         )
         with self.store.reading_transaction():
             self._update_read_clock(persona_id, ts)
@@ -410,8 +418,9 @@ class HorizonsService:
                 )
             self.clock_service.record_event(
                 persona_id, kind="horizons.read", cause_event_id=note.note_id,
-                title=f"空闲精读《{title[:40]}》" if review_state == "approved" else "空闲精读",
-                detail=note.reflection[:200] if review_state == "approved" else "", fact_kind="external_media", now=ts,
+                metadata={"origin_umo": note.origin_umo or target_umo, "review_state_at_read": review_state},
+                title=f"空闲精读《{title[:40]}》" if review_state == "approved" and note.visibility == "public" else "空闲精读",
+                detail=note.reflection[:200] if review_state == "approved" and note.visibility == "public" else "", fact_kind="external_media", now=ts,
             )
         self.store.prune_old_records(persona_id, max_candidates=self.active_candidate_limit)
         return {"status": "ok", "note": note.to_dict()}
@@ -428,6 +437,8 @@ class HorizonsService:
         self, persona_id: str, note: ReadingNote, proposal: dict[str, Any], *, group_id: str = "", target_umo: str = "", ts: float | None = None
     ) -> None:
         now_ts = time.time() if ts is None else float(ts)
+        if note.visibility != "public":
+            return
         si = proposal.get("staged_interest") if isinstance(proposal.get("staged_interest"), dict) else {}
         topic = str(si.get("topic") or note.title or "").strip()[:30]
         if topic:
@@ -442,7 +453,7 @@ class HorizonsService:
                 q_text = strip_raw_urls(str(q["question"]))[:120]
                 q_topic = str(q.get("topic") or note.title)[:40]
                 discussion = self.store.save_discussion(DiscussionTopic(
-                    persona_id=persona_id, group_id=group_id, note_id=note.note_id,
+                    persona_id=persona_id, group_id=group_id, note_id=note.note_id, target_umo=target_umo,
                     topic=q_topic, question=q_text, created_at=now_ts,
                 ))
                 if idx == 0 and (target_umo or group_id) and self.is_proactive_allowed(target_umo or group_id):
@@ -468,8 +479,8 @@ class HorizonsService:
     async def _load_candidate_text(self, cand: HorizonCandidate) -> tuple[str, str]:
         if cand.content_ready and cand.full_text:
             return cand.full_text, str(cand.meta.get("watch_mode") or "metadata_only")
-        adapter = self._adapter_for(cand.provider_id) or self._builtin_adapters.get(cand.provider_id)
-        if adapter is None:
+        selected = self._registration(cand.provider_id)
+        if selected is None:
             return cand.summary or cand.title, "metadata_only"
         src = self.store.get_horizon_source(cand.source_id)
         src_dict = src.to_dict() if src else {"source_kind": cand.source_kind, "config": {}}
@@ -477,8 +488,9 @@ class HorizonsService:
             src_dict["config"] = {**(src_dict.get("config") or {}), "cookie": self.bilibili_shared_cookie}
         try:
             fetched = await _invoke_adapter(
-                adapter, "fetch_content", (src_dict, cand.to_dict()),
+                selected.handler, "fetch_content", (src_dict, cand.to_dict()),
                 {"action": "fetch", "source": src_dict, "candidate": cand.to_dict()}, timeout=30.0,
+                current=lambda: not self.handle.disposed and self._registration(cand.provider_id) is selected,
             )
             fmap = fetched if isinstance(fetched, dict) else {}
             body = str(fmap.get("full_text") or "").strip()
@@ -487,7 +499,11 @@ class HorizonsService:
             if cand.source_kind == "ebook" and fmap.get("content_origin") in {"ebook_remote", "ebook_chapter", "ebook_remote_html"}:
                 return body, "book_excerpt"
             return body, str(fmap.get("watch_mode") or "metadata_only")
-        except Exception:
+        except AdapterChanged:
+            raise
+        except Exception as exc:
+            if self.handle.disposed or self._registration(cand.provider_id) is not selected:
+                raise AdapterChanged("Horizon source provider changed") from exc
             return cand.summary or cand.title, "metadata_only"
 
     async def _deep_read(
@@ -562,15 +578,15 @@ class HorizonsService:
         persona_id: str,
         *,
         group_id: str = "",
+        umo: str = "", sender_id: str = "",
         muted_topics: set[str] | None = None,
         query: str = "",
         history: list[dict[str, Any]] | None = None,
     ) -> str:
         now = time.time()
+        notes, interests, discussions = project(self, persona_id, umo, group_id, sender_id)
         return build_horizons_context_block(
-            notes=self.store.list_notes(persona_id, review_state="approved", limit=6),
-            interests=self.list_interests(persona_id, now=now),
-            discussions=self.store.list_discussions(persona_id, group_id=group_id, status="open"),
+            notes=notes[:6], interests=interests, discussions=discussions,
             interest_half_life_days=self.interest_half_life_days,
             group_id=group_id,
             muted_topics=muted_topics,

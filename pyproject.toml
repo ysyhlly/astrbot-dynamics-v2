@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "astrbot-dynamics-v2"
-version = "2.5.3"
+version = "2.6.3"
 description = "AstrBot Dynamics v2: Core, Memory, World, Visual, Steam Monitor and Game Wiki"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -19,6 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+mcp = ["mcp>=1.9,<3"]
 dev = [
   "pytest>=8.0",
   "ruff>=0.6",

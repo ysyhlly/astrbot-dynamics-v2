@@ -90,6 +90,8 @@ class GameWikiPlugin(Star):
             lines = ["📚 群间游戏百科支持以下游戏（用法：/wiki <游戏> <关键词>）："]
             for g in self.runtime.service.all_games():
                 lines.append(f"• {g.name}（别名：{' / '.join(g.aliases[:4])}）")
+            if not self.runtime.service.all_games():
+                lines.append("当前未启用内置游戏，也没有自定义游戏。请在游戏百科页添加游戏和 Wiki 网址。")
             return _plain(event, "\n".join(lines))
         if not query:
             return _plain(event, "用法：/wiki <游戏名或别名> <条目关键词>，例如 /wiki 鸭科夫 地窖钥匙 或 /wiki 终末地 管理员")

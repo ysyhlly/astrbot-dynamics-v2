@@ -274,9 +274,9 @@ def test_s02_real_extractor_handles_blocked_provider_without_acknowledging_evide
         try:
             with pytest.raises(RuntimeError, match="offline"):
                 await hub.llm.chat("foreground", provider_id="test")
-            assert await schedule_extractions(memory, scope, time.time()) == 1
-            await asyncio.wait_for(hub.llm._bg_q.join(), 2)
-            assert calls == ["test"] and budget.snapshot()["circuit_skips"] == 1
+            assert await schedule_extractions(memory, scope, time.time()) == 0
+            assert hub.llm.stats()["bg_queued"] == 0 and hub.llm.chat_retry_after("test") > 0
+            assert calls == ["test"] and budget.snapshot()["circuit_skips"] == 0
             assert memory.store.list_unextracted_evidence(scope.umo) == [turn]
             assert not memory._inflight_extractions and not memory.extraction_service._poison_counts
             now[0] += budget.circuit_max_cooldown + 1

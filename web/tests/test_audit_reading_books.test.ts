@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
 import * as vue from "vue";
+import { useLatestRequest } from "../src/composables/useLatestRequest.ts";
 import { compileScript, parse } from "vue/compiler-sfc";
 
 // Exercise the real <script setup> with the panel client replaced by a local stub.
@@ -37,11 +38,12 @@ function setup(cursor: number, indexes = [0, 1]) {
   const modules: Record<string, unknown> = {
     vue: { ...vue, onMounted() {} },
     "@/api/client": client,
+    "@/composables/useLatestRequest": { useLatestRequest },
     "@/composables/useDynamics": { pushToast() {} },
   };
   const exports: any = {};
   new Function("require", "exports", outputText)((id: string) => modules[id] ?? {}, exports);
-  const tab = exports.default.setup({ apiPrefix: "/world", personaId: "reader" }, { expose() {} });
+  const tab = vue.effectScope().run(() => exports.default.setup({ apiPrefix: "/world", personaId: "reader" }, { expose() {} }));
   return { tab, requested, saved };
 }
 

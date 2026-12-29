@@ -19,6 +19,108 @@ const fullFailure = { succeeded_count: 0, failed_count: 2, failed, audit_recorde
 const fullSuccess = { succeeded_count: 1, failed_count: 0, failed: [], audit_recorded: true };
 const auditRow = { domain: "memory", action: "review_batch_approve", detail: { failed, succeeded_ids: [] } };
 
+test("审核首屏只读分页和审计，慢响应不妨碍切页，切群后旧请求失效", async () => {
+  const old = deferred();
+  const p = panel(({ path, data }) => {
+    if (path.endsWith("/reviews")) return data.umo === A ? old.promise : { items: [items[1]], total: 14650 };
+    return empty;
+  });
+  try {
+    const { props, state: s, mount } = p.setup(view, propsFor(A));
+    await mount();
+    await flush();
+    assert.deepEqual(p.calls.map(c => c.path).sort(), [audit, "/api/dynamics/memory/reviews"]);
+    assert.equal(s.boardOpen.value, false);
+    assert.equal(s.reviewsLoading.value, true);
+    s.innerSection.value = "traits";
+    await flush();
+    assert.equal(s.traitsReady.value, true);
+    assert.equal(p.calls.at(-1)?.path, "/api/dynamics/memory/traits");
+    props.umo = B;
+    await flush();
+    assert.equal(p.calls.length, 4);
+    assert.equal(p.calls.at(-1)?.data.umo, B);
+    s.innerSection.value = "reviews";
+    await flush();
+    old.resolve({ items: [items[0]], total: 1 });
+    await flush();
+    assert.equal(s.reviewsTotal.value, 14650);
+    assert.deepEqual(s.reviews.value, [items[1]]);
+    assert.equal(s.reviewsLoading.value, false);
+    assert.equal(p.calls.length, 6);
+    assert.ok(p.calls.every(c => c.method === "GET"));
+  } finally { p.dispose(); }
+});
+
+test("手动刷新可替换无响应的审核查询，晚到数据无法覆盖新页", async () => {
+  const slow = deferred();
+  let count = 0;
+  const p = panel(({ path }) => path.endsWith("/reviews") ? ++count === 1 ? slow.promise : { items: [items[0]] } : empty);
+  try {
+    const { state: s, mount } = p.setup(view, propsFor(A));
+    await mount();
+    await flush();
+    await s.refreshAll();
+    assert.equal(count, 2);
+    assert.equal(s.reviewsLoading.value, false);
+    slow.resolve(empty);
+    await flush();
+    assert.deepEqual(s.reviews.value, [items[0]]);
+  } finally { p.dispose(); }
+});
+
+test("大批失败记录只渲染当前页，审核失败可重试，审核完成不会预载特质", async () => {
+  const rows = Array.from({ length: 100 }, (_, i) => ({ domain: "memory", action: "review_batch_approve",
+    detail: { failed: Array.from({ length: 100 }, (_, j) => ({ review_id: i * 100 + j + 1, umo: A, error: "冲突" })) } }));
+  let attempt = 0;
+  const p = panel(({ path }) => {
+    if (path === audit) return { items: rows };
+    if (path.endsWith("/reviews")) {
+      if (!attempt++) throw Error("读取超时");
+      return { items: [items[0]] };
+    }
+    return empty;
+  });
+  try {
+    const { state: s, mount } = p.setup(view, propsFor(A));
+    await mount();
+    await flush();
+    assert.match(s.reviewsError.value, /读取超时/);
+    assert.equal(s.batchFailures.value.length, 10000);
+    assert.equal(s.failurePage.value.length, 20);
+    s.failureOffset.value = 20;
+    assert.equal(s.failurePage.value[0].review_id, 21);
+    await s.loadReviews();
+    assert.equal(s.reviewsError.value, "");
+    s.expandedReview.value = 9;
+    await s.actOnReview(s.reviews.value[0], "approve");
+    assert.equal(s.expandedReview.value, null);
+    assert.equal(s.failureOffset.value, 0);
+    assert.ok(!p.calls.some(c => c.path.endsWith("/traits")));
+  } finally { p.dispose(); }
+});
+
+test("按需加载成员与红线，已填写的红线草稿在标签切换时保留", async () => {
+  const p = panel(() => empty);
+  try {
+    const { position } = p.load("composables/consoleNavigation");
+    position.value = { ...position.value, tab: "memory", sub: "learning", section: "members" };
+    const { state: s, mount } = p.setup(view, propsFor(A));
+    await mount();
+    await flush();
+    assert.deepEqual(p.calls.map(c => c.path), ["/api/dynamics/memory/members"]);
+    s.innerSection.value = "redlines";
+    await flush();
+    s.redlines.policy = "草稿";
+    s.innerSection.value = "members";
+    await flush();
+    s.innerSection.value = "redlines";
+    await flush();
+    assert.equal(p.calls.length, 2);
+    assert.equal(s.redlines.policy, "草稿");
+  } finally { p.dispose(); }
+});
+
 test("U06 全部失败保持勾选和逐项原因，按实例、群和风险汇总，刷新恢复失败列表", async () => {
   const p = panel(({ path }) => path.endsWith("/reviews") ? { items } : path === audit ? { items: [auditRow] } :
     path.endsWith("/reviews/batch") ? fullFailure : empty);

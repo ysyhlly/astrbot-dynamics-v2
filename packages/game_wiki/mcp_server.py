@@ -24,11 +24,24 @@ from .runtime import GameWikiRuntime
 
 def create_mcp_server(data_dir: str | Path) -> Any:
     """Create a FastMCP stdio server backed by GameWikiRuntime (without SDK hub registration)."""
-    from mcp.server.fastmcp import FastMCP
+    from contextlib import asynccontextmanager
+
+    try:
+        from mcp.server.mcpserver import MCPServer
+    except ImportError:  # mcp 1.x
+        from mcp.server.fastmcp import FastMCP as MCPServer
 
     runtime = GameWikiRuntime(Path(data_dir))
     runtime.start(register_sdk=False)
-    mcp = FastMCP("dynamics-game-wiki")
+
+    @asynccontextmanager
+    async def lifespan(_server: Any):
+        try:
+            yield {}
+        finally:
+            await runtime.astop()
+
+    mcp = MCPServer("dynamics-game-wiki", lifespan=lifespan)
 
     @mcp.tool()
     def wiki_list_sources() -> dict[str, Any]:

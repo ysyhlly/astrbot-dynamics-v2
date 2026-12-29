@@ -162,7 +162,10 @@ def test_w15_s13_source_provider_replaced_during_poll(world, failure):
         slots.register(name, "ext:feed", "feed", second)
         baseline = slots.slot_snapshot(name)
         resume.set()
-        assert await task == {"polled": 1, "ingested": 0, "errors": []}
+        result = await task
+        assert result["polled"] == 1 and result["ingested"] == 0 and result["errors"] == []
+        assert result["sources"][0]["status"] == "superseded"
+        assert not any(result[k] for k in ("inserted", "updated", "duplicate", "failed", "backoff"))
         assert slots.slot_snapshot(name) == baseline
         assert world.store.get_horizon_source(sid).cursor == {}
         assert not world.store.count_candidates(PID)

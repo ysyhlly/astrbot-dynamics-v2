@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 from ..adapters import normalize_candidate_dict
 from ..defaults import HORIZON_SLOT_ID
 from ..models import HorizonCandidate, HorizonSource, new_uid
-from .horizons_helpers import invoke_adapter
+from .horizons_helpers import AdapterChanged, invoke_adapter
 
 if TYPE_CHECKING:
     from .horizons import HorizonsService
@@ -32,26 +32,36 @@ def _normalize_item(src: HorizonSource, raw: dict[str, Any], ts: float) -> Horiz
     )
 
 
-async def poll_sources(service: HorizonsService, persona_id: str, *, force: bool, ts: float) -> dict[str, Any]:
+async def poll_sources(service: HorizonsService, persona_id: str, *, force: bool, ts: float, source_id: str = "") -> dict[str, Any]:
     slots = service.handle.slots
 
     def active(provider_id):
         return next((c for c in slots.get_active_candidates(HORIZON_SLOT_ID) if c.provider_id == provider_id), None)
 
-    ingested = polled = 0
+    totals = {"inserted": 0, "updated": 0, "duplicate": 0, "failed": 0, "backoff": 0}
+    sources = []
+    polled = 0
     errors: list[str] = []
     for listed in service.store.list_horizon_sources(persona_id):
+        if source_id and source_id != listed.source_id:
+            continue
         # A previous adapter may have yielded while the next source was edited.
         snapshot = service.store.poll_snapshot(persona_id, listed.source_id)
         if snapshot is None:
             continue
         src, revision = snapshot
         candidate = active(src.provider_id)
+        report = {"source_id": src.source_id, "name": src.name, "inserted": 0, "updated": 0, "duplicate": 0}
+        sources.append(report)
         if src.cooldown_until > ts or candidate is None:
+            totals["backoff"] += 1
+            report["status"] = "backoff"
             continue
         if not force and src.last_polled_at > 0 and ts - src.last_polled_at < service.min_poll_interval_seconds:
+            report["status"] = "not_due"
             continue
         polled += 1
+        report["status"] = "superseded"
         try:
             source = src.to_dict()
             if src.source_kind == "bilibili" and service.bilibili_shared_cookie and not source["config"].get("cookie"):
@@ -59,22 +69,41 @@ async def poll_sources(service: HorizonsService, persona_id: str, *, force: bool
             result = await invoke_adapter(
                 candidate.handler, "poll", (source, source["cursor"]),
                 {"action": "poll", "source": source, "cursor": source["cursor"]}, timeout=15.0,
+                current=lambda selected=candidate: not service.handle.disposed and active(selected.provider_id) is selected,
             )
-            data = result if isinstance(result, dict) else {}
+            data = result if isinstance(result, dict) else {"status": "error:invalid_result"}
             status = str(data.get("status", "ok"))
             progress = replace(
                 src, cursor=dict(data.get("next_cursor") or src.cursor),
                 cooldown_until=float(data.get("cooldown_until") or 0.0), last_polled_at=ts,
                 last_error="" if status.startswith(("ok", "not_modified")) else status,
             )
-            items = [_normalize_item(src, raw, ts) for raw in data.get("items") or [] if isinstance(raw, dict)]
-            if active(src.provider_id) is candidate and service.store.commit_horizon_poll(progress, revision, items):
+            if progress.last_error:
+                progress.cursor = src.cursor
+            items = [] if progress.last_error else [
+                _normalize_item(src, raw, ts) for raw in data.get("items") or [] if isinstance(raw, dict)
+            ]
+            if active(src.provider_id) is not candidate:
+                continue
+            counts = service.store.commit_horizon_poll(progress, revision, items)
+            if counts is None:
+                continue
+            report.update(counts, status=status)
+            for key, count in counts.items():
+                totals[key] += count
+            if progress.last_error:
+                totals["backoff" if progress.cooldown_until > ts else "failed"] += 1
+                errors.append(f"{src.name}: {status}")
+            else:
                 slots.record_success(HORIZON_SLOT_ID, src.provider_id)
-                ingested += len(items)
+        except AdapterChanged:
+            continue
         except Exception as exc:
             failure = replace(src, last_error=str(exc)[:180], last_polled_at=ts)
             if active(src.provider_id) is candidate and service.store.commit_horizon_poll(failure, revision, []):
+                totals["failed"] += 1
+                report["status"] = "error"
                 slots.record_failure(HORIZON_SLOT_ID, src.provider_id, exc)
                 errors.append(f"{src.provider_id}: {exc}")
 
-    return {"polled": polled, "ingested": ingested, "errors": errors}
+    return {"polled": polled, "ingested": totals["inserted"], "errors": errors, "sources": sources, **totals}

@@ -56,7 +56,16 @@ class DomainRateLimiter:
         max_wait_sec: float | None = FOREGROUND_MAX_WAIT_SEC,
     ) -> None:
         host = urlparse(api_url).netloc.lower() or api_url
-        async with self._lock_for(host):
+        deadline = None if max_wait_sec is None else time.monotonic() + max_wait_sec
+        lock = self._lock_for(host)
+        if deadline is None or (max_wait_sec == 0 and not lock.locked()):
+            await lock.acquire()
+        else:
+            try:
+                await asyncio.wait_for(lock.acquire(), timeout=deadline - time.monotonic())
+            except asyncio.TimeoutError as exc:
+                raise WikiRateLimitDeferred(host, max(0.1, min_interval)) from exc
+        try:
             now = time.monotonic()
             cooldown = self._cooldown_until.get(host, 0.0) - now
             if cooldown > 0:
@@ -66,17 +75,21 @@ class DomainRateLimiter:
                 wait_sec = max(wait_sec, (self._last_req[host] + min_interval) - now)
             if is_parse and parse_interval > 0 and host in self._last_parse:
                 wait_sec = max(wait_sec, (self._last_parse[host] + parse_interval) - now)
-            if max_wait_sec is not None and wait_sec > max_wait_sec:
+            if deadline is not None and wait_sec > max(0.0, deadline - now):
                 raise WikiRateLimitDeferred(host, wait_sec)
             if wait_sec > 0:
                 await asyncio.sleep(wait_sec)
             ts = time.monotonic()
+            if deadline is not None and max_wait_sec and ts > deadline:
+                raise WikiRateLimitDeferred(host, max(0.1, min_interval))
             cooldown = self._cooldown_until.get(host, 0.0) - ts
             if cooldown > 0:
                 raise WikiRateLimitDeferred(host, cooldown)
             self._last_req[host] = ts
             if is_parse:
                 self._last_parse[host] = ts
+        finally:
+            lock.release()
 
 
 class MediaWikiClient:
@@ -195,7 +208,7 @@ class MediaWikiClient:
             if not isinstance(item, dict) or not item.get("title"):
                 continue
             title = str(item["title"])
-            seen_titles.add(title.lower())
+            seen_titles.add(title)
             hits.append(
                 {
                     "title": title,
@@ -226,9 +239,9 @@ class MediaWikiClient:
                     if not isinstance(title, str) or not title.strip():
                         raise ValueError("OpenSearch 响应包含无效标题。")
                     t = title.strip()
-                    if t.lower() in seen_titles:
+                    if t in seen_titles:
                         continue
-                    seen_titles.add(t.lower())
+                    seen_titles.add(t)
                     prefix_hits.append(
                         {
                             "title": t,

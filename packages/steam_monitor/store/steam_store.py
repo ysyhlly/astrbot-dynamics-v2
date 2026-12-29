@@ -28,7 +28,7 @@ class SteamStore(SQLiteStore):
     """Thread-safe WAL SQLite store compatible with live v1 steam_monitor.db."""
 
     def __init__(self, db_path: str | Path) -> None:
-        super().__init__(db_path, schema_version=2)
+        super().__init__(db_path, schema_version=3)
 
     def _apply_schema(self, conn: sqlite3.Connection, current_version: int) -> None:
         upgrade_schema(conn)

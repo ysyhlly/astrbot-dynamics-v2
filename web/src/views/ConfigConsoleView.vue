@@ -148,6 +148,8 @@ const visiblePluginSpecs = computed(() =>
 );
 
 interface PluginConfigState {
+  configRevision?: number;
+  fieldRevisions: Record<string, number>;
   loaded: boolean;
   loading: boolean;
   version: number;
@@ -168,6 +170,7 @@ interface PluginConfigState {
 const states = reactive<Record<string, PluginConfigState>>({});
 for (const p of PLUGIN_SPECS) {
   states[p.id] = {
+    fieldRevisions: {},
     loaded: false,
     loading: false,
     version: 0,
@@ -397,6 +400,8 @@ async function loadPluginConfig(pluginId: PluginConsoleSpec["id"]) {
     if (signal.aborted || version !== st.version) return;
     const unwrapped = unwrapWorld<Record<string, unknown>>(raw);
     const parsed = normalizeGroupsFromResponse(unwrapped);
+    st.configRevision = typeof unwrapped.config_revision === "number" ? unwrapped.config_revision : undefined;
+    st.fieldRevisions = {};
     st.groups = parsed.groups;
     st.baseline = cloneObj(parsed.config);
     st.draft = cloneObj(parsed.config);
@@ -608,6 +613,23 @@ function cancelEdit() {
   unlocked.value = false;
 }
 
+function versionGuard(id: ModuleId, keys: string[]) {
+  const st = states[id];
+  if (id === "memory" && st.configRevision !== undefined) {
+    const bases: Record<string, number> = {};
+    for (const name of keys) {
+      const key = name.replace(/__clear$/, "");
+      const base = st.fieldRevisions[key];
+      if (base !== undefined && base < st.configRevision) bases[key] = base;
+    }
+    return { expected_revision: st.configRevision, ...(Object.keys(bases).length ? { expected_field_revisions: bases } : {}) };
+  }
+  if (id === "game_wiki" && keys.includes("custom_wikis_json")) {
+    return { expected_custom_wikis_json: st.baseline.custom_wikis_json ?? "[]" };
+  }
+  return {};
+}
+
 async function verifyWrite(
   spec: PluginConsoleSpec, prefix: string, version: number, fields: SubmittedFields, label: string, receipt?: unknown,
   verifySlots = false,
@@ -615,9 +637,23 @@ async function verifyWrite(
   const st = states[spec.id];
   const fresh = await apiGet(`${prefix}/config`).catch(() => null);
   if (signal.aborted || version !== st.version) return;
-  const { missing, readFailed } = reconcileFields(st, fields, buffers, fresh, receipt);
+  const { missing, readFailed, conflicts } = reconcileFields(st, fields, buffers, fresh, receipt);
+  if (spec.id === "memory") {
+    const revision = unwrapWorld<{ config_revision?: number }>(receipt).config_revision;
+    if (typeof revision === "number") {
+      // A partial save must not advance the baseline of other fields edited in another tab.
+      for (const key of Object.keys(st.baseline)) st.fieldRevisions[key] ??= st.configRevision ?? revision;
+      for (const { key } of fields) st.fieldRevisions[key] = revision;
+      st.configRevision = revision;
+    }
+  }
   st.pending = missing;
   st.unlocked = hasEdits(spec.id);
+  if (conflicts.length) {
+    st.notice = "保存后这些字段再次变化，请核对最新值和草稿：" + conflicts.join("、");
+    pushToast(st.notice, "error");
+    return;
+  }
   st.notice = missing.length ? "写入结果待核实，请点击刷新核对，无需重复提交。"
     : readFailed ? "回读失败，当前显示写入接口返回的配置。" : "";
   const status = st.unlocked ? "其他编辑仍未保存" : "已重新锁定";
@@ -646,7 +682,7 @@ async function saveCurrentPlugin() {
   try {
     if (spec.id === "core" && !await confirmCoreChange({ prefix, before: st.baseline, patch, signal })) return;
     if (signal.aborted || st.version !== version) return;
-    const receipt = await apiPost(`${prefix}/config`, { config: patch, ...patch });
+    const receipt = await apiPost(`${prefix}/config`, { config: patch, ...patch, ...versionGuard(spec.id, keys) });
     if (signal.aborted || st.version !== version) return;
     void logAudit(spec.id, "console_update_config", { changed_count: keys.length, keys });
     await verifyWrite(spec, prefix, version, fields, `已保存「${spec.title}」${keys.length} 项变更`, receipt);
@@ -684,7 +720,8 @@ async function resetGroup(group?: SchemaGroup) {
       : await confirmAction(action, signal);
     if (!ok || signal.aborted || st.version !== version) return;
     const endpoint = spec.resetEndpointSuffix ? `${prefix}${spec.resetEndpointSuffix}` : `${prefix}/config`;
-    const receipt = await apiPost(endpoint, spec.resetPayload(group?.id));
+    const guardKeys = spec.id === "game_wiki" ? ["custom_wikis_json"] : keys;
+    const receipt = await apiPost(endpoint, { ...spec.resetPayload(group?.id), ...versionGuard(spec.id, guardKeys) });
     if (signal.aborted || st.version !== version) return;
     void logAudit(spec.id, "console_reset_config", { group_id: group?.id || "all" });
     await verifyWrite(spec, prefix, version, fields, `已重置 ${targetName}`, receipt);
@@ -766,7 +803,7 @@ async function submitImportJson() {
       const ok = spec.id === "core" ? await confirmCoreChange({ prefix, before: st.baseline, patch, action, signal })
         : await confirmAction(action, signal);
       if (!ok || signal.aborted || st.version !== version) return;
-      receipt = await apiPost(`${prefix}/config`, { config: patch, ...patch });
+      receipt = await apiPost(`${prefix}/config`, { config: patch, ...patch, ...versionGuard(spec.id, Object.keys(patch)) });
     }
     if (signal.aborted || st.version !== version) return;
     void logAudit(spec.id, "console_import_config", { keys: Object.keys(patch).length });

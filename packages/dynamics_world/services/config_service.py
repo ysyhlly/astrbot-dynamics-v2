@@ -80,6 +80,8 @@ HORIZON_SOURCE_TEMPLATES: list[dict[str, Any]] = [
         "default_name": "精选视频单",
         "default_config": {"items": [], "prefer_native_video": False, "danmaku_enabled": True},
         "fields": [
+            {"name": "items", "label": "视频条目", "type": "list", "required": True,
+             "hint": "至少一条，支持标题、视频链接、字幕与弹幕。"},
             {"name": "danmaku_enabled", "label": "合并精选弹幕", "type": "bool", "required": False, "hint": "自动过滤低信息量弹幕后并入精读上下文"},
             {"name": "prefer_native_video", "label": "短视频优先原生理解", "type": "bool", "required": False, "hint": "时长 ≤ 8 分钟时标记为 native_video 模式"},
         ],

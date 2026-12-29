@@ -378,7 +378,8 @@ def test_real_astrbot_context_contract_routes_static_persona_and_attachments(tmp
         ctx = RealAstrBotContext()
         plugin = ChatDynamicsPlugin(
             ctx,
-            config={"enable": True, "takeover_all": True, "debounce_seconds": 0.05},
+            config={"enable": True, "takeover_all": True, "debounce_seconds": 0.05,
+                    "media_understand_reply_enabled": True, "media_privacy_strict": False},
             data_dir=tmp_path,
         )
         plugin.scheduler._sleep = lambda _s: asyncio.sleep(0)  # type: ignore[assignment]
@@ -1075,7 +1076,7 @@ def test_background_idle_heartbeat_without_messages_and_clean_cancel(tmp_path: P
     asyncio.run(run())
 
 
-def test_native_llm_suppression_private_group_shadow_and_passthrough(tmp_path: Path) -> None:
+def test_native_llm_suppression_private_group_shadow_and_passthrough(tmp_path: Path, monkeypatch) -> None:
     """Regression test for AstrBot call_llm=True suppression across private chat, @mention, shadow overrides, and passthroughs."""
     async def run() -> None:
         reset_hub()
@@ -1102,6 +1103,8 @@ def test_native_llm_suppression_private_group_shadow_and_passthrough(tmp_path: P
             data_dir=tmp_path,
         )
         plugin.scheduler._sleep = lambda _s: asyncio.sleep(0)  # type: ignore[assignment]
+        protected = []
+        monkeypatch.setattr("chat_dynamics.services.ingress.ha.protect_host_event", lambda ev, tuning: protected.append(ev))
         listener = register_extension("suppression_probe", "2.0.0", title="Probe")
         listener.on("on_turn_ingested", lambda ev: ingested.append(ev))
 
@@ -1207,6 +1210,7 @@ def test_native_llm_suppression_private_group_shadow_and_passthrough(tmp_path: P
             await asyncio.gather(*list(plugin.scheduler.debounce._background_tasks), return_exceptions=True)
             assert g_ov.call_llm is True and g_ov.stopped is False
             assert len(sent) == 3 and sent[-1][0] == "qq:GroupMessage:g_override_on"
+            assert protected == [dm_ev, grp_ev, g_ov]
 
             # 6. Fallback when should_call_llm() is absent: call_llm attr fallback, then stop_event() fallback.
             plugin.scheduler.apply_config(
@@ -1297,6 +1301,8 @@ def test_core_experience_fixes_regression_suite(tmp_path: Path, monkeypatch) -> 
                 "takeover_all": True,
                 "private_chat_enabled": True,
                 "bot_names": ["AI", "小安"],
+                "media_understand_reply_enabled": True,
+                "media_privacy_strict": False,
                 "debounce_seconds": 3.5,
             },
             data_dir=tmp_path,

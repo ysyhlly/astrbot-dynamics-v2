@@ -376,7 +376,7 @@ class WorldAPI:
                 from .services.schedule_rollover import enrich_daily_plan_with_llm
 
                 card = self.worldbook.store.get_card_by_persona(pid)
-                recent = [e["title"] for e in self.clock.list_events(pid, limit=5)]
+                recent = [e["title"] for e in self.clock.list_events(pid, limit=30) if e["kind"] != "horizons.read"][:5]
                 llm_enriched = await enrich_daily_plan_with_llm(
                     self.handle,
                     self.clock,

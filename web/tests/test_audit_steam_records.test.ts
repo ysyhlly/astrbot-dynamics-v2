@@ -1,4 +1,5 @@
 import test from "node:test";
+import { handleMockRequest } from "../src/api/mock.ts";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { setImmediate } from "node:timers/promises";
@@ -18,6 +19,7 @@ const { outputText } = ts.transpileModule(script.content, {
 function setup() {
   const groups = new Map([["bot1:42", ["Alpha"]], ["bot1:99", ["Beta"]]]);
   const errors: string[] = [];
+  const previews: unknown[] = [];
   let delay: Promise<void> | undefined;
   let fail = false;
   const api = {
@@ -30,6 +32,10 @@ function setup() {
       return { items, total: items.length, leaderboard: items, top_games: items };
     },
     async apiPost(url: string, body: { group_id: string; action: string; steam_input: string }) {
+      if (url === "/steam/poll") {
+        previews.push(body);
+        return { status: "ok", preview: true, polled: 1 };
+      }
       assert.equal(url, "/steam/bindings");
       groups.set(body.group_id, body.action === "delete" ? [] : [body.steam_input]);
       return { status: "ok" };
@@ -48,7 +54,7 @@ function setup() {
   const scope = Vue.effectScope();
   const view = scope.run(() => exports.default.setup({ apiPrefix: "/steam" }, { expose() {} }));
   return {
-    view, errors, stop: () => scope.stop(),
+    view, errors, previews, stop: () => scope.stop(),
     delay: (value?: Promise<void>) => { delay = value; },
     fail: () => { fail = true; },
   };
@@ -103,4 +109,40 @@ test("P11 更新记录失败时保留错误提示并清除旧群资料", async t
   await state.view.deleteBinding(state.view.bindings.value[0]);
   checkRecords(state.view, []);
   assert.equal(state.errors.length, 2);
+});
+
+test("Steam 预览只查询人数，退避到时自动结束等待", async t => {
+  const state = setup();
+  t.after(state.stop);
+  await state.view.pollNow();
+  assert.deepEqual(state.previews, []);
+  state.view.overview.value = { supports_poll_preview: true };
+  await state.view.pollNow();
+  assert.deepEqual(state.previews, [{ notify: false, preview: true }]);
+  state.view.overview.value = { retry_at: (Date.now() + 50) / 1000 };
+  await Vue.nextTick();
+  assert.equal(state.view.waitingForRetry.value, true);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(state.view.waitingForRetry.value, false);
+  assert.deepEqual(state.errors, []);
+});
+
+test("离线演示复用 Steam 预览和群监控的返回字段", () => {
+  const overview = () => handleMockRequest("GET", "/api/dynamics/steam/overview") as any;
+  const preview = () => handleMockRequest("POST", "/api/dynamics/steam/poll", { preview: true }) as any;
+  const toggle = (enabled: boolean) => handleMockRequest("POST", "/api/dynamics/steam/bindings", {
+    action: "toggle_group", group_id: "10086", monitor_enabled: enabled,
+  });
+  const before = overview();
+  assert.equal(before.supports_poll_preview, true);
+  assert.equal(preview().polled, 2);
+  assert.equal(preview().playing_count, 1);
+  assert.deepEqual(overview(), before);
+  try {
+    toggle(false);
+    assert.equal(preview().polled, 0);
+    assert.equal(overview().playing_count, 0);
+  } finally {
+    toggle(true);
+  }
 });

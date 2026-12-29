@@ -249,6 +249,8 @@ class WorldSQLiteStore(SQLiteStore):
         is_b64_image = raw_data_url.startswith("data:image/") and ";base64," in raw_data_url
         stored_data_url = "" if (file_path or (is_b64_image and len(raw_data_url) > 16_384)) else raw_data_url
         meta = {"file_path": file_path, "job_id": job_id, "prompt": prompt}
+        if item.get("delivery_status"):
+            meta.update(delivery_status=item["delivery_status"], business_id=item["postcard_id"])
         self.execute(
             "INSERT OR REPLACE INTO postcards(postcard_id, persona_id, shot, caption, renderer, mime, data_url, created_at, meta_json) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -274,6 +276,8 @@ class WorldSQLiteStore(SQLiteStore):
         for r in rows:
             meta = self.loads_json(r.pop("meta_json", "{}"), {})
             if isinstance(meta, dict):
+                if meta.get("delivery_status"):
+                    r.update(delivery_status=meta["delivery_status"], business_id=r["postcard_id"])
                 r["file_path"] = str(meta.get("file_path") or "")
                 r["job_id"] = str(meta.get("job_id") or "")
                 r["prompt"] = str(meta.get("prompt") or "")
@@ -358,11 +362,15 @@ class WorldSQLiteStore(SQLiteStore):
     # ---- Character Cards & WorldBooks ----
 
     def save_card(self, card: CharacterCard) -> CharacterCard:
-        card.updated_at = time.time()
-        self.execute(
-            "INSERT OR REPLACE INTO character_cards VALUES (?, ?, ?, ?, ?)",
-            (card.id, card.persona_id, card.name, self.dumps_json(card.to_dict()), card.updated_at),
-        )
+        with self.atomic_write():
+            previous = self.get_card(card.id)
+            card.updated_at = time.time()
+            self.execute(
+                "INSERT OR REPLACE INTO character_cards VALUES (?, ?, ?, ?, ?)",
+                (card.id, card.persona_id, card.name, self.dumps_json(card.to_dict()), card.updated_at),
+            )
+            if previous and previous.linked_book_id != card.linked_book_id:
+                self._retire_orphan(previous.linked_book_id)
         return card
 
     def list_cards(self) -> list[CharacterCard]:
@@ -381,7 +389,20 @@ class WorldSQLiteStore(SQLiteStore):
         return CharacterCard.from_dict(self.loads_json(row["card_json"], {})) if row else None
 
     def delete_card(self, card_id: str) -> bool:
-        return self.execute("DELETE FROM character_cards WHERE card_id = ?", (card_id,)).rowcount > 0
+        with self.atomic_write():
+            card = self.get_card(card_id)
+            if card is None:
+                return False
+            self.execute("DELETE FROM character_cards WHERE card_id = ?", (card_id,))
+            self._retire_orphan(card.linked_book_id)
+            return True
+
+    def _retire_orphan(self, book_id: str) -> None:
+        if not book_id or any(c.linked_book_id == book_id for c in self.list_cards()):
+            return
+        if (book := self.get_worldbook(book_id)) and book.origin == "embedded":
+            book.enabled = False
+            self.save_worldbook(book)
 
     def save_worldbook(self, book: WorldBook) -> WorldBook:
         book.updated_at = time.time()
@@ -442,13 +463,15 @@ class WorldSQLiteStore(SQLiteStore):
     # ---- Horizons (Per-Persona Isolated, delegated to HorizonsRepository) ----
 
     @contextmanager
-    def reading_transaction(self) -> Iterator[None]:
+    def atomic_write(self) -> Iterator[None]:
         # The SDK opens nested SAVEPOINTs lazily. Start the enclosing write
         # before any nested repository calls so RELEASE cannot commit early.
         with self.transaction() as conn:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
             yield
+
+    reading_transaction = atomic_write
 
     def update_reading_proposal(self, note_id: str, value: dict[str, Any] | None = None) -> dict[str, Any]:
         """Store a pending proposal or consume it in the note's transaction."""
@@ -457,8 +480,6 @@ class WorldSQLiteStore(SQLiteStore):
         previous = pending.pop(note_id, None)
         if value is not None:
             pending[note_id] = value
-            while len(pending) > 100:
-                pending.pop(next(iter(pending)))
         if previous is not None or value is not None:
             self.set_internal_state("pending_proposals", pending)
         return previous if isinstance(previous, dict) else {}
@@ -481,7 +502,7 @@ class WorldSQLiteStore(SQLiteStore):
     def poll_snapshot(self, persona_id: str, source_id: str) -> tuple[HorizonSource, int] | None:
         return self._horizons.poll_snapshot(persona_id, source_id)
 
-    def commit_horizon_poll(self, src: HorizonSource, revision: int, candidates: list[HorizonCandidate]) -> bool:
+    def commit_horizon_poll(self, src: HorizonSource, revision: int, candidates: list[HorizonCandidate]) -> dict | None:
         return self._horizons.commit_horizon_poll(src, revision, candidates)
 
     def upsert_candidate(self, cand: HorizonCandidate) -> HorizonCandidate:
@@ -506,11 +527,7 @@ class WorldSQLiteStore(SQLiteStore):
         return self._horizons.delete_book(book_id)
 
     def delete_note(self, note_id: str) -> bool:
-        with self.reading_transaction():
-            if not self._horizons.delete_note(note_id):
-                return False
-            self.update_reading_proposal(note_id)
-            return True
+        return self._horizons.delete_note(note_id)
 
     def boost_interest(self, interest_id: str, *, delta: float = 0.8) -> dict[str, Any] | None:
         return self._horizons.boost_interest(interest_id, delta=delta)
@@ -545,28 +562,13 @@ class WorldSQLiteStore(SQLiteStore):
     def verified_continuity(self, persona_id: str, book_id: str) -> dict[str, str]:
         return self._horizons.books.verified(persona_id, book_id)
 
-    def get_note(self, persona_id: str, note_id: str) -> ReadingNote | None:
-        return self._horizons.get_note(persona_id, note_id)
-
     def prune_old_records(
         self, persona_id: str, *, max_events: int = 200, max_candidates: int = 200, max_discussions: int = 60
     ) -> None:
-        with self.transaction() as conn:
-            conn.execute(
-                """DELETE FROM life_events WHERE persona_id = ? AND event_id NOT IN (
-                   SELECT event_id FROM life_events WHERE persona_id = ? ORDER BY occurred_at DESC LIMIT ?)""",
-                (persona_id, persona_id, max_events),
-            )
-            conn.execute(
-                """DELETE FROM horizon_candidates WHERE persona_id = ? AND status != 'new' AND candidate_id NOT IN (
-                   SELECT candidate_id FROM horizon_candidates WHERE persona_id = ? ORDER BY published_at DESC LIMIT ?)""",
-                (persona_id, persona_id, max_candidates),
-            )
-            conn.execute(
-                """DELETE FROM discussion_topics WHERE persona_id = ? AND topic_id NOT IN (
-                   SELECT topic_id FROM discussion_topics WHERE persona_id = ? ORDER BY created_at DESC LIMIT ?)""",
-                (persona_id, persona_id, max_discussions),
-            )
+        self._horizons.prune(persona_id, max_events, max_candidates, max_discussions)
+
+    def get_note(self, persona_id: str, note_id: str) -> ReadingNote | None:
+        return self._horizons.get_note(persona_id, note_id)
 
     def save_note(self, note: ReadingNote) -> ReadingNote:
         return self._horizons.save_note(note)

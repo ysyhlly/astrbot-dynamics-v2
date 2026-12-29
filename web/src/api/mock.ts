@@ -191,7 +191,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
   plugins: [
     {
       plugin_id: "chat_dynamics",
-      version: "2.5.3",
+      version: "2.6.3",
       title: "群间核心 · Chat Dynamics",
       description: "群聊对话调度、碎发聚合、SDK v2 枢纽与统一管理面板",
       official: true,
@@ -201,7 +201,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "dynamics_memory",
-      version: "2.5.3",
+      version: "2.6.3",
       title: "群间记忆 · Dynamics Memory",
       description: "统一证据库、混合召回、社交学习审核与群聊纪事",
       official: true,
@@ -211,7 +211,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "dynamics_world",
-      version: "2.5.3",
+      version: "2.6.3",
       title: "群间世界 · Dynamics World",
       description: "统一角色时钟与叙事、现实地理/POI、世界书、生活随手拍及视野深读",
       official: true,
@@ -226,7 +226,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "visual_media",
-      version: "2.5.3",
+      version: "2.6.3",
       title: "视觉工坊 · Visual Media",
       description: "表情包库、统一智能切图、角色参考图与多模态生图编辑",
       official: true,
@@ -236,7 +236,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "steam_monitor",
-      version: "2.5.3",
+      version: "2.6.3",
       title: "Steam 监控 · Steam Monitor",
       description: "群友 Steam 在线游玩监控、防抖播报、成就动态、时长排行与卡片渲染",
       official: true,
@@ -246,7 +246,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "game_wiki",
-      version: "2.5.3",
+      version: "2.6.3",
       title: "游戏百科 · Game Wiki",
       description: "统一查询 11 款内置游戏 Wiki（BWIKI / PRTS / wiki.gg / Liquipedia / Spire Codex）与本地 SQLite 缓存",
       official: true,
@@ -337,7 +337,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
       schema: {
         version: "1",
         title: "游戏百科 · Game Wiki",
-        description: "统一管理 11 款内置游戏 Wiki（BWIKI / PRTS / wiki.gg / Miraheze / Fandom / Liquipedia / Spire Codex）与 SQLite 本地缓存。",
+        description: "添加游戏和 Wiki 地址，管理内置来源与本地缓存。",
         sections: [
           {
             id: "overview",
@@ -361,6 +361,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
             columns: [
               { key: "game_id", label: "游戏 ID" },
               { key: "name", label: "游戏名称" },
+              { key: "steam_appid", label: "Steam AppID" },
               { key: "aliases_text", label: "识别别名" },
               { key: "sources_text", label: "数据源链路" },
               { key: "cache_entries", label: "缓存条目" },
@@ -377,6 +378,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
               { name: "page_cache_ttl_hours", label: "正文缓存 TTL（小时）", type: "number", default: 24 },
               { name: "search_cache_ttl_hours", label: "搜索缓存 TTL（小时）", type: "number", default: 6 },
               { name: "codex_cache_ttl_hours", label: "Spire Codex 缓存 TTL（小时）", type: "number", default: 12 },
+              { name: "enable_builtin_games", label: "启用内置游戏目录", type: "boolean", default: true },
               { name: "enable_english_fallback", label: "中文无匹配时自动回退英文 Wiki", type: "boolean", default: true },
               { name: "enable_esports_liquipedia", label: "启用 Liquipedia 电竞源（CS / 无畏契约）", type: "boolean", default: true },
               { name: "proxy_url", label: "可选 HTTP 代理地址（留空直连）", type: "text", placeholder: "http://127.0.0.1:7890" },
@@ -687,6 +689,7 @@ const mockGameWikiConfig: Record<string, unknown> = {
   page_cache_ttl_hours: 24,
   search_cache_ttl_hours: 6,
   codex_cache_ttl_hours: 12,
+  enable_builtin_games: true,
   max_query_variants: 3,
   enable_english_fallback: true,
   enable_esports_liquipedia: true,
@@ -706,6 +709,7 @@ const mockGameWikiGroups = [
       { key: "page_cache_ttl_hours", label: "条目正文缓存（小时）", type: "int", default: 24, min: 1, max: 168, tier: "basic", hint: "Wiki 条目解析结果的 SQLite 本地缓存 TTL。" },
       { key: "search_cache_ttl_hours", label: "搜索结果缓存（小时）", type: "int", default: 6, min: 1, max: 72, tier: "basic", hint: "Wiki 搜索列表的 SQLite 缓存 TTL。" },
       { key: "codex_cache_ttl_hours", label: "Spire Codex 缓存（小时）", type: "int", default: 12, min: 1, max: 168, tier: "advanced", hint: "杀戮尖塔 2 结构化卡牌/遗物/怪物图鉴目录缓存 TTL。" },
+      { key: "enable_builtin_games", label: "启用内置游戏目录", type: "bool", default: true, tier: "basic", hint: "关闭后只显示和查询你添加的游戏与 Wiki 来源。" },
       { key: "enable_english_fallback", label: "自动回退英文 Wiki", type: "bool", default: true, tier: "basic", hint: "中文主源结果不足时自动查询英文官方/社区 Wiki。" },
       { key: "enable_esports_liquipedia", label: "启用 Liquipedia 电竞源", type: "bool", default: true, tier: "basic", hint: "允许查询 CS 与无畏契约的职业战队、选手与赛事数据（内置严格频控）。" },
       { key: "proxy_url", label: "HTTP 代理地址", type: "string", default: "", tier: "advanced", hint: "可选代理（如 http://127.0.0.1:7890），留空直接连接。" },
@@ -889,6 +893,16 @@ const mockWorldSnapshots = [
     data_base64: "",
     created_at: Math.floor(Date.now() / 1000) - 9600,
   },
+];
+
+const mockSteamNow = Math.floor(Date.now() / 1000);
+const mockSteamDefaults = { monitor_enabled: true, achievement_enabled: true, rank_push_enabled: false };
+const mockSteamGroups = new Map([["10086", { ...mockSteamDefaults, group_id: "10086" }]]);
+const mockSteamPlayers = [
+  { steam_id: "76561198000000001", display_name: "林深", qq_id: "10001", groups: ["10086"],
+    status_known: true, is_online: true, is_playing: true, current_game_id: "1245620", current_game_name: "ELDEN RING" },
+  { steam_id: "76561198000000002", display_name: "阿木", qq_id: "10002", groups: ["10086"],
+    status_known: true, is_online: true, is_playing: false },
 ];
 
 export function handleMockRequest(method: string, path: string, body?: unknown): unknown {
@@ -1211,8 +1225,24 @@ export function handleMockRequest(method: string, path: string, body?: unknown):
       ],
     };
   }
+  if (cleanPath === "/api/dynamics/memory/reviews/signals") {
+    return { items: [], waiting: 0, incoming: 0, submitted: 0, oldest: null, cursor: 0 };
+  }
+  if (cleanPath === "/api/dynamics/memory/reviews/board") {
+    const query = new URLSearchParams(path.split("?")[1]);
+    const items = mockReviews.filter(r => r.umo === query.get("umo") && r.domain === "learning" &&
+      r.status === "pending" && query.get("mode") === "pending");
+    const groups = items.map(r => ({ category: "expression_style", ids: [r.id], manual: false,
+      evidence: r.evidence_ids.length, eligible: [] }));
+    return { groups, daily: items.map(r => r.id), total: items.length, individual: 0, oldest_days: 0, cursor: 0 };
+  }
   if (cleanPath === "/api/dynamics/memory/reviews") {
-    return { items: structuredClone(mockReviews) };
+    const query = new URLSearchParams(path.split("?")[1]);
+    const items = mockReviews.filter(r => (!query.has("umo") || r.umo === query.get("umo")) &&
+      (!query.has("review_id") || String(r.id) === query.get("review_id")) &&
+      (!query.has("domain") || r.domain === query.get("domain")) &&
+      (!query.has("status") || query.get("status") === "all" || r.status === query.get("status")));
+    return { items: structuredClone(items), total: items.length };
   }
   if (cleanPath === "/api/dynamics/memory/reviews/action") {
     const b = (body as { review_id?: number; action?: string }) ?? {};
@@ -1627,133 +1657,94 @@ export function handleMockRequest(method: string, path: string, body?: unknown):
   }
 
   // Steam Monitor mock endpoints
-  const steamNow = Math.floor(Date.now() / 1000);
-  if (cleanPath === "/api/dynamics/steam/overview") {
-    return {
-      ok: true,
-      data: {
-        enabled: true,
-        api_key_set: true,
-        polling_active: true,
-        last_poll_at: steamNow - 35,
-        last_poll_duration_ms: 142,
-        players_total: 2,
-        groups_total: 1,
-        playing_count: 1,
-        online_count: 2,
-        sessions_today: 3,
-        achievements_total: 5,
-        active_sessions: [
-          {
-            steam_id: "76561198000000001",
-            player_name: "林深",
-            game_id: "1245620",
-            game_name: "ELDEN RING",
-            started_at: steamNow - 3600,
-            state: "playing",
-          },
-        ],
-        groups: [
-          {
-            group_id: "10086",
-            notify_session: "aiocqhttp:GroupMessage:10086",
-            monitor_enabled: true,
-            achievement_enabled: true,
-            rank_push_enabled: false,
-            rank_push_global: false,
-            member_count: 2,
-          },
-        ],
-      },
-    };
-  }
-  if (cleanPath === "/api/dynamics/steam/players") {
-    return {
-      ok: true,
-      data: {
-        items: [
-          {
-            steam_id: "76561198000000001",
-            qq_id: "10001",
-            nickname: "林深",
-            display_name: "林深",
-            last_persona_name: "LinShen",
-            groups: ["10086"],
-            status: {
-              steam_id: "76561198000000001",
-              persona_name: "LinShen",
-              personastate: 1,
-              is_online: true,
-              is_playing: true,
-              game_id: "1245620",
-              game_name: "ELDEN RING",
-            },
-          },
-        ],
-      },
-    };
-  }
-  if (cleanPath === "/api/dynamics/steam/groups") {
-    return {
-      ok: true,
-      data: {
-        items: [
-          {
-            group_id: "10086",
-            notify_session: "aiocqhttp:GroupMessage:10086",
-            monitor_enabled: true,
-            achievement_enabled: true,
-            rank_push_enabled: false,
-            rank_push_global: false,
-            member_count: 2,
-          },
-        ],
-      },
-    };
-  }
-  if (cleanPath === "/api/dynamics/steam/sessions") {
-    return {
-      ok: true,
-      data: {
-        items: [
-          {
-            id: 1,
-            steam_id: "76561198000000001",
-            player_name: "林深",
-            game_id: "1245620",
-            game_name: "ELDEN RING",
-            started_at: steamNow - 7200,
-            ended_at: steamNow - 1800,
-            duration_sec: 5400,
-            duration_min: 90,
-          },
-        ],
-        leaderboard: [
-          { steam_id: "76561198000000001", player_name: "林深", total_sec: 5400, sessions: 1 },
-        ],
-        top_games: [{ game_id: "1245620", game_name: "ELDEN RING", total_sec: 5400, sessions: 1 }],
-      },
-    };
-  }
-  if (cleanPath === "/api/dynamics/steam/achievements") {
-    return {
-      ok: true,
-      data: {
-        items: [
-          {
-            id: 1,
-            steam_id: "76561198000000001",
-            player_name: "林深",
-            game_id: "1245620",
-            game_name: "ELDEN RING",
-            display_name: "艾尔登之王",
-            description: "抵达「艾尔登之王」结局",
-            global_percent: 28.4,
-            unlocked_at: steamNow - 1200,
-          },
-        ],
-      },
-    };
+  if (cleanPath.startsWith("/api/dynamics/steam/")) {
+    const req = (body ?? {}) as Record<string, unknown>;
+    const filter = new URLSearchParams(path.split("?")[1]).get("group_id") || "";
+    const visible = mockSteamPlayers.filter(player => !filter || player.groups.includes(filter));
+    const monitored = mockSteamPlayers.filter(player => !player.groups.length || player.groups.some(id =>
+      mockSteamGroups.get(id)?.monitor_enabled));
+    const playing = monitored.filter(player => player.is_playing);
+    const groups = [...mockSteamGroups.values()].map(group => ({
+      ...group, player_count: mockSteamPlayers.filter(player => player.groups.includes(group.group_id)).length,
+    }));
+    if (cleanPath.endsWith("/overview")) {
+      return {
+        status: "ok", enabled: true, api_key_set: true, polling: true, supports_poll_preview: true,
+        last_poll_at: mockSteamNow - 35, last_success_at: mockSteamNow - 35, total_bindings: mockSteamPlayers.length,
+        playing_count: playing.length, online_count: monitored.filter(p => p.is_online).length, groups,
+        active_players: playing.map(player => ({
+          ...player, player_name: player.display_name, game_name: player.current_game_name,
+          game_id: player.current_game_id, started_at: mockSteamNow - 3600, duration_text: "1小时",
+        })),
+      };
+    }
+    if (cleanPath.endsWith("/poll")) {
+      return {
+        status: "ok", preview: req.preview === true, polled: monitored.length,
+        online_count: monitored.filter(p => p.is_online).length, playing_count: playing.length,
+        failed_count: monitored.filter(p => !p.status_known).length,
+      };
+    }
+    if (cleanPath.endsWith("/bindings") && m === "POST") {
+      const groupId = String(req.group_id || "");
+      const group = mockSteamGroups.get(groupId);
+      if (req.action === "toggle_group" && group) {
+        for (const key of ["monitor_enabled", "achievement_enabled", "rank_push_enabled"] as const) {
+          if (typeof req[key] === "boolean") group[key] = req[key];
+        }
+        return { status: "ok", group: { ...group } };
+      }
+      const sid = String(req.steam_input || req.steam_id || "");
+      const index = mockSteamPlayers.findIndex(p => p.steam_id === sid);
+      const player = mockSteamPlayers[index];
+      if (req.action === "delete") {
+        if (player) {
+          player.groups = player.groups.filter(id => id !== groupId);
+          if (!groupId || !player.groups.length) mockSteamPlayers.splice(index, 1);
+        }
+        return { status: "ok", deleted: Boolean(player) };
+      }
+      if (req.action === "upsert" && sid) {
+        if (groupId && !group) mockSteamGroups.set(groupId, { ...mockSteamDefaults, group_id: groupId });
+        const memberships = new Set(player?.groups);
+        if (groupId) memberships.add(groupId);
+        const updated = {
+          ...player, steam_id: sid, groups: [...memberships], qq_id: String(req.qq_id || player?.qq_id || ""),
+          display_name: String(req.nickname || player?.display_name || sid), status_known: player?.status_known ?? false,
+          is_playing: player?.is_playing ?? false, is_online: player?.is_online ?? false,
+        };
+        if (player) mockSteamPlayers[index] = updated;
+        else mockSteamPlayers.push(updated);
+        return { status: "ok", binding: structuredClone(updated) };
+      }
+    }
+    if (cleanPath.endsWith("/bindings") || cleanPath.endsWith("/players")) {
+      const items = visible.map(player => monitored.includes(player) ? player : {
+        ...player, is_online: false, is_playing: false, status_known: false, online_label: "未知",
+      });
+      return { status: "ok", items: structuredClone(items), total: items.length, groups };
+    }
+    if (cleanPath.endsWith("/groups")) return { status: "ok", items: groups };
+    const record = { id: 1, steam_id: "76561198000000001", player_name: "林深", game_id: "1245620", game_name: "ELDEN RING" };
+    const showHistory = !filter || visible.some(player => player.steam_id === record.steam_id);
+    if (cleanPath.endsWith("/sessions")) {
+      const duration = { total_minutes: 90, total_seconds: 5400, duration_text: "1小时30分钟" };
+      return {
+        status: "ok", total: Number(showHistory),
+        items: showHistory ? [{ ...record, started_at: mockSteamNow - 10800, ended_at: mockSteamNow - 5400,
+          duration_sec: 5400, duration_min: 90, duration_text: duration.duration_text }] : [],
+        leaderboard: showHistory ? [{ ...record, ...duration, top_game_name: record.game_name }] : [],
+        top_games: showHistory ? [{ ...record, ...duration, player_count: 1 }] : [],
+      };
+    }
+    if (cleanPath.endsWith("/achievements")) {
+      return {
+        status: "ok", total: Number(showHistory), items: showHistory ? [{
+          ...record, display_name: "艾尔登之王", description: "抵达「艾尔登之王」结局",
+          global_percent: 28.4, unlocked_at: mockSteamNow - 1200, time_source: "steam",
+        }] : [],
+      };
+    }
   }
   if (cleanPath === "/api/dynamics/steam/config") {
     return {
@@ -1816,32 +1807,60 @@ export function handleMockRequest(method: string, path: string, body?: unknown):
   }
 
   // Game Wiki mock endpoints
-  if (cleanPath === "/api/dynamics/wiki/overview") {
-    return {
-      ok: true,
-      game_count: 11,
-      source_count: 22,
-      active_entries: 46,
-      total_hits: 184,
-      size_kb: 312,
-    };
-  }
-  if (cleanPath === "/api/dynamics/wiki/sources") {
-    return {
-      ok: true,
-      items: [
+  if (cleanPath === "/api/dynamics/wiki/overview" || cleanPath === "/api/dynamics/wiki/sources") {
+    const builtins = [
         { game_id: "slay_the_spire_2", name: "杀戮尖塔 2 (Slay the Spire 2)", aliases_text: "sts2 / 杀戮尖塔2 / 尖塔2", sources_text: "Spire Codex 官方解包图鉴 (简中/EN)", cache_entries: 14 },
         { game_id: "arknights", name: "明日方舟 (Arknights)", aliases_text: "ak / prts / 明日方舟 / 方舟", sources_text: "PRTS 中文 Wiki → Arknights Terra Wiki (EN)", cache_entries: 12 },
         { game_id: "endfield", name: "明日方舟：终末地 (Arknights: Endfield)", aliases_text: "zmd / 终末地", sources_text: "终末地 BWIKI → Endfield Talos Wiki (EN)", cache_entries: 8 },
         { game_id: "valorant", name: "无畏契约 (VALORANT)", aliases_text: "val / vct / 瓦", sources_text: "BWIKI → PlayValorant → Fandom → Liquipedia", cache_entries: 6 },
         { game_id: "duckov", name: "逃离鸭科夫 (Escape from Duckov)", aliases_text: "鸭科夫 / 逃离鸭科夫 / duckov / escape from duckov", sources_text: "逃离鸭科夫 BWIKI (中文) → Escape From Duckov Wiki (Fandom EN)", cache_entries: 0 },
         { game_id: "terraria", name: "泰拉瑞亚 (Terraria)", aliases_text: "tr / 泰拉", sources_text: "中文 Terraria Wiki → Terraria Wiki (EN)", cache_entries: 6 },
-      ],
+    ];
+    const items = mockGameWikiConfig.enable_builtin_games === false ? [] : builtins.map(game => ({
+      ...game, is_builtin: true, is_custom: false, custom_index: null as number | null, steam_appid: "",
+    }));
+    const custom: unknown = JSON.parse(String(mockGameWikiConfig.custom_wikis_json || "[]"));
+    if (!Array.isArray(custom)) throw Error("自定义 Wiki 应为 JSON 数组。");
+    custom.forEach((game, index) => {
+      const id = String(game.id || game.game_id || "custom_" + index);
+      const builtin = items.find(item => item.game_id === id);
+      const sources = Array.isArray(game.sources) ? game.sources : [game];
+      const labels = sources.map((source: Record<string, unknown>) => source.label || source.url || source.api_url);
+      if (builtin && game.include_builtin_sources) labels.push(builtin.sources_text);
+      const row = {
+        game_id: id, name: game.name || builtin?.name || id, steam_appid: game.steam_appid || game.appid || "",
+        aliases_text: builtin?.aliases_text || game.aliases?.join(" / ") || "",
+        sources_text: labels.join(" → "), cache_entries: builtin?.cache_entries || 0,
+        is_custom: true, is_builtin: !!builtin, custom_index: index,
+      };
+      if (builtin) Object.assign(builtin, row);
+      else items.push(row);
+    });
+    if (cleanPath.endsWith("/sources")) {
+      return {
+        ok: true,
+        items,
+        supports_custom_wikis: true,
+        enable_builtin_games: mockGameWikiConfig.enable_builtin_games !== false,
+      };
+    }
+    return {
+      ok: true,
+      game_count: items.length,
+      source_count: items.reduce((total, item) => total + item.sources_text.split(" → ").length, 0),
+      supports_custom_wikis: true,
+      enable_builtin_games: mockGameWikiConfig.enable_builtin_games !== false,
+      active_entries: 46,
+      total_hits: 184,
+      size_kb: 312,
     };
   }
   if (cleanPath === "/api/dynamics/wiki/config" || cleanPath === "/api/dynamics/game_wiki/config") {
     if (m === "POST") {
       const b = (body ?? {}) as Record<string, unknown>;
+      if ("expected_custom_wikis_json" in b && b.expected_custom_wikis_json !== mockGameWikiConfig.custom_wikis_json) {
+        throw Error("游戏列表已变更，请刷新后重新编辑。");
+      }
       if (b.reset === true) {
         Object.assign(mockGameWikiConfig, mockGameWikiDefaults);
       } else {

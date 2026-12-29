@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, onScopeDispose, reactive, ref, watch } from "vue";
+import { computed, onMounted, onScopeDispose, reactive, ref, shallowRef, watch } from "vue";
+import { position, remember, type LearningSection } from "@/composables/consoleNavigation";
 import { apiGet, apiPost, resolveClampedPageOffset } from "@/api/client";
 import { batchSummary, useReviewBatch } from "./useReviewBatch";
 import { useLatestRequest } from "@/composables/useLatestRequest";
@@ -149,19 +150,29 @@ function isDefaultTraitTemplate(raw: string): boolean {
   return Object.values(CREATE_VALUE_TEMPLATES).some((tpl) => tpl.trim() === normalized);
 }
 
-const innerSection = ref<"reviews" | "traits" | "members" | "relations" | "feedback" | "redlines">("reviews");
+const innerSection = ref<LearningSection>(position.value.tab === "memory" && position.value.sub === "learning"
+  ? position.value.section : "reviews");
 const relationsRef = ref<InstanceType<typeof MemoryRelationsPanel> | null>(null);
 const feedbackRef = ref<InstanceType<typeof MemoryFeedbackPanel> | null>(null);
-const loading = ref(false);
+const membersLoading = ref(false);
 let scopeController = new AbortController();
 onScopeDispose(() => scopeController.abort());
 
 // Reviews
 const boardVersion = ref(0);
+const boardOpen = ref(false);
+const groupSelected = computed(() => /^[^:]+:(groupmessage|group_message|guildmessage|group):.+/i.test(props.umo));
+const expandedReview = ref<number | null>(null);
 const batch = useReviewBatch(props);
 const { failures: batchFailures, resultText: batchResult, auditWarning } = batch;
+const FAILURE_PAGE_SIZE = 20;
+const failureOffset = ref(0);
+const failurePage = computed(() => batchFailures.value.slice(failureOffset.value, failureOffset.value + FAILURE_PAGE_SIZE));
+watch(batchFailures, () => { failureOffset.value = 0; });
 const retryIds = ref<number[]>([]);
 const reviewsLoading = ref(false);
+const reviewsReady = ref(false);
+const reviewsError = ref("");
 function recheckFailures() {
   if (batchReviewBusy.value || !batchFailures.value.length) return;
   retryIds.value = batchFailures.value.slice(0, 100).map(row => row.review_id);
@@ -183,7 +194,7 @@ function resetFocus() {
 }
 const reviewFilters = reactive({ status: "pending", domain: "", quarantined: false });
 let reviewRequest = 0;
-const reviews = ref<ReviewItem[]>([]);
+const reviews = shallowRef<ReviewItem[]>([]);
 const reviewsTotal = ref(0);
 const reviewsOffset = ref(0);
 const selectedReviewIds = ref<number[]>([]);
@@ -197,7 +208,7 @@ const pendingReviews = computed(() => reviews.value.filter(canBatch));
 const PAGE_SIZE = 50;
 const traitFilters = reactive({ category: "", status: "active", member_id: "" });
 const traitMemberLabel = ref("");
-const traits = ref<LearningTrait[]>([]);
+const traits = shallowRef<LearningTrait[]>([]);
 const traitsLoading = ref(false);
 const traitsReady = ref(false);
 const beginTraits = useLatestRequest();
@@ -230,7 +241,7 @@ const revDrawerList = ref<TraitRevision[]>([]);
 const revDrawerLoading = ref(false);
 
 // Members (lazy-loaded on tab activation)
-const members = ref<MemberProfile[]>([]);
+const members = shallowRef<MemberProfile[]>([]);
 const membersTotal = ref(0);
 const membersOffset = ref(0);
 const membersLoaded = ref(false);
@@ -244,6 +255,9 @@ const redlines = reactive<RedlinesState>({
 });
 const newRedlinePhrase = ref("");
 const redlinesSaving = ref(false);
+const redlinesLoading = ref(false);
+const redlinesReady = ref(false);
+const beginRedlines = useLatestRequest();
 
 function currentTrait(t: LearningTrait) {
   return traitsReady.value && !traitsLoading.value && !!t.umo && (!props.umo || t.umo === props.umo)
@@ -311,6 +325,9 @@ async function loadReviews(resetOffset = false, allowClampRetry = true) {
   const scope = props.umo;
   const current = () => !signal.aborted && request === reviewRequest && scope === props.umo;
   selectedReviewIds.value = [];
+  expandedReview.value = null;
+  reviewsError.value = "";
+  reviewsReady.value = false;
   reviews.value = [];
   reviewsTotal.value = 0;
   reviewsLoading.value = true;
@@ -326,12 +343,15 @@ async function loadReviews(resetOffset = false, allowClampRetry = true) {
       offset: reviewsOffset.value,
     });
     if (!current()) return;
-    const items = (res?.items ?? []).filter(row => (!scope || row.umo === scope) &&
+    if (!Array.isArray(res?.items)) throw Error("审核列表无效");
+    const items = res.items.filter(row => (!scope || row.umo === scope) &&
       (!retryIds.value.length || (retryIds.value.includes(row.id) && row.status === "pending" &&
         batchFailures.value.some(f => f.review_id === row.id && f.umo === row.umo))));
-    const total = items.length === res?.items?.length ? res.total ?? items.length : items.length;
+    const total = items.length === res.items.length ? res.total ?? items.length : items.length;
     reviews.value = items;
     reviewsTotal.value = total;
+    reviewsReady.value = true;
+    if (focusReview.value && items.length === 1) expandedReview.value = items[0]!.id;
     if (retryIds.value.length) selectedReviewIds.value = pendingReviews.value.map(r => r.id);
     const clamped = resolveClampedPageOffset(reviewsOffset.value, items.length, total, PAGE_SIZE);
     if (clamped.nextOffset !== reviewsOffset.value) {
@@ -341,7 +361,7 @@ async function loadReviews(resetOffset = false, allowClampRetry = true) {
       }
     }
   } catch (err) {
-    if (current()) pushToast(`加载审核队列失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (current()) reviewsError.value = err instanceof Error ? err.message : String(err);
   } finally {
     if (current()) reviewsLoading.value = false;
   }
@@ -384,7 +404,9 @@ async function actOnReview(item: ReviewItem, action: "approve" | "reject" | "rol
     pushToast(`审核条目 #${item.id} 已${labels[action]}`, "success");
     boardVersion.value++;
     focusReview.value = 0;
-    await Promise.all([loadReviews(), loadTraits()]);
+    invalidateTraits();
+    invalidateMembers();
+    await loadReviews();
     if (!signal.aborted) emit("changed");
   } catch (err) {
     if (!signal.aborted) pushToast(`审核操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
@@ -444,7 +466,8 @@ async function batchActReviews(action: "approve" | "reject") {
     if (succeeded.length) {
       boardVersion.value++;
       if (!failedIds.length && page === reviewRequest) void loadReviews();
-      await loadTraits();
+      invalidateTraits();
+      invalidateMembers();
       if (!signal.aborted) emit("changed");
     }
   } catch (err) {
@@ -452,6 +475,25 @@ async function batchActReviews(action: "approve" | "reject") {
   } finally {
     if (!signal.aborted) batchReviewBusy.value = false;
   }
+}
+
+function invalidateTraits() {
+  beginTraits();
+  traits.value = [];
+  traitsReady.value = false;
+  traitsLoading.value = false;
+  traitsTotal.value = 0;
+  if (innerSection.value === "traits") void loadTraits();
+}
+
+function invalidateMembers() {
+  beginMembers();
+  membersLoaded.value = false;
+  membersLoading.value = false;
+  members.value = [];
+  membersTotal.value = 0;
+  for (const key of Object.keys(expandedMembers)) delete expandedMembers[key];
+  if (innerSection.value === "members") void loadMembers();
 }
 
 async function loadTraits(resetOffset = false, allowClampRetry = true) {
@@ -596,7 +638,11 @@ async function saveTrait() {
       pushToast(`已更新特质 #${original.id} 并记录新版本`, "success");
     }
     closeTraitEditor();
-    await Promise.all([loadTraits(), loadReviews()]);
+    reviewRequest++;
+    reviewsReady.value = reviewsLoading.value = false;
+    invalidateMembers();
+    if (innerSection.value === "reviews") void loadReviews();
+    await loadTraits();
     if (!signal.aborted) emit("changed");
   } catch (err) {
     if (!signal.aborted) pushToast(`保存特质失败：${err instanceof Error ? err.message : String(err)}`, "error");
@@ -624,6 +670,7 @@ async function deleteTrait(t: LearningTrait) {
     void logAudit("memory", "delete_trait", { ...traitGuard(original), trait_key: original.trait_key });
     if (signal.aborted) return;
     pushToast(`已删除学习特质 ${original.trait_key}`, "success");
+    invalidateMembers();
     await loadTraits();
     if (!signal.aborted) emit("changed");
   } catch (err) {
@@ -685,6 +732,7 @@ async function rollbackTraitTo(traitId: number, targetRevision?: number) {
     void logAudit("memory", "rollback_trait", { ...guard, target_revision: targetRevision ?? "prev" });
     if (signal.aborted) return;
     pushToast(`已回滚到${target}`, "success");
+    invalidateMembers();
     if (revDrawerOpen.value && revDrawerTrait.value === t) {
       if (res?.trait?.id === traitId && res.trait.umo === t.umo && res.revisions?.every(r => r.trait_id === traitId)) {
         revDrawerTrait.value = res.trait;
@@ -704,7 +752,9 @@ async function loadMembers(resetOffset = false, allowClampRetry = true) {
   if (resetOffset) membersOffset.value = 0;
   const latest = beginMembers();
   const signal = scopeController.signal;
-  loading.value = true;
+  membersLoading.value = true;
+  membersLoaded.value = false;
+  members.value = [];
   try {
     const res = await apiGet<{ items?: MemberProfile[]; total?: number }>(`${props.apiPrefix}/members`, {
       umo: props.umo || undefined,
@@ -727,7 +777,7 @@ async function loadMembers(resetOffset = false, allowClampRetry = true) {
   } catch (err) {
     if (latest() && !signal.aborted) pushToast(`加载成员画像失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    if (latest() && !signal.aborted) loading.value = false;
+    if (latest() && !signal.aborted) membersLoading.value = false;
   }
 }
 
@@ -739,16 +789,21 @@ function pageMembers(delta: number) {
 }
 
 async function loadRedlines() {
-  loading.value = true;
+  if (redlinesLoading.value || redlinesSaving.value) return;
+  const current = beginRedlines();
+  redlinesLoading.value = true;
+  redlinesReady.value = false;
   try {
     const res = await apiGet<RedlinesState>(`${props.apiPrefix}/redlines`);
+    if (!current()) return;
     redlines.policy = res?.policy ?? "";
     redlines.builtin_phrases = res?.builtin_phrases ?? [];
     redlines.custom_phrases = [...(res?.custom_phrases ?? [])];
+    redlinesReady.value = true;
   } catch (err) {
-    pushToast(`加载人格红线失败：${err instanceof Error ? err.message : String(err)}`, "error");
+    if (current()) pushToast(`加载人格红线失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    loading.value = false;
+    if (current()) redlinesLoading.value = false;
   }
 }
 
@@ -766,6 +821,7 @@ function removeRedlinePhrase(phrase: string) {
 }
 
 async function saveRedlines() {
+  if (!redlinesReady.value || redlinesSaving.value) return;
   redlinesSaving.value = true;
   try {
     const res = await apiPost<RedlinesState>(`${props.apiPrefix}/redlines`, {
@@ -795,28 +851,40 @@ function clearTraitMemberFilter() {
   void loadTraits(true);
 }
 
-async function refreshAll() {
-  const tasks: Array<Promise<unknown>> = [
-    loadReviews(false),
-    batch.restore(),
-    loadTraits(false),
-    loadRedlines(),
-  ];
-  if (innerSection.value === "members") {
-    tasks.push(loadMembers(false));
+async function loadSection(force = false) {
+  switch (innerSection.value) {
+    case "reviews":
+      if (force || (!reviewsLoading.value && !reviewsReady.value)) {
+        if (force && boardOpen.value) boardVersion.value++;
+        void batch.restore();
+        await loadReviews();
+      }
+      break;
+    case "traits":
+      if (force || (!traitsLoading.value && !traitsReady.value)) await loadTraits();
+      break;
+    case "members":
+      if (force || (!membersLoading.value && !membersLoaded.value)) await loadMembers();
+      break;
+    case "redlines":
+      if (force || !redlinesReady.value) await loadRedlines();
+      break;
+    case "relations":
+      if (force) await relationsRef.value?.refresh();
+      break;
+    case "feedback":
+      if (force) await feedbackRef.value?.refresh();
+      break;
   }
-  if (innerSection.value === "relations") {
-    tasks.push(Promise.resolve(relationsRef.value?.refresh()));
-  }
-  if (innerSection.value === "feedback") {
-    tasks.push(Promise.resolve(feedbackRef.value?.refresh()));
-  }
-  await Promise.all(tasks);
+}
+
+function refreshAll() {
+  return loadSection(true);
 }
 
 watch(
   [() => props.umo, () => props.apiPrefix],
-  () => {
+  ([, prefix], [, previousPrefix]) => {
     scopeController.abort();
     scopeController = new AbortController();
     closeTraitEditor();
@@ -830,26 +898,32 @@ watch(
     retryIds.value = [];
     batchReviewBusy.value = false;
     batch.reset();
-    void batch.restore();
-    membersLoaded.value = false;
-    members.value = [];
-    membersTotal.value = 0;
-    void loadReviews(true);
-    void loadTraits(true);
-    if (innerSection.value === "members") void loadMembers(true);
+    boardOpen.value = false;
+    expandedReview.value = null;
+    reviewsReady.value = reviewsLoading.value = false;
+    reviewsError.value = "";
+    reviews.value = [];
+    selectedReviewIds.value = [];
+    reviewsOffset.value = reviewsTotal.value = 0;
+    traitsOffset.value = 0;
+    invalidateTraits();
+    membersOffset.value = 0;
+    invalidateMembers();
+    if (prefix !== previousPrefix) {
+      beginRedlines();
+      redlinesReady.value = redlinesLoading.value = false;
+    }
+    void loadSection();
   },
   { flush: "sync" }
 );
 
 watch(innerSection, (next) => {
-  if (next === "members" && !membersLoaded.value) {
-    void loadMembers(true);
-  }
+  if (position.value.tab === "memory" && position.value.sub === "learning") remember({ section: next });
+  void loadSection();
 });
 
-onMounted(() => {
-  void refreshAll();
-});
+onMounted(() => { void loadSection(); });
 
 defineExpose({ refresh: refreshAll });
 </script>
@@ -860,11 +934,11 @@ defineExpose({ refresh: refreshAll });
       <div class="chip-bar">
         <button class="chip" :class="{ active: innerSection === 'reviews' }" @click="innerSection = 'reviews'">
           <AppIcon name="shield" :size="13" />
-          <span>审核与冲突（{{ reviewsTotal }}）</span>
+          <span>审核与冲突<template v-if="reviewsReady">（{{ reviewsTotal }}）</template></span>
         </button>
         <button class="chip" :class="{ active: innerSection === 'traits' }" @click="innerSection = 'traits'">
           <AppIcon name="sparkles" :size="13" />
-          <span>学习特质与版本（{{ traitsTotal }}）</span>
+          <span>学习特质与版本<template v-if="traitsReady">（{{ traitsTotal }}）</template></span>
         </button>
         <button class="chip" :class="{ active: innerSection === 'members' }" @click="innerSection = 'members'">
           <AppIcon name="users" :size="13" />
@@ -918,7 +992,15 @@ defineExpose({ refresh: refreshAll });
         </div>
       </div>
 
-      <ReviewWorkbench v-if="umo" :key="boardVersion" :umo="umo" :api-prefix="apiPrefix" @inspect="inspectReview" @changed="inspectReview(0)" />
+      <template v-if="groupSelected">
+        <div class="row">
+          <button class="btn btn-sm" type="button" :aria-expanded="boardOpen" @click="boardOpen = !boardOpen">
+            {{ boardOpen ? "收起审核工作台" : "打开学习审核工作台" }}
+          </button>
+          <span v-if="!boardOpen" class="muted">每日精选、相似候选与过期归档</span>
+        </div>
+        <ReviewWorkbench v-if="boardOpen" :key="boardVersion" :umo="umo" :api-prefix="apiPrefix" @inspect="inspectReview" @changed="inspectReview(0)" />
+      </template>
       <p v-else class="muted">选择群后可查看每日精选、相似候选和过期归档。</p>
       <div v-if="batchResult || batchFailures.length || auditWarning" class="card-subtle stack"
            :role="batchFailures.length || auditWarning ? 'alert' : 'status'" style="gap: 8px">
@@ -931,10 +1013,16 @@ defineExpose({ refresh: refreshAll });
           </button>
         </div>
         <ul v-if="batchFailures.length" style="margin: 0; padding-left: 20px; max-height: 220px; overflow: auto">
-          <li v-for="f in batchFailures" :key="f.review_id" style="overflow-wrap: anywhere">
+          <li v-for="f in failurePage" :key="f.review_id" style="overflow-wrap: anywhere">
             <strong>#{{ f.review_id }}</strong> · <span class="mono">{{ f.umo }}</span> · {{ f.error }}
           </li>
         </ul>
+        <div v-if="batchFailures.length > FAILURE_PAGE_SIZE" class="row">
+          <button type="button" class="btn btn-sm" :disabled="!failureOffset" @click="failureOffset -= FAILURE_PAGE_SIZE">上一页失败项</button>
+          <span>{{ failureOffset + 1 }}–{{ failureOffset + failurePage.length }} / {{ batchFailures.length }}</span>
+          <button type="button" class="btn btn-sm" :disabled="failureOffset + FAILURE_PAGE_SIZE >= batchFailures.length"
+            @click="failureOffset += FAILURE_PAGE_SIZE">下一页失败项</button>
+        </div>
       </div>
       <button v-if="retryIds.length" class="btn btn-sm" @click="resetFocus">
         仅显示失败记录中仍待审核的条目 · 返回队列
@@ -969,8 +1057,13 @@ defineExpose({ refresh: refreshAll });
         </div>
       </div>
 
-      <div v-if="reviews.length" class="stack" style="gap: 12px">
-        <article v-for="r in reviews" :key="r.id" class="card-subtle stack" style="gap: 10px">
+      <div v-if="reviewsLoading" class="empty-state" role="status">正在加载审核队列…</div>
+      <div v-else-if="reviewsError" class="empty-state" role="alert">
+        加载审核队列失败，{{ reviewsError }}
+        <button class="btn btn-sm" @click="loadReviews()">重试</button>
+      </div>
+      <div v-else-if="reviews.length" class="stack" style="gap: 12px">
+        <article v-for="r in reviews" :key="r.id" class="card-subtle stack review-card" style="gap: 10px">
           <div class="row-between">
             <div class="row" style="flex-wrap: wrap">
               <input
@@ -1019,8 +1112,14 @@ defineExpose({ refresh: refreshAll });
           <p v-if="r.current_meaning">现行释义　{{ r.current_meaning }}</p>
           <div v-if="r.reason" class="muted" style="font-size: 12.5px">说明：{{ r.reason }}</div>
 
-          <!-- Conflict / Proposal Diff Box -->
-          <div v-if="r.old_memory_content || (r.before && Object.keys(r.before).length) || r.payload" class="diff-box">
+          <div v-if="r.old_memory_content || (r.before && Object.keys(r.before).length) || (r.payload && Object.keys(r.payload).length) || r.evidence_ids?.length" class="row">
+            <button type="button" class="btn btn-sm" :aria-expanded="expandedReview === r.id"
+              @click="expandedReview = expandedReview === r.id ? null : r.id">
+              {{ expandedReview === r.id ? "收起详情" : "查看变更与证据" }}
+            </button>
+            <span v-if="r.evidence_ids?.length" class="muted">{{ r.evidence_ids.length }} 条证据</span>
+          </div>
+          <div v-if="expandedReview === r.id" class="diff-box">
             <div v-if="r.old_memory_content || (r.before && Object.keys(r.before).length)" class="diff-pane is-before">
               <div class="field-label" style="margin-bottom: 4px">原值 / 旧记忆</div>
               <pre class="mono" style="margin: 0; white-space: pre-wrap; font-size: 12px">{{
@@ -1035,8 +1134,8 @@ defineExpose({ refresh: refreshAll });
             </div>
           </div>
 
-          <div v-if="r.evidence_ids?.length" class="row">
-            <span v-for="eid in r.evidence_ids" :key="eid" class="badge mono muted">溯源证据 #{{ eid }}</span>
+          <div v-if="expandedReview === r.id && r.evidence_ids?.length" class="mono muted review-sources">
+            溯源证据 #{{ r.evidence_ids.join('、#') }}
           </div>
         </article>
       </div>
@@ -1149,7 +1248,12 @@ defineExpose({ refresh: refreshAll });
         <span class="badge badge-accent">共 {{ membersTotal }} 位成员</span>
       </div>
 
-      <div v-if="members.length" class="grid-2">
+      <div v-if="membersLoading" class="empty-state" role="status">正在加载成员画像…</div>
+      <div v-else-if="!membersLoaded" class="empty-state" role="alert">
+        加载成员画像失败
+        <button class="btn btn-sm" @click="loadMembers()">重试</button>
+      </div>
+      <div v-else-if="members.length" class="grid-2">
         <article v-for="m in members" :key="`${m.umo}:${m.member_id}`" class="card-subtle stack" style="gap: 10px">
           <div class="row-between" style="align-items: flex-start">
             <div class="row">
@@ -1227,8 +1331,8 @@ defineExpose({ refresh: refreshAll });
           第 {{ Math.floor(membersOffset / PAGE_SIZE) + 1 }} / {{ Math.max(1, Math.ceil(membersTotal / PAGE_SIZE)) }} 页 · 共 {{ membersTotal }} 位成员
         </span>
         <div class="row">
-          <button class="btn btn-sm" :disabled="membersOffset <= 0 || loading" @click="pageMembers(-1)">上一页</button>
-          <button class="btn btn-sm" :disabled="membersOffset + PAGE_SIZE >= membersTotal || loading" @click="pageMembers(1)">下一页</button>
+          <button class="btn btn-sm" :disabled="membersOffset <= 0 || membersLoading" @click="pageMembers(-1)">上一页</button>
+          <button class="btn btn-sm" :disabled="membersOffset + PAGE_SIZE >= membersTotal || membersLoading" @click="pageMembers(1)">下一页</button>
         </div>
       </div>
     </section>
@@ -1256,6 +1360,11 @@ defineExpose({ refresh: refreshAll });
     />
 
     <!-- 4. Persona Redlines Guard -->
+    <div v-else-if="redlinesLoading" class="empty-state" role="status">正在加载人格红线…</div>
+    <div v-else-if="!redlinesReady" class="empty-state" role="alert">
+      加载人格红线失败
+      <button class="btn btn-sm" @click="loadRedlines()">重试</button>
+    </div>
     <section v-else class="card stack">
       <div class="card-header" style="margin-bottom: 0">
         <div>
@@ -1424,3 +1533,16 @@ defineExpose({ refresh: refreshAll });
     </BaseDrawer>
   </div>
 </template>
+
+<style scoped>
+.review-card {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 150px;
+  overflow-wrap: anywhere;
+}
+.review-card pre, .review-sources { max-height: 320px; overflow: auto; }
+.review-card .diff-pane:only-child { grid-column: 1 / -1; }
+@media (max-width: 680px) {
+  .review-card .diff-box { grid-template-columns: minmax(0, 1fr); }
+}
+</style>

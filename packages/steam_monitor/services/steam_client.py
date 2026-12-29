@@ -25,9 +25,11 @@ from ..defaults import (
 from ..models import PlayerStatus
 from ..store import SteamStore
 from .owned_games import UNAVAILABLE, parse_owned_games
+from .poll_health import NETWORK_ERROR
 from .steam_parsers import (
     STEAM_STORE_COOKIES,
     decode_steam_invite_code,
+    has_player_status,
     parse_player_summary,
     parse_steam_input_local,
 )
@@ -223,6 +225,10 @@ class SteamApiClient:
             status = int(resp.status)
             try:
                 data = await resp.json(content_type=None)
+            except (asyncio.TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError):
+                if status == 200:
+                    raise
+                data = None
             except Exception:
                 data = None
             return status, data
@@ -242,9 +248,7 @@ class SteamApiClient:
             counts["db_game_cache"] = self.store.clear_game_cache()
         return counts
 
-    # ------------------------------------------------------------------
     # SteamID resolution (SteamID64 / URL / Vanity / SteamID2/3 / FriendCode)
-    # ------------------------------------------------------------------
 
     _decode_steam_invite_code = staticmethod(decode_steam_invite_code)
     _parse_player = staticmethod(parse_player_summary)
@@ -275,9 +279,7 @@ class SteamApiClient:
             logger.warning("ResolveVanityURL failed (%s): %s", clean, exc)
         return None
 
-    # ------------------------------------------------------------------
     # Player Summaries (batched <= 100, failure-freezing semantics)
-    # ------------------------------------------------------------------
 
     async def get_player_summaries(self, steam_ids: list[str]) -> tuple[dict[str, PlayerStatus], set[str]]:
         """Batch fetch summaries in chunks of 100. Returns ``(statuses, failed_sids)``."""
@@ -288,12 +290,14 @@ class SteamApiClient:
         if not key:
             self.last_api_error = "未配置 Steam Web API Key"
             return {}, set(deduped)
-        self.last_api_error = ""
+        import aiohttp
 
         statuses: dict[str, PlayerStatus] = {}
         failed: set[str] = set()
         url = f"{self.steam_api_base}/ISteamUser/GetPlayerSummaries/v2/"
         retries = self.retry_times
+        network_only = True
+        error = ""
 
         for idx in range(0, len(deduped), 100):
             batch = deduped[idx : idx + 100]
@@ -308,9 +312,13 @@ class SteamApiClient:
                         timeout=15.0,
                     )
                     if status in (401, 403):
-                        self.last_api_error = f"Steam Web API Key 无效或无权限（HTTP {status}）"
+                        error = f"Steam Web API Key 无效或无权限（HTTP {status}）"
                         logger.warning("GetPlayerSummaries unauthorized (HTTP %d); skipping retries.", status)
-                        break
+                        failed.update(deduped[idx:])
+                        self.last_api_error = error
+                        return statuses, failed
+                    if status in (408, 504):
+                        raise asyncio.TimeoutError
                     if status != 200 or not isinstance(data, dict):
                         raise RuntimeError(f"HTTP {status}")
                     players = (data.get("response") or {}).get("players")
@@ -318,30 +326,33 @@ class SteamApiClient:
                         raise ValueError("Malformed players payload")
                     seen: set[str] = set()
                     for p in players:
-                        if isinstance(p, dict):
+                        if isinstance(p, dict) and has_player_status(p):
                             ps = self._parse_player(p)
                             if ps.steam_id in batch_set:
                                 statuses[ps.steam_id] = ps
                                 seen.add(ps.steam_id)
                     failed.update(batch_set - seen)
+                    network_only = False
                     ok = True
                     break
                 except Exception as exc:
-                    self.last_api_error = "Steam 状态查询失败"
                     logger.warning("GetPlayerSummaries batch failed (%d/%d): %s", attempt + 1, retries, type(exc).__name__)
                     if attempt < retries - 1:
                         await asyncio.sleep(delay)
                         delay *= 2.0
+                    else:
+                        network_only = network_only and isinstance(
+                            exc, (OSError, asyncio.TimeoutError, aiohttp.ClientConnectionError, aiohttp.ClientPayloadError)
+                        )
+                        error = "Steam 状态查询失败"
             if not ok:
                 failed.update(batch_set)
-                if "无效或无权限" in self.last_api_error:
-                    failed.update(deduped[idx + 100 :])
-                    break
+        # Publish only this call's final outcome. Another command can query the
+        # same client during a retry, and a successful retry clears that fault.
+        self.last_api_error = NETWORK_ERROR if network_only else error
         return statuses, failed
 
-    # ------------------------------------------------------------------
     # Recently Played & Owned Games
-    # ------------------------------------------------------------------
 
     async def get_recently_played_games(self, steam_id: str, count: int = 5) -> list[dict[str, Any]]:
         key = self.api_key
@@ -382,9 +393,7 @@ class SteamApiClient:
             logger.debug("GetOwnedGames failed: %s", type(exc).__name__)
             return UNAVAILABLE, []
 
-    # ------------------------------------------------------------------
     # Achievements & Schema
-    # ------------------------------------------------------------------
 
     def is_no_achievement_app(self, appid: str) -> bool:
         return str(appid or "").strip() in self._no_ach_apps
@@ -470,9 +479,7 @@ class SteamApiClient:
             self._ach_schema_cache[gid] = (result, now)
         return result
 
-    # ------------------------------------------------------------------
     # Localized Game Names, Covers (Steam Store + optional SGDB/ITAD)
-    # ------------------------------------------------------------------
 
     @staticmethod
     def default_cover_url(appid: str) -> str:

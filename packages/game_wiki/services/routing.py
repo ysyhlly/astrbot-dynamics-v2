@@ -49,6 +49,9 @@ def select_sources(
         ordered = [s for s in general if s.lang in ("zh", "multi")]
         if not ordered or config.get("enable_english_fallback", True):
             ordered.extend(s for s in general if s.lang == "en")
+        # In append mode user sources take precedence, then built-in fallbacks.
+        if game.custom_index is not None:
+            ordered.sort(key=lambda source: not source.game_id)
 
     qlow = str(query or "").lower()
     if include_esports or any(kw in qlow for kw in ESPORTS_KEYWORDS):

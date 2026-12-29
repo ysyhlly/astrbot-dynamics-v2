@@ -13,6 +13,7 @@ export function draftTemplates(info: Snapshot, draft: ModelForm): Template[] {
     const form = copyForm(draft);
     form.local_text = item.id === "local";
     if (form.local_text) form.main = localChoice(draft.main, item.form.main);
+    else if (draft.local_text && sameForm(draft, info.form)) form.main = item.form.main;
     form.background = item.id === "economy" ? localChoice(draft.background || draft.main, item.form.background) : "";
     const missing = [];
     if ((form.local_text && !form.main) || (item.id === "economy" && !form.background))

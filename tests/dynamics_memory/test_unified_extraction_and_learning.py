@@ -205,7 +205,7 @@ def test_malformed_llm_output_and_idle_tick_dedup(tmp_path: Path) -> None:
         )
         ev_id = plugin.store.list_unextracted_evidence(umo)[0].id
 
-        # 1. Malformed fields ("e12", null importance) must be skipped without aborting batch marking
+        # 1. Mixed invalid references keep the batch pending. Retry valid references with optional malformed scores.
         async def bad_fields_chat(_prompt: str, **_kw: Any) -> str:
             return json.dumps(
                 {
@@ -220,11 +220,19 @@ def test_malformed_llm_output_and_idle_tick_dedup(tmp_path: Path) -> None:
 
         hub.llm.bind_chat(bad_fields_chat)
         res = asyncio.run(plugin.extraction_service.extract_pending_turns(umo, min_turns=1))
+        assert res["processed_turns"] == 0 and res["error"]
+        assert [t.id for t in plugin.store.list_unextracted_evidence(umo)] == [ev_id]
+
+        async def repaired(*args, **kwargs):
+            batch = json.loads(await bad_fields_chat(""))
+            return json.dumps({"memories": batch["memories"][1:]})
+
+        hub.llm.bind_chat(repaired)
+        res = asyncio.run(plugin.extraction_service.extract_pending_turns(umo, min_turns=1))
         assert res["memories_added"] == 1
-        assert res["items_skipped"] >= 2
         assert plugin.store.list_unextracted_evidence(umo) == []
 
-        # 2. Repeatedly unparseable LLM reply is marked poisoned after retry limit so it won't loop forever
+        # 2. Repeatedly unparseable replies are deferred so the next batch can progress.
         asyncio.run(
             hub.bus.emit(
                 "on_turn_ingested",
@@ -239,7 +247,8 @@ def test_malformed_llm_output_and_idle_tick_dedup(tmp_path: Path) -> None:
         r1 = asyncio.run(plugin.extraction_service.extract_pending_turns(umo, min_turns=1))
         assert r1["poisoned"] is False and len(plugin.store.list_unextracted_evidence(umo)) == 1
         r2 = asyncio.run(plugin.extraction_service.extract_pending_turns(umo, min_turns=1))
-        assert r2["poisoned"] is True and plugin.store.list_unextracted_evidence(umo) == []
+        assert r2["deferred"] and r2["processed_turns"] == 0
+        assert len(plugin.store.list_unextracted_evidence(umo)) == 1
 
         # 3. Concurrent on_idle_tick events for the same UMO do not enqueue duplicate extraction jobs
         asyncio.run(

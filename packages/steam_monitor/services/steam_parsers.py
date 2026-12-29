@@ -87,6 +87,14 @@ def parse_steam_input_local(raw: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def has_player_status(raw: dict[str, Any]) -> bool:
+    """A partial record with just an ID is not an observation of an exit."""
+    gid = str(raw.get("gameid") or "").strip()
+    if gid not in ("", "0"):
+        return gid.isascii() and gid.isdigit() and bool(gid.lstrip("0"))
+    return str(raw.get("personastate")).strip() in {"0", "1", "2", "3", "4", "5", "6"}
+
+
 def parse_player_summary(raw: dict[str, Any]) -> PlayerStatus:
     sid = str(raw.get("steamid") or "").strip()
     gid_raw = raw.get("gameid")

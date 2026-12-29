@@ -109,7 +109,7 @@ def test_open_pool_uses_real_io_and_only_indexes_after_review(tmp_path):
             await rt.tools.wait_pending_auto_collect()
             (row,) = rt.store.all_stickers()
             assert hub.io.stats()["queued"] == 1
-            assert row.scope_mode == "pending" and row.origin_scope == "one"
+            assert row.scope_mode == "pending" and row.origin_scope == "unit:GroupMessage:one"
             assert await asyncio.to_thread(Path(row.file_path).read_bytes) == png(8)
             assert not rt.tools._sticker_visible_in_scope(row, "one")
             assert not await rt.library.search_stickers("general", use_embeddings=False, scope_key="one")
@@ -408,7 +408,7 @@ def test_open_explicit_policy_and_non_review_mode_still_work(tmp_path):
             await rt.tools.on_turn_ingested(event(png(2)))
             await rt.tools.wait_pending_auto_collect()
             (group,) = rt.store.all_stickers(scope_modes=("group",))
-            assert group.origin_scope == "one" and hub.io.stats()["queued"] == 0
+            assert group.origin_scope == "unit:GroupMessage:one" and hub.io.stats()["queued"] == 0
             hub.llm.embed.assert_awaited_once()
             assert not rt.tools._sticker_visible_in_scope(group, "two")
 

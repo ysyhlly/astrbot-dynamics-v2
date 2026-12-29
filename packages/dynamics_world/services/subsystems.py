@@ -94,6 +94,8 @@ def _normalize_keepsake_item(raw: Any, *, key_hint: str = "", archived: bool = F
         "title": str(raw.get("title") or "").strip()[:60],
         "kind": str(raw.get("kind") or "gift")[:32],
         "sender": str(raw.get("sender") or "").strip()[:60],
+        "origin_umo": raw.get("origin_umo", ""), "origin_sender": raw.get("origin_sender", ""),
+        "visibility": raw.get("visibility") or ("unconfirmed" if raw.get("sender") else "public"),
         "summary": str(raw.get("summary") or raw.get("note") or "").strip()[:240],
         "color": str(raw.get("color") or "#88a280")[:24],
         "placed_at": placed,
@@ -157,6 +159,8 @@ class WorldSubsystemsService:
         name_map = {r["resident_id"]: r["name"] for r in residents}
         invitations = self.repo.list_invitations(persona_id)
         for inv in invitations:
+            if inv["status"] in {"pending", "accepted"} and time.time() > inv["expires_at"]:
+                inv["status"] = "expired"
             inv["host_name"] = name_map.get(inv["host"], inv["host"])
             inv["guest_name"] = name_map.get(inv["guest"], inv["guest"])
         policy = self.repo.get_visitor_policy(persona_id, default_mode=self.default_visitor_policy)
@@ -289,6 +293,8 @@ class WorldSubsystemsService:
         out: list[str] = []
         seen: set[str] = set()
         for inv in self.repo.list_invitations(persona_id, limit=20):
+            if inv["status"] in {"pending", "accepted"} and ts > inv["expires_at"]:
+                continue
             if inv["metadata"].get("autonomous"):
                 continue  # Never expose private visitor identities through the generic reply hooks.
             if float(inv.get("updated_at") or inv.get("scheduled_at") or 0.0) < cutoff or inv.get("status") in {"declined", "cancelled"}:
@@ -432,7 +438,7 @@ class WorldSubsystemsService:
 
     def place_keepsake(
         self, persona_id: str, *, title: str, summary: str = "", slot: str = "",
-        kind: str = "gift", sender: str = "", color: str = "#88a280",
+        kind: str = "gift", sender: str = "", color: str = "#88a280", umo: str = "", sender_id: str = "",
     ) -> dict[str, Any]:
         clean_title = str(title or "").strip()[:60]
         if not clean_title:
@@ -442,6 +448,8 @@ class WorldSubsystemsService:
         now, item_id = time.time(), new_uid("ks_")
         item = {
             "id": item_id, "title": clean_title, "kind": str(kind or "gift")[:32],
+            "origin_umo": umo, "origin_sender": sender_id,
+            "visibility": "session" if umo else "unconfirmed" if sender_id else "public",
             "sender": str(sender or "").strip()[:60], "summary": str(summary or "").strip()[:240],
             "color": str(color or "#88a280")[:24], "placed_at": now, "slot": str(slot or "").strip()[:40],
         }
@@ -451,12 +459,28 @@ class WorldSubsystemsService:
         self.record_activity(persona_id, kind="keepsake.placed", summary=f"收下了「{clean_title}」{sender_hint}", payload=item)
         return self.get_keepsakes(persona_id)
 
+    def visible_keepsakes(self, persona_id: str, umo: str, sender_id: str) -> list[dict]:
+        from chat_dynamics.sdk.growth import group_scope
+
+        rows = self.get_keepsakes(persona_id)["items"]
+        result = []
+        for row in rows:
+            if row.get("visibility") == "public" or (
+                row.get("origin_umo") and row["origin_umo"] == umo
+                and (group_scope(umo) or (sender_id and sender_id == row.get("origin_sender")))
+            ):
+                result.append(row)
+            elif row.get("visibility") == "unconfirmed":
+                result.append({**row, "sender": "", "summary": "", "origin_sender": ""})
+        return result
+
     def match_relevant_keepsakes(
         self, persona_id: str, *, sender_name: str = "", text: str = "", now: float | None = None, limit: int = 2,
+        umo: str = "", sender_id: str = "",
     ) -> list[dict[str, Any]]:
         """Return only keepsakes relevant to current speaker, message keywords, or received within 48h."""
         ts = time.time() if now is None else float(now)
-        items = self.get_keepsakes(persona_id).get("items") or []
+        items = self.visible_keepsakes(persona_id, umo, sender_id)
         if not items:
             return []
         s_clean, t_clean, recent_cutoff = str(sender_name or "").strip().lower(), str(text or "").strip().lower(), ts - 48.0 * 3600.0
@@ -465,7 +489,10 @@ class WorldSubsystemsService:
             title, summary, gift_sender = str(item.get("title") or "").strip(), str(item.get("summary") or "").strip(), str(item.get("sender") or "").strip()
             placed_at = float(item.get("placed_at") or 0.0)
             score, reason = 0, ""
-            if s_clean and gift_sender:
+            if item.get("origin_sender"):
+                if sender_id == item["origin_sender"]:
+                    score, reason = 3, "sender"
+            elif s_clean and gift_sender:
                 gs = gift_sender.lower()
                 if gs == s_clean or (len(gs) >= 2 and gs in s_clean) or (len(s_clean) >= 2 and s_clean in gs):
                     score, reason = 3, "sender"

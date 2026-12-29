@@ -108,6 +108,10 @@ const CONFIG_META_KEYS = new Set([
   "total_keys",
   "secret_keys",
   "_diff_version",
+  "config_revision",
+  "expected_revision",
+  "expected_field_revisions",
+  "expected_custom_wikis_json",
 ]);
 
 export function assertApiPayloadOk(payload: unknown): void {

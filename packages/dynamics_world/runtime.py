@@ -63,6 +63,16 @@ class DynamicsWorldRuntime:
     def __init__(self, *, db_path: str | Path, config: dict[str, Any] | None = None) -> None:
         self.config = dict(config or {})
         self.store = WorldSQLiteStore(db_path)
+        self._social = SocialAftereffects()
+        try:
+            self._initialize()
+        except BaseException:
+            if hasattr(self, "handle"):
+                self.handle.dispose()
+            self.store.close()
+            raise
+
+    def _initialize(self) -> None:
         self.handle: ExtensionHandle = register_extension(
             PLUGIN_ID,
             PLUGIN_VERSION,
@@ -152,7 +162,6 @@ class DynamicsWorldRuntime:
         self._last_prune: dict[str, float] = {}
         self._last_idle_tick_at: float = 0.0
         self._clock_ticks = PersonaHeartbeats()
-        self._social = SocialAftereffects()
         self._heartbeat_task: asyncio.Task[Any] | None = None
         self._bg = WorldBackgroundTasks(self)
         self._bind_hooks()
@@ -202,13 +211,6 @@ class DynamicsWorldRuntime:
         cfg_pid = str(self.config.get("persona_id") or "").strip()
         return cfg_pid or raw or "default"
 
-    def _has_running_loop(self) -> bool:
-        try:
-            asyncio.get_running_loop()
-            return True
-        except RuntimeError:
-            return False
-
     def _has_chat_llm(self) -> bool:
         gw = getattr(self.handle.llm, "_gw", self.handle.llm)
         backends = getattr(gw, "_backends", None)
@@ -220,24 +222,8 @@ class DynamicsWorldRuntime:
     def _sync_scene_with_clock(self, persona_id: str, clock_state: Any, *, now: float) -> None:
         sync_scene_with_clock(self.scenes, self.geo_weather, persona_id, clock_state, now=now)
 
-    def _schedule_highlight_share(
-        self,
-        persona_id: str,
-        *,
-        highlight_kind: str,
-        highlight_text: str,
-        target_umo: str = "",
-        group_id: str = "",
-        now: float | None = None,
-    ) -> bool:
-        return self._bg.schedule_highlight_share(
-            persona_id,
-            highlight_kind=highlight_kind,
-            highlight_text=highlight_text,
-            target_umo=target_umo,
-            group_id=group_id,
-            now=now,
-        )
+    def _schedule_highlight_share(self, persona_id: str, **kwargs: Any) -> bool:
+        return self._bg.schedule_highlight_share(persona_id, **kwargs)
 
     def _schedule_weather_refresh(self, persona_id: str, now: float | None = None) -> bool:
         return self._bg.schedule_weather_refresh(persona_id, now=now)
@@ -438,6 +424,7 @@ class DynamicsWorldRuntime:
         context_blocks["world_state"] = self.context_builder.build_decision_snapshot(
             persona_id,
             sender_name=str(getattr(dec_input, "sender_name", "") or ""),
+            umo=str(getattr(dec_input, "umo", "") or ""), sender_id=str(getattr(dec_input, "sender_id", "") or ""),
             text=str(getattr(dec_input, "text", "") or ""),
         )
         return dec_input
@@ -491,12 +478,12 @@ class DynamicsWorldRuntime:
         scenario: str,
         tier: str,
         wb_mode: str,
-        recent_reading: bool = False,
+        recent_reading: bool = False, sender_id: str = "",
     ) -> tuple[list[tuple[str, str]], bool]:
         blocks: list[tuple[str, str]] = []
         light = tier == "standard" and bool(group_id)
         scene_request = bool(scenario or _SCENE.search(trigger_text))
-        if card := self.worldbook.get_card_by_persona(persona_id):
+        if self.worldbook.enabled and (card := self.worldbook.get_card_by_persona(persona_id)):
             if tier == "minimal" and wb_mode == "extra":
                 # The host already supplies the role on this path. A missing group
                 # addendum costs zero characters, a configured one is indivisible.
@@ -518,7 +505,7 @@ class DynamicsWorldRuntime:
             blocks.append(("world_now", now_text))
         else:
             blocks.extend(self.context_builder.build_reply_context_blocks(
-                persona_id, sender_name=sender_name, trigger_text=trigger_text, history=history,
+                persona_id, sender_name=sender_name, umo=umo, sender_id=sender_id, trigger_text=trigger_text, history=history,
             ))
             _, wx_stale = self.geo_weather.get_weather_cached(persona_id)
 
@@ -549,7 +536,7 @@ class DynamicsWorldRuntime:
         elif self.horizons.is_session_allowed(umo) and not self.commands.is_opted_out(umo or group_id):
             muted = self.commands.muted_topics(umo or group_id)
             if horizons_text := self.horizons.build_context_block(
-                persona_id, group_id=group_id, muted_topics=muted, query=trigger_text, history=[] if light else history
+                persona_id, group_id=group_id, umo=umo, sender_id=sender_id, muted_topics=muted, query=trigger_text, history=[] if light else history
             ):
                 blocks.append(("world_horizons", horizons_text))
         return blocks, wx_stale
@@ -573,7 +560,7 @@ class DynamicsWorldRuntime:
                 persona_id=persona_id,
                 group_id="" if ctx.extra.get("is_private") else ctx.group_id,
                 umo=ctx.umo,
-                sender_name=ctx.sender_name,
+                sender_name=ctx.sender_name, sender_id=ctx.sender_id,
                 trigger_text=ctx.trigger_text,
                 history=history_copy,
                 scenario=scenario,

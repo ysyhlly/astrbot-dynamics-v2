@@ -17,10 +17,10 @@ from chat_dynamics.services import media_intake, napcat_video, video_decode
 from chat_dynamics.services.host_adapter import extract_event_fields, generate_host_reply
 from chat_dynamics.services.image_context import prepare_reply_image_context
 
-ROOM = "夏目安安:GroupMessage:412"
+ROOM = "bot-test:GroupMessage:412"
 BOT = "2238386132"
 CFG = dict(astra_vision_scope="groups", astra_group_video="av", media_input_mode="host", media_video_vision=True,
-           media_understand_reply_enabled=True, media_privacy_strict=False, vision_provider=av.PROVIDER)
+           media_understand_reply_enabled=True, media_privacy_strict=False, vision_provider="custom-vision")
 ORIGINAL = b"verified test clip"
 NAME = hashlib.md5(ORIGINAL, usedforsecurity=False).hexdigest() + ".mp4"
 CDN = "https://multimedia.nt.qq.com.cn/download?test=one"
@@ -50,9 +50,9 @@ def scene(monkeypatch):
     cfg = CFG.copy()
     calls = NS(cfg=cfg, downloads=[], messages=[], streams=[], decodes=[], chats=[], audio=[], responses=[],
                fresh_url=WINDOWS, fresh_words="", fresh_name=NAME, stream_error=False, real_download=gv._download)
-    base = "http://host.docker.internal:3425/v1"
-    provider = NS(provider_config=dict(id=av.PROVIDER, enable=True, model=av.MODEL, type="openai_responses",
-                                       provider_source_id="openai-responses", modalities=["text", "image", "audio"],
+    base = "https://vision.example.invalid/gateway/v1"
+    provider = NS(provider_config=dict(id="custom-vision", enable=True, model=av.MODEL, type="openai_responses",
+                                       provider_source_id="custom-source", modalities=["text", "image", "audio"],
                                        api_base=base), client=NS(base_url=base), chosen_api_key="fake")
     host = NS(get_provider_by_id=lambda _: provider, tool_loop_agent=lambda **kw: pytest.fail("no agent"))
 
@@ -86,7 +86,7 @@ def scene(monkeypatch):
     async def chat(prompt, **options):
         calls.chats.append(options)
         refs = options["image_urls"]
-        assert options["provider_id"] == av.PROVIDER and options["require_vision"]
+        assert options["provider_id"] == "custom-vision" and options["require_vision"]
         if options["vision_task"] == "video_reply":
             calls.audio.append(gv.authorize(ROOM, provider, refs, prompt, options["system"], cfg))
             return "视频内容"
@@ -140,7 +140,7 @@ def scene(monkeypatch):
         if gv.bind(ctx, batch) or media_intake.inject(ctx):
             ctx.extra["no_learning"] = True
         assert not calls.downloads and not calls.messages and not calls.streams
-        return await generate_host_reply(host, NS(chat=chat), ctx, configured_provider_id=av.PROVIDER)
+        return await generate_host_reply(host, NS(chat=chat), ctx, configured_provider_id="custom-vision")
 
     monkeypatch.setattr(gv, "_download", download)
     monkeypatch.setattr(napcat_video, "read_stream", stream)

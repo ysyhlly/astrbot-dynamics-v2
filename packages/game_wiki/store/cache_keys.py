@@ -27,8 +27,11 @@ class CacheKey:
     source_id: str
     legacy: str = ""
     legacy_base: str = ""
+    legacy_title: str = ""
 
     def owns_legacy_payload(self, payload: object) -> bool:
+        if self.legacy_title and isinstance(payload, dict) and payload.get("title", self.legacy_title) != self.legacy_title:
+            return False
         if not self.legacy_base:
             return True
         rows = payload if isinstance(payload, list) else [payload]
@@ -53,19 +56,19 @@ class SourceKeys:
         )
         self.scope = "wiki3:" + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
-    def _key(self, suffix: str, legacy: str) -> CacheKey:
+    def _key(self, suffix: str, legacy: str, *, title: str = "") -> CacheKey:
         return CacheKey(f"{self.scope}:{suffix}", self.game_id, self.source_id, legacy if self.builtin else "",
-                        self.legacy_base)
+                        self.legacy_base, title)
 
     def page(self, title: str, section: str, cap: int) -> CacheKey:
-        title, section = title.strip().lower(), section.strip().lower()
+        title, section = title.strip(), section.strip().lower()
         return self._key(
-            f"page:{quote(title)}:sec={quote(section)}:max={cap}",
-            f"page:{self.source_id}:{title}:sec={section}:max={cap}",
+            f"page4:{quote(title)}:sec={quote(section)}:max={cap}",
+            f"page:{self.source_id}:{title.lower()}:sec={section}:max={cap}", title=title,
         )
 
     def search(self, query: str, limit: int) -> CacheKey:
-        term = query.strip().lower()
+        term = query.strip()
         return self._key(f"search:{quote(term)}:{limit}", f"search:{self.source_id}:{term}:{limit}")
 
     def codex(self, lang: str, category: str) -> CacheKey:

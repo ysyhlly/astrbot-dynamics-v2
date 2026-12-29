@@ -33,6 +33,18 @@ export function captureFields(
 
 export type SubmittedFields = ReturnType<typeof captureFields>;
 
+function sameValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return Array.isArray(left) && Array.isArray(right) && left.length === right.length &&
+      left.every((value, i) => sameValue(value, right[i]));
+  }
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  const a = left as Values, b = right as Values;
+  return Object.keys(a).length === Object.keys(b).length && Object.keys(a).every(key =>
+    Object.prototype.hasOwnProperty.call(b, key) && sameValue(a[key], b[key]));
+}
+
 function responseFields(raw: unknown, secrets: Set<string>) {
   const data = unwrapWorld<{ config?: Values; values?: Values; modified_keys?: string[] }>(raw);
   const config = data.config ?? data.values ?? data;
@@ -55,6 +67,7 @@ export function reconcileFields(
   const fresh = responseFields(read, secrets);
   const acknowledged = responseFields(receipt, secrets);
   const missing: SubmittedFields = [];
+  const conflicts: string[] = [];
   const modified = new Set(state.modifiedKeys);
   let readFailed = read == null || !fresh;
   for (const field of fields) {
@@ -76,8 +89,12 @@ export function reconcileFields(
       continue;
     }
     const value = secret ? "" : result.config[key];
+    const conflict = fresh?.has(key) && acknowledged?.has(key) && (secret
+      ? fresh.secretSetFlags[key] !== acknowledged.secretSetFlags[key]
+      : !sameValue(fresh.config[key], acknowledged.config[key]));
+    if (conflict) conflicts.push(key);
     state.baseline[key] = toPlainCloneable(value);
-    if (unchanged) {
+    if (unchanged && !conflict) {
       state.draft[key] = toPlainCloneable(value);
       delete buffers.listBuffers[bufferKey];
       delete buffers.jsonBuffers[bufferKey];
@@ -94,5 +111,5 @@ export function reconcileFields(
     else modified.delete(key);
   }
   state.modifiedKeys = [...modified];
-  return { missing, readFailed };
+  return { missing, readFailed, conflicts };
 }

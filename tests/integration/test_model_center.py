@@ -145,6 +145,23 @@ def test_local_text_enforced_at_call_time_and_restores_main(stack):
     assert calls == [LOCAL]
 
 
+@pytest.mark.parametrize("preset", ["quality", "economy"])
+def test_panel_exits_unedited_local_template_to_same_main_as_command(stack, preset):
+    s = stack
+    approve(s, choose(s, main="b"))
+    s.w.config_service.update({"allow_same_provider_for_review": True})
+    local = choose(s, "local")
+    local["form"]["links"][WORLD] = "follow"
+    local.pop("template")
+    info = approve(s, local)
+    req = choose(s, preset)
+    assert req["form"]["main"] == "b"
+    command = dispatch(s, BASE + "/preview", req)
+    req["template_base"] = info["form"]
+    assert dispatch(s, BASE + "/preview", req)["ticket"] == command["ticket"]
+    assert approve(s, req)["form"]["main"] == "b"
+
+
 def test_preview_detects_runtime_change_and_reload(stack):
     s = stack
     req = choose(s, main="b")
@@ -368,6 +385,23 @@ def test_overview_safe_and_precise(stack):
     assert next(p for p in info["pools"]["chat"] if p["id"] == "b")["tools"] is False
     assert set(info["pools"]) == {"chat", "decision", "embedding", "rerank"}
     assert info["warnings"] and stack.core.store.get_kv("models_center_v1", None) is None
+
+
+def test_astra_capability_follows_selected_provider_not_its_id(stack):
+    selected = stack.ctx.models["b"]
+    selected.provider_config.update(type="openai_responses", model="tenant/gpt-6.3-astra",
+                                    provider_source_id="edge", modalities=["text", "image"])
+    selected.chosen_api_key = "test-only"
+    save_full_core_config(stack.core.scheduler, dict(vision_provider="b", astra_vision_scope="groups",
+                                                    media_privacy_strict=False, media_understand_reply_enabled=True))
+    info = dispatch(stack)
+    item = next(p for p in info["pools"]["chat"] if p["id"] == "b")
+    assert item["astra_vision"] and not item["vision"]
+    assert any("已允许 Astra" in line for line in info["warnings"])
+    assert "example.invalid" not in json.dumps(info) and "test-only" not in json.dumps(info)
+    assert any("Astra" in line for line in stack.center.preview(choose(stack))["notes"])
+    selected.client.base_url = "https://changed.invalid/v1"
+    assert any("未通过 Astra" in line for line in dispatch(stack)["warnings"])
 
 
 def test_preview_apply_switch_release_and_audit(stack):

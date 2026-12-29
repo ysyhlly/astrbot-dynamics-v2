@@ -32,7 +32,9 @@ async function load(after = 0) {
     const data = await apiGet<Page>(props.apiPrefix + "/reviews/board", {
       umo: props.umo, mode: mode.value, order: "priority", cursor: after || undefined,
     });
-    if (seq === ticket) page.value = data;
+    if (seq !== ticket) return;
+    if (!Array.isArray(data?.groups) || !Array.isArray(data.daily)) throw Error("审核工作台数据无效");
+    page.value = data;
   } catch {
     if (seq === ticket) error.value = true;
   }

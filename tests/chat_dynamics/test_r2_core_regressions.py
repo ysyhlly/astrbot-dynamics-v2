@@ -156,11 +156,12 @@ def test_r2_core_04_image_400_retries_text_only(tmp_path: Path) -> None:
                 return _FakeLLMResponse(role="assistant", completion_text="纯文本降级回复成功")
 
         ctx_host = _ImgRejectCtx()
-        plugin = ChatDynamicsPlugin(ctx_host, config={"enable": True, "takeover_all": True}, data_dir=tmp_path)
+        media = {"media_understand_reply_enabled": True, "media_privacy_strict": False}
+        plugin = ChatDynamicsPlugin(ctx_host, config={"enable": True, "takeover_all": True, **media}, data_dir=tmp_path)
         try:
             rc = ReplyContext(
                 "qq:GroupMessage:1", "1", "p1", "睡前故事",
-                extra={"image_attachments": [{"url": "https://example.com/meme.gif"}]},
+                extra={"image_attachments": [{"url": "https://example.com/meme.gif"}], "_vision_tuning": media.copy()},
             )
             out = await generate_host_reply(ctx_host, hub.llm, rc, configured_provider_id="p_chat")
             assert out == "纯文本降级回复成功"

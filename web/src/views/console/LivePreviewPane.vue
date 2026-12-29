@@ -297,6 +297,7 @@ const wikiPageTtl = computed(() => Math.max(1, Math.round(num(["page_cache_ttl_h
 const wikiSearchTtl = computed(() => Math.max(1, Math.round(num(["search_cache_ttl_hours"], 6))));
 const wikiCodexTtl = computed(() => Math.max(1, Math.round(num(["codex_cache_ttl_hours"], 12))));
 const wikiEnFallback = computed(() => bool(["enable_english_fallback"], true));
+const wikiBuiltinGames = computed(() => bool(["enable_builtin_games"], true));
 const wikiLiquipedia = computed(() => bool(["enable_esports_liquipedia"], true));
 const wikiProxy = computed(() => str(["proxy_url"], ""));
 const wikiCustomSummary = computed(() => {
@@ -612,6 +613,9 @@ const wikiCustomSummary = computed(() => {
         <div class="row" style="flex-wrap: wrap; gap: 6px">
           <span class="badge" :class="wikiEnFallback ? 'badge-accent' : 'muted'">
             英文回退：{{ wikiEnFallback ? "开启" : "关闭" }}
+          </span>
+          <span class="badge" :class="wikiBuiltinGames ? 'badge-accent' : 'badge-warn'">
+            内置游戏：{{ wikiBuiltinGames ? "开启" : "关闭" }}
           </span>
           <span class="badge" :class="wikiLiquipedia ? 'badge-info' : 'muted'">
             Liquipedia 电竞：{{ wikiLiquipedia ? "开启" : "关闭" }}

@@ -15,6 +15,7 @@ from chat_dynamics.services import closure_confirmation as cc
 from chat_dynamics.services import vision_route
 from chat_dynamics.services.host_gateway_binding import bind_host_llm_gateway
 from chat_dynamics.services.local_tasks import local_endpoint
+from chat_dynamics.services.reply_route import StaleRoute
 from chat_dynamics.store.session_store import CoreSessionStore
 from dynamics_memory.services.runtime_bg import _local_route
 
@@ -132,9 +133,11 @@ def test_vision_transport_and_revocation(bound, monkeypatch):
         return asyncio.run(gateway(reader, **kw).chat("输入", provider_id=PID, image_urls=[ref], require_vision=True))
 
     assert run() == "蓝色"
-    for kw in [dict(media_privacy_strict=True), dict(vision_provider=mp.DEFAULT_ID)]:
-        with pytest.raises(ValueError):
+    for kw in [dict(media_privacy_strict=True), dict(media_understand_reply_enabled=False)]:
+        with pytest.raises(StaleRoute, match="Image reading disabled"):
             run(**kw)
+    with pytest.raises(ValueError, match="Vision route must be local"):
+        run(vision_provider=mp.DEFAULT_ID)
     reader.client.base_url = "http://external.invalid:9191/v1"
     with pytest.raises(ValueError):
         run()

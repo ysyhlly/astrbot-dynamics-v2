@@ -48,7 +48,7 @@ class Responses:
 
     async def get(self, url, *, params, **kwargs):
         if "GetPlayerSummaries" in url:
-            return 200, {"response": {"players": [{"steamid": SID, "personaname": "Joe", "gameid": self.gid}]}}
+            return 200, {"response": {"players": [{"steamid": SID, "personaname": "Joe", "personastate": 1, "gameid": self.gid}]}}
         assert "GetPlayerAchievements" in url
         gid = params["appid"]
         self.calls.append(gid)
@@ -170,6 +170,7 @@ def test_reenter_before_retry_deadline_completes_old_session_first(rt):
         server.failed = False
         server.gid = "730"
         assert (await poll(now=1080))["achievements_unlocked"] == 1
+        assert server.calls == ["730", "730", "730"]  # Re-entry baseline shares the recovered snapshot.
         assert (await poll(now=1290))["achievements_unlocked"] == 0
         assert [e.apiname for e in rt.store.list_achievement_events()] == ["late"]
         rt.poller._send_callback.assert_not_awaited()

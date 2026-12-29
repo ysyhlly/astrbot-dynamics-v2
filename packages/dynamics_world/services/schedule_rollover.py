@@ -13,7 +13,14 @@ from chat_dynamics.sdk.model_profiles import supports as supports_local
 
 from ..defaults import ACTIVITIES, DEFAULT_QUIET_HOURS, DEFAULT_TIMEZONE
 from ..models import PersonaClockState, new_uid
-from .schedule_agenda import install_plan, legacy_reservations_only, merge_agenda, reconcile_legacy_plan
+from .body_clock import integrate
+from .schedule_agenda import (
+    install_plan,
+    legacy_reservations_only,
+    merge_agenda,
+    rebase_appointments,
+    reconcile_legacy_plan,
+)
 
 _merge_agenda = merge_agenda  # Compatibility for the life action service.
 
@@ -293,6 +300,16 @@ def build_daily_plan_items(
     return items
 
 
+def refresh_reading_slots(clock: PersonaClockState, books: list[str], now: float) -> None:
+    for slot in [*clock.daily_plan, *clock.agenda]:
+        if (not isinstance(slot, dict) or slot.get("plan_source") not in {"default", "llm"}
+                or slot.get("locked") or slot.get("adjusted_by") or float(slot.get("end") or 0) <= now):
+            continue
+        match = re.search(r"续读《([^》]+)》", str(slot.get("activity") or ""))
+        if match and match[1] not in books:
+            slot["activity"] = (f"泡一杯热茶，续读《{books[0]}》并记笔记" if books else "翻阅书架旧书与近期见闻笔记")
+
+
 def rollover_daily_plan_if_needed(
     clock: PersonaClockState,
     *,
@@ -308,9 +325,12 @@ def rollover_daily_plan_if_needed(
 ) -> bool:
     """Archive yesterday's plan into `agenda` and populate a fresh plan for today if stale or forced."""
     today = today_date_str(now, clock.timezone)
-    has_today_items = bool(clock.daily_plan) and clock.plan_date == today
+    same_zone = not clock.plan_timezone or clock.plan_timezone == clock.timezone
+    has_today_items = bool(clock.daily_plan) and clock.plan_date == today and same_zone
     if not force and has_today_items and not legacy_reservations_only(clock.daily_plan):
         reconcile_legacy_plan(clock, tz_of(clock.timezone))
+        if book_titles is not None:
+            refresh_reading_slots(clock, book_titles, now)
         return False
 
     variant = int(clock.revision) + (1 if force else 0)
@@ -328,6 +348,8 @@ def rollover_daily_plan_if_needed(
         ecology_enabled=ecology_enabled,
         active_residents=active_residents,
     )
+    if not same_zone:
+        rebase_appointments(clock, tz_of(clock.timezone), now)
     install_plan(clock, today, fresh, tz_of(clock.timezone))
     return True
 
@@ -366,9 +388,11 @@ def settle_body_and_active_slot(
     satiety = _normalize_meter(body.get("satiety"), 65.0)
     hydration = _normalize_meter(body.get("hydration"), 70.0)
     settled_at = float(body["settled_at"]) if body.get("settled_at") not in (None, "") else float(clock.updated_at or now)
-    elapsed_hours = max(0.0, min(12.0, (float(now) - settled_at) / 3600.0))
     explicit_meal = float(body.get("explicit_meal_until") or 0.0)
-    reasons: list[str] = []
+    energy, satiety, hydration, reason = integrate(
+        clock, settled_at, now, is_quiet, explicit_meal, energy, satiety, hydration
+    )
+    reasons = [reason] if reason else _normalize_reasons(body.get("reasons")) or ["作息平稳"]
 
     if is_quiet:
         clock.state = "sleep"
@@ -379,11 +403,7 @@ def settle_body_and_active_slot(
         clock.mood = "安稳"
         clock.summary = "夜深人静，正在卧室安稳熟睡。"
         clock.subjective_state = "夜色安静，正裹着被子沉沉熟睡，精力在一寸寸恢复。"
-        if elapsed_hours > 0.0:
-            energy = min(100.0, energy + 12.0 * elapsed_hours)
-            satiety = max(10.0, satiety - 2.5 * elapsed_hours)
-            hydration = max(15.0, hydration - 2.0 * elapsed_hours)
-        reasons.append("深夜熟睡缓慢恢复精力")
+
     else:
         is_manual_busy = clock.state == "busy" and float(clock.busy_until or 0.0) > float(now)
         active_slot = (
@@ -409,24 +429,7 @@ def settle_body_and_active_slot(
         elif clock.outfit == "睡衣":
             clock.outfit = "日常常服"
 
-        if elapsed_hours > 0.0:
-            if clock.activity_code == "eating" and explicit_meal <= now:
-                satiety = min(100.0, satiety + 32.0 * elapsed_hours)
-                hydration = min(100.0, hydration + 24.0 * elapsed_hours)
-                energy = min(100.0, energy + 4.0 * elapsed_hours)
-                reasons.append("用餐饮茶补充了饱腹与水分")
-            elif clock.activity_code == "resting":
-                energy = min(100.0, energy + 6.0 * elapsed_hours)
-                satiety = max(10.0, satiety - 3.5 * elapsed_hours)
-                hydration = max(15.0, hydration - 3.0 * elapsed_hours)
-                reasons.append("短暂小憩缓解了疲倦")
-            else:
-                energy = max(15.0, energy - 5.5 * elapsed_hours)
-                satiety = max(10.0, satiety - 5.0 * elapsed_hours)
-                hydration = max(15.0, hydration - 4.5 * elapsed_hours)
-                reasons.append(f"日常活动（{clock.activity_label[:16]}）消耗精力")
-        else:
-            reasons = _normalize_reasons(body.get("reasons")) or ["作息平稳"]
+
 
     if satiety < 25.0 and "有点饿了" not in reasons:
         reasons.append("有点饿了")
@@ -558,5 +561,6 @@ async def enrich_daily_plan_with_llm(
             or fresh_clock.timezone != clock.timezone or fresh_clock.quiet_hours != clock.quiet_hours):
         return False
     install_plan(fresh_clock, today, built, tz)
+    refresh_reading_slots(fresh_clock, clock_service._active_book_titles(persona_id), now)
     clock_service.store.save_clock(fresh_clock)
     return True

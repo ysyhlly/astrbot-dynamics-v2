@@ -10,15 +10,15 @@ import pytest
 
 from chat_dynamics.models import ConversationNode, RoutingResult
 from chat_dynamics.sdk import ReplyContext
-from chat_dynamics.services import astra_vision, vision_route
+from chat_dynamics.services import vision_route
 from chat_dynamics.services.host_adapter import extract_image_urls, generate_host_reply
 from chat_dynamics.services.image_context import prepare_reply_image_context
 from chat_dynamics.services.local_tasks import MODEL, QWEN
 from chat_dynamics.store import RecentImageStore
 
-ROOM = "夏目安安:GroupMessage:g"
+ROOM = "bot-test:GroupMessage:g"
 LOCAL = dict(vision_provider=QWEN, media_privacy_strict=False, media_understand_reply_enabled=True)
-ASTRA = dict(LOCAL, vision_provider=astra_vision.PROVIDER, astra_vision_scope="groups")
+ASTRA = dict(LOCAL, vision_provider="custom-vision", astra_vision_scope="groups")
 
 
 def image(name, **extras):

@@ -15,7 +15,7 @@ from chat_dynamics.services.local_tasks import MODEL, QWEN
 from chat_dynamics.services.scheduler import CoreDialogueScheduler
 from chat_dynamics.store import CoreSessionStore, RecentImageStore
 
-ROOM = "夏目安安:GroupMessage:412"
+ROOM = "bot-test:GroupMessage:412"
 
 
 @pytest.mark.parametrize("prefetch", [False, True])
@@ -33,10 +33,10 @@ def test_selected_evidence_survives_scheduler_and_delivery(tmp_path, monkeypatch
         other.write_bytes(b"other")
         text = {"expired": "我引用的这张图片是什么颜色？", "clip": "请读我刚发的这张截图上写了什么字？",
                 "document": "请看图，结合附件核对终点", "coalesced": "请比较这两张图片"}[case]
-        pid = astra_vision.PROVIDER if case == "clip" else QWEN
-        base = "http://host.docker.internal:3425/v1"
+        pid = "custom-vision" if case == "clip" else QWEN
+        base = "https://vision.example.invalid/gateway/v1"
         reader = NS(provider_config=dict(id=pid, enable=True, model=astra_vision.MODEL, type="openai_responses",
-                                        provider_source_id="openai-responses", modalities=["text", "image", "audio"],
+                                        provider_source_id="custom-source", modalities=["text", "image", "audio"],
                                         api_base=base), client=NS(base_url=base), chosen_api_key="fake")
         if pid == QWEN:
             reader = NS(provider_config=dict(id=pid, model=MODEL, modalities=["text", "image"],

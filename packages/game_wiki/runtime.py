@@ -10,7 +10,6 @@ from chat_dynamics.sdk import ExtensionHandle, register_extension
 from .api import register_wiki_api
 from .defaults import (
     API_PREFIX,
-    DEFAULT_GAMES,
     PLUGIN_ID,
     PLUGIN_VERSION,
     apply_wiki_config_patch,
@@ -61,21 +60,25 @@ class GameWikiRuntime:
             plugin_id=PLUGIN_ID,
             version=PLUGIN_VERSION,
             title="游戏百科",
-            description=f"{len(DEFAULT_GAMES)} 款内置游戏 Wiki + Spire Codex 实时检索与 SQLite 分级缓存。",
+            description="自定义游戏与 Wiki 来源，支持内置百科、Spire Codex 实时检索与本地缓存。",
             official=True,
             api_prefix=API_PREFIX,
         )
         self.handle = handle
-        self._publish_games()
-        register_wiki_api(
-            handle,
-            store=self.store,
-            service=self.service,
-            get_config=lambda: self.config,
-            get_config_payload=self.get_config_payload,
-            update_config=self.update_config,
-            reset_config=self.reset_config,
-        )
+        try:
+            self._publish_games()
+            register_wiki_api(
+                handle,
+                store=self.store,
+                service=self.service,
+                get_config=lambda: self.config,
+                get_config_payload=self.get_config_payload,
+                update_config=self.update_config,
+                reset_config=self.reset_config,
+            )
+        except Exception:
+            self.stop()
+            raise
         return handle
 
     async def astop(self) -> None:

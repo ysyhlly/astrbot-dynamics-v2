@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS achievement_tracking (
     checked_at REAL NOT NULL,
     ended_at REAL,
     retry_at REAL NOT NULL DEFAULT 0,
+    retry_count INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (steam_id, game_id, started_at)
 );
 
@@ -137,6 +138,8 @@ def upgrade_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE group_settings ADD COLUMN monitor_epoch INTEGER NOT NULL DEFAULT 0")
     if "profile_synced_at" not in {row[1] for row in conn.execute("PRAGMA table_info(player_bindings)")}:
         conn.execute("ALTER TABLE player_bindings ADD COLUMN profile_synced_at REAL NOT NULL DEFAULT 0")
+    if "retry_count" not in {row[1] for row in conn.execute("PRAGMA table_info(achievement_tracking)")}:
+        conn.execute("ALTER TABLE achievement_tracking ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
     if "time_source" not in {row[1] for row in conn.execute("PRAGMA table_info(achievement_events)")}:
         conn.execute("ALTER TABLE achievement_events ADD COLUMN time_source TEXT NOT NULL DEFAULT 'legacy'")
 

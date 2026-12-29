@@ -63,7 +63,7 @@ class GoalBook:
             if not ref.startswith("note:") or len(ref.split(":")) != 3:
                 return False
             note = self.store.get_note(pid, ref.split(":")[1])
-            if not note or note.review_state != "approved" or ref != _note_ref(note):
+            if not note or note.visibility != "public" or note.review_state != "approved" or ref != _note_ref(note):
                 return False
         return True
 
@@ -92,6 +92,8 @@ class GoalBook:
         notes = []
         if not lean and not history:
             for note in self.store.list_notes(pid, review_state="approved", limit=12):
+                if note.visibility != "public":
+                    continue
                 text = plain(note.digest or note.title, 130)
                 if text:
                     notes.append({"ref": _note_ref(note), "kind": note.watch_mode, "text": text,

@@ -2,7 +2,25 @@
 
 from __future__ import annotations
 
+from chat_dynamics.sdk import get_hub
+from chat_dynamics.sdk.games import Game, GameCatalog
 from chat_dynamics.services import tool_profiles as tp
+
+
+def test_custom_game_aliases_from_live_catalog_route_to_wiki(monkeypatch) -> None:
+    monkeypatch.setattr(
+        get_hub(),
+        "game_catalog",
+        GameCatalog((
+            Game("stellar_forge", "星际工坊 (Stellar Forge)", ("星际工坊", "stellar forge", "sf")),
+        )),
+    )
+
+    assert tp.has_wiki_intent("星际工坊攻略")
+    assert tp.has_wiki_intent("Stellar Forge 怎么升级？")
+    assert tp.requested_profiles("怎么升级？", "sf") == {"wiki": tp.WIKI_TOOL_NAMES}
+    assert not tp.has_wiki_intent("星际工坊")
+    assert "wiki" not in tp.requested_profiles("星际工坊")
 
 
 def test_wiki_tool_names_are_read_only_trio() -> None:

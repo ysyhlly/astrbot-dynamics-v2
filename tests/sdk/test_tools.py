@@ -47,6 +47,26 @@ def test_sdk_stub_standalone_workflow() -> None:
     assert stub.get_hub().static_mounts == {}
 
 
+def test_verified_panel_matches_all_six_modules_and_detects_stale_chunk(tmp_path: Path):
+    split = _load_tool("release_split")
+    assets = tmp_path / "chat_dynamics/web_dist/assets"
+    assets.mkdir(parents=True)
+    (assets.parent / "index.html").write_text('<script src="./assets/shared.js"></script>', encoding="utf-8")
+    entries = []
+    for name in split.RELEASE_PLUGINS:
+        (tmp_path / name).mkdir(exist_ok=True)
+        (tmp_path / name / "metadata.yaml").write_text("version: v2.6.2", encoding="utf-8")
+        entries.append(f'{{plugin_id:"{name}",version:"2.6.2"}}')
+    chunk = assets / "shared.js"
+    chunk.write_text(",".join(entries), encoding="utf-8")
+    (assets / "legacy.js").write_text(entries[0].replace("2.6.2", "2.6.1"), encoding="utf-8")
+    assert not split._panel_versions(tmp_path)
+    chunk.write_text(",".join(entries).replace("2.6.2", "2.6.1", 1), encoding="utf-8")
+    assert "chat_dynamics" in split._panel_versions(tmp_path)[0]
+    chunk.write_text(",".join(entries[1:]), encoding="utf-8")
+    assert "chat_dynamics" in split._panel_versions(tmp_path)[0]
+
+
 def test_release_split_packages_and_validates_mock_plugins(tmp_path: Path) -> None:
     split = _load_tool("release_split")
     fake_pkgs = tmp_path / "packages"
@@ -97,14 +117,15 @@ def test_release_manifest_matches_git_bytes_on_windows_and_linux(tmp_path: Path)
     name = split.RELEASE_PLUGINS["chat_dynamics"]
     src = tmp_path / "packages" / "chat_dynamics"
     (src / "sdk").mkdir(parents=True)
-    (src / "web_dist").mkdir()
+    (src / "web_dist/assets").mkdir(parents=True)
     content = {
         "metadata.yaml": f"name: {name}\nversion: 2.5.3\nauthor: test\ndesc: sample\n",
         "main.py": "# sample\n",
         "sdk/__init__.py": "# sdk\n",
         "_conf_schema.json": "{}\n",
         "requirements.txt": "# no requirements\n",
-        "web_dist/index.html": "<html>SPA</html>\n",
+        "web_dist/index.html": '<script src="./assets/shared.js"></script>\n',
+        "web_dist/assets/shared.js": 'const mock = {plugin_id:"chat_dynamics",version:"2.5.3"}\n',
         "LICENSE": "Example\n",
     }
     binary = b"\x89PNG\r\n\x1a\n\x00\r\n"

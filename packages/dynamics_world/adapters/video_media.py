@@ -107,9 +107,13 @@ class VideoMediaHorizonAdapter:
 
     def validate_config(self, config: Mapping[str, Any]) -> dict[str, Any]:
         items = config.get("items") if isinstance(config.get("items"), list) else []
+        if not items and str(config.get("url") or "").strip():
+            items = [config]
         cleaned_items: list[dict[str, Any]] = []
         for row in items[:20]:
             if not isinstance(row, Mapping):
+                continue
+            if not any(row.get(k) for k in ("url", "bvid", "subtitle", "subtitle_url", "danmaku", "frames", "title")):
                 continue
             url = str(row.get("url") or "").strip()
             if url:
@@ -128,6 +132,8 @@ class VideoMediaHorizonAdapter:
                 "danmaku": list(row.get("danmaku") or [])[:50],
                 "frames": list(row.get("frames") or [])[:12],
             })
+        if not cleaned_items:
+            raise ValueError("请先添加至少一条有效的视频或字幕资料。")
         return {
             "items": cleaned_items,
             "prefer_native_video": bool(config.get("prefer_native_video", False)),

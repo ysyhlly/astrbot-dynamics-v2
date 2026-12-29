@@ -872,6 +872,7 @@ def test_runtime_tuning_sync_and_replay_wire_all_new_knobs(tmp_path: Path) -> No
                 scheduler,
                 {
                     "room_batch_debounce_enabled": False,
+                    "debounce_seconds": 2.0,  # Allow both tail windows instead of capping them at the fixture's 60 ms.
                     "direct_tail_seconds": 0.9,
                     "ambient_cooldown_seconds": 25.0,
                     "ambient_budget_per_minute_sensible": 1,

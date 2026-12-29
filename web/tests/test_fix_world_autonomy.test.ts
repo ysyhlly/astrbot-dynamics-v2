@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
 import * as vue from "vue";
+import { useLatestRequest } from "../src/composables/useLatestRequest.ts";
 import { compileScript, parse } from "vue/compiler-sfc";
 
 function setup(file: string, modules: Record<string, unknown> = {}) {
@@ -14,10 +15,11 @@ function setup(file: string, modules: Record<string, unknown> = {}) {
   const exports: any = {};
   const imports: Record<string, unknown> = {
     vue: { ...vue, onMounted() {}, onUnmounted() {} },
+    "@/composables/useLatestRequest": { useLatestRequest },
     ...modules,
   };
   new Function("require", "exports", outputText)((id: string) => imports[id] ?? {}, exports);
-  return exports.default.setup({ apiPrefix: "/demo", personaId: "a" }, { expose() {} });
+  return vue.effectScope().run(() => exports.default.setup({ apiPrefix: "/demo", personaId: "a" }, { expose() {} }));
 }
 
 test("no activity, unanswered windows and explicit refusal have distinct labels and rates", () => {

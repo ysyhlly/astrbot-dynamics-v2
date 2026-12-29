@@ -34,6 +34,7 @@ class GameWikiService:
         mediawiki: MediaWikiClient | None = None,
         spire_codex: SpireCodexClient | None = None,
     ) -> None:
+        self.registry_warnings: list[str] = []
         self.cache = cache
         self._flights = Flights()
         self._config_getter = config_getter
@@ -55,9 +56,15 @@ class GameWikiService:
 
     def all_games(self) -> list[GameWikiSpec]:
         raw = str(self._cfg().get("custom_wikis_json") or "[]")
-        if raw != self._registry_key:
-            games = {g.game_id: g for g in DEFAULT_GAMES}
-            for custom in parse_custom_games(raw):
+        include_builtin = bool(self._cfg().get("enable_builtin_games", True))
+        registry_key = f"{include_builtin}:{raw}"
+        if registry_key != self._registry_key:
+            games = {g.game_id: g for g in DEFAULT_GAMES} if include_builtin else {}
+            self.registry_warnings = []
+            for custom in parse_custom_games(
+                raw, include_builtin_sources=include_builtin, allow_builtin_identity_collisions=not include_builtin,
+                warnings=self.registry_warnings,
+            ):
                 games[custom.game_id] = custom
             if self._registry_key is not None:
                 active = {SourceKeys(g.game_id, s).scope for g in games.values() for s in g.sources}
@@ -68,7 +75,7 @@ class GameWikiService:
                             self.cache.invalidate_source(keys)
             self._games = games
             self._catalog = GameCatalog(tuple(Game(g.game_id, g.name, g.aliases, g.steam_appid) for g in games.values()))
-            self._registry_key = raw
+            self._registry_key = registry_key
         return list(self._games.values())
 
     @property
@@ -318,11 +325,11 @@ class GameWikiService:
             if err:
                 errors.append(err)
             for h in hits:
-                key = (str(h.get("source_id") or src.source_id), str(h.get("title") or "").lower())
+                key = (str(h.get("source_id") or src.source_id), str(h.get("title") or ""))
                 if key not in seen_keys:
                     seen_keys.add(key)
                     merged_hits.append(h)
-                    if key[1] == lookup.lower():
+                    if key[1].casefold() == lookup.casefold():
                         exact_titles.add(key)
 
             # A Chinese body mention of an English name (e.g. Ground Zero) must not
@@ -341,7 +348,7 @@ class GameWikiService:
                 break
 
         if exact_titles and not include_esports and not any(s.is_esports for s in sources):
-            merged_hits.sort(key=lambda h: (h.get("source_id"), str(h.get("title") or "").lower()) not in exact_titles)
+            merged_hits.sort(key=lambda h: (h.get("source_id"), str(h.get("title") or "")) not in exact_titles)
         matched_query = lookups.get(merged_hits[0].get("source_id"), term) if merged_hits else ""
         return {
             "queried_sources": queried_sources,

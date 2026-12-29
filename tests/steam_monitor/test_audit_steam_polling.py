@@ -11,6 +11,7 @@ import steam_monitor.main as steam_main
 from steam_monitor.main import SteamMonitorPlugin
 from steam_monitor.models import ActiveSession, PlayerStatus, SessionEvent
 from steam_monitor.runtime import CORE_OUTREACH_DISPATCH_PATH, SteamMonitorRuntime
+from steam_monitor.services.poll_health import PollHealth
 
 from chat_dynamics.sdk import register_extension, reset_hub
 
@@ -34,6 +35,73 @@ def rt(tmp_path):
     finally:
         runtime.stop()
         reset_hub()
+
+
+def test_network_outage_backs_off_across_reload_and_resumes_without_exit(rt, caplog):
+    rt.config.update(retry_times=1, enable_achievement_poll=False, exit_debounce_seconds=0)
+    playing = 200, {"response": {"players": [{"steamid": A, "gameid": "730"}]}}
+    rt.client._get_json.side_effect = [playing, ConnectionResetError("private-url"), asyncio.TimeoutError(),
+                                       (504, None), playing, asyncio.TimeoutError()]
+
+    async def run():
+        poll = rt.poller.poll_once
+        await poll(now=1000, notify=False)
+        first = await poll(now=1060)
+        assert first["retry_at"] == 0 and first["failed_count"] == 1 and not first["events"]
+        second = await poll(now=1120)
+        assert second["retry_at"] == 1240 and second["last_success_at"] == 1000
+        assert "超时" in second["error"] and not second["events"]
+        assert "private-url" not in str(first) + caplog.text + rt.store.get_kv("summaries_health_v1")
+        rt.poller.health = PollHealth()
+        rt.poller.health.restore(rt.store, rt.config)
+        assert rt.poller.health.error == second["error"]
+        assert (await poll(now=1239))["backoff"] and rt.client._get_json.await_count == 3
+        assert not rt.poller.get_active_players_view(now=1239)
+        assert rt.store.get_active_session(A).consecutive_failures == 2
+        assert (await poll(now=1240))["retry_at"] == 1480
+        recovered = await poll(now=1250, manual=True)
+        assert recovered["retry_at"] == 0 and not recovered["error"] and not recovered["events"]
+        assert rt.store.get_active_session(A).started_at == 1000
+        assert rt.store.get_active_session(A).consecutive_failures == 0
+        assert (await poll(now=1310))["retry_at"] == 0
+        rt.poller._send_callback.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_retried_success_and_missing_players_do_not_count_as_network_outages(rt, monkeypatch):
+    rt.config.update(retry_times=2, enable_achievement_poll=False)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    missing = 200, {"response": {"players": []}}
+    rt.client._get_json.side_effect = [TimeoutError(), TimeoutError(), TimeoutError(), missing,
+                                       TimeoutError(), TimeoutError(), missing]
+
+    async def run():
+        for now in (1000, 1060, 1120, 1180):
+            result = await rt.poller.poll_once(now=now)
+            assert result["failed_count"] == 1 and result["retry_at"] == 0
+            assert rt.poller.health.network_failures == int(now in (1000, 1120))
+        assert rt.client._get_json.await_count == 7
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", [ConnectionResetError(), (403, None)])
+def test_partial_batch_keeps_normal_polling(rt, failure):
+    rt.config["retry_times"] = 1
+    ids = [A, *[str(int(A) + i) for i in range(1, 101)]]
+    first = 200, {"response": {"players": [{"steamid": A, "gameid": "730"}]}}
+    rt.client._get_json.side_effect = [first, failure, first, failure]
+
+    async def run():
+        for now in (1000, 1060):
+            statuses, failed = await rt.client.get_player_summaries(ids)
+            assert set(statuses) == {A} and failed == set(ids[1:])
+            rt.poller.health.record(rt.store, rt.config, now, set(statuses), failed, rt.client.last_api_error)
+            assert rt.poller.health.retry_at == 0 and rt.poller.health.current(A, rt.config, now)
+            assert not rt.poller.health.current(B, rt.config, now)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("stop", ["group_unbind", "global_delete", "pause", "resume", "rebind", "lookup", "failed"])

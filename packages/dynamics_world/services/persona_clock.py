@@ -88,6 +88,7 @@ class PersonaClockService:
                 clk = self.store.get_clock(pid, default_tz=old_tz, default_quiet_hours=old_qh)
                 changed = False
                 if new_tz != old_tz and (not clk.timezone or clk.timezone == old_tz):
+                    clk.plan_timezone = clk.plan_timezone or clk.timezone
                     clk.timezone = new_tz
                     changed = True
                 if new_qh != old_qh and (not clk.quiet_hours or clk.quiet_hours == old_qh):
@@ -143,6 +144,7 @@ class PersonaClockService:
                     ZoneInfo(tz_clean)
                 except (ZoneInfoNotFoundError, ValueError):
                     raise ValueError(f"未知时区：{tz_clean}") from None
+                clock.plan_timezone = clock.plan_timezone or clock.timezone
                 clock.timezone = tz_clean
         if busy_seconds is not None:
             clock.busy_until = ts + max(0.0, float(busy_seconds))
@@ -173,7 +175,8 @@ class PersonaClockService:
         ]
 
     def _active_book_titles(self, persona_id: str) -> list[str]:
-        return [str(b.get("title") or "").strip() for b in self.store.list_books(persona_id) if str(b.get("title") or "").strip()]
+        return [b["title"].strip() for b in self.store.list_books(persona_id)
+                if b["status"] == "reading" and b["chapter_index"] < b["total_chapters"] and b["title"].strip()]
 
     def get_active_slot(self, persona_id: str, *, now: float | None = None) -> dict[str, Any] | None:
         ts = time.time() if now is None else float(now)

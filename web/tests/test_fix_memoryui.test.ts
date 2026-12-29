@@ -5,6 +5,11 @@ import { deferred, flush, panel } from "./test_audit_panel_harness.ts";
 const A = "one:GroupMessage:42", B = "two:GroupMessage:42";
 const propsFor = (umo: string) => ({ apiPrefix: "/api/dynamics/memory", umo, availableUmos: [A, B] });
 const learn = "memory/MemoryLearningTab", chronicle = "memory/MemoryChronicleTab";
+function traitsTab(p: ReturnType<typeof panel>, umo: string) {
+  const { position } = p.load("composables/consoleNavigation");
+  position.value = { ...position.value, tab: "memory", sub: "learning", section: "traits" };
+  return p.setup(learn, propsFor(umo));
+}
 const empty = { items: [], total: 0 };
 const row = (umo: string, id = umo === A ? 11 : 22, revision = 2) => ({
   id, umo, revision, value: { text: "text" }, trait_key: "key" + id, category: "slang", status: "active",
@@ -125,7 +130,7 @@ test("U02 A 慢 B 快和同群请求乱序，旧响应不能改动列表和页�
   const slow = deferred(), older = deferred();
   const p = panel(({ path, data }) => !path.endsWith("/traits") ? empty :
     data.umo === A ? slow.promise : data.offset === "100" ? older.promise : page(B));
-  const { props, state: s } = p.setup(learn, propsFor(A));
+  const { props, state: s } = traitsTab(p, A);
   const pending = s.loadTraits();
   props.umo = B;
   await flush();
@@ -154,7 +159,7 @@ test("U02 B 失败时清空旧行、抽屉、编辑器及删除确认，旧动�
   const next = deferred(), revisions = deferred();
   const p = panel(({ path, data }) => path.endsWith("/traits/revisions") ? revisions.promise :
     path.endsWith("/traits") ? data.umo === A ? page(A) : next.promise : empty);
-  const { props, state: s } = p.setup(learn, propsFor(A));
+  const { props, state: s } = traitsTab(p, A);
   await s.loadTraits();
   const old = s.traits.value[0];
   s.openEditTrait(old);
@@ -191,7 +196,7 @@ test("U02 全部会话逐行绑定原始版本，版本抽屉支持乱序，回�
   const p = panel(({ path, data }) => path.endsWith("/traits") ? { items: [row(A), row(B)], total: 2 } :
     path.endsWith("/traits/revisions") ? data.umo === A ? first.promise : history(B, 22) :
     path.endsWith("/traits/rollback") ? history(B, 22) : empty);
-  const { state: s, props } = p.setup(learn, propsFor(""));
+  const { state: s, props } = traitsTab(p, "");
   await s.loadTraits();
   s.openEditTrait(s.traits.value[1]);
   s.traitForm.umo = A;
@@ -228,7 +233,7 @@ test("U02 已发出的旧群保存请求不能关闭新群编辑框或干扰保�
   const old = deferred(), next = deferred();
   const p = panel(({ path, data }) => path.endsWith("/traits") ? page(data.umo)
     : path.endsWith("/traits/update") ? data.umo === A ? old.promise : next.promise : empty);
-  const { props, state: s } = p.setup(learn, propsFor(A));
+  const { props, state: s } = traitsTab(p, A);
   await s.loadTraits();
   s.openEditTrait(s.traits.value[0]);
   const pending = s.saveTrait();

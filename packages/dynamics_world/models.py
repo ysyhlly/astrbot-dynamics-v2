@@ -72,6 +72,7 @@ class PersonaClockState:
     last_interaction_at: float = 0.0
     last_idle_read_at: float = 0.0
     plan_date: str = ""
+    plan_timezone: str = ""
     daily_plan: list[dict[str, Any]] = field(default_factory=list)
     agenda: list[dict[str, Any]] = field(default_factory=list)
     subjective_state: str = ""
@@ -105,6 +106,7 @@ class PersonaClockState:
             last_interaction_at=float(data.get("last_interaction_at") or 0.0),
             last_idle_read_at=float(data.get("last_idle_read_at") or 0.0),
             plan_date=str(data.get("plan_date") or ""),
+            plan_timezone=str(data.get("plan_timezone") or data.get("timezone") or ""),
             daily_plan=list(data.get("daily_plan") or []) if isinstance(data.get("daily_plan"), list) else [],
             agenda=list(data.get("agenda") or []) if isinstance(data.get("agenda"), list) else [],
             plan_versions=[
@@ -308,6 +310,7 @@ class WorldBook:
     enabled: bool = True
     auto_scenario: bool = True
     entries: list[WorldEntry] = field(default_factory=list)
+    origin: str = "public"
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
@@ -318,6 +321,7 @@ class WorldBook:
             "description": self.description,
             "enabled": self.enabled,
             "auto_scenario": self.auto_scenario,
+            "origin": self.origin,
             "entries": [e.to_dict() for e in self.entries],
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -343,6 +347,7 @@ class WorldBook:
             description=str(raw.get("description") or "").strip(),
             enabled=bool(raw.get("enabled", True)),
             auto_scenario=bool(raw.get("auto_scenario", True)),
+            origin=str(raw.get("origin") or ("embedded" if str(raw.get("description", "")).startswith("来自角色卡「") else "public")),
             entries=entries,
             created_at=float(raw.get("created_at") or time.time()),
             updated_at=float(raw.get("updated_at") or time.time()),
@@ -412,9 +417,15 @@ class ReadingNote:
     candidate_revision: str = ""
     chapter_number: int = 0
     chapter_total: int = 0
+    visibility: str = "public"
+    origin_umo: str = ""
+    origin_sender: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        result = asdict(self)
+        result.pop("origin_sender")
+        result.pop("origin_umo")
+        return result
 
 
 @dataclass(slots=True)
@@ -437,6 +448,7 @@ class StagedInterest:
 @dataclass(slots=True)
 class DiscussionTopic:
     topic_id: str = field(default_factory=lambda: new_uid("disc_"))
+    target_umo: str = ""
     persona_id: str = "default"
     group_id: str = ""
     note_id: str = ""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterable
 
 from ..group_scope import normalize_group_key, notify_group
 
@@ -83,29 +84,37 @@ def _merge_settings(conn: sqlite3.Connection, old: str, new: str) -> None:
     conn.execute("DELETE FROM group_settings WHERE group_id = ?", (old,))
 
 
-def merge_member_groups(conn: sqlite3.Connection) -> bool:
-    """Run on open, including after a v1 supplement imported into an existing v2 DB."""
+def group_aliases(groups: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """Use the same canonical keys during migration previews, import and startup."""
     aliases: dict[str, str] = {}
     bare_groups: dict[str, str] = {}
     existing: set[str] = set()
-    for row in conn.execute(f"SELECT g.group_id, s.notify_session FROM ({_GROUPS}) g LEFT JOIN group_settings s USING(group_id)"):
-        old = str(row["group_id"])
+    for old, session_umo in groups:
+        old = str(old)
         existing.add(old)
         new = normalize_group_key(old)
-        dest = notify_group(row["notify_session"])
+        dest = notify_group(session_umo)
         if dest:
             adapter, bare = dest.split(":", 1)
-            session = row["notify_session"].split(":", 2)[2]
+            session = session_umo.split(":", 2)[2]
             if old == bare:
                 bare_groups[old] = dest
             elif old in {session, f"{adapter}:{session}"}:
                 new = dest
-        if old != new and (not row["notify_session"] or dest == new):
+        if old != new and (not session_umo or dest == new):
             aliases[old] = new
     # Leave standalone bare v1 primary keys intact for non-clobbering
     # supplemental imports. A matching UMO is still required on scoped reads.
     canonical = existing.union(aliases.values())
     aliases.update({bare: dest for bare, dest in bare_groups.items() if dest in canonical})
+    return aliases
+
+
+def merge_member_groups(conn: sqlite3.Connection, *, aliases: dict[str, str] | None = None) -> bool:
+    """Consolidate a store on open or a staged legacy export before importing it."""
+    if aliases is None:
+        rows = conn.execute(f"SELECT g.group_id, s.notify_session FROM ({_GROUPS}) g LEFT JOIN group_settings s USING(group_id)")
+        aliases = group_aliases((row["group_id"], row["notify_session"] or "") for row in rows)
     for old, new in aliases.items():
         _merge_settings(conn, old, new)
         conn.execute(

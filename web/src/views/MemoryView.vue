@@ -109,10 +109,8 @@ async function selectUmo(next: string) {
 async function refreshActive() {
   loading.value = true;
   try {
-    await loadStats();
-    if (subtab.value === "records") await recordsRef.value?.refresh();
-    else if (subtab.value === "learning") await learningRef.value?.refresh();
-    else if (subtab.value === "chronicle") await chronicleRef.value?.refresh();
+    const active = recordsRef.value ?? learningRef.value ?? chronicleRef.value;
+    await Promise.all([loadStats(), active?.refresh()]);
   } finally {
     loading.value = false;
   }
@@ -123,7 +121,7 @@ async function selectSubtab(next: "records" | "learning" | "chronicle") {
   const ok = await confirmDiscardDirty("切换子标签页");
   if (!ok) return;
   subtab.value = next;
-  if (position?.value.tab === "memory") remember({ sub: next }, true);
+  if (position?.value.tab === "memory") remember({ sub: next, section: "reviews" }, true);
 }
 
 async function handleJumpBiography(memberId: string, memberName?: string) {

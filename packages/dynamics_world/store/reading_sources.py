@@ -24,6 +24,23 @@ def ensure_bindings(store: Any) -> None:
             for name, definition in fields.items():
                 if name not in columns:
                     store.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+        store.execute("""CREATE TABLE IF NOT EXISTS reading_visibility(
+            note_id TEXT PRIMARY KEY, persona_id TEXT NOT NULL, visibility TEXT NOT NULL,
+            origin_umo TEXT NOT NULL, origin_sender TEXT NOT NULL)""")
+        store.execute("""CREATE TABLE IF NOT EXISTS discussion_rooms(
+            topic_id TEXT PRIMARY KEY, umo TEXT NOT NULL)""")
+        # Historical user submissions never recorded a complete session. Quarantine
+        # those and notes whose source was pruned before scope tracking existed.
+        store.execute("""INSERT OR IGNORE INTO reading_visibility
+            SELECT n.note_id,n.persona_id,'unconfirmed','','' FROM reading_notes n
+            LEFT JOIN horizon_candidates c ON n.candidate_id=c.candidate_id AND n.persona_id=c.persona_id
+            WHERE n.candidate_id!='' AND (c.source_id='anli' OR (c.candidate_id IS NULL AND n.source_kind!='ebook'))""")
+        # Recover a unique original room for pre-upgrade offers where possible.
+        store.execute("""INSERT OR IGNORE INTO discussion_rooms
+            SELECT d.topic_id, min(i.target_umo) FROM discussion_topics d JOIN outreach_intents i
+              ON d.persona_id=i.persona_id AND d.note_id=i.source_ref AND i.source='reading'
+            WHERE d.note_id!='' AND instr(i.target_umo, ':')>0
+            GROUP BY d.topic_id HAVING count(DISTINCT i.target_umo)=1""")
         store.execute("CREATE INDEX IF NOT EXISTS idx_reading_candidate ON reading_notes(persona_id,candidate_id)")
         store.execute("CREATE INDEX IF NOT EXISTS idx_discussion_note ON discussion_topics(persona_id,note_id)")
 
@@ -64,7 +81,7 @@ def source_available(store: Any, note: ReadingNote) -> bool:
 def valid_reading(store: Any, item: dict, note: ReadingNote | None, gid: str = "") -> bool:
     if not note or note.review_state != "approved" or note.persona_id != item["persona_id"]:
         return False
-    if not source_available(store, note):
+    if note.visibility != "public" or not source_available(store, note):
         return False
     payload = item.get("payload") or {}
     topic_id = payload.get("topic_id")

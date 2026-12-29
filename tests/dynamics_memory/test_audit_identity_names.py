@@ -194,3 +194,23 @@ def test_m06_reapproval_after_an_intervening_refresh_restores_live_source(rt):
     assert_name(rt, NAME, False)
     rt.chronicle_store.set_culture_status(source.id, "approved")
     assert_name(rt, NAME, True)
+
+
+def test_unrelated_message_skips_roster_source_checks_then_resolves_live_alias(rt):
+    card(rt, "Écrivain")
+    refresh(rt)
+    queries = []
+    with rt.store.transaction() as conn:
+        conn.set_trace_callback(queries.append)
+        try:
+            block, _ = rt.impression_service.build_reply_impression_block(
+                ROOM, persona_id="p", sender_id=UID, query="今晚几点开饭", address=None,
+            )
+        finally:
+            conn.set_trace_callback(None)
+    assert "经常读书" in block
+    # Check the speaker's sources once. An unrelated message needs no other cards.
+    assert sum("learning_source_visible" in sql for sql in queries) == 1
+    assert resolve_mentioned_members(rt.store, [ROOM], "écrivain 在吗", persona_id="p")[0]["member_id"] == UID
+    nick(rt)
+    assert_name(rt, NAME, True)

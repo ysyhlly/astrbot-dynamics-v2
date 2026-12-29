@@ -15,6 +15,7 @@ from .steam_client import SteamApiClient
 
 logger = logging.getLogger(__name__)
 Items = list[dict[str, Any]]
+MAX_RECOVERY_TARGETS = 8
 Notify = Callable[[ActiveSession, Items, dict[str, Any]], Awaitable[None]]
 
 
@@ -26,10 +27,14 @@ class AchievementTracker:
         self.baselines: dict[tuple[str, str], set[str]] = {}
         self.last_poll: dict[tuple[str, str], float] = {}
         self._session_starts: dict[tuple[str, str], float] = {}
+        self._recovered: dict[tuple[str, str], set[str] | None] = {}
 
     @staticmethod
     def _interval(cfg: dict[str, Any]) -> int:
         return max(30, int(cfg.get("achievement_poll_interval_seconds", 180) or 180))
+
+    def start_cycle(self) -> None:
+        self._recovered.clear()
 
     def prune(self, active: dict[str, ActiveSession]) -> None:
         for key, start in list(self._session_starts.items()):
@@ -39,14 +44,19 @@ class AchievementTracker:
                 self.last_poll.pop(key, None)
                 self._session_starts.pop(key, None)
 
-    async def _read(
-        self, session: ActiveSession, row: dict[str, Any] | None, now: float, end: float | None = None,
-    ) -> tuple[set[str], Items] | None:
+    async def _fetch(self, sid: str, game: str) -> set[str] | None:
+        if (sid, game) in self._recovered:
+            return self._recovered[sid, game]
         try:
-            current = await self.client.get_player_achievements(session.steam_id, session.game_id)
+            return await self.client.get_player_achievements(sid, game)
         except Exception as exc:
             logger.warning("Steam achievement lookup failed: %s", type(exc).__name__)
             return None
+
+    async def _diff(
+        self, current: set[str] | None, session: ActiveSession, row: dict[str, Any] | None,
+        now: float, end: float | None = None,
+    ) -> tuple[set[str], Items] | None:
         if current is None:
             return None
         names = set(current)
@@ -96,7 +106,7 @@ class AchievementTracker:
                 self.last_poll[key] = row["checked_at"]
         if key in self.last_poll and now - self.last_poll[key] < self._interval(cfg):
             return 0
-        diff = await self._read(session, row, now)
+        diff = await self._diff(await self._fetch(*key), session, row, now)
         if diff is None:
             self.last_poll[key] = now
             return 0
@@ -112,7 +122,10 @@ class AchievementTracker:
 
     async def prepare_close(self, session: ActiveSession, now: float, end: float) -> tuple[set[str], Items] | None:
         row = await asyncio.to_thread(achievement_tracking.checkpoint, self.store, session)
-        return await self._read(session, row, now, end) if row else None
+        if not row:
+            return None
+        current = await self._fetch(session.steam_id, session.game_id)
+        return await self._diff(current, session, row, now, end)
 
     async def finish_close(
         self, session: ActiveSession, diff: tuple[set[str], Items] | None, now: float, cfg: dict[str, Any], *, notify: bool,
@@ -129,13 +142,27 @@ class AchievementTracker:
         self, now: float, cfg: dict[str, Any], monitored: set[str], reentered: set[tuple[str, str]],
     ) -> int:
         """Retry missed final reads silently. Do not replay old alerts into a changed audience."""
-        count = 0
+        self._recovered.clear()
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in await asyncio.to_thread(achievement_tracking.pending, self.store):
-            if row["steam_id"] not in monitored:
+            key = row["steam_id"], row["game_id"]
+            if key[0] not in monitored or (row["retry_at"] > now and key not in reentered):
                 continue
-            if row["retry_at"] > now and (row["steam_id"], row["game_id"]) not in reentered:
-                continue
-            session = ActiveSession.from_dict(row)
-            diff = await self._read(session, row, now, row["ended_at"])
-            count += await self.finish_close(session, diff, now, cfg, notify=False)
+            groups.setdefault(key, []).append(row)
+
+        # Start with re-entered games, then oldest due attempts. One immutable
+        # provider snapshot is diffed separately against each session window.
+        targets = sorted(groups, key=lambda key: key not in reentered)
+        count = 0
+        for key in targets[:MAX_RECOVERY_TARGETS]:
+            current = await self._fetch(*key)
+            self._recovered[key] = current
+            for row in groups[key]:
+                session = ActiveSession.from_dict(row)
+                diff = await self._diff(current, session, row, now, row["ended_at"])
+                if diff is None:
+                    interval = min(3600, self._interval(cfg) * 2 ** min(row["retry_count"], 7))
+                    await asyncio.to_thread(achievement_tracking.defer, self.store, session, now + interval)
+                else:
+                    count += await self.finish_close(session, diff, now, cfg, notify=False)
         return count

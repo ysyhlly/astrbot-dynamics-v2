@@ -49,7 +49,7 @@ def match_unread(store: Any, persona_id: str, threads: list[dict[str, Any]]) -> 
         return {}
     rows = store.fetchall(
         "SELECT candidate_id,title,substr(summary,1,160) AS summary FROM horizon_candidates "
-        "WHERE persona_id=? AND status='new' ORDER BY published_at DESC LIMIT 1500", (persona_id,),
+        "WHERE persona_id=? AND status='new' AND source_id!='anli' ORDER BY published_at DESC LIMIT 1500", (persona_id,),
     )
     matches = {}
     for thread in threads:
@@ -69,7 +69,8 @@ def match_unread(store: Any, persona_id: str, threads: list[dict[str, Any]]) -> 
             if refs:
                 # Historical thread text may be from a withdrawn first note.
                 approved = store.fetchone(
-                    "SELECT digest FROM reading_notes WHERE persona_id=? AND review_state='approved' "
+                    "SELECT digest FROM reading_notes LEFT JOIN reading_visibility USING(note_id,persona_id) "
+                    "WHERE persona_id=? AND review_state='approved' AND coalesce(visibility,'public')='public' "
                     f"AND note_id IN ({','.join('?' for _ in refs)}) ORDER BY created_at DESC LIMIT 1",
                     (persona_id, *refs),
                 )

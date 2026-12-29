@@ -13,7 +13,8 @@ from ..store.subscriptions import GroupFullError, group_limit
 from .html_renderer import SteamCardRenderer, enrich_rank_entries
 from .member_lookup import SELF, member_binding, visible_binding
 from .poller import SteamPollerService, derive_scoped_group_id
-from .state_machine import aggregate_playtime_window, format_duration, natural_day_bounds, parse_rank_period
+from .rankings import rank_snapshot
+from .state_machine import format_duration, parse_rank_period
 from .steam_client import SteamApiClient
 
 _AT_RE = re.compile(r"\[CQ:at,qq=(\d+)\]|\[At:(\d+)\]|@[^\s()]*\((\d+)\)|@(\d{1,15})(?!\d)")
@@ -402,16 +403,8 @@ class SteamCommandService:
         if not gid:
             return {"ok": False, "text": "请在群聊中使用 /steam 统计查看本群游玩时长榜。"}
         start_day, end_day, label, date_label = parse_rank_period(period)
-        sids = await asyncio.to_thread(self.store.list_group_players, gid) if gid else None
-        w_start, _ = natural_day_bounds(start_day)
-        _, w_end = natural_day_bounds(end_day)
-        closed = await asyncio.to_thread(self.store.list_play_sessions_in_window, w_start, w_end, steam_ids=sids)
-        active = await asyncio.to_thread(self.store.list_active_sessions)
-        legacy = await asyncio.to_thread(self.store.list_legacy_daily_in_window, start_day, end_day, steam_ids=sids)
         now_ts = time.time()
-        ranked = aggregate_playtime_window(
-            closed, active, legacy, start_day=start_day, end_day=end_day, now_ts=now_ts, target_sids=sids
-        )
+        _, ranked = await asyncio.to_thread(rank_snapshot, self.store, gid, start_day, end_day, now_ts)
         if not ranked:
             return {"ok": True, "text": f"📊 {label}（{date_label}）暂无游玩时长记录。"}
         entries = await enrich_rank_entries(

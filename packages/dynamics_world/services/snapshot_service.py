@@ -12,6 +12,8 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from chat_dynamics.sdk import ExtensionHandle
+from chat_dynamics.sdk.growth import group_id as room_id
+from chat_dynamics.sdk.growth import group_scope
 
 from ..defaults import DEFAULT_TIMEZONE
 from ..models import new_uid
@@ -411,6 +413,9 @@ class SnapshotService:
         if self.store is not None:
             self.store.set_internal_state("snapshot_proactive_last", dict(self._proactive_last_shared))
 
+    async def before_highlight(self) -> bool:
+        return self.snapshot_proactive_enabled and not self.handle.disposed
+
     async def maybe_share_highlight(
         self,
         persona_id: str,
@@ -459,21 +464,28 @@ class SnapshotService:
             [{"type": "image", "file_path": result["file_path"]}] if result.get("file_path") else []
         )
 
+        business_id = saved_record["postcard_id"]
         if target_umo and self.handle.panel.resolve_route("POST", CORE_OUTREACH_DISPATCH_PATH) is not None:
+            gid = group_id or (room_id(target_umo) if group_scope(target_umo) else "")
+            guard = "before_group_segment" if gid else "before_segment"
             try:
                 dispatch_res = await self.handle.panel.dispatch(
                     "POST",
                     CORE_OUTREACH_DISPATCH_PATH,
                     body={
                         "umo": target_umo,
-                        "group_id": group_id,
+                        "group_id": gid,
+                        "business_id": business_id,
                         "persona_id": persona_id,
                         "text": share_text,
                         "reason": f"world_highlight:{kind}",
                         "attachments": attachments,
                     },
+                    **{guard: self.before_highlight},
                 )
-                sent = bool(dispatch_res.get("sent")) if isinstance(dispatch_res, dict) else False
+                if not isinstance(dispatch_res, dict) or not isinstance(dispatch_res.get("sent"), bool):
+                    raise RuntimeError("missing_delivery_receipt")
+                sent = dispatch_res["sent"]
                 if sent:
                     self._proactive_last_shared[persona_id] = ts
                     self._save_proactive_timestamps()
@@ -485,8 +497,20 @@ class SnapshotService:
                     "attachments": attachments,
                     "dispatch_result": dispatch_res,
                 }
-            except Exception as exc:
-                logger.warning("Core outreach dispatch failed, falling back to OutreachIntent: %s", exc)
+            except (Exception, asyncio.CancelledError) as exc:
+                # Dispatch has already been attempted. A lost receipt must never
+                # create another sendable intent, even if the task was cancelled.
+                self._proactive_last_shared[persona_id] = ts
+                saved_record.update(delivery_status="unconfirmed", business_id=business_id)
+                if self.store is not None:
+                    with self.store.transaction():
+                        self.store.save_postcard(saved_record)
+                        self._save_proactive_timestamps()
+                logger.warning("Highlight %s awaiting receipt: %s", business_id, type(exc).__name__)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                return {"dispatched": False, "via": "core_outreach", "reason": "unconfirmed",
+                        "business_id": business_id, "snapshot": saved_record, "attachments": attachments}
 
         intent_dict: dict[str, Any] | None = None
         if self.clock is not None:
@@ -495,7 +519,8 @@ class SnapshotService:
                     persona_id,
                     target_umo=target_umo,
                     topic=f"随手拍分享：{kind}",
-                    draft_text=share_text,
+                    draft_text=share_text, payload={"business_id": business_id},
+                    dedupe_key="highlight:" + business_id,
                 )
                 intent_dict = intent.to_dict()
                 if attachments:

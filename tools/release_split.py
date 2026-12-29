@@ -7,6 +7,7 @@ import argparse
 import ast
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import zipfile
@@ -60,17 +61,48 @@ def build_web_spa(web_dir: Path = WEB_DIR) -> Path:
 
     if not (web_dir / "node_modules").exists():
         install_cmd = [npm, "ci"] if (web_dir / "package-lock.json").exists() else [npm, "install"]
-        proc = subprocess.run(install_cmd, cwd=web_dir, capture_output=True, text=True, check=False)
+        proc = subprocess.run(install_cmd, cwd=web_dir, capture_output=True, encoding="utf-8", errors="replace", check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"npm install failed:\n{proc.stdout}\n{proc.stderr}")
 
-    proc = subprocess.run([npm, "run", "build"], cwd=web_dir, capture_output=True, text=True, check=False)
+    proc = subprocess.run([npm, "run", "build"], cwd=web_dir, capture_output=True, encoding="utf-8", errors="replace", check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"npm run build failed:\n{proc.stdout}\n{proc.stderr}")
 
     if not (dist_dir / "index.html").exists():
         raise RuntimeError(f"Web build succeeded but {dist_dir / 'index.html'} was not produced.")
     return dist_dir
+
+
+def _panel_versions(packages_dir: Path) -> list[str]:
+    """Verify the six offline capability entries in the actual Vite output."""
+    dist = packages_dir / "chat_dynamics" / "web_dist"
+    versions: dict[str, set[str]] = {}
+    pattern = re.compile(r'''["']?plugin_id["']?\s*:\s*["'](\w+)["']\s*,\s*["']?version["']?\s*:\s*["']([^"']+)["']''')
+    index = dist / "index.html"
+    if not index.is_file():
+        return ["Missing web_dist/index.html. Rebuild web/."]
+    refs = re.findall(r'''(?:src|href)=["'](?:\./)?assets/([\w.-]+\.js)["']''', index.read_text("utf-8-sig"))
+    for name in refs:
+        chunk = dist / "assets" / name
+        if not chunk.is_file():
+            return [f"Missing panel asset {name}. Rebuild web/."]
+        for name, version in pattern.findall(chunk.read_text(encoding="utf-8")):
+            versions.setdefault(name, set()).add(version.removeprefix("v"))
+    errors = []
+    for name in RELEASE_PLUGINS:
+        metadata = packages_dir / name / "metadata.yaml"
+        if not metadata.is_file():
+            continue
+        try:
+            expected = str(yaml.safe_load(metadata.read_text("utf-8"))["version"]).removeprefix("v")
+        except (yaml.YAMLError, TypeError, KeyError):
+            errors.append(f"{name}: cannot read version from metadata.yaml.")
+            continue
+        actual = sorted(versions.get(name, ()))
+        if actual != [expected]:
+            errors.append(f"{name}: offline panel {actual!r} does not match metadata {expected}. Rebuild web/.")
+    return errors
 
 
 def _should_ignore(path: Path) -> bool:
@@ -277,6 +309,10 @@ def package_release(
     out_dir.mkdir(parents=True, exist_ok=True)
     summary: dict[str, Any] = {"out_dir": str(out_dir), "packages": {}, "errors": []}
     enforce_web = (not skip_web_build) if require_web_dist is None else bool(require_web_dist)
+    if enforce_web and "chat_dynamics" in selected:
+        summary["errors"].extend(_panel_versions(packages_dir))
+        if summary["errors"]:
+            return summary
 
     for pkg_name, release_name in selected.items():
         src_dir = packages_dir / pkg_name
@@ -307,15 +343,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build Dynamics v2 Web SPA and package standalone AstrBot plugins.")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="Output directory (default: release_dist/)")
     parser.add_argument("--skip-web-build", action="store_true", help="Skip npm run build in web/")
-    parser.add_argument("--verify", action="store_true", help="Package and verify all release bundles (reuses existing web_dist if built)")
+    parser.add_argument("--verify", action="store_true", help="Require a complete, version-matched panel when packaging Core")
     parser.add_argument("--plugin", action="append", choices=list(RELEASE_PLUGINS), help="Package specific plugin(s) only")
     parser.add_argument("--image-host", default="", help="Version read from the unmodified host image")
     parser.add_argument("--tested-host", action="append", help="An AstrBot host version verified in isolated tests")
     args = parser.parse_args(argv)
 
-    has_web_dist = (PACKAGES_DIR / "chat_dynamics" / "web_dist" / "index.html").exists()
-    skip_build = bool(args.skip_web_build or (args.verify and has_web_dist))
-    require_web = True if (args.verify and has_web_dist) else (not skip_build)
+    skip_build = args.skip_web_build or bool(args.plugin and "chat_dynamics" not in args.plugin)
+    require_web = args.verify or not skip_build
     result = package_release(
         out_dir=args.out,
         skip_web_build=skip_build,

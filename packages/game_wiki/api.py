@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
 
 from chat_dynamics.sdk import ExtensionHandle
 
-from .defaults import API_PREFIX, CONFIG_ALIAS_PREFIX, DEFAULT_GAMES, TAB_ID, TAB_ORDER, build_wiki_config_payload
+from .defaults import (
+    API_PREFIX,
+    CONFIG_ALIAS_PREFIX,
+    DEFAULT_GAMES,
+    TAB_ID,
+    TAB_ORDER,
+    _is_truthy,
+    build_wiki_config_payload,
+)
 from .services import GameWikiService
 from .store import WikiCacheStore
 
@@ -19,7 +28,7 @@ def build_wiki_schema_tab() -> dict[str, Any]:
     return {
         "version": "1",
         "title": "游戏百科 · Game Wiki",
-        "description": f"统一管理 {len(DEFAULT_GAMES)} 款内置游戏 Wiki（BWIKI / PRTS / wiki.gg / Miraheze / Fandom / Liquipedia / Spire Codex）与 SQLite 本地缓存。",
+        "description": "添加游戏和 Wiki 网址，管理已接入的游戏、资料来源与本地缓存。",
         "sections": [
             {
                 "id": "overview",
@@ -34,20 +43,6 @@ def build_wiki_schema_tab() -> dict[str, Any]:
                     {"key": "size_kb", "label": "缓存占用", "unit": "KB"},
                     {"key": "miss_total", "label": "累计未命中", "unit": "次"},
                     {"key": "miss_last_24h", "label": "近 24 小时未命中", "unit": "次"},
-                ],
-            },
-            {
-                "id": "misses",
-                "type": "table",
-                "title": "未命中记录（零结果检索）",
-                "endpoint": f"{API_PREFIX}/misses",
-                "items_key": "items",
-                "columns": [
-                    {"key": "time", "label": "时间"},
-                    {"key": "game_id", "label": "游戏 ID"},
-                    {"key": "query", "label": "原始提问"},
-                    {"key": "variants_text", "label": "已尝试检索词"},
-                    {"key": "reason", "label": "原因"},
                 ],
             },
             {
@@ -66,6 +61,20 @@ def build_wiki_schema_tab() -> dict[str, Any]:
                 ],
             },
             {
+                "id": "misses",
+                "type": "table",
+                "title": "未命中记录（零结果检索）",
+                "endpoint": f"{API_PREFIX}/misses",
+                "items_key": "items",
+                "columns": [
+                    {"key": "time", "label": "时间"},
+                    {"key": "game_id", "label": "游戏 ID"},
+                    {"key": "query", "label": "原始提问"},
+                    {"key": "variants_text", "label": "已尝试检索词"},
+                    {"key": "reason", "label": "原因"},
+                ],
+            },
+            {
                 "id": "settings",
                 "type": "form",
                 "title": "检索与缓存参数",
@@ -76,11 +85,12 @@ def build_wiki_schema_tab() -> dict[str, Any]:
                     {"name": "page_cache_ttl_hours", "label": "正文缓存 TTL（小时）", "type": "number", "default": 24},
                     {"name": "search_cache_ttl_hours", "label": "搜索缓存 TTL（小时）", "type": "number", "default": 6},
                     {"name": "codex_cache_ttl_hours", "label": "Spire Codex 缓存 TTL（小时）", "type": "number", "default": 12},
+                    {"name": "enable_builtin_games", "label": "启用内置游戏目录", "type": "boolean", "default": True},
                     {"name": "enable_english_fallback", "label": "中文无匹配时自动回退英文 Wiki", "type": "boolean", "default": True},
                     {"name": "enable_esports_liquipedia", "label": "启用 Liquipedia 电竞源（CS / 无畏契约）", "type": "boolean", "default": True},
                     {"name": "proxy_url", "label": "可选 HTTP 代理地址（留空直连）", "type": "text", "placeholder": "http://127.0.0.1:7890"},
                     {"name": "max_query_variants", "label": "最多检索词数（含首选词）", "type": "number", "default": 3},
-                    {"name": "custom_wikis_json", "label": "自定义扩展 MediaWiki JSON", "type": "textarea", "default": "[]"},
+                    {"name": "custom_wikis_json", "label": "自定义 Wiki（高级 JSON）", "type": "textarea", "default": "[]"},
                 ],
             },
             {
@@ -127,6 +137,9 @@ def register_wiki_api(
         api_prefix=API_PREFIX,
     )
 
+    config_lock = threading.Lock()
+    builtin_ids = {game.game_id for game in DEFAULT_GAMES}
+
     def _overview() -> dict[str, Any]:
         games = service.all_games()
         stats = store.stats()
@@ -146,6 +159,10 @@ def register_wiki_api(
             items.append(
                 {
                     "game_id": g.game_id,
+                    "is_builtin": g.game_id in builtin_ids,
+                    "is_custom": g.custom_index is not None,
+                    "custom_index": g.custom_index,
+                    "custom_id": g.custom_id,
                     "name": g.name,
                     "steam_appid": g.steam_appid,
                     "aliases_text": " / ".join(g.aliases[:6]),
@@ -153,7 +170,13 @@ def register_wiki_api(
                     "cache_entries": int(g_stat.get("entries") or 0),
                 }
             )
-        return {"ok": True, "items": items}
+        return {
+            "ok": True,
+            "items": items,
+            "supports_custom_wikis": True,
+            "warnings": service.registry_warnings,
+            "enable_builtin_games": bool(get_config().get("enable_builtin_games", True)),
+        }
 
     def _format_config_response(*, message: str = "") -> dict[str, Any]:
         payload = get_config_payload() if callable(get_config_payload) else build_wiki_config_payload(get_config())
@@ -172,19 +195,32 @@ def register_wiki_api(
         _ = (query, body)
         return _format_config_response()
 
+    def _write_config(params: dict[str, Any], *, reset: bool = False) -> dict[str, Any]:
+        patch = params.get("config") if isinstance(params.get("config"), dict) else params
+        with config_lock:
+            current = get_config().get("custom_wikis_json", "[]")
+            # Older consoles reset settings without a token. Only permit that
+            # when no registry entries can be discarded.
+            resetting = reset or _is_truthy(params.get("reset"))
+            expected = params.pop("expected_custom_wikis_json", None)
+            if (expected is not None or "custom_wikis_json" in patch or (resetting and current != "[]")) and expected != current:
+                return {"ok": False, "conflict": True, "error": "游戏列表已变更，请刷新后重新编辑。"}
+            try:
+                if reset and callable(reset_config):
+                    reset_config(group_id=str(params.get("group_id") or "").strip() or None)
+                else:
+                    update_config(params)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            except OSError:
+                return {"ok": False, "error": "无法写入游戏百科配置，请检查数据目录。"}
+            return _format_config_response(message="游戏百科配置已重置" if resetting else "游戏百科配置已保存")
+
     def _post_config(query: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
-        merged_body = {**(query or {}), **(body or {})}
-        update_config(merged_body)
-        return _format_config_response(message="游戏百科配置已保存")
+        return _write_config({**(query or {}), **(body or {})})
 
     def _post_config_reset(query: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
-        merged_body = {**(query or {}), **(body or {})}
-        gid = str(merged_body.get("group_id") or "").strip() or None
-        if callable(reset_config):
-            reset_config(group_id=gid)
-        else:
-            update_config({"reset": True, "group_id": gid})
-        return _format_config_response(message="游戏百科配置已重置")
+        return _write_config({**(query or {}), **(body or {}), "reset": True}, reset=True)
 
     async def _search(query: dict[str, Any] | None = None, body: dict[str, Any] | None = None, **_kw: Any) -> dict[str, Any]:
         params = {**(query or {}), **(body or {})}

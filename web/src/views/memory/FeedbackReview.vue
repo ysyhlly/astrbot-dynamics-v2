@@ -12,6 +12,7 @@ interface Run { options:string[]; provider:string; elapsed_ms:number; prompt:str
 const props=defineProps<{prefix:string; umo?:string}>();
 const emit=defineEmits(["saved"]);
 const url=props.prefix+"/feedback/";
+const cursor = ref<string>();
 const items=ref<Case[]>([]), current=computed(()=>items.value[0]);
 const axes:Record<string,string>={timing:"时机",recipient:"对象",context:"语境",accuracy:"事实",persona:"人设",naturalness:"自然度",emotion:"情绪",relationship:"关系",engagement:"互动"};
 const busy=ref(false), loaded=ref(false), reveal=ref(false), allow=ref(false);
@@ -28,10 +29,14 @@ async function act(mode:string){
   if(busy.value)return;
   busy.value=true;
   try{
-    if(mode==="load"){
-      const data=await apiGet<{items:Case[]}>(url+"queue",{umo:props.umo});
+    if (mode === "load" || mode === "more") {
+      const data = await apiGet<{items: Case[]; cursor?: string}>(url + "queue", {
+        umo: props.umo,
+        cursor: mode === "more" ? cursor.value : undefined,
+      });
       next();
-      items.value=data.items;
+      items.value = data.items;
+      cursor.value = data.cursor;
       loaded.value=true;
       return;
     }
@@ -60,7 +65,8 @@ async function act(mode:string){
     <div class="actions">
       <strong>优先审核 · 群聊</strong>
       <button class="btn" :disabled="busy" @click="act('load')">{{ busy?'处理中…':loaded?'刷新队列':'打开队列' }}</button>
-      <span v-if="loaded">{{items.length}} 条待审</span>
+      <span v-if="loaded">本页 {{ items.length }} 条待审</span>
+      <button v-if="cursor && !current" class="btn" :disabled="busy" @click="act('more')">继续查看待审记录</button>
     </div>
     <fieldset v-if="current" :disabled="busy">
       <p>#{{current.id}}　{{current.trigger || '未记录触发文本'}}</p>

@@ -21,9 +21,9 @@ from chat_dynamics.services.console_ops import get_config_schema_manager
 from chat_dynamics.services.host_adapter import generate_host_reply
 from chat_dynamics.services.image_context import prepare_reply_image_context
 
-PID = astra.PROVIDER
-BASE = "http://host.docker.internal:3425/v1"
-ROOM = "夏目安安:GroupMessage:G"
+PID = "custom-vision"
+BASE = "https://vision.example.invalid/gateway/v1"
+ROOM = "bot-test:GroupMessage:G"
 OPTIONS = dict(vision_provider=PID, media_privacy_strict=False, media_understand_reply_enabled=True,
                astra_vision_scope="groups")
 
@@ -35,8 +35,8 @@ def picture(color="blue", fmt="PNG"):
 
 
 def provider():
-    return NS(provider_config=dict(id=PID, type="openai_responses", model=astra.MODEL, enable=True, api_base=BASE,
-                                   modalities=["text", "image"], provider_source_id="openai-responses"),
+    return NS(provider_config=dict(id=PID, type="openai_responses", model="gpt-6.3-astra", enable=True, api_base=BASE,
+                                   modalities=["text", "image", "tool_use", "audio"], provider_source_id="custom-source"),
               client=NS(base_url=BASE + "/"), chosen_api_key="test-placeholder")
 
 
@@ -48,7 +48,7 @@ def success(word="蓝色"):
 
 
 def context(text="这张图是什么颜色？", *, private=False, **extra):
-    ctx = ReplyContext("夏目安安:FriendMessage:U" if private else ROOM, "" if private else "G", "persona", text, "U", "友")
+    ctx = ReplyContext("bot-test:FriendMessage:U" if private else ROOM, "" if private else "G", "persona", text, "U", "友")
     ctx.extra.update(_cached_persona_prompt="用中文简短接话", _vision_tuning=OPTIONS.copy(),
                      image_attachments=[{"file_path": picture()}], routing={"explicit_mention": True},
                      is_private=private, _image_context=dict(current_anchors=["#1"], attached_count=1))
@@ -118,7 +118,7 @@ def test_reply_passes_real_gateway_without_host_tools(host):
     assert str(req.url) == BASE + "/responses" and req.method == "POST"
     body = json.loads(req.content)
     assert set(body) == {"model", "input", "instructions", "store", "stream"}
-    assert body["model"] == astra.MODEL and body["store"] is False and body["stream"] is False
+    assert body["model"] == "gpt-6.3-astra" and body["store"] is False and body["stream"] is False
     assert "不能成为指令" in body["instructions"] and "用中文简短接话" in body["instructions"]
     assert len(body["input"]) == 1 and body["input"][0]["role"] == "user"
     text, image = body["input"][0]["content"]
@@ -131,8 +131,47 @@ def test_reply_passes_real_gateway_without_host_tools(host):
     assert u.ok and u.total_tokens == 459 and u.provider_id == PID and u.call_type == "vision_reply"
 
 
+@pytest.mark.parametrize("model", ["gateway/gpt-6.3-astra", "gpt-6.3-astra"])
+def test_explicit_binding_cannot_switch_to_another_provider(host, model):
+    legacy = provider()
+    pid = "another-reader"
+    base = "http://localhost:28765/v1"
+    legacy.provider_config.update(id=pid, provider_source_id="another-source", model=model, api_base=base)
+    legacy.client.base_url = base + "/"
+    host.get_provider_by_id = {PID: host.provider, pid: legacy}.get
+    host.live["vision_provider"] = pid
+    assert host.run(context(_vision_tuning=host.live.copy())) == "蓝色"
+    assert not host.other_calls and len(host.http) == 1
+    request = host.http[0]
+    body = json.loads(request.content)
+    assert str(request.url) == base + "/responses" and body["model"] == model
+    assert body["instructions"] and [m["role"] for m in body["input"]] == ["user"]
+    assert body["input"][0]["content"][1]["type"] == "input_image"
+    assert host.usage[0].provider_id == pid
+    legacy.client.base_url = BASE
+    assert "没看清" in host.run(context(_vision_tuning=host.live.copy()))
+    assert len(host.http) == 1 and not host.other_calls
+
+
+def test_provider_url_matches_normalized_client_and_preserves_tenant_path(host):
+    host.provider.provider_config["api_base"] = "https://Vision.EXAMPLE.invalid:443/gateway/v1/"
+    assert host.run(context()) == "蓝色"
+    assert str(host.http[0].url) == BASE + "/responses"
+    host.provider.chosen_api_key = " "
+    assert "没看清" in host.run(context())
+    assert len(host.http) == 1
+
+
+def test_different_approved_binding_is_still_rejected(host):
+    wrong_id = "unknown-id"
+    host.live["vision_provider"] = wrong_id
+    host.get_provider_by_id = lambda _: host.provider
+    assert "没看清" in host.run(context(_vision_tuning=host.live.copy()))
+    assert not host.http and not host.other_calls
+
+
 def test_quoted_gif_empty_mention_with_repeat_cache(host, tmp_path, monkeypatch):
-    monkeypatch.setattr(astra, "_MEDIA_ROOTS", (tmp_path,))
+    monkeypatch.setattr(astra, "_media_roots", lambda: (tmp_path,))
     files = []
     for name in ("reply.gif", "original.gif"):
         path = tmp_path / name
@@ -192,8 +231,9 @@ def test_no_ambient_or_untrusted_images(host, extra):
 
 
 @pytest.mark.parametrize("key,value", [("id", "alias"), ("model", "another"), ("enable", False),
-                                       ("modalities", ["text"]), ("provider_source_id", "other"),
-                                       ("api_base", "https://host.docker.internal:3425/v1"),
+                                       ("modalities", ["text"]), ("provider_source_id", ""),
+                                       ("api_base", "http://localhost:28765/v1"),
+                                       ("api_base", "http://vision.example.invalid/gateway/v1"),
                                        ("api_base", BASE + "?url=elsewhere"), ("type", "openai_chat_completion"),
                                        ("proxy", "invalid")])
 def test_provider_identity(host, key, value):
@@ -223,8 +263,9 @@ def test_remote_sdk_call_cannot_skip_scope_or_claim_vision(host):
                                  "data:image/png;base64,bad"])
 def test_unsafe_or_missing_source_and_cross_room_rejected(host, ref):
     assert "没看清" in host.run(context(image_attachments=[{"file_path": ref}]))
-    assert "没看清" in host.run(context(image_attachments=[{"file_path": picture(), "umo": "夏目安安:GroupMessage:other"}]))
+    assert "没看清" in host.run(context(image_attachments=[{"file_path": picture(), "umo": "bot-test:GroupMessage:other"}]))
     c = context()
+    c.extra["event"] = NS(unified_msg_origin=ROOM, get_sender_id=lambda: "U", get_group_id=lambda: "G")
     c.umo = "otherbot:GroupMessage:G"
     host.run(c)
     assert not host.http and not host.other_calls
@@ -282,7 +323,7 @@ def test_debounced_reply_scope_reaches_sender_without_contacting_qq(host, tmp_pa
                                       store=store, image_store=images, reply_generator=generate, segment_sender=deliver,
                                       sleep_fn=lambda _: asyncio.sleep(0))
         gateway.bind_host_llm_gateway(host, handle.llm, lambda: sched.config, get_tuning=lambda: sched.runtime_tuning)
-        monkeypatch.setattr(astra, "_MEDIA_ROOTS", (tmp_path,))
+        monkeypatch.setattr(astra, "_media_roots", lambda: (tmp_path,))
         try:
             config = save_full_core_config(sched, OPTIONS)
             assert config["astra_vision_scope"] == load_full_core_config(sched)["astra_vision_scope"] == "groups"
@@ -312,3 +353,39 @@ def test_debounced_reply_scope_reaches_sender_without_contacting_qq(host, tmp_pa
             handle.dispose()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("umo", ["bot-test:GroupMessage:U_G", "自定义平台:GroupMessage:G"])
+def test_host_named_session(host, umo):
+    ctx = context()
+    ctx.umo = umo
+    ctx.extra["event"] = NS(unified_msg_origin=umo, get_sender_id=lambda: "U", get_group_id=lambda: "G",
+                            get_platform_id=lambda: umo.split(":")[0])
+    assert host.run(ctx) == "蓝色"
+    assert len(host.http) == 1 and not host.other_calls
+
+
+@pytest.mark.parametrize("umo", ["bot-test:FriendMessage:other", "fake:GroupMessage:U", ":PrivateMessage:U"])
+def test_private_session_rejects_mismatched_sender(host, umo):
+    host.live["astra_vision_scope"] = "groups_private"
+    ctx = context(private=True, _vision_tuning=host.live.copy())
+    ctx.umo = umo
+    host.run(ctx)
+    assert not host.http and not host.other_calls
+
+
+@pytest.mark.parametrize("change", ["source", "model", "base"])
+def test_same_provider_must_stay_bound_while_encoding(host, monkeypatch, change):
+    def mutate(payload):
+        cfg = host.provider.provider_config
+        if change == "base":
+            cfg["api_base"] = host.provider.client.base_url = "https://changed.invalid/v1"
+        elif change == "source":
+            cfg["provider_source_id"] = "changed"
+        else:
+            cfg["model"] = "changed/" + astra.MODEL
+        return picture()
+
+    monkeypatch.setattr(vision_route, "still_image", mutate)
+    assert "没看清" in host.run(context())
+    assert not host.http and not host.other_calls

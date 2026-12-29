@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from "vue";
+import { onMounted, onScopeDispose, reactive, ref, watch } from "vue";
 import { apiGet, apiPost, resolveClampedPageOffset, unwrapWorld } from "@/api/client";
 import { pushToast } from "@/composables/useDynamics";
 import { confirmAction } from "@/composables/useConfirm";
-import { logAudit } from "@/composables/useSafety";
+import { useLatestRequest } from "@/composables/useLatestRequest";
+import { logAudit, registerDirtyGuard, unregisterDirtyGuard } from "@/composables/useSafety";
 import AppIcon from "@/components/AppIcon.vue";
 import BaseModal from "@/components/BaseModal.vue";
 import BaseDrawer from "@/components/BaseDrawer.vue";
@@ -25,6 +26,11 @@ interface HorizonActionPayload {
   errors?: unknown[];
   polled?: number;
   ingested?: number;
+  inserted?: number;
+  updated?: number;
+  duplicate?: number;
+  failed?: number;
+  backoff?: number;
 }
 
 interface BookItem {
@@ -56,6 +62,7 @@ interface ReadingNoteItem {
   digest?: string;
   reflection?: string;
   review_state?: string;
+  visibility?: "session" | "unconfirmed" | "public";
   watch_mode?: string;
   chapter_number?: number;
   chapter_total?: number;
@@ -150,6 +157,20 @@ const candidatesOffset = ref(0);
 const candidateStatus = ref("new");
 const busyAction = ref("");
 
+const beginRefresh = useLatestRequest();
+const beginCandidates = useLatestRequest();
+const beginReader = useLatestRequest();
+const beginPersona = useLatestRequest();
+let personaCurrent = beginPersona();
+let pendingFile: FileReader | undefined;
+const guardId = "world-horizons";
+
+function hasDraft() {
+  return Boolean(pendingFile || sourceForm.name || sourceForm.url || sourceForm.mid ||
+    clipForm.title || clipForm.text || clipForm.url || interestForm.topic ||
+    discussionForm.group_id || discussionForm.topic || discussionForm.question);
+}
+
 function bookProgressPct(bk: BookItem): number {
   const total = Number(bk.total_chapters ?? 0);
   const cursor = bk.chapter_index ?? bk.current_chapter;
@@ -175,6 +196,7 @@ function bookProgressLabel(bk: BookItem): string {
 }
 
 async function loadCandidates(resetOffset = false, allowClampRetry = true) {
+  const current = beginCandidates();
   if (resetOffset) candidatesOffset.value = 0;
   try {
     const res = await apiGet(`${props.apiPrefix}/horizons/candidates`, {
@@ -183,6 +205,7 @@ async function loadCandidates(resetOffset = false, allowClampRetry = true) {
       limit: CAND_PAGE_SIZE,
       offset: candidatesOffset.value,
     });
+    if (!current()) return;
     const unwrapped = unwrapWorld<{ items?: CandidateItem[]; total?: number }>(res);
     const items = unwrapped.items ?? [];
     const total = unwrapped.total ?? items.length;
@@ -196,6 +219,7 @@ async function loadCandidates(resetOffset = false, allowClampRetry = true) {
       }
     }
   } catch (err) {
+    if (!current()) return;
     pushToast(`加载待读候选失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
@@ -208,6 +232,7 @@ function pageCandidates(delta: number) {
 }
 
 async function loadAll() {
+  const current = beginRefresh();
   loading.value = true;
   const failed: string[] = [];
   const safe = <T,>(label: string, p: Promise<unknown>, fallback: T) =>
@@ -216,38 +241,18 @@ async function loadAll() {
       return fallback;
     });
   try {
-    const [srcRes, bookRes, candRes, noteRes, discRes, intRes, tplRes] = await Promise.all([
+    const [srcRes, bookRes, noteRes, discRes, intRes, tplRes] = await Promise.all([
       safe("信息源", apiGet(`${props.apiPrefix}/horizons/sources`, { persona_id: props.personaId }), { items: [] }),
       safe("书架", apiGet(`${props.apiPrefix}/horizons/bookshelf`, { persona_id: props.personaId }), { items: [] }),
-      safe(
-        "待读候选",
-        apiGet(`${props.apiPrefix}/horizons/candidates`, {
-          persona_id: props.personaId,
-          status: candidateStatus.value || "all",
-          limit: CAND_PAGE_SIZE,
-          offset: candidatesOffset.value,
-        }),
-        { items: [] },
-      ),
       safe("深度笔记", apiGet(`${props.apiPrefix}/horizons/notes`, { persona_id: props.personaId }), { notes: [] }),
       safe("讨论话题", apiGet(`${props.apiPrefix}/horizons/discussions`, { persona_id: props.personaId }), { items: [] }),
       safe("兴趣主题", apiGet(`${props.apiPrefix}/horizons/interests`, { persona_id: props.personaId }), { items: [] }),
       safe("模板", apiGet(`${props.apiPrefix}/horizons/templates`), { items: [] }),
+      loadCandidates(),
     ]);
+    if (!current()) return;
     sources.value = unwrapWorld<{ items?: HorizonSourceItem[] }>(srcRes).items ?? [];
     books.value = unwrapWorld<{ items?: BookItem[] }>(bookRes).items ?? [];
-    const candData = unwrapWorld<{ items?: CandidateItem[]; total?: number }>(candRes);
-    const candItems = candData.items ?? [];
-    const candTotal = candData.total ?? candItems.length;
-    candidates.value = candItems;
-    candidatesTotal.value = candTotal;
-    const clampedCand = resolveClampedPageOffset(candidatesOffset.value, candItems.length, candTotal, CAND_PAGE_SIZE);
-    if (clampedCand.nextOffset !== candidatesOffset.value) {
-      candidatesOffset.value = clampedCand.nextOffset;
-      if (clampedCand.shouldReload) {
-        await loadCandidates(false, false);
-      }
-    }
     const noteData = unwrapWorld<{ notes?: ReadingNoteItem[]; items?: ReadingNoteItem[] }>(noteRes);
     notes.value = noteData.notes ?? noteData.items ?? [];
     discussions.value = unwrapWorld<{ items?: DiscussionItem[] }>(discRes).items ?? [];
@@ -257,7 +262,7 @@ async function loadAll() {
     interests.value = unwrapWorld<{ items?: InterestItem[] }>(intRes).items ?? [];
     templates.value = unwrapWorld<{ items?: SourceTemplateItem[] }>(tplRes).items ?? [];
   } finally {
-    loading.value = false;
+    if (current()) loading.value = false;
   }
 }
 
@@ -268,6 +273,7 @@ const HORIZON_REASON_LABELS: Record<string, string> = {
   candidate_persona_mismatch: "候选条目不属于当前角色",
   candidate_unavailable: "该候选已读、已跳过或已删除",
   candidate_changed: "精读期间候选已变更，未生成笔记或讨论",
+  provider_changed: "信息源已重新加载，候选仍保留在待读列表",
   reading_disabled: "自主精读已暂停",
   book_changed: "阅读期间书籍进度已变更，已保留最新设置",
   book_finished: "这本书已经读完",
@@ -286,6 +292,18 @@ function formatHorizonReason(data: HorizonActionPayload): string {
 
 function toastHorizonOutcome(rawRes: unknown, successMessage: string, kind: "poll" | "read" = "read") {
   const data = unwrapWorld<HorizonActionPayload>(rawRes) || {};
+  if (kind === "poll" && typeof data.polled === "number" && !data.error) {
+    const failed = data.failed ?? data.errors?.length ?? 0;
+    const backoff = data.backoff ?? 0;
+    if (!data.polled && !failed && !backoff) {
+      pushToast("暂无活跃订阅源", "info");
+      return;
+    }
+    const summary = `检查 ${data.polled} 个源，新增 ${data.inserted ?? data.ingested ?? 0}、更新 ${data.updated ?? 0}、重复 ${data.duplicate ?? 0}`;
+    const detail = data.errors?.length ? `（${data.errors[0]}）` : "";
+    pushToast(`${summary}，失败 ${failed}、退避 ${backoff}${detail}`, failed ? "error" : backoff ? "info" : "success");
+    return;
+  }
   if (Array.isArray(data.errors) && data.errors.length > 0) {
     const firstErr = String(data.errors[0] ?? "未知错误");
     const extra = data.errors.length > 1 ? ` 等 ${data.errors.length} 项错误` : "";
@@ -307,14 +325,6 @@ function toastHorizonOutcome(rawRes: unknown, successMessage: string, kind: "pol
     pushToast(`未生成新笔记：${formatHorizonReason(data)}`, "info");
     return;
   }
-  if (kind === "poll" && typeof data.polled === "number") {
-    if (data.polled === 0) {
-      pushToast("未轮询到活跃订阅源（可能已停用或处于冷却中）", "info");
-      return;
-    }
-    pushToast(`已完成轮询：检查 ${data.polled} 个源，新增 ${data.ingested ?? 0} 条待读`, "success");
-    return;
-  }
   pushToast(successMessage, "success");
 }
 
@@ -324,7 +334,8 @@ function applySourceTemplate(tpl: SourceTemplateItem) {
   sourceForm.name = tpl.default_name || tpl.title;
   const def = tpl.default_config || {};
   const firstUrl = Array.isArray(def.urls) && def.urls.length ? String(def.urls[0] || "") : "";
-  sourceForm.url = String(def.url || def.feed_url || firstUrl || "");
+  const firstItem = Array.isArray(def.items) ? def.items[0] : undefined;
+  sourceForm.url = String(def.url || def.feed_url || firstUrl || firstItem?.url || "");
   sourceForm.mid = String(def.mid || def.uid || "");
   pushToast(`已套用模板「${tpl.title}」，按需补全参数即可添加`, "info");
 }
@@ -334,11 +345,19 @@ function onSourceKindChange() {
 }
 
 async function addSource() {
+  const current = personaCurrent;
   if (!sourceForm.name.trim()) return;
   const cfg: Record<string, unknown> = { ...(activeTemplate.value?.default_config || {}) };
   const trimmedUrl = sourceForm.url.trim();
   const trimmedMid = sourceForm.mid.trim();
-  if (trimmedUrl) {
+  if (sourceForm.source_kind === "video_media") {
+    if (!trimmedUrl) {
+      pushToast("请填写音视频链接", "error");
+      return;
+    }
+    const [first, ...rest] = Array.isArray(cfg.items) ? cfg.items : [];
+    cfg.items = [{ ...first, title: sourceForm.name.trim(), url: trimmedUrl }, ...rest];
+  } else if (trimmedUrl) {
     if (sourceForm.source_kind === "clippings") {
       cfg.urls = [trimmedUrl];
       cfg.url = trimmedUrl;
@@ -346,11 +365,9 @@ async function addSource() {
       cfg.url = trimmedUrl;
     }
   }
-  if (trimmedMid) {
+  if (trimmedMid && sourceForm.source_kind === "bilibili") {
     cfg.mid = trimmedMid;
-    if (sourceForm.source_kind === "bilibili") {
-      cfg.mode = cfg.mode || "up";
-    }
+    cfg.mode = cfg.mode || "up";
   }
   try {
     await apiPost(`${props.apiPrefix}/horizons/sources`, {
@@ -361,6 +378,7 @@ async function addSource() {
       name: sourceForm.name.trim(),
       config: cfg,
     });
+    if (!current()) return;
     sourceForm.name = "";
     sourceForm.url = "";
     sourceForm.mid = "";
@@ -369,11 +387,13 @@ async function addSource() {
     pushToast("已添加见闻订阅源", "success");
     await loadAll();
   } catch (err) {
+    if (!current()) return;
     pushToast(`添加失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 async function mutateSource(sourceId: string, action: "toggle" | "delete" | "poll", enabled?: boolean) {
+  const current = personaCurrent;
   if (action === "poll" && busyAction.value) return;
   if (action === "delete") {
     const ok = await confirmAction({
@@ -383,7 +403,7 @@ async function mutateSource(sourceId: string, action: "toggle" | "delete" | "pol
       confirmLabel: "确认删除",
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !current()) return;
   }
   if (action === "poll") busyAction.value = "poll";
   try {
@@ -393,6 +413,7 @@ async function mutateSource(sourceId: string, action: "toggle" | "delete" | "pol
       source_id: sourceId || undefined,
       enabled,
     });
+    if (!current()) return;
     if (action === "delete") void logAudit("world", "delete_horizon_source", { source_id: sourceId });
     if (action === "poll") {
       toastHorizonOutcome(res, "已完成全部源轮询", "poll");
@@ -401,45 +422,58 @@ async function mutateSource(sourceId: string, action: "toggle" | "delete" | "pol
     }
     await loadAll();
   } catch (err) {
+    if (!current()) return;
     pushToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    if (action === "poll") busyAction.value = "";
+    if (current() && action === "poll") busyAction.value = "";
   }
 }
 
 async function uploadBookFile(ev: Event) {
+  const current = personaCurrent;
   const input = ev.target as HTMLInputElement;
   const file = input.files?.[0];
   if (!file) return;
+  const personaId = props.personaId;
+  pendingFile?.abort();
+  const reader = new FileReader();
+  pendingFile = reader;
   try {
-    const reader = new FileReader();
     const b64 = await new Promise<string>((resolve, reject) => {
       reader.onload = () => {
         const res = String(reader.result || "");
         const idx = res.indexOf(",");
         resolve(idx >= 0 ? res.slice(idx + 1) : res);
       };
+      reader.onabort = () => resolve("");
       reader.onerror = () => reject(reader.error || new Error("读取电子书失败"));
       reader.readAsDataURL(file);
     });
+    if (!current() || pendingFile !== reader) return;
     await apiPost(`${props.apiPrefix}/horizons/bookshelf`, {
-      persona_id: props.personaId,
+      persona_id: personaId,
       action: "upload",
       filename: file.name,
       content_base64: b64,
     });
+    if (!current()) return;
     pushToast(`已上传电子书：${file.name}`, "success");
     await loadAll();
   } catch (err) {
+    if (!current()) return;
     pushToast(`上传失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    input.value = "";
+    if (pendingFile === reader) {
+      pendingFile = undefined;
+      input.value = "";
+    }
   }
 }
 
 async function openBookReader(bk: BookItem) {
   const bid = bk.book_id || bk.id || "";
   if (!bid) return;
+  const current = beginReader();
   readerBookId.value = bid;
   readerTitle.value = bk.title || bk.filename || bid;
   readerChapters.value = [];
@@ -448,7 +482,7 @@ async function openBookReader(bk: BookItem) {
   readerOpen.value = true;
   try {
     const res = await apiGet(`${props.apiPrefix}/horizons/bookshelf/chapters`, { book_id: bid, persona_id: props.personaId });
-    if (readerBookId.value !== bid) return;
+    if (!current() || !readerOpen.value || readerBookId.value !== bid) return;
     const data = unwrapWorld<{
       chapters_meta?: typeof readerChapters.value;
       chapter_index?: number;
@@ -462,7 +496,7 @@ async function openBookReader(bk: BookItem) {
     if (chapter) await loadChapter(chapter.index);
     else readerText.value = "暂无可阅读的章节。";
   } catch (err) {
-    if (readerBookId.value !== bid) return;
+    if (!current() || !readerOpen.value || readerBookId.value !== bid) return;
     readerText.value = "未能加载章节目录。";
     pushToast(`加载章节目录失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
@@ -470,6 +504,7 @@ async function openBookReader(bk: BookItem) {
 
 async function loadChapter(idx: number) {
   if (!readerChapters.value.some(ch => ch.index === idx)) return;
+  const current = beginReader();
   const bid = readerBookId.value;
   readerChapterIdx.value = idx;
   readerText.value = "";
@@ -479,15 +514,16 @@ async function loadChapter(idx: number) {
       persona_id: props.personaId,
       index: idx,
     });
-    if (readerBookId.value !== bid || readerChapterIdx.value !== idx) return;
+    if (!current() || !readerOpen.value || readerBookId.value !== bid || readerChapterIdx.value !== idx) return;
     readerText.value = unwrapWorld<{ text?: string }>(res).text ?? "";
   } catch {
-    if (readerBookId.value !== bid || readerChapterIdx.value !== idx) return;
+    if (!current() || !readerOpen.value || readerBookId.value !== bid || readerChapterIdx.value !== idx) return;
     readerText.value = "未能读取该章节正文。";
   }
 }
 
 async function bookAction(bookId: string, action: "read_next" | "delete" | "update_progress", chapterIndex?: number) {
+  const current = personaCurrent;
   if (action === "delete") {
     const ok = await confirmAction({
       title: "从书架删除电子书",
@@ -498,7 +534,7 @@ async function bookAction(bookId: string, action: "read_next" | "delete" | "upda
       danger: true,
       highDanger: true,
     });
-    if (!ok) return;
+    if (!ok || !current()) return;
   }
   if (action === "read_next" && busyAction.value) return;
   if (action === "read_next") busyAction.value = `book:${bookId}`;
@@ -509,6 +545,7 @@ async function bookAction(bookId: string, action: "read_next" | "delete" | "upda
       book_id: bookId,
       chapter_index: chapterIndex,
     });
+    if (!current()) return;
     if (action === "delete") void logAudit("world", "delete_book", { book_id: bookId });
     if (action === "read_next") {
       toastHorizonOutcome(res, "已推进阅读下一章", "read");
@@ -517,13 +554,15 @@ async function bookAction(bookId: string, action: "read_next" | "delete" | "upda
     }
     await loadAll();
   } catch (err) {
+    if (!current()) return;
     pushToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    if (action === "read_next") busyAction.value = "";
+    if (current() && action === "read_next") busyAction.value = "";
   }
 }
 
 async function actCandidate(cid: string, action: "read_now" | "dismiss" | "restore" | "delete") {
+  const current = personaCurrent;
   if (action === "read_now" && busyAction.value) return;
   if (action === "delete") {
     const ok = await confirmAction({
@@ -533,7 +572,7 @@ async function actCandidate(cid: string, action: "read_now" | "dismiss" | "resto
       confirmLabel: "确认删除",
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !current()) return;
   }
   if (action === "read_now") busyAction.value = `cand:${cid}`;
   try {
@@ -542,6 +581,7 @@ async function actCandidate(cid: string, action: "read_now" | "dismiss" | "resto
       action,
       candidate_id: cid,
     });
+    if (!current()) return;
     if (action === "read_now") {
       toastHorizonOutcome(res, "已完成候选精读", "read");
     } else {
@@ -549,13 +589,15 @@ async function actCandidate(cid: string, action: "read_now" | "dismiss" | "resto
     }
     await loadAll();
   } catch (err) {
+    if (!current()) return;
     pushToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    if (action === "read_now") busyAction.value = "";
+    if (current() && action === "read_now") busyAction.value = "";
   }
 }
 
 async function addClipping() {
+  const current = personaCurrent;
   if (!clipForm.title.trim() || !clipForm.text.trim()) return;
   try {
     await apiPost(`${props.apiPrefix}/horizons/clippings`, {
@@ -564,6 +606,7 @@ async function addClipping() {
       text: clipForm.text.trim(),
       url: clipForm.url.trim(),
     });
+    if (!current()) return;
     clipForm.title = "";
     clipForm.text = "";
     clipForm.url = "";
@@ -571,11 +614,13 @@ async function addClipping() {
     pushToast("剪报已加入待读队列", "success");
     await loadAll();
   } catch (err) {
+    if (!current()) return;
     pushToast(`添加失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
-async function actNote(noteId: string, action: "review" | "delete" | "read_now", state?: string) {
+async function actNote(noteId: string, action: "review" | "delete" | "read_now" | "publish", state?: string) {
+  const current = personaCurrent;
   if (action === "read_now" && busyAction.value) return;
   if (action === "delete") {
     const ok = await confirmAction({
@@ -585,7 +630,17 @@ async function actNote(noteId: string, action: "review" | "delete" | "read_now",
       confirmLabel: "确认删除",
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !current()) return;
+  }
+  if (action === "publish") {
+    const ok = await confirmAction({
+      title: "确认跨会话公开笔记",
+      target: notes.value.find(n => n.note_id === noteId)?.title || noteId,
+      message: "公开后，其他会话也能看到笔记内容和作者信息。审核通过本身只改变审核状态。",
+      confirmLabel: "确认公开",
+      danger: true,
+    });
+    if (!ok || !current()) return;
   }
   if (action === "read_now") busyAction.value = "read_now";
   try {
@@ -594,8 +649,10 @@ async function actNote(noteId: string, action: "review" | "delete" | "read_now",
       action,
       note_id: noteId || undefined,
       state,
-      force: true,
+      confirm_public: action === "publish" ? true : undefined,
+      force: action === "read_now" ? true : undefined,
     });
+    if (!current()) return;
     if (action === "read_now") {
       toastHorizonOutcome(res, "已完成空闲深度阅读", "read");
     } else {
@@ -603,13 +660,15 @@ async function actNote(noteId: string, action: "review" | "delete" | "read_now",
     }
     await loadAll();
   } catch (err) {
+    if (!current()) return;
     pushToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
   } finally {
-    if (action === "read_now") busyAction.value = "";
+    if (current() && action === "read_now") busyAction.value = "";
   }
 }
 
 async function mutateInterest(action: "upsert" | "boost" | "delete", item?: InterestItem) {
+  const current = personaCurrent;
   if (action === "delete") {
     const ok = await confirmAction({
       title: "删除兴趣主题",
@@ -618,7 +677,7 @@ async function mutateInterest(action: "upsert" | "boost" | "delete", item?: Inte
       confirmLabel: "确认删除",
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !current()) return;
   }
   try {
     await apiPost(`${props.apiPrefix}/horizons/interests`, {
@@ -629,15 +688,18 @@ async function mutateInterest(action: "upsert" | "boost" | "delete", item?: Inte
       heat_score: interestForm.heat_score,
       delta: 0.2,
     });
+    if (!current()) return;
     if (action === "upsert") interestForm.topic = "";
     pushToast("兴趣主题已更新", "success");
     await loadAll();
   } catch (err) {
+    if (!current()) return;
     pushToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
 
 async function mutateDiscussion(action: "create" | "update" | "delete", item?: DiscussionItem, status?: string) {
+  const current = personaCurrent;
   if (action === "delete") {
     const ok = await confirmAction({
       title: "删除群聊讨论话题",
@@ -646,7 +708,7 @@ async function mutateDiscussion(action: "create" | "update" | "delete", item?: D
       confirmLabel: "确认删除",
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !current()) return;
   }
   if (action === "create") {
     if (!discussionForm.topic.trim() || !discussionForm.question.trim()) {
@@ -670,13 +732,16 @@ async function mutateDiscussion(action: "create" | "update" | "delete", item?: D
       payload.topic_id = item?.topic_id;
     }
     await apiPost(`${props.apiPrefix}/horizons/discussions`, payload);
+    if (!current()) return;
     if (action === "create") {
+      discussionForm.group_id = "";
       discussionForm.topic = "";
       discussionForm.question = "";
     }
     pushToast("讨论话题已更新", "success");
     await loadAll();
   } catch (err) {
+    if (!current()) return;
     pushToast(`操作失败：${err instanceof Error ? err.message : String(err)}`, "error");
   }
 }
@@ -684,15 +749,44 @@ async function mutateDiscussion(action: "create" | "update" | "delete", item?: D
 watch(
   () => props.personaId,
   () => {
+    personaCurrent = beginPersona();
+    beginReader();
+    pendingFile?.abort();
+    pendingFile = undefined;
+    sourceDrawerOpen.value = clipDrawerOpen.value = false;
+    activeTemplate.value = null;
+    Object.assign(sourceForm, { source_kind: "rss", name: "", url: "", mid: "" });
+    Object.assign(clipForm, { title: "", text: "", url: "" });
+    Object.assign(interestForm, { topic: "", heat_score: 0.8 });
+    Object.assign(discussionForm, { group_id: "", topic: "", question: "" });
+    sources.value = [];
+    books.value = [];
+    candidates.value = [];
+    notes.value = [];
+    interests.value = [];
+    discussions.value = [];
+    busyAction.value = "";
+    candidatesTotal.value = 0;
+    candidateStatus.value = "new";
     readerOpen.value = false;
     readerBookId.value = "";
+    readerTitle.value = "";
+    readerChapterIdx.value = 0;
     readerChapters.value = [];
     readerText.value = "";
     candidatesOffset.value = 0;
     void loadAll();
   },
+  { flush: "sync" },
 );
-onMounted(loadAll);
+onMounted(() => {
+  registerDirtyGuard(guardId, hasDraft, () => "见闻订阅、书架或讨论草稿");
+  return loadAll();
+});
+onScopeDispose(() => {
+  pendingFile?.abort();
+  unregisterDirtyGuard(guardId);
+});
 </script>
 
 <template>
@@ -717,8 +811,8 @@ onMounted(loadAll);
         </div>
 
         <div v-if="sources.length" class="stack" style="gap: 8px">
-          <article v-for="s in sources" :key="s.source_id" class="card-subtle row-between" style="align-items: flex-start; gap: 8px">
-            <div style="min-width: 0; flex: 1">
+          <article v-for="s in sources" :key="s.source_id" class="card-subtle row-between" style="align-items: flex-start; flex-wrap: wrap; gap: 8px">
+            <div style="min-width: 0; flex: 1 1 165px; overflow-wrap: anywhere">
               <div class="row">
                 <strong>{{ s.name || s.source_id }}</strong>
                 <span class="badge badge-info">{{ SOURCE_LABELS[s.source_kind] || s.source_kind }}</span>
@@ -733,6 +827,9 @@ onMounted(loadAll);
               </div>
             </div>
             <div class="row" style="flex-shrink: 0">
+              <button class="btn btn-sm" :disabled="Boolean(busyAction) || s.enabled === false" @click="mutateSource(s.source_id, 'poll')">
+                {{ s.last_error ? "重试" : "轮询" }}
+              </button>
               <button class="btn btn-sm" @click="mutateSource(s.source_id, 'toggle', s.enabled === false)">
                 {{ s.enabled !== false ? "停用" : "启用" }}
               </button>
@@ -852,11 +949,15 @@ onMounted(loadAll);
                 {{ n.review_state || "approved" }}
               </span>
             </div>
-            <small class="muted">{{readingScope(n)}}</small>
+            <small class="muted">
+              {{ readingScope(n) }} · {{ n.visibility === 'public' ? '跨会话公开' : n.visibility === 'session' ? '仅来源会话' : '范围待确认' }}
+            </small>
             <p class="muted" style="margin: 0; font-size: 12.5px">{{ n.reflection || n.digest }}</p>
             <div class="row">
               <button class="btn btn-sm btn-primary" @click="actNote(n.note_id, 'review', 'approved')">通过</button>
               <button class="btn btn-sm" @click="actNote(n.note_id, 'review', 'held')">暂留</button>
+              <button v-if="n.visibility !== 'public' && n.review_state === 'approved'"
+                class="btn btn-sm" @click="actNote(n.note_id, 'publish')">跨会话公开</button>
               <button class="btn btn-sm btn-danger" @click="actNote(n.note_id, 'delete')">删除</button>
             </div>
           </article>
@@ -913,7 +1014,7 @@ onMounted(loadAll);
         </div>
         <form class="stack" style="gap: 8px" @submit.prevent="mutateDiscussion('create')">
           <div class="grid-2">
-            <input v-model="discussionForm.group_id" class="input" placeholder="群号（留空全局）" />
+            <input v-model="discussionForm.group_id" class="input" placeholder="群号或完整 UMO（留空全局）" />
             <input v-model="discussionForm.topic" class="input" placeholder="新话题名称" required />
           </div>
           <div class="row">
@@ -982,10 +1083,10 @@ onMounted(loadAll);
           <input v-model="sourceForm.name" class="input" placeholder="如：机核网 RSS" required />
         </label>
         <label class="field">
-          <span class="field-label">RSS URL / 链接（可选）</span>
-          <input v-model="sourceForm.url" class="input" placeholder="https://..." />
+          <span class="field-label">{{ sourceForm.source_kind === 'video_media' ? '音视频链接（必填）' : 'RSS URL / 链接（可选）' }}</span>
+          <input v-model="sourceForm.url" :required="sourceForm.source_kind === 'video_media'" class="input" placeholder="https://..." />
         </label>
-        <label class="field">
+        <label v-if="sourceForm.source_kind === 'bilibili'" class="field">
           <span class="field-label">Bilibili UP 主 UID（可选）</span>
           <input v-model="sourceForm.mid" class="input mono" placeholder="如：123456" />
         </label>

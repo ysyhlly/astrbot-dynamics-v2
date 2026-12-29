@@ -7,6 +7,7 @@ import inspect
 import json
 import re
 import time
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -41,12 +42,30 @@ def day_start_ts(now: float, tz_name: str = DEFAULT_TIMEZONE) -> float:
     return local.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
+class AdapterChanged(LookupError):
+    """The original registration was removed or replaced during dispatch."""
+
+
 async def invoke_adapter(
-    handler: Any, method_name: str, args: tuple[Any, ...], kwargs: dict[str, Any], timeout: float
+    handler: Any, method_name: str, args: tuple[Any, ...], kwargs: dict[str, Any], timeout: float,
+    *, current: Callable[[], bool] | None = None,
 ) -> Any:
     """Invoke sync or async adapter method/callable inside an explicit timeout."""
     method = getattr(handler, method_name, None)
     fn, pos, named = (method, args, {}) if method is not None else (handler, (), kwargs)
+
+    def check_registration():
+        if current is not None and not current():
+            raise AdapterChanged("Horizon source provider changed")
+
+    def start():
+        check_registration()
+        return fn(*pos, **named)
+
+    async def run_async():
+        return await start()
+
+    is_async = inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(type(fn).__call__)
     try:
         from chat_dynamics.sdk.callbacks import call_with_timeout
     except ModuleNotFoundError as exc:
@@ -54,13 +73,16 @@ async def invoke_adapter(
             raise
         # Independent World installs can still be running the earlier v2 SDK.
         async def compatible_call():
-            if inspect.iscoroutinefunction(fn):
-                return await fn(*pos, **named)
-            value = await asyncio.to_thread(fn, *pos, **named)
+            if is_async:
+                return await run_async()
+            value = await asyncio.to_thread(start)
             return await value if inspect.isawaitable(value) else value
 
-        return await asyncio.wait_for(compatible_call(), timeout=timeout)
-    return await call_with_timeout(fn, pos, named, timeout)
+        result = await asyncio.wait_for(compatible_call(), timeout=timeout)
+    else:
+        result = await call_with_timeout(run_async if is_async else start, (), {}, timeout)
+    check_registration()
+    return result
 
 
 def _media_scope(source_kind: str, watch_mode: str) -> str:

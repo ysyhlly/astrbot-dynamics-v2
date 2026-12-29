@@ -122,6 +122,7 @@ def import_character_card_payload(raw: str | dict[str, Any]) -> tuple[CharacterC
             "name": char_book.get("name") or f"{card.name}·角色书",
             "description": f"来自角色卡「{card.name}」",
             "entries": char_book["entries"],
+            "origin": "embedded",
         })
         card.linked_book_id = embedded.id
     return card, embedded
@@ -281,9 +282,10 @@ class WorldBookService:
                 merged["id"] = existing.id
                 eff_payload = merged
         card, embedded = import_character_card_payload(eff_payload)
-        if embedded is not None:
-            self.store.save_worldbook(embedded)
-        self.store.save_card(card)
+        with self.store.atomic_write():
+            if embedded is not None:
+                self.store.save_worldbook(embedded)
+            self.store.save_card(card)
         self.invalidate_cache()
         return card.to_dict()
 
@@ -310,6 +312,9 @@ class WorldBookService:
 
     def save_worldbook(self, payload: dict[str, Any]) -> dict[str, Any]:
         book = WorldBook.from_dict(payload)
+        existing = self.store.get_worldbook(book.id)
+        if existing and existing.origin == "embedded":
+            book.origin = "public" if payload.get("make_public") is True else "embedded"
         self.store.save_worldbook(book)
         self.invalidate_cache()
         return book.to_dict()
@@ -370,17 +375,15 @@ class WorldBookService:
         self.invalidate_cache()
         return {"book": book.to_dict(), "affected": affected, "enabled": bool(enabled)}
 
-    def resolve_persona_book_ids(self, persona_id: str) -> list[str] | None:
+    def resolve_persona_book_ids(self, persona_id: str) -> list[str]:
         """Scope worldbooks to global books + this persona's `linked_book_id`, isolating other personas' linked books."""
         cards = self.list_cards_cached()
         linked_all = {c.linked_book_id for c in cards if c.linked_book_id}
         own_card = self.get_card_by_persona(persona_id)
         own_linked = own_card.linked_book_id if own_card else ""
-        if not linked_all:
-            return None
         allowed: list[str] = []
         for book in self.list_worldbooks_cached():
-            if book.id == own_linked or book.id not in linked_all:
+            if book.id == own_linked or (book.origin == "public" and book.id not in linked_all):
                 allowed.append(book.id)
         return allowed
 

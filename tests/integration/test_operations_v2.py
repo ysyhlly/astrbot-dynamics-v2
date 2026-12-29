@@ -224,18 +224,18 @@ def test_explicit_group_work_never_uses_agent(core):
 def test_preferences_real_consent_path_and_cache(core, tmp_path):
     memory = DynamicsMemoryPlugin(core.context, data_dir=tmp_path / "memory")
     try:
-        msg = Event("不要记录我的个人经历", mention="bot")
+        msg = Event("不要记录我的个人经历", mention="bot", mid="preference-1")
         asyncio.run(core.on_message(msg))
         assert msg.stopped and "已关闭" in msg.sent[0]
         assert not get_preferences(GROUP, "one")["remember"]
         assert get_preferences(GROUP, "two")["remember"]
         assert get_preferences("west:GroupMessage:123", "one")["remember"]
         assert not asyncio.run(memory.memory_store(Event("记住我"), "不应写入"))["ok"]
-        assert "关闭" in command(core.cmd_preferences, Event("/群间偏好 游戏通知 关"))[0]
+        assert "关闭" in command(core.cmd_preferences, Event("/群间偏好 游戏通知 关", mid="preference-2"))[0]
         assert not get_preferences(GROUP, "one")["steam"]
         asyncio.run(memory.runtime._on_turn_ingested(TurnEvent(GROUP, "123", "one", "成员", "禁止采集")))
         assert memory.store.fetchone("SELECT COUNT(*) AS n FROM evidence")["n"] == 0
-        command(core.cmd_preferences, Event("群间偏好 记忆 开"))
+        command(core.cmd_preferences, Event("群间偏好 记忆 开", mid="preference-3"))
         asyncio.run(memory.runtime._on_turn_ingested(TurnEvent(GROUP, "123", "one", "成员", "可以采集")))
         assert memory.store.fetchone("SELECT COUNT(*) AS n FROM evidence")["n"] == 1
         assert request(core, "quality-sample")["items"] == []

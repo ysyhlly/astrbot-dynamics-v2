@@ -177,7 +177,7 @@ class GeographyWeatherService:
         if str(meta.get("status") or "") == "error" and float(meta.get("attempted_at") or 0.0) > 0 and (ts - float(meta["attempted_at"])) < 600.0:
             return False
         updated = float(meta.get("updated_at") or 0.0)
-        return updated <= 0.0 or not self.list_nearby_pois(persona_id, limit=1) or (ts - updated) >= float(self.geo_poi_cache_ttl_hours) * 3600.0
+        return updated <= 0.0 or (ts - updated) >= float(self.geo_poi_cache_ttl_hours) * 3600.0
 
     def configure_real_map(
         self, persona_id: str, *, name: str = "", city: str = "", district: str = "", home_label: str = "",
@@ -215,6 +215,7 @@ class GeographyWeatherService:
             new_ws = {**w_settings, "mode": "open_meteo", "timezone": zone, "latitude": lat, "longitude": lon}
             stale_snap = dict(w_snap) if isinstance(w_snap, dict) else simulate_weather(persona_id, time.time(), climate=eff_climate, tz_name=zone)
             if moved_far or tz_changed or not isinstance(w_snap, dict):
+                stale_snap = simulate_weather(persona_id, time.time(), climate=eff_climate, tz_name=zone)
                 stale_snap["updated_at"] = 0.0
                 stale_snap["timezone"] = zone
             self.store.save_weather_record(persona_id, new_ws, stale_snap)
@@ -254,7 +255,12 @@ class GeographyWeatherService:
             elif lat is not None and lon is not None and (not r_city or not r_district):
                 if rev := await self._geocode_reverse(float(lon), float(lat)):
                     r_city, r_district = r_city or rev.get("city", ""), r_district or rev.get("district", "")
-        doc = self.configure_real_map(persona_id, name=clean_name, city=r_city, district=r_district, home_label=clean_home, latitude=lat, longitude=lon, tz_name=tz_name, walking_kmh=walking_kmh)
+        with self.store.atomic_write():
+            if self.get_map(persona_id)["revision"] != cur["revision"]:
+                raise ValueError("位置已更新，请刷新后重试")
+            doc = self.configure_real_map(persona_id, name=clean_name, city=r_city, district=r_district,
+                                          home_label=clean_home, latitude=lat, longitude=lon,
+                                          tz_name=tz_name, walking_kmh=walking_kmh)
         return (await self.refresh_nearby_pois(persona_id, force=True)) if (refresh_pois and self.geo_provider != "manual") else doc
 
     async def refresh_nearby_pois(
@@ -271,6 +277,7 @@ class GeographyWeatherService:
         if not force and not include_traffic and not self.needs_poi_refresh(persona_id, now=ts):
             return {**doc, "effective_provider": self._effective_provider()}
         lon, lat = float(doc["center"][0]), float(doc["center"][1])
+        request = (doc["revision"], doc["center"], self.geo_provider, self.geo_poi_radius_m)
         pois, used_provider, last_err = [], "", ""
         traffic_hint = dict(doc.get("traffic_hint") or {"summary": "", "updated_at": 0.0})
         if self.amap_api_key and self.geo_provider in {"auto", "amap"}:
@@ -304,9 +311,16 @@ class GeographyWeatherService:
         else:
             prev_updated = float((doc.get("poi_cache_meta") or {}).get("updated_at") or 0.0)
             doc["poi_cache_meta"] = {"provider": self._effective_provider(), "updated_at": prev_updated, "attempted_at": ts, "status": "error", "error": self._redact_geo_error(last_err) or "poi_fetch_unavailable"}
-        doc["revision"] = int(doc.get("revision") or 1) + 1
-        self.store.save_map(persona_id, "real", doc["revision"], doc)
-        return {**doc, "effective_provider": self._effective_provider()}
+        with self.store.atomic_write():
+            current = self.get_map(persona_id)
+            if request != (current["revision"], current["center"], self.geo_provider, self.geo_poi_radius_m):
+                return current
+            for key in ("places", "traffic_hint", "poi_cache_meta"):
+                current[key] = doc[key]
+            current.pop("effective_provider", None)
+            current["revision"] += 1
+            self.store.save_map(persona_id, "real", current["revision"], current)
+            return {**current, "effective_provider": self._effective_provider()}
 
     async def _http_json(self, method: str, url: str, *, params: dict[str, Any] | None = None, data: dict[str, Any] | None = None) -> Any:
         import aiohttp
@@ -457,6 +471,8 @@ class GeographyWeatherService:
         return {"from": start["name"], "to": end["name"], "destination_id": destination_id, "distance_km": round(dist, 2), "duration_seconds": round(duration, 1), "map_type": "real"}
 
     def _is_weather_cache_valid(self, cached: dict[str, Any], *, mode: str, climate: str, tz_name: str, now: float) -> bool:
+        if mode == "open_meteo" and cached.get("timezone") == tz_name and cached.get("fallback_reason"):
+            return float(cached.get("retry_after") or 0) > now
         updated_at = float(cached.get("updated_at") or 0.0)
         if updated_at <= 0.0 or (now - updated_at) >= self.cache_ttl_seconds:
             return False
@@ -501,23 +517,32 @@ class GeographyWeatherService:
         mode, climate, tz_name = str(settings.get("mode") or self.default_mode), str(settings.get("climate") or self.default_climate), str(settings.get("timezone") or self.default_tz)
         if cached and not force_refresh and self._is_weather_cache_valid(cached, mode=mode, climate=climate, tz_name=tz_name, now=ts):
             return cached
+        defaults = (self.default_mode, self.default_climate, self.default_tz)
         fallback_reason = ""
+        snap = None
         if mode == "open_meteo":
             lat, lon = self._resolve_weather_coords(persona_id, settings)
             if lat is not None and lon is not None:
                 try:
                     snap = await self._fetch_open_meteo(lat, lon, tz_name, ts)
-                    self.store.save_weather_record(persona_id, settings, snap)
-                    return snap
                 except Exception as exc:
                     fallback_reason = f"open_meteo_error: {exc}"
             else:
                 fallback_reason = "missing_coordinates"
-        snap = simulate_weather(persona_id, ts, climate=climate, tz_name=tz_name)
+        if snap is None:
+            snap = simulate_weather(persona_id, ts, climate=climate, tz_name=tz_name)
         if fallback_reason:
-            snap["fallback_reason"] = fallback_reason
-        self.store.save_weather_record(persona_id, settings, snap)
-        return snap
+            if cached and cached.get("mode") == "open_meteo" and cached.get("updated_at"):
+                snap = dict(cached)
+            snap.update(fallback_reason=fallback_reason, retry_after=ts + 600, timezone=tz_name)
+        with self.store.atomic_write():
+            fresh_settings, fresh_snapshot = self.store.get_weather_record(persona_id)
+            if ((fresh_settings, fresh_snapshot) != (settings, cached)
+                    or defaults != (self.default_mode, self.default_climate, self.default_tz)
+                    or (mode == "open_meteo" and (lat, lon) != self._resolve_weather_coords(persona_id, fresh_settings))):
+                return fresh_snapshot or self.get_weather_cached(persona_id, now=ts)[0]
+            self.store.save_weather_record(persona_id, fresh_settings, snap)
+            return snap
 
     def configure_weather(self, persona_id: str, *, mode: str = "simulated", climate: str = "temperate", tz_name: str = "", latitude: float | None = None, longitude: float | None = None) -> dict[str, Any]:
         if mode not in {"simulated", "open_meteo"}:

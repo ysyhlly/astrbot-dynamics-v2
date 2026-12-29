@@ -101,6 +101,7 @@ class WorldSubsystemsStore:
                 "place_id": r["place_id"],
                 "when": float(r["scheduled_at"] or 0.0),
                 "scheduled_at": float(r["scheduled_at"] or 0.0),
+                "expires_at": float(r["scheduled_at"]) + (7200 if r["status"] == "accepted" else 0),
                 "status": r["status"],
                 "reason": r["reason"],
                 "started_at": float(r["started_at"] or 0.0),
