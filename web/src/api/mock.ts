@@ -191,7 +191,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
   plugins: [
     {
       plugin_id: "chat_dynamics",
-      version: "2.6.3",
+      version: "2.7.0",
       title: "群间核心 · Chat Dynamics",
       description: "群聊对话调度、碎发聚合、SDK v2 枢纽与统一管理面板",
       official: true,
@@ -201,7 +201,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "dynamics_memory",
-      version: "2.6.3",
+      version: "2.7.0",
       title: "群间记忆 · Dynamics Memory",
       description: "统一证据库、混合召回、社交学习审核与群聊纪事",
       official: true,
@@ -211,7 +211,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "dynamics_world",
-      version: "2.6.3",
+      version: "2.7.0",
       title: "群间世界 · Dynamics World",
       description: "统一角色时钟与叙事、现实地理/POI、世界书、生活随手拍及视野深读",
       official: true,
@@ -226,7 +226,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "visual_media",
-      version: "2.6.3",
+      version: "2.7.0",
       title: "视觉工坊 · Visual Media",
       description: "表情包库、统一智能切图、角色参考图与多模态生图编辑",
       official: true,
@@ -236,7 +236,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "steam_monitor",
-      version: "2.6.3",
+      version: "2.7.0",
       title: "Steam 监控 · Steam Monitor",
       description: "群友 Steam 在线游玩监控、防抖播报、成就动态、时长排行与卡片渲染",
       official: true,
@@ -246,7 +246,7 @@ export const MOCK_CAPABILITIES: CapabilitiesPayload = {
     },
     {
       plugin_id: "game_wiki",
-      version: "2.6.3",
+      version: "2.7.0",
       title: "游戏百科 · Game Wiki",
       description: "统一查询 11 款内置游戏 Wiki（BWIKI / PRTS / wiki.gg / Liquipedia / Spire Codex）与本地 SQLite 缓存",
       official: true,
@@ -944,7 +944,7 @@ export function handleMockRequest(method: string, path: string, body?: unknown):
       uptime_seconds: 14820,
       active_sessions: 2,
       active_debounce_slots: 1,
-      budget: { in_flight: 1, max_concurrency: Number(mockCoreConfig.max_concurrent_agents ?? 2) },
+      budget: { active: 1, capacity: Number(mockCoreConfig.max_concurrent_agents) },
       gateway: { bg_queue_size: 2 },
     };
   }

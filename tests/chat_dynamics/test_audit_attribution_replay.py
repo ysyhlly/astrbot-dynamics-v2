@@ -15,8 +15,9 @@ from chat_dynamics.models import (
     RoutingResult,
 )
 from chat_dynamics.sdk import DynamicsHub
-from chat_dynamics.services import CoreDialogueScheduler
+from chat_dynamics.services import CoreDialogueScheduler, decision_replay
 from chat_dynamics.services.admin_ops import save_group_profile
+from chat_dynamics.services.decision_codec import directed_elsewhere
 from chat_dynamics.services.decision_replay import capture_decision_snapshot, run_turn_replay
 from chat_dynamics.services.jev_adapter import CURRENT_DECISION_UMO, bind_host_jev_evaluator
 from chat_dynamics.store import CoreSessionStore
@@ -45,7 +46,8 @@ def scheduler(tmp_path):
         store.close()
 
 
-def record(scheduler, *, mentions=("a",), author="b", legacy=False, text=TEXT, ongoing=False, at_all=False):
+def record(scheduler, *, mentions=("a",), author="b", legacy=False, text=TEXT, ongoing=False, at_all=False,
+           rhythm=None, speakers=None):
     ids = mentions or ((author,) if author else (BOT,) if ongoing else ())
     route = RoutingResult(
         topic_id="t", topic_confidence=0.93, addressee_ids=ids,
@@ -56,6 +58,8 @@ def record(scheduler, *, mentions=("a",), author="b", legacy=False, text=TEXT, o
         trace={"at_all": True} if at_all else {},
     )
     meta = {"mentioned_ids": list(mentions), "at_all": at_all}
+    if speakers:
+        meta["speaker_ids"] = speakers
     if author:
         meta.update(reply_to_id="quoted", reply_to_sender_id=author, reply_to_text="原文", reply_to_sender_name="原作者")
     if legacy:
@@ -69,6 +73,7 @@ def record(scheduler, *, mentions=("a",), author="b", legacy=False, text=TEXT, o
         vibe_mode=GroupChatMode.CHILL_FADE, telemetrics=RoomTelemetrics(), routing=route,
         explicit_mention=route.explicit_mention, explicit_reply_to_bot=route.explicit_reply_to_bot,
         ongoing_bot_thread=ongoing, metadata=meta,
+        context_blocks={"rhythm_state": rhythm} if rhythm is not None else {},
     )
     decision = ParticipationDecision(False, "ignore", "observing", "brief", "other_recipient", 1, 0, "m", "test")
     return capture_decision_snapshot(scheduler, inp, decision, force=True)
@@ -76,6 +81,20 @@ def record(scheduler, *, mentions=("a",), author="b", legacy=False, text=TEXT, o
 
 def replay(scheduler, did, **kwargs):
     return asyncio.run(run_turn_replay(scheduler, {"decision_id": did, **kwargs}))
+
+
+@pytest.fixture
+def seen(monkeypatch):
+    """Observe reconstructed inputs even when an explicit recipient preempts the decider slot."""
+    inputs = []
+    original = decision_replay.peer_decision
+
+    def observe(inp):
+        inputs.append(deepcopy(inp))
+        return original(inp)
+
+    monkeypatch.setattr(decision_replay, "peer_decision", observe)
+    return inputs
 
 
 @pytest.mark.parametrize("author", ["b", "", BOT])
@@ -117,17 +136,10 @@ def test_l10_replacing_or_clearing_quote_never_erases_a_real_mention(scheduler, 
     (("a",), BOT, True, ["a", BOT], True),
 ])
 def test_l10_bot_toggle_updates_route_and_middleware_metadata_after_eviction(
-    scheduler, monkeypatch, mentions, author, flag, expected, reply_bot,
+    scheduler, seen, mentions, author, flag, expected, reply_bot,
 ):
     did = record(scheduler, mentions=mentions, author=author)
     scheduler._sessions.clear()
-    seen = []
-
-    async def capture(self, inp):
-        seen.append(deepcopy(inp))
-        return self._heuristic_fallback(inp)
-
-    monkeypatch.setattr(type(scheduler.decider), "decide", capture)
     rep = replay(scheduler, did, override_explicit_mention=flag)
     cur, draft = seen
     assert cur.metadata["mentioned_ids"] == list(mentions)
@@ -140,15 +152,8 @@ def test_l10_bot_toggle_updates_route_and_middleware_metadata_after_eviction(
     assert not draft.ongoing_bot_thread and not draft.routing.ongoing_bot_thread
 
 
-def test_l10_rebuilt_quote_has_no_stale_id_name_or_continuity(scheduler, monkeypatch):
+def test_l10_rebuilt_quote_has_no_stale_id_name_or_continuity(scheduler, seen):
     did = record(scheduler, mentions=(), author=BOT)
-    seen = []
-
-    async def capture(self, inp):
-        seen.append(inp)
-        return self._heuristic_fallback(inp)
-
-    monkeypatch.setattr(type(scheduler.decider), "decide", capture)
     replay(scheduler, did, override_reply_to_sender_id="other")
     cur, draft = seen
     assert cur.metadata["reply_to_id"] == "quoted" and cur.explicit_reply_to_bot
@@ -165,15 +170,8 @@ def test_l10_rebuilt_quote_has_no_stale_id_name_or_continuity(scheduler, monkeyp
     assert seen[-1].routing.addressee_ids == ("b",) and not seen[-1].ongoing_bot_thread
 
 
-def test_l10_broadcast_survives_capture_and_mention_removal(scheduler, monkeypatch):
+def test_l10_broadcast_survives_capture_and_mention_removal(scheduler, seen):
     did = record(scheduler, mentions=(BOT,), author="", at_all=True, text="安安，明天停电！")
-    seen = []
-
-    async def capture(self, inp):
-        seen.append(inp)
-        return self._heuristic_fallback(inp)
-
-    monkeypatch.setattr(type(scheduler.decider), "decide", capture)
     replay(scheduler, did, override_explicit_mention=False)
     assert all(inp.metadata.get("at_all") for inp in seen)
     assert not seen[-1].routing.bot_is_addressee and not seen[-1].vocative_mention
@@ -291,15 +289,8 @@ def test_l10_early_snapshot_reconstructs_bot_from_a_unique_history_author_withou
     assert not out["historical_routing"]
 
 
-def test_l10_shadowed_bot_quote_stays_when_reapplying_the_existing_flag(scheduler, monkeypatch):
+def test_l10_shadowed_bot_quote_stays_when_reapplying_the_existing_flag(scheduler, seen):
     did = record(scheduler, mentions=("a",), author=BOT)
-    seen = []
-
-    async def capture(self, inp):
-        seen.append(inp)
-        return self._heuristic_fallback(inp)
-
-    monkeypatch.setattr(type(scheduler.decider), "decide", capture)
     replay(scheduler, did, override_explicit_reply_to_bot=False)
     assert seen[0].metadata == seen[1].metadata
     assert seen[1].metadata["reply_to_sender_id"] == BOT
@@ -351,3 +342,179 @@ def test_l11_custom_slot_failure_falls_back_to_the_correct_side(scheduler):
         assert scheduler.store.get_decision_snapshot(did)["reply_to_text"] == "原文"
     finally:
         custom.dispose()
+
+
+@pytest.fixture
+def replying_slot(scheduler):
+    custom = scheduler.hub.register_extension("replay-slot", "2")
+    inputs = []
+    answer = ParticipationDecision(True, "reply", "casual", reason="open_group_topic", backend="test")
+
+    def decide(inp):
+        inputs.append(inp)
+        return answer
+
+    custom.register_slot("chat.decider", "replay", decide, label="replay")
+    scheduler.hub.slots.set_active("chat.decider", "replay")
+    try:
+        yield inputs
+        assert answer.should_reply and answer.action == "reply"
+    finally:
+        custom.dispose()
+
+
+def test_replay_uses_snapshot_rhythm_per_side_without_live_budget(scheduler, replying_slot):
+    rhythm = dict(join_delta=-0.12, conf_delta=0.10, ambient_replies_last_min=1, seconds_since_ambient_reply=0)
+    did = record(scheduler, mentions=(), author="", rhythm=rhythm, speakers=["u", "b"])
+    original = scheduler.store.get_decision_snapshot(did)
+    scheduler.room_budget.record_bot_reply(ROOM)
+    live = deepcopy(scheduler.room_budget._states)
+    out = replay(scheduler, did, draft_config={"homeostatic_pacing_enabled": False, "ambient_cooldown_seconds": 0})
+    cur, draft = replying_slot
+    assert (cur.homeostatic_join_delta, cur.homeostatic_conf_delta) == (-0.12, 0.10)
+    assert (draft.homeostatic_join_delta, draft.homeostatic_conf_delta) == (0, 0)
+    assert cur.context_blocks["rhythm_state"] == rhythm
+    assert "join_delta" not in draft.context_blocks["rhythm_state"] and "conf_delta" not in draft.extra["rhythm_state"]
+    assert cur.metadata["speaker_ids"] == draft.metadata["speaker_ids"] == ["u", "b"]
+    assert out["current"]["decision"]["reason"] == "ambient_cooldown" and not out["current"]["timeline"]
+    assert out["draft"]["decision"]["should_reply"] and out["draft"]["timeline"]
+    assert scheduler.room_budget._states == live and scheduler.store.get_decision_snapshot(did) == original
+
+
+@pytest.mark.parametrize("rhythm", [None, "old", {"seconds_since_bot_reply": 0},
+    {"join_delta": True, "conf_delta": "0.10", "ambient_replies_last_min": -1, "seconds_since_ambient_reply": -5},
+    {"join_delta": 0.21, "conf_delta": -0.09, "ambient_replies_last_min": "bad", "seconds_since_ambient_reply": False},
+])
+def test_replay_missing_or_invalid_rhythm_does_not_borrow_live_values(scheduler, replying_slot, rhythm):
+    scheduler.room_budget.record_bot_reply(ROOM)
+    did = record(scheduler, mentions=(), author="", rhythm=rhythm)
+    out = replay(scheduler, did, draft_config={"ambient_budget_per_minute_sensible": 0})
+    assert all((i.homeostatic_join_delta, i.homeostatic_conf_delta) == (0, 0) for i in replying_slot)
+    assert out["current"]["decision"]["should_reply"]
+    assert out["draft"]["decision"]["reason"] == "ambient_rate_limit" and not out["draft"]["timeline"]
+
+
+def test_replay_uses_historical_count_and_the_draft_tier(scheduler, replying_slot):
+    did = record(scheduler, mentions=(), author="", rhythm={"ambient_replies_last_min": 2})
+    out = replay(scheduler, did, draft_config={"presence_knob": "lively", "ambient_budget_per_minute_lively": 3})
+    assert out["current"]["decision"]["reason"] == "ambient_rate_limit"
+    assert out["draft"]["decision"]["should_reply"] and out["changed"]
+    assert not scheduler.room_budget._states
+
+
+@pytest.mark.parametrize("route", [dict(mentions=(BOT,), author=""), dict(mentions=(), author=BOT),
+                                   dict(mentions=(), author="", ongoing=True)])
+def test_replay_direct_and_ongoing_ignore_ambient_limits(scheduler, replying_slot, route):
+    did = record(scheduler, **route, rhythm=dict(join_delta=0.2, conf_delta=-0.08, ambient_replies_last_min=7,
+                                                 seconds_since_ambient_reply=1))
+    out = replay(scheduler, did, draft_config={"ambient_budget_per_minute_sensible": 0})
+    assert all((i.homeostatic_join_delta, i.homeostatic_conf_delta) == (0, 0) for i in replying_slot)
+    assert out["current"]["timeline"] and out["draft"]["timeline"]
+
+
+def test_replay_custom_slot_respects_recipient_and_rebuilt_mention(scheduler, replying_slot):
+    did = record(scheduler, author="", rhythm={"ambient_replies_last_min": 5})
+    out = replay(scheduler, did, override_explicit_mention=True)
+    assert out["current"]["decision"]["reason"] == "other_recipient"
+    assert out["current"]["decision"]["action"] == "ignore" and not out["current"]["timeline"]
+    assert out["draft"]["timeline"] and out["draft"]["routing"]["explicit_mention"]
+
+
+def test_replay_ambient_counterfactual_restores_only_applicable_history(scheduler, replying_slot):
+    did = record(scheduler, mentions=(), author="", rhythm={"seconds_since_ambient_reply": 10, "join_delta": 0.05})
+    result = replay(scheduler, did, override_explicit_mention=True)
+    assert result["current"]["decision"]["reason"] == "ambient_cooldown"
+    assert result["draft"]["timeline"] and "join_delta" not in replying_slot[1].context_blocks["rhythm_state"]
+    at_boundary = replay(scheduler, did, draft_config={"ambient_cooldown_seconds": 10, "shadow_mode": True})
+    assert at_boundary["draft"]["decision"]["should_reply"] and at_boundary["draft"]["shadow_blocked"]
+    assert not at_boundary["draft"]["timeline"]
+
+
+def test_replay_ghost_draft_does_not_restore_deltas(scheduler, replying_slot):
+    did = record(scheduler, mentions=(), author="", rhythm={"join_delta": 0.2, "conf_delta": -0.08})
+    out = replay(scheduler, did, draft_config={"presence_knob": "ghost"})
+    cur, draft = replying_slot
+    assert (cur.homeostatic_join_delta, cur.homeostatic_conf_delta) == (0.2, -0.08)
+    assert (draft.homeostatic_join_delta, draft.homeostatic_conf_delta) == (0, 0)
+    assert out["draft"]["decision"]["reason"] == "ghost_mode" and not out["draft"]["timeline"]
+
+
+@pytest.mark.parametrize(("source", "evidence", "blocked"), [
+    ("answer", ["q1"], True), ("exchange", ["q1", "q2"], True),
+    ("answer", [], False), ("exchange", [], False), ("pair", ["q1", "q2"], False), ("room", [], False),
+])
+def test_replay_recipient_evidence_only_applies_to_original_route(scheduler, replying_slot, seen, source, evidence, blocked):
+    route = RoutingResult(
+        reason=f"recipient_{source}", addressee_confidence=0.81, addressee_ids=("peer",) if source != "room" else (),
+        trace={"recipient": {"source": source, "evidence": evidence, "shortlist": [{"ref": "private-diagnostic"}]}},
+    )
+    inp = DecisionInput(
+        umo=ROOM, group_id="42", user_id="u", sender_name="甲", text=TEXT, msg_id="m", persona_id="p",
+        vibe_mode=GroupChatMode.CHILL_FADE, telemetrics=RoomTelemetrics(), routing=route,
+        recent_history=[{"id": str(i), "user_id": uid, "text": "聊天"} for i, uid in enumerate(("u", "peer") * 3)],
+    )
+    assert directed_elsewhere(inp) is blocked
+    did = capture_decision_snapshot(scheduler, inp, ParticipationDecision(False), force=True)
+    original = scheduler.store.get_decision_snapshot(did)
+    scheduler._sessions.clear()
+    result = replay(scheduler, did, override_explicit_mention=True)
+    current, draft = seen
+    assert len(replying_slot) == (1 if blocked else 2)
+    assert directed_elsewhere(current) is blocked
+    assert result["current"]["decision"]["should_reply"] is not blocked
+    assert result["draft"]["decision"]["should_reply"] and not draft.routing.trace.get("recipient")
+    assert "private-diagnostic" not in repr(current) and "private-diagnostic" not in repr(current.routing.trace)
+    assert "recipient" not in result["current"]["routing"] and "private-diagnostic" not in repr(result)
+    changed = replay(scheduler, did, text="换一个完全不同的公开话题")
+    assert changed["current"]["timeline"] and not replying_slot[-1].routing.trace.get("recipient")
+    assert scheduler.store.get_decision_snapshot(did) == original
+
+
+def test_replay_peer_never_reaches_waiting_slot(scheduler, monkeypatch):
+    calls = []
+
+    async def wait(*args):
+        calls.append(args[0])
+        return ParticipationDecision(False, "wait", wait_for_completion=True)
+
+    monkeypatch.setattr(scheduler, "_invoke_slot", wait)
+    out = replay(scheduler, record(scheduler), override_explicit_mention=True)
+    assert calls == ["chat.decider"]
+    assert out["current"]["decision"]["reason"] == "other_recipient"
+    assert not out["current"]["decision"]["wait_for_completion"]
+    assert out["draft"]["decision"]["action"] == "wait" and out["draft"]["decision"]["wait_for_completion"]
+
+
+@pytest.mark.parametrize(("patch", "reason"), [
+    ({"presence_knob": "ghost"}, "ghost_mode"),
+    ({"ambient_budget_per_minute_sensible": 0}, "ambient_rate_limit"),
+])
+def test_synthetic_replay_obeys_static_limits_without_live_timers(scheduler, replying_slot, patch, reason):
+    scheduler.room_budget.record_bot_reply(ROOM)
+    before = deepcopy(scheduler.room_budget._states)
+    for room in (ROOM, "replay:sandbox"):
+        out = asyncio.run(run_turn_replay(scheduler, {"text": TEXT, "umo": room, "draft_config": patch}))
+        assert out["current"]["decision"]["should_reply"] and out["current"]["timeline"]
+        assert out["draft"]["decision"]["reason"] == reason and not out["draft"]["timeline"]
+    assert scheduler.room_budget._states == before
+
+
+@pytest.mark.parametrize("persona", ["historical", ""])
+def test_replay_quiet_uses_saved_identity_and_draft_natural_dialogue(scheduler, monkeypatch, persona):
+    async def calibrated(*args):
+        return ParticipationDecision(True, "reply", backend="builtin:jev:ambient_calibrated")
+
+    monkeypatch.setattr(scheduler, "_invoke_slot", calibrated)
+    did = scheduler.store.record_decision_snapshot(
+        umo=ROOM, user_id="u", sender_name="甲", msg_id="m", trigger_text="新游戏今天上线了",
+        plugin_decision_blocks={"world_state": {"state": "sleep"}},
+        decision_json={"graph": {"persona_id": persona, "bot_id": BOT}},
+    )
+    patch = {"natural_dialogue_personas": ["historical", "p"]}
+    out = replay(scheduler, did, draft_config=patch)
+    assert out["current"]["timeline"]
+    assert out["draft"]["decision"]["should_reply"] is (not persona)
+    if persona:
+        assert out["draft"]["decision"]["reason"] == "ambient_asleep" and not out["draft"]["timeline"]
+    mention = replay(scheduler, did, draft_config=patch, override_explicit_mention=True)
+    assert mention["draft"]["timeline"]

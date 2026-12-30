@@ -269,7 +269,9 @@ def test_l05_name_threshold_and_explicit_ignore_cannot_be_promoted_by_ambient_ca
     result = asyncio.run(judge.decide(called))
     assert result.backend == "builtin:jev" and result.should_reply is reply
     ambient = decision_input(RoutingResult(), "今晚吃火锅还是烧烤好呢？")
-    assert asyncio.run(judge.decide(ambient)).backend == "builtin:jev:ambient_calibrated"
+    ordinary = asyncio.run(judge.decide(ambient))
+    assert ordinary.should_reply is (action == "reply")
+    assert ordinary.backend == ("builtin:jev:ambient_calibrated" if action == "reply" else "builtin:jev")
 
 
 @pytest.mark.parametrize(("text", "parent"), [

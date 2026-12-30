@@ -27,7 +27,7 @@ from chat_dynamics.services.room_rhythm import RoomBudgetTracker
 from chat_dynamics.store import CoreSessionStore
 
 
-def _jev_ignore(join: float, *, reason: str = "other_recipient", conf: float = 0.80) -> dict[str, Any]:
+def _jev_ignore(join: float, *, reason: str = "open_group_topic", conf: float = 0.80) -> dict[str, Any]:
     return {
         "join": {"type": "noul", "noul": join},
         "action": {
@@ -111,6 +111,7 @@ def test_b_calibrated_ambient_promotes_lively_and_sensible_with_delta() -> None:
     assert dec_lively.should_reply is True
     assert dec_lively.action == "reply"
     assert dec_lively.reason == "open_group_topic"
+    assert dec_lively.confidence == 0.24
     assert dec_lively.backend == "builtin:jev:ambient_calibrated"
 
     # Below lively floor stays silent
@@ -166,7 +167,7 @@ def test_c_calibrated_ambient_excludes_images_trivial_at_other_and_sensitive() -
     assert dec_ghost.should_reply is False
 
 
-def test_d_lively_quote_rule_with_penalty_vs_sensible_quote_blocked() -> None:
+def test_d_verified_peer_quote_is_blocked_before_model_in_both_modes() -> None:
     async def _run() -> None:
         gw = LLMGateway()
         decider = BuiltinParticipationDecider(gw, backend="jev")
@@ -196,12 +197,12 @@ def test_d_lively_quote_rule_with_penalty_vs_sensible_quote_blocked() -> None:
         r_at = await decider.decide(_make_input("@Bob 你看这个真的笑死我了", presence_knob="lively", routing=rt_at))
         assert r_at.should_reply is False and r_at.backend == "builtin:rule" and jev_calls == []
 
-        # 4. Lively substantive quote (>=6 chars) reaches Jev and requires 0.23 + 0.04 = 0.27
+        # A longer quote cannot convert an explicit recipient into a public audience.
         r_border = await decider.decide(_make_input("边界值测试这条刚好不够分", presence_knob="lively", routing=rt_quote))
-        assert r_border.should_reply is False and r_border.backend == "builtin:jev"
+        assert r_border.should_reply is False and r_border.backend == "builtin:rule"
         r_pass = await decider.decide(_make_input("这梗真的太离谱了我笑晕过去", presence_knob="lively", routing=rt_quote))
-        assert r_pass.should_reply is True and r_pass.backend == "builtin:jev:ambient_calibrated"
-        assert len(jev_calls) == 2
+        assert r_pass.should_reply is False and r_pass.reason == "other_recipient"
+        assert not jev_calls
 
     asyncio.run(_run())
 

@@ -38,11 +38,16 @@ def test_c10_quote_before_and_after_confirmation_same_parent_topic_and_recipient
             child = dag.nodes["followup"]
             parent = dag.quoted(child)
             assert child.reply_to_id == "receipt-1"
-            assert s.decisions[-1].msg_id == "followup"
             if author == "other":
-                assert parent is None and not child.parent_ids and not s.decisions[-1].explicit_reply_to_bot
+                assert parent is None and not child.parent_ids
+                # A conflicting author is rejected before any custom decision handler runs.
+                assert [d.msg_id for d in s.decisions] == ["question"]
+                recorded = s.store.list_decision_snapshots(umo=ROOM)[0]
+                assert recorded["msg_id"] == "followup" and not recorded["explicit_reply_to_bot"]
+                assert recorded["decision_json"]["reason"] == "other_recipient"
                 assert len(s.events) == 1
                 return
+            assert s.decisions[-1].msg_id == "followup"
             assert parent and parent.msg_id == s.events[0].metadata["bot_msg_id"]
             assert parent.timestamp <= child.timestamp and parent.text == "收到啦"
             assert child.edge_kinds == {parent.msg_id: "reply"}

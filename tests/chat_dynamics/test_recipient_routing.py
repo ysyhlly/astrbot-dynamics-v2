@@ -507,6 +507,8 @@ def test_directed_peer_cannot_be_promoted_as_an_open_topic(presence):
     decision = map_answers_to_decision(answers, inp, backend="builtin:jev")
     assert not decision.should_reply and decision.backend == "builtin:jev"
     inp.routing = RoutingResult(reason="recipient_room")
+    assert not map_answers_to_decision(answers, inp, backend="builtin:jev").should_reply
+    answers["reason"] = {"choice": "open_group_topic", "confidence": 0.91}
     assert map_answers_to_decision(answers, inp, backend="builtin:jev").should_reply
     inp.routing = r
     answers["action"] = {"choice": "reply", "confidence": 0.98}

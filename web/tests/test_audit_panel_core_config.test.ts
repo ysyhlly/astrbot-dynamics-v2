@@ -15,6 +15,70 @@ const backup = {
 const configPath = apiPrefix + "/config";
 const writes = (p: ReturnType<typeof panel>) => p.calls.filter(c => c.method === "POST" && !c.path.endsWith("/audit"));
 
+test("核心概览使用调度器实际容量，支持旧版和健康快照，缺失时不编造并发数", async () => {
+  const p = panel();
+  const { state: s } = p.setup("CoreOverviewView", { apiPrefix });
+  const stats = () => [s.inFlightCount.value, s.maxConcurrency.value, s.budgetPct.value];
+  assert.deepEqual(stats(), [undefined, undefined, undefined]);
+  s.overview.value = { budget: { active: 1, capacity: 8, in_flight: 3, max_concurrency: 2 } };
+  assert.deepEqual(stats(), [1, 8, 13]);
+  s.overview.value = { budget: { in_flight: 0, max_concurrency: 4 } };
+  assert.deepEqual(stats(), [0, 4, 0]);
+  s.overview.value = { budget: { active: 3, limit: 6 } };
+  assert.deepEqual(stats(), [3, 6, 50]);
+  s.overview.value = { budget: { active: -1, capacity: 0 } };
+  s.health.value = { budget: { active: 2, capacity: 10 } };
+  assert.deepEqual(stats(), [2, 10, 20]);
+  s.health.value = null;
+  assert.deepEqual(stats(), [undefined, undefined, undefined]);
+  p.dispose();
+});
+
+test("控制台保存并发上限并回读，概览重载后迟到的旧请求不能回滚容量", async () => {
+  let capacity = 2;
+  const old = deferred();
+  let initial = true;
+  const p = panel(({ path, method, data }) => {
+    if (path === configPath) {
+      if (method === "POST") capacity = data.config.max_concurrent_agents;
+      return { config: { max_concurrent_agents: capacity } };
+    }
+    if (path.endsWith("/overview")) {
+      if (!initial) return { budget: { active: 1, capacity } };
+      initial = false;
+      return old.promise;
+    }
+    return {};
+  });
+  const { state: core } = p.setup("CoreOverviewView", { apiPrefix });
+  const previous = core.load();
+  const { state: settings } = p.setup("ConfigConsoleView");
+  await settings.loadPluginConfig("core");
+  settings.unlocked.value = true;
+  settings.states.core.draft.max_concurrent_agents = 8;
+  const saving = settings.saveCurrentPlugin();
+  await flush();
+  p.resolveConfirm(true);
+  await saving;
+  assert.equal(settings.states.core.baseline.max_concurrent_agents, 8);
+  await core.load();
+  old.resolve({ budget: { active: 1, capacity: 2 } });
+  await previous;
+  assert.equal(core.maxConcurrency.value, 8);
+  assert.equal(core.budgetPct.value, 13);
+  p.dispose();
+});
+
+test("离线模拟与实际概览使用相同预算字段，保存容量后重进概览即可读到", async () => {
+  const p = panel(undefined, true);
+  await p.load("api/client").apiPost(configPath, { config: { max_concurrent_agents: 5 } });
+  const { state: s } = p.setup("CoreOverviewView", { apiPrefix });
+  await s.load();
+  assert.deepEqual(s.overview.value.budget, { active: 1, capacity: 5 });
+  assert.equal(s.budgetPct.value, 20);
+  p.dispose();
+});
+
 test("F03 全局控制台识别完整备份并走核心导入协议，只覆盖同名草稿", async () => {
   let imported = false;
   const p = panel(({ path, data }) => {

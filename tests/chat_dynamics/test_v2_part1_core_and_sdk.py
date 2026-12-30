@@ -429,6 +429,9 @@ def test_feedback_loop_rhythm_and_decision_slimming_and_call_type(tmp_path: Path
 
     async def _run_dec() -> None:
         try:
+            peer = await sched.decider.decide(inp)
+            assert peer.reason == "other_recipient" and not token_store.query_stats(range_key="24h")["by_model"]
+            inp.metadata.clear()  # Remove the peer anchors to exercise the ordinary LLM accounting path.
             dec = await sched.decider.decide(inp)
             assert dec.action == "ignore"
             stats = token_store.query_stats(range_key="24h")

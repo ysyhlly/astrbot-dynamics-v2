@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 from chat_dynamics.sdk.games import game_fields
 
 PLUGIN_ID = "game_wiki"
-PLUGIN_VERSION = "2.6.3"
+PLUGIN_VERSION = "2.7.0"
 API_PREFIX = "/api/dynamics/wiki"
 CONFIG_ALIAS_PREFIX = "/api/dynamics/game_wiki"
 TAB_ID = "game_wiki"

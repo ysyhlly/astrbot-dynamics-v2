@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onMounted, onScopeDispose, ref, watch } from "vue";
 import { apiGet } from "@/api/client";
 import { pushToast, useDynamics } from "@/composables/useDynamics";
 import { navigate, position } from "@/composables/consoleNavigation";
@@ -34,7 +34,7 @@ interface CoreOverview extends RuntimeMetrics {
   pending_fragments?: number;
   today_tokens?: number;
   today_calls?: number;
-  budget?: { in_flight?: number; active?: number; max_concurrency?: number; limit?: number };
+  budget?: HealthSnapshot["budget"];
   gateway?: { bg_queue_size?: number; bg_queue_depth?: number };
 }
 
@@ -70,13 +70,22 @@ const PRESENCE_LABELS: Record<string, string> = {
   lively: "健谈",
 };
 
-const inFlightCount = computed(() => overview.value.budget?.in_flight ?? overview.value.budget?.active ?? 0);
-const maxConcurrency = computed(
-  () => overview.value.budget?.max_concurrency ?? overview.value.budget?.limit ?? 2,
-);
-const budgetPct = computed(() =>
-  maxConcurrency.value > 0 ? Math.min(100, Math.round((inFlightCount.value / maxConcurrency.value) * 100)) : 0,
-);
+// Both endpoints expose the running scheduler. Older panels used in_flight and max_concurrency/limit.
+function budgetValue(keys: string[], minimum: number): number | undefined {
+  for (const budget of [overview.value.budget, health.value?.budget]) {
+    for (const key of keys) {
+      const value = budget?.[key];
+      if (typeof value === "number" && Number.isSafeInteger(value) && value >= minimum) return value;
+    }
+  }
+}
+const inFlightCount = computed(() => budgetValue(["active", "in_flight"], 0));
+const maxConcurrency = computed(() => budgetValue(["capacity", "max_concurrency", "limit"], 1));
+const budgetPct = computed(() => {
+  const active = inFlightCount.value, capacity = maxConcurrency.value;
+  if (active == null || capacity == null) return undefined;
+  return Math.min(100, Math.round((active / capacity) * 100));
+});
 const umos = computed(() => sessions.value.map((s) => s.umo));
 const trackedGroups = computed(() =>
   Array.from(new Set(sessions.value.filter(s => s.group_id && !s.is_private).map(s => s.scope_key || s.umo))),
@@ -140,7 +149,9 @@ watch(requestedCoreSubtab, consumeRequestedSubtab);
 onMounted(() => {
   consumeRequestedSubtab();
   void load();
+  window.addEventListener("focus", load);
 });
+onScopeDispose(() => window.removeEventListener("focus", load));
 </script>
 
 <template>
@@ -158,8 +169,8 @@ onMounted(() => {
       </div>
       <div>
         <span class="label"><AppIcon name="cpu" :size="16"/>并发任务</span>
-        <strong>{{ inFlightCount }} <span class="ds-meta">/ {{ maxConcurrency }}</span></strong>
-        <small>{{ overview.pending_fragments ?? 0 }} 个片段待合并 · {{ budgetPct }}% 占用</small>
+        <strong>{{ inFlightCount ?? "—" }} <span class="ds-meta">/ {{ maxConcurrency ?? "—" }}</span></strong>
+        <small>{{ overview.pending_fragments ?? 0 }} 个片段待合并<span v-if="budgetPct != null"> · {{ budgetPct }}% 占用</span></small>
       </div>
       <button type="button" title="查看 Token 用量" @click="selectSubtab('tokens')">
         <span class="label"><AppIcon name="zap" :size="16"/>今日 Token</span>

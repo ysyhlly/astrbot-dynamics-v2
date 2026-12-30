@@ -1473,8 +1473,11 @@ def test_core_experience_fixes_regression_suite(tmp_path: Path, monkeypatch) -> 
                              "autonomy_growth_life_writes_only": False, "autonomy_life_daily_limit": 6,
                              "autonomy_life_min_gap_minutes": 90}
             intake_defaults = {"core_local_text": False, "media_input_mode": "off", "media_video_vision": False,
-                               "astra_vision_scope": "off", "astra_group_video": "off"}
-            assert len(full_cfg) == 180 + len(life_defaults) + len(intake_defaults)
+                               "astra_vision_scope": "off", "astra_group_video": "off", "jev_vision_enabled": True}
+            calibration_defaults = {"calibrated_ambient_enabled": True, "calibrated_ambient_sensible_floor": 0.36,
+                                    "calibrated_ambient_lively_floor": 0.23}
+            assert len(full_cfg) == 180 + len(life_defaults) + len(intake_defaults) + len(calibration_defaults)
+            assert {key: full_cfg[key] for key in calibration_defaults} == calibration_defaults
             assert {key: full_cfg[key] for key in intake_defaults} == intake_defaults
             assert full_cfg["threadlm_enabled"] is True
             assert full_cfg["recipient_routing_enabled"] and full_cfg["recipient_review_enabled"]

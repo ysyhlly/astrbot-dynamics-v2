@@ -2,6 +2,16 @@
 
 > 群间 v2 由一个核心调度宿主、五个扩展和统一的 Vue 3 面板组成。各发布包版本请见 metadata.yaml。在「群间核心 → 投递与版本」可核对实际宿主版本、模块指纹、当前前端入口与平台回执。
 
+## 2.7.0 原话回忆与群聊接话
+
+本版重点更新群间核心和群间记忆。六个组件统一使用 2.7.0 版本号，群间世界、群间视觉、Steam 监控和游戏百科随系列同步打包。
+
+- **按人和时间找原话**。可问「小白提过牛肉面吗」「我上周五说了什么来着」。同名时会提示澄清。「刚才」指最近 10 分钟，日期按北京时间计算。
+- **少写重复摘要**。精简抽取会筛掉简单附和、复读和一次性的表情感叹。偏好和约定会核对本人原话，保留时间、条件和否定。明确的更正、约定和需要记住的事项可优先处理。
+- **分清接话对象**。核心结合点名、引用和近期接话反馈判断是否加入公开话题。同一群按成员拆分会话时，同一机器人和角色共享公开接话限额。概览页显示调度器的实际并发容量。
+
+升级前备份配置和插件数据。先更新群间核心，再更新已安装的扩展，重启 AstrBot 并刷新面板。新记忆功能按群启用，两个群组设置默认留空。开启向量召回后，符合权限的历史和新增原文会分批交给配置的嵌入模型。[查看记忆设置与示例](./packages/dynamics_memory/README.md) · [下载 2.7.0](https://github.com/ysyhlly/astrbot-dynamics-v2/releases/tag/v2.7.0)
+
 ## 2.6.3 升级说明
 
 六个组件统一升级到 2.6.3。请先更新群间核心，再更新已安装的扩展。升级后刷新控制面板，可在「投递与版本」核对各组件版本。
@@ -100,12 +110,12 @@
 
 | 包路径 (`packages/`) | 独立发布包名 | 职责 | 参数定义数（含规划项） |
 | --- | --- | --- | --- |
-| `packages/chat_dynamics` | `astrbot_plugin_chat_dynamics` | **群间核心**：Filter-First 群聊调度（碎发防抖、对话图与多说话人归属、Jev/LLM 参与决策、拟人分段节奏、并发预算与熔断、独立非 LLM I/O 队列）、可复现决策快照与单变量反事实回放/标注、按需看图工具 `inspect_recent_images`、公共 **SDK v2**、Token 用量统计、统一 Web API 与内嵌 Vue 3 SPA (`pages/dynamics/`) | 190 项 |
-| `packages/dynamics_memory` | `astrbot_plugin_dynamics_memory` | **群间记忆**：合并原 `memory` + `learning` + `group_chronicle`，统一 WAL 证据库、混合召回（BM25/FTS5 + 向量 + 重排）、**引用回复记忆自纠错与第三方转述隔离**、时机/内容反馈分离与决策层信号反馈、轻量自然回访队列、审阅/回滚队列、群史记与人物传记、**2D QQ 头像群成员社交关系图（含 `/关系图`）** | 279 项 |
+| `packages/chat_dynamics` | `astrbot_plugin_chat_dynamics` | **群间核心**：Filter-First 群聊调度（碎发防抖、对话图与多说话人归属、Jev/LLM 参与决策、拟人分段节奏、并发预算与熔断、独立非 LLM I/O 队列）、可复现决策快照与单变量反事实回放/标注、按需看图工具 `inspect_recent_images`、公共 **SDK v2**、Token 用量统计、统一 Web API 与内嵌 Vue 3 SPA (`pages/dynamics/`) | 194 项 |
+| `packages/dynamics_memory` | `astrbot_plugin_dynamics_memory` | **群间记忆**：合并原 `memory` + `learning` + `group_chronicle`，统一 WAL 证据库、混合召回（BM25/FTS5 + 向量 + 重排）、**引用回复记忆自纠错与第三方转述隔离**、时机/内容反馈分离与决策层信号反馈、轻量自然回访队列、审阅/回滚队列、群史记与人物传记、**2D QQ 头像群成员社交关系图（含 `/关系图`）** | 281 项 |
 | `packages/dynamics_world` | `astrbot_plugin_dynamics_world` | **群间世界**：合并原 `world` + `horizons`，唯一角色时钟与跨日作息滚动引擎、现实城市地理与双后端 POI/天气（高德优先 / OSM 降级，走独立 I/O 队列）、统一居家与外出位置状态机、礼物与社交圈、可选园艺/料理爱好、分层对话反哺与抉择联动、`visual_media` 随手拍、世界书角色卡及多源见闻空闲深读 | 98 项 |
 | `packages/visual_media` | `astrbot_plugin_visual_media` | **群间视觉**：表情包图库（SHA-256/pHash 去重、混合检索、批量粘贴上传）、统一轻量化网格/轮廓切图器、角色参考与一致性校验、多模态生图/改图、提示词模板库、Core 回合附件暂存与回执闭环及配额限流治理 | 114 项 |
 | `packages/steam_monitor` | `astrbot_plugin_steam_monitor` | **Steam 监控（可选）**：基于 SDK v2 独立抽取的轻量化 Steam 状态监控插件，支持群成员绑定与轮询、退出防抖通知（经 Core Outreach 统一节流）、成就解锁追踪、游玩时长排行榜、`/steam` 指令、6 个 `steam_*`/`query_steam_playing` LLM 工具，并通过 `before_decision_context` / `before_reply_context` 注入实时游玩感知与游戏百科联动提示 | 33 项 |
-| `packages/game_wiki` | `astrbot_plugin_game_wiki` | **游戏百科（可选）**：内置 11 款游戏 Wiki（含《逃离鸭科夫》），支持中英文数据源（BWIKI / PRTS / wiki.gg / Miraheze / Fandom / Liquipedia / Spire Codex）检索、正文清洗与 SQLite 缓存，提供 `/wiki` 指令、`wiki_list_sources` / `wiki_search` / `wiki_get_page` 工具、官方声明式管理页与插件设置集成 | 9 项 |
+| `packages/game_wiki` | `astrbot_plugin_game_wiki` | **游戏百科（可选）**：内置 11 款游戏 Wiki（含《逃离鸭科夫》），支持中英文数据源（BWIKI / PRTS / wiki.gg / Miraheze / Fandom / Liquipedia / Spire Codex）检索、正文清洗与 SQLite 缓存，提供 `/wiki` 指令、`wiki_list_sources` / `wiki_search` / `wiki_get_page` 工具、官方声明式管理页与插件设置集成 | 10 项 |
 
 ### 升级与兼容
 
@@ -124,7 +134,7 @@
 
 - **公共 SDK v2 (`packages/chat_dynamics/sdk/`)**：零重型依赖，提供 `ExtensionHandle`（热重载原子 `dispose()`）、Fail-Open 事件总线（含多扩展并发 `before_decision_context`）与回复管道中间件、独立非 LLM `IORunner`、统一 QQ OneBot 表情发送与回合附件暂存回执、**6 个显式 Opt-In 可插拔策略槽位**（`chat.decider`、`chat.pacer`、`memory.retriever`、`memory.reranker`、`world.horizon_source`、`visual.image_backend`，带熔断自动降级 `"builtin"`）、共享 WAL `SQLiteStore`、资源受限 `LLMGateway`（含跨插件 Token 用量自动归因与估算）、数据驱动 `ConfigSchemaManager` 以及 `PanelRouter`（支持零前端 Declarative Schema Tab 与沙箱 iframe Tab）。
 - **统一 Vue 3 控制面板 (`web/`)**：Botanical Paper（亮色）与 Deep Observatory（暗色）双主题，56px 侧边图标栏（按插件 `official` 属性自动归类官方模块，含声明式 `game_wiki`）+ 悬浮毛玻璃顶栏 + `Ctrl+K` 全局命令面板 + 审计日志抽屉 + 防误触安全锁（`SafetyLockBar` / `ConfirmDialog`）。
-- **插件设置**统一编辑六个模块的全局参数。共 723 项定义，其中 354 项标为规划中，不进入设置列表或搜索。每个模块先展示 5 到 8 项常用设置，左侧分类可查看进阶项。搜索会跨模块匹配名称、参数名与说明，切换模块前请先保存草稿。
+- **插件设置**统一编辑六个模块的全局参数。共 730 项定义，其中 353 项标为规划中，不进入设置列表或搜索。每个模块先展示 5 到 8 项常用设置，左侧分类可查看进阶项。搜索会跨模块匹配名称、参数名与说明，切换模块前请先保存草稿。
 - **自主目标与成长（M1–M18，默认关闭）**。角色可在无人聊天时创作、回顾和探索，遇到新线索可提前回看旧目标。具体反馈、可变的口味和与不同群友的共同经历也能影响它是否接话。草稿默认私藏，群内材料限定原群，长期观点仍需审阅。见 [自主探索指南](docs/AUTONOMY_AGENCY.md) 和 [基础成长指南](docs/AUTONOMY_GROWTH.md)。
 - **可复现决策快照、单变量反事实回放与一键标注**：持久化记录全部 `reply`、`wait`、`[SKIP]`（`ambient_self_skip`）及边界 `ignore` 回合的完整历史对话窗口、捕获引用对象、`vibe_mode`/`mpm` 与插件注入摘要；在面板中点击快照即可还原历史现场，支持单变量反事实覆写（切换引用对象/引用原文/@机器人/氛围）并排对比，并提供一键 5 态标注（`该接却没接` / `接错人` / `不该插嘴` / `接得对` / `沉默得对`）与 JSON 数据集导出。
 - **引用回复记忆自纠错与反馈防污染闭环**：当群友引用机器人消息进行事实时纠错时，自动关联当次注入的记忆证据——本人事实立即高置信覆盖并更新索引（带可回滚审计记录），第三方转述内容自动降权标记并路由至冲突审阅队列，避免串记忆；同时将时机失误（`timing_miss`）与表达/内容失误严格分流，反哺 Core 决策层自适应调节。

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 PLUGIN_ID = "dynamics_world"
-PLUGIN_VERSION = "2.6.3"
+PLUGIN_VERSION = "2.7.0"
 API_PREFIX = "/api/dynamics/world"
 
 # Persona Clock states (Single Unified Narrative State Machine)

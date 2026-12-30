@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 PLUGIN_ID = "steam_monitor"
-PLUGIN_VERSION = "2.6.3"
+PLUGIN_VERSION = "2.7.0"
 API_PREFIX = "/api/dynamics/steam"
 OFFICIAL_TAB_ID = "steam"
 OFFICIAL_TAB_ORDER = 50

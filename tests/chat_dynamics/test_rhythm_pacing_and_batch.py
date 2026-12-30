@@ -781,7 +781,7 @@ def test_homeostatic_smoothing_tightens_recent_relaxes_silence_and_guards_sleep_
 
         # With calibrated ambient enabled (default): 0.33 < 0.36 blocked without relaxation, passes with -0.10!
         async def cal_jev(_s: dict[str, Any], _q: dict[str, Any]) -> dict[str, Any]:
-            return _jev_answers(join=0.33, action="ignore", confidence=0.80, reason="other_recipient")
+            return _jev_answers(join=0.33, action="ignore", confidence=0.80, reason="open_group_topic")
 
         cal_decider = BuiltinParticipationDecider(gw, backend="jev", jev_evaluator=cal_jev)
         cal_inp = DecisionInput(
